@@ -1995,7 +1995,7 @@ struct Model::Impl {
         layer_of[seq % kTags].store({(short) il, (short) cut}, std::memory_order_release);
         return seq;
     }
-    const int lane_pipe = [] {
+    int lane_pipe = [] {
         const char* v = ds4_env("DS4_LANE_PIPE");
         return v && !std::strcmp(v, "1") ? 1 : v && !std::strcmp(v, "stats") ? 2 : 0;
     }();
@@ -30671,6 +30671,79 @@ bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, 
                       [&] { return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, point_tail); });
 }
 int Model::verify_max() const { return kWin; }
+// A second prefill need not produce the same state. Restore the exact
+// same slot before every trial, with no expert swaps and no graph replay.
+// Exercise both sides of the split and a subsequent ordinary decode step.
+bool Model::lane_pipe_check(std::string& err) {
+    Impl& p = *p_;
+    const int64_t start = pos();
+    if (p.o.expert_cache || !p.spec_bufs() || start <= 0 || start + kWin + 1 > max_context() ||
+        p.fly_cfg().window > 0) {
+        err = "need a fixed placement, exact verification, a prompt and room for 17 tokens";
+        return false;
+    }
+    struct Restore {
+        Impl& p;
+        int mode;
+        bool graphs;
+        ~Restore() { p.lane_pipe = mode; p.graphs_arm(graphs); }
+    } restore{p, p.lane_pipe, p.graphs_armed};
+    graphs_arm(false);
+    p.lane_pipe = 0;
+    std::vector<uint8_t> slot;
+    int y = sample(0, 1, 0, 0, 0, 0);
+    if (y < 0 || !slot_save(slot, err)) return false;
+    std::vector<int> greedy;
+    int token = y;
+    for (int i = 1; i < kWin; ++i) {
+        if (!step(token, true, err)) return false;
+        token = sample(0, 1, 0, 0, 0, 0);
+        if (token < 0) return false;
+        greedy.push_back(token);
+    }
+    struct Result {
+        std::vector<float> rows, after;
+        int accepted = -1, next = -1;
+    };
+    int cases = 0, rows = 0;
+    for (int n = 2; n <= kWin; ++n) {
+        const int boundary = ds4_lane_pipe::cut(n, nullptr);
+        for (int keep = 1; keep <= n; ++keep) {
+            if (keep != 1 && keep != boundary && keep != n - 1 && keep != n) continue;
+            std::vector<int> drafts(greedy.begin(), greedy.begin() + n - 1);
+            if (keep < n) drafts[keep - 1] = (drafts[keep - 1] + 1) % vocab();
+            Result result[2];
+            for (int mode = 0; mode < 2; ++mode) {
+                if (!slot_load(slot.data(), slot.size(), start, err)) return false;
+                p.lane_pipe = mode;
+                Result& r = result[mode];
+                if (!verify(y, drafts, 0, 1, 0, 0, 0, 0, r.accepted, r.next, err)) return false;
+                if (!!p.wplan.lane_cut != !!mode) {
+                    err = "requested schedule did not run (check TP2, GGUF and incompatible options)";
+                    return false;
+                }
+                if (!logits(r.rows) || r.rows.size() != (size_t) n * vocab() ||
+                    r.accepted != keep - 1 || pos() != start + keep || r.next < 0) {
+                    err = "unexpected verify result at width " + std::to_string(n) +
+                          ", keep " + std::to_string(keep) + ", mode " + std::to_string(mode);
+                    return false;
+                }
+                if (!step(r.next, true, err) || !logits(r.after) || r.after.size() != (size_t) vocab()) return false;
+            }
+            if (result[0].next != result[1].next ||
+                std::memcmp(result[0].rows.data(), result[1].rows.data(), result[0].rows.size() * sizeof(float)) ||
+                std::memcmp(result[0].after.data(), result[1].after.data(), result[0].after.size() * sizeof(float))) {
+                err = "logits or tokens differ at width " + std::to_string(n) + ", keep " + std::to_string(keep);
+                return false;
+            }
+            ++cases;
+            rows += n + 1;
+        }
+    }
+    std::fprintf(stderr, "lane pipe check: %d cases, %d logit rows bit-identical including continuation\n", cases, rows);
+    return true;
+}
+
 uint32_t Model::live_tune_gen() const { return p_->live_tune_gen; }
 double Model::live_knob(const char* name, double def) const {
     const Impl& p = *p_;

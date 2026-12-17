@@ -62,10 +62,10 @@ Today GPU0 waits ~27 of ~62 ms per step for the CPU lane. The lane is bound by u
 
 ### Phase 3: pipelining (~53 → ~69 tok/s)
 The one remaining way to hide the lane. Split each decode step into two halves (the draft window's tokens, or two conversations): while the CPU computes half A's experts in layer *l*, the GPU runs half B's attention and routing in the same layer, then they swap. Causality allows it: B needs only A's K/V of layer *l*, not A's MoE result. The step then approaches max(GPU, CPU) instead of their sum. The same mechanism serves two users directly.
-- [ ] Measure first, without a window: how many experts the tokens of one step share (a shared expert is unpacked twice when the halves are split, and unpacking is the bottleneck), and how much GPU time per layer the lane can hide
-- [ ] Prototype behind a switch: two mailboxes per layer, two streams, TP2 all-reduce per half, CUDA graphs per half
-- [ ] Bit-exact against the unsplit step (a row's bits already do not depend on the window size), long pair and solo runs for hangs
-- [ ] Hardest change on the list: it rewrites the core decode loop, and failures show up as hangs, not wrong numbers
+- [x] Add an unsplit sharing counter and an opt-in TP2 prototype with one mailbox per half on lane layers. The CPU works concurrently with each rank's ordered GPU stream. See [test procedure](BENCHMARKS.md#tp2-decode-pipeline).
+- [ ] Measure actual cross-half reuse and the time hidden per layer. Historic counts alone cannot identify the shared experts.
+- [ ] Run the same-state logit and rollback check, then long solo and paired runs with a timeout. Compare throughput against both eager and graph-enabled controls.
+- [ ] Evaluate CUDA graph replay for the split schedule after the eager path passes. Splitting can cost more in launches, all-reduces and repeated weight reads than it saves in waiting.
 
 ### Phase 4: GPU side and drafting (~69 → 87–100 tok/s)
 - [ ] GPU work per step ~28 → ~20 ms: fewer syncs, fusions (all-reduce + residual + RMSNorm + Q8), CUDA graphs over more of the step

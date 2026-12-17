@@ -48,3 +48,52 @@ build/cpu/ds4_lane_bench --experts 8 --formats iq1_s,iq2_xxs,iq2_xs,iq2_s
 `--check` compares the selected formats with a double-precision reference. CI timings are informational.
 For a per-socket measurement on the Broadwell box, prefix the timing command with `numactl -N0 -m0`
 and append `--threads 14`. Follow the warm-up and control order above.
+
+## TP2 decode pipeline
+
+Experimental, off by default. No measured throughput gain yet. In a historical
+sample of 384 nonempty CPU lane requests, 2,807 picks formed 2,026 entries
+(up to eight rows per entry). Those counters lack the row membership needed
+to predict the extra work of a split.
+
+- `DS4_LANE_PIPE=stats` keeps the original schedule. For eligible windows it
+  reports cumulative counts every 1,024 mailbox requests and on clean exit.
+  Use the last report. `shared / distinct` measures cross-half expert reuse
+  within each layer request, pooled across requests. `split_entries / entries`
+  estimates entry inflation after CPU filtering and the eight-row cap. Neither
+  ratio measures time. No token IDs, activations or expert IDs are logged.
+- `DS4_LANE_PIPE=1` splits a verify window after half its rows (rounded up),
+  or at the boundary between two conversations. Each rank posts A and B in
+  order, then joins A before starting the next layer of A, and likewise for B.
+  The final two combines drain before the head. This keeps K/V writes causal,
+  uses the original CPU sum before the TP reduction and reuses window buffers.
+  Single-row and prompt windows stay on the original path.
+- Applies to CUDA GGUF, one TP2 group, up to two runs. Split windows bypass
+  graph replay. Helper GPUs, remote parts, lane parity, late CPU addition,
+  adaptive disk skipping, ablation, stage profiling and certain debug checks
+  or dumps bypass the prototype. Confirm the first-window activation message
+  in each process. The setting is read at startup, with the `MAYA_` prefix
+  taking precedence. The layer-split option `MAYA_DS4_PIPE` is separate.
+
+On isolated hardware with the same pack and placement options for all runs,
+use text token IDs with at least 17 free context positions. Vary prompt lengths
+around ring wrap and compression boundaries. Set an external timeout for every
+run. The first command disables expert swaps and graphs, restores the same slot
+before each trial and compares all float logits at widths 2–16, including an
+ordinary step after forced rejections and full acceptance. It fails on fallback.
+The multi check compares solo and paired logits, then greedy draft outcomes
+when DSpark is available. Require the activation message for that run too.
+
+```bash
+common=(--pack "$PACK" --gpus 0,1 --tp 2 --ids "@$IDS" --profile-readonly)
+timeout -k 30s 30m maya-ds4 "${common[@]}" --lane-pipe-check
+DS4_LANE_PIPE=1 timeout -k 30s 30m maya-ds4 "${common[@]}" \
+  --no-expert-cache --parallel 2 --multi-check --dspark on --n 128
+```
+
+Collect sharing separately on representative traffic in a benchmark instance.
+For timings use warmed control/candidate/candidate/control runs, fixed prompts
+and seeds, and the same routing and cache settings. Record accepted tokens,
+wall time per round, CPU lane time and throughput separately for solo and pairs.
+Compare against eager and normal graph-enabled controls. A hang, a different
+logit, missing coverage or a throughput regression blocks adoption.

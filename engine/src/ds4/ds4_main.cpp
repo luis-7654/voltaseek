@@ -150,6 +150,7 @@ void usage() {
                  "run's counts alone to OUT\n"
                  "maya-ds4 --pack ... --spec-eval FILE [--n N]   the drafter's acceptance over prompts, every draft "
                  "verified (DS4_ROUND_LOG=<file>: a line a round)\n"
+                 "maya-ds4 --pack ... --lane-pipe-check --ids I,J,...   TP2 verify logits and rollback\n"
                  "maya-ds4 --pack ... --sampler-test N --ids I,J,...   speculative sampling against the model's own "
                  "draws\n");
 }
@@ -4817,6 +4818,7 @@ int main(int argc, char** argv) {
     maya::ds4::Options o;
     std::string ids_s, dump, eos = "1", ppl;
     int n = 0, window = 16, suffix_draft = 3;
+    bool lane_pipe_check = false;
     int graphs_check = 0;   // (--graphs-check N: the same-state graphs check - decode N eager, restore, N replayed)
     bool spec = true;
     bool dspark_on_asked = false;   // (--dspark on given: a pack without drafter blocks is then told)
@@ -4927,6 +4929,7 @@ int main(int argc, char** argv) {
         else if (a == "--n") n = std::atoi(val("--n").c_str());
         else if (a == "--window") window = std::max(1, std::atoi(val("--window").c_str()));   // (> 16: the chunked prompt path)
         else if (a == "--dump-logits") dump = val("--dump-logits");
+        else if (a == "--lane-pipe-check") lane_pipe_check = true;
         else if (a == "--graphs-check") graphs_check = std::max(1, std::atoi(val("--graphs-check").c_str()));
         else if (a == "--ppl") ppl = val("--ppl");
         else if (a == "--ablate") o.ablate = val("--ablate");
@@ -4998,6 +5001,17 @@ int main(int argc, char** argv) {
         }
     }
     if (o.verbose) std::fprintf(stderr, "ds4: build %s (Maya %s)\n", MAYA_BUILD_ID, MAYA_RELEASE);
+    if (lane_pipe_check) {
+        if (describe || ids_s.empty() || serve_mode || multi_check || graphs_check || marks_check || parts_check ||
+            sampler_n || !prof_run.empty() || !spec_eval_path.empty() || !ppl.empty() || !images.empty() ||
+            !dump.empty() || !prof_out.empty() || o.seqs != 1 || o.tp != 2 || !enc_rgb.empty() ||
+            part_port > 0 || !o.remote_part.empty() || mixed_plan) {
+            std::fprintf(stderr, "--lane-pipe-check needs a standalone TP2 text run with --ids\n");
+            return 2;
+        }
+        o.expert_cache = false;
+        o.profile_readonly = true;
+    }
     if (describe) {   // the pack's description alone, before anything that would touch a GPU
         if (o.pack.empty()) {
             usage();
@@ -5104,7 +5118,7 @@ int main(int argc, char** argv) {
 #endif
     maya::ds4::Model m;
     std::string err;
-    o.lookup = suffix_draft > 0;   // (its verify windows' buffers, with no drafter too)
+    o.lookup = suffix_draft > 0 || lane_pipe_check;   // (its verify windows' buffers, with no drafter too)
     if (!m.load(o, err)) {
         std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
         return 1;
@@ -5319,6 +5333,11 @@ int main(int argc, char** argv) {
     const long long io0 = io_read_bytes();
     std::fprintf(stderr, "prompt's host time: layers %.0f ms, head wait %.0f, Engram waits %.0f, CPU lane %.0f\n",
                  s0.layer_ms - sp.layer_ms, s0.head_ms - sp.head_ms, s0.engram_ms - sp.engram_ms, s0.cpu_ms - sp.cpu_ms);
+    if (lane_pipe_check) {
+        if (m.lane_pipe_check(err)) return 0;
+        std::fprintf(stderr, "maya-ds4: lane pipe check failed: %s\n", err.c_str());
+        return 1;
+    }
     if (graphs_check > 0) {
         // (--graphs-check N, the same-state graphs check: this base's prompt path is not deterministic across runs
         // - measured, eager against eager, the FP16 GEMM experts of a multi-row prompt - so a replay is proven
