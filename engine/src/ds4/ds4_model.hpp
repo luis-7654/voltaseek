@@ -122,6 +122,7 @@ struct FeedPlan {
 
 struct Stats {
     int64_t tokens = 0;
+    int64_t lane_pipe_solo = 0;   // split single-request verification windows
     int64_t lane_pipe_pairs = 0;   // completed two-conversation windows using DS4_LANE_PIPE
     int64_t experts = 0, cpu_experts = 0;   // routed experts run, and how many of them on the CPU lane
     int64_t lane_rows = 0, lane_rc_gu = 0, lane_rc_dn = 0;   // IQ lane rows (entry x tokens); of them on a recoded gate/up, down
@@ -264,6 +265,8 @@ public:
     int verify_max() const;
     /// CLI test only. Compare split and unsplit verify windows from one saved prompt.
     bool lane_pipe_check(std::string& err);
+    /// Test protocol only, between requests. Zero disables splitting.
+    void lane_bench_mode(int min_rows);
     /// The DSpark drafter's blocks (the pack's mtp.* tensors) are loaded: false for a pack without them or --dspark none
     bool has_drafter() const;
     /// The last draft()'s drafts were drawn from the drafter's distribution (DS4_DSPARK_SAMPLE=1), not its argmax

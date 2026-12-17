@@ -25,6 +25,8 @@ jobs:
           python-version: "3.12"
       - name: Byte-compile the server
         run: python -m compileall -q engine/serve
+      - name: Test resident benchmark driver
+        run: python engine/tools/ds4/test_lane_bench.py
 
   cpu-lane:
     runs-on: ubuntu-latest

@@ -1999,6 +1999,7 @@ struct Model::Impl {
         const char* v = ds4_env("DS4_LANE_PIPE");
         return v && !std::strcmp(v, "1") ? 1 : v && !std::strcmp(v, "stats") ? 2 : 0;
     }();
+    int lane_min_rows = 2;
     bool lane_pipe_said = false;
     std::thread service;
     std::atomic<bool> quit{false};
@@ -26592,7 +26593,7 @@ struct Model::Impl {
 #if defined(MAYA_USE_HIP)
         return 0;
 #else
-        if (!lane_pipe || T < 2 || (!wp.nrow && !graphs_step) || !wp.par || !wp.async || wp.vl ||
+        if (!lane_pipe || T < lane_min_rows || (!wp.nrow && !graphs_step) || !wp.par || !wp.async || wp.vl ||
             !pk.gguf || devs.size() != 2 || groups.size() != 1 || part_srv || part_link() || helper_n ||
             rh_lead || lane_par || moe_late_part() || disk_skip_auto || !abl_on.empty() ||
             dump_l || dump_h || dump_d || acc_dump || prof_on || topk_check || index_check)
@@ -26827,6 +26828,7 @@ struct Model::Impl {
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
         prof_collect(false);
+        if (wplan.lane_cut) ++st.lane_pipe_solo;
         pos += T;
         st.tokens += T;
         cache_tick(T);
@@ -30881,6 +30883,11 @@ unsigned Model::graphs_windows() const {
 #endif
 }
 void Model::save_profile() const { p_->save_profile(); }
+void Model::lane_bench_mode(int min_rows) {
+    p_->lane_min_rows = std::max(2, min_rows);
+    p_->lane_pipe = min_rows > 0 ? 1 : 0;
+}
+
 const Stats& Model::stats() const { return p_->st; }
 std::string Model::describe() const { return p_->describe(); }
 std::vector<std::string> Model::info_lines() const { return p_->info_lines(); }

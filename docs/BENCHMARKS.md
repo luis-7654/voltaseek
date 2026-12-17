@@ -98,3 +98,51 @@ and seeds, and the same routing and cache settings. Record accepted tokens,
 wall time per round, CPU lane time and throughput separately for solo and pairs.
 Compare against eager and normal graph-enabled controls. A hang, a different
 logit, missing coverage or a throughput regression blocks adoption.
+
+### Resident TP2 benchmark
+
+Use the test CLI on isolated GPUs. The model loads once, with a read-only
+profile and fixed expert placement. The prompt state resets on each request.
+The recode cache and CUDA graph caches persist. This measures a warm engine
+without prefix reuse. It does not expose a server or change the serving CLI.
+
+Prepare a text file with one comma-separated list of token IDs per line,
+including the model's prompt delimiters. From the repository root:
+
+```bash
+timeout -k 30s 30m python3 engine/tools/ds4/lane_bench.py prompts.ids \
+  maya-ds4 --pack "$PACK" --gpus 0,1 --tp 2 --parallel 2 --dspark on --lane-bench
+```
+
+At the prompt, or via stdin, send one command per line:
+
+```text
+SOLO 1 192 0.30 0,2
+SOLO 1 192 0.30 0,2,2,0,2,0,0,2
+SOLO 1 192 0.30 3,4,5
+SOLO 1 192 -1 0
+PAIR 1 64 0 0,2
+PAIR 1 64 0 0,2,2,0
+QUIT
+```
+
+Columns are test, one-based prompt line, output limit, draft confidence and
+a list of minimum window widths. Zero disables the pipeline. Widths 2–16
+split eligible windows at or above that size. Discard the first run of each
+configuration for warm-up. SOLO uses greedy decoding, stops on EOS (ID 1),
+and times decode after the first token. Confidence -1 disables drafts, 0
+verifies all drafts. PAIR uses the existing multi-check with two slots, the
+second prompt shortened by five IDs when possible, and requires confidence
+zero. It retains full reference logits, so it is limited to 128 tokens.
+Use --parallel 1 at startup to measure a dedicated single slot. Changing the
+slot allocation requires reloading the same executable.
+
+The driver emits JSON lines. Compare generated counts, rounds, accepted and
+offered drafts, and actual splits before comparing rates. An enabled mode may
+have zero eligible windows. The driver compares all greedy output IDs with
+the first result for the same test, prompt and length, omits the IDs from
+JSON, and exits nonzero on mismatch or a protocol error. PAIR also checks
+solo/paired logits and reports aggregate rates in details. Use trusted local
+input only. The raw engine protocol is `SOLO|PAIR min_rows tokens confidence ids`
+(one width per line), with READY at startup, IDS and DONE per successful run,
+ERROR on invalid input, and QUIT or EOF to unload.
