@@ -4330,6 +4330,12 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
                     same ? "the same alone and together\n" : "");
         if (!same) std::printf("differ from token %zu on\n", d);
     }
+    const char* pipe_mode = ds4_env("DS4_LANE_PIPE");
+    if (pipe_mode && std::strcmp(pipe_mode, "1") == 0 && m.stats().lane_pipe_pairs != n - 1) {
+        std::fprintf(stderr, "multi check: expected %d pipelined pair windows, saw %lld\n",
+                     n - 1, (long long) m.stats().lane_pipe_pairs);
+        return 1;
+    }
     const double steps = (double) (n - 1);
     std::printf("multi check: %d conversations x %d tokens: logits bit for bit in %lld of %lld rows (max |d| %.3g); "
                 "tokens the same: %s; alone %.2f tok/s, together %.2f tok/s in all (x%.2f)\n",

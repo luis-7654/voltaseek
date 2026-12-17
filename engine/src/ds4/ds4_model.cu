@@ -29906,6 +29906,7 @@ struct Model::Impl {
             prof_collect(false);
             for (int i = 0; i < n; ++i) sqs[(size_t) sv[i]].pos += lens[i];
             st.tokens += T;
+            if (wp.lane_cut && n == 2) ++st.lane_pipe_pairs;
             const double ht_tick_start = host_timing ? now_ms() : 0;
             cache_tick(T);
             if (host_timing) ht_tick = now_ms() - ht_tick_start;
@@ -30702,7 +30703,7 @@ bool Model::lane_pipe_check(std::string& err) {
         greedy.push_back(token);
     }
     struct Result {
-        std::vector<float> rows, after;
+        std::vector<float> rows, after, taps;
         int accepted = -1, next = -1;
     };
     int cases = 0, rows = 0;
@@ -30714,7 +30715,18 @@ bool Model::lane_pipe_check(std::string& err) {
             if (keep < n) drafts[keep - 1] = (drafts[keep - 1] + 1) % vocab();
             Result result[2];
             for (int mode = 0; mode < 2; ++mode) {
+                // Seed writes can outlive the head on another GPU. Order
+                // them before slot_load's default-stream copies, then
+                // finish those copies before the non-blocking streams read.
+                for (const Dev& d : p.devs) {
+                    CK(cudaSetDevice(d.id));
+                    CK(cudaStreamSynchronize(d.st));
+                }
                 if (!slot_load(slot.data(), slot.size(), start, err)) return false;
+                for (const Dev& d : p.devs) {
+                    CK(cudaSetDevice(d.id));
+                    CK(cudaStreamSynchronize(nullptr));
+                }
                 p.lane_pipe = mode;
                 Result& r = result[mode];
                 if (!verify(y, drafts, 0, 1, 0, 0, 0, 0, r.accepted, r.next, err)) return false;
@@ -30728,12 +30740,18 @@ bool Model::lane_pipe_check(std::string& err) {
                           ", keep " + std::to_string(keep) + ", mode " + std::to_string(mode);
                     return false;
                 }
+                if (p.g.n_mtp > 0) {
+                    const size_t count = (size_t) n * p.g.d_targets.size() * p.g.dim;
+                    r.taps.assign(p.h_taps, p.h_taps + count);
+                }
                 if (!step(r.next, true, err) || !logits(r.after) || r.after.size() != (size_t) vocab()) return false;
             }
             if (result[0].next != result[1].next ||
+                (!result[0].taps.empty() && std::memcmp(result[0].taps.data(), result[1].taps.data(),
+                                                       result[0].taps.size() * sizeof(float))) ||
                 std::memcmp(result[0].rows.data(), result[1].rows.data(), result[0].rows.size() * sizeof(float)) ||
                 std::memcmp(result[0].after.data(), result[1].after.data(), result[0].after.size() * sizeof(float))) {
-                err = "logits or tokens differ at width " + std::to_string(n) + ", keep " + std::to_string(keep);
+                err = "logits, drafter taps or tokens differ at width " + std::to_string(n) + ", keep " + std::to_string(keep);
                 return false;
             }
             ++cases;

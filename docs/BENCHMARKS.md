@@ -79,10 +79,11 @@ On isolated hardware with the same pack and placement options for all runs,
 use text token IDs with at least 17 free context positions. Vary prompt lengths
 around ring wrap and compression boundaries. Set an external timeout for every
 run. The first command disables expert swaps and graphs, restores the same slot
-before each trial and compares all float logits at widths 2–16, including an
-ordinary step after forced rejections and full acceptance. It fails on fallback.
+before each trial and compares drafter taps (if loaded) and all float logits
+at widths 2–16, including an ordinary step after forced rejections and full acceptance. It fails on fallback.
 The multi check compares solo and paired logits, then greedy draft outcomes
-when DSpark is available. Require the activation message for that run too.
+when DSpark is available. With the switch set to 1 it requires every ordinary
+paired step to use the pipeline.
 
 ```bash
 common=(--pack "$PACK" --gpus 0,1 --tp 2 --ids "@$IDS" --profile-readonly)
