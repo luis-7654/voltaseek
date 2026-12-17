@@ -12,6 +12,7 @@
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_model.hpp"
 #include "ds4_iq_stats.hpp"
+#include "ds4_lane_pipe.hpp"
 #include "ds4_borrow.hpp"
 #include "ds4_cache_swap.hpp"
 #include "ds4_cpu_exl3.hpp"
@@ -1239,7 +1240,8 @@ struct WinPlan {
     int nrow = 0;
     int rseq[kWin] = {};
     int64_t rpos[kWin] = {};
-    unsigned seq[kMaxL] = {};
+    unsigned seq[kMaxL] = {}, seq_b[kMaxL] = {};
+    int lane_cut = 0;   // DS4_LANE_PIPE: first row of the second half, 0 for normal windows
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
 
@@ -1981,7 +1983,23 @@ struct Model::Impl {
     unsigned* lane_done = nullptr;
     bool self_answer = std::getenv("DS4_SELF_ANSWER") == nullptr || std::atoi(std::getenv("DS4_SELF_ANSWER")) != 0;
     unsigned seq_issued = 0;
-    std::atomic<int> layer_of[kRing];
+    // A window can now reserve 2*kMaxL tags before the first publish.
+    // The device ring itself still has at most two pending combines, plus
+    // self-answers (throttled at kRing/2). Do not grow pinned allocations.
+    static constexpr unsigned kTags = 4 * kRing;
+    static_assert(kTags >= 2 * kMaxL + kRing);
+    struct LaneTag { short layer, cut; };
+    std::atomic<LaneTag> layer_of[kTags];
+    unsigned reserve_lane(int il, int cut = 0) {
+        const unsigned seq = ++seq_issued;
+        layer_of[seq % kTags].store({(short) il, (short) cut}, std::memory_order_release);
+        return seq;
+    }
+    const int lane_pipe = [] {
+        const char* v = ds4_env("DS4_LANE_PIPE");
+        return v && !std::strcmp(v, "1") ? 1 : v && !std::strcmp(v, "stats") ? 2 : 0;
+    }();
+    bool lane_pipe_said = false;
     std::thread service;
     std::atomic<bool> quit{false};
     bool sync_decode = std::getenv("DS4_SYNC") != nullptr;
@@ -6386,7 +6404,7 @@ struct Model::Impl {
             if (!hmap(lane_done, 32, err)) return false;
             std::memset((void*) reqs, 0, sizeof(Req) * kRing);
             std::memset((void*) resps, 0, sizeof(Resp) * kRing);
-            for (auto& x : layer_of) x.store(-1);
+            for (auto& x : layer_of) x.store({-1, 0});
             ahead_fl.assign(L.size() * 1024, 0);
             ahead_rank.assign(L.size() * 1024, 0);
             ahead_for.assign(L.size(), 0);
@@ -19289,6 +19307,12 @@ struct Model::Impl {
     void serve_lane() {
         unsigned next = 1;
         rtrace_open();
+        ds4_lane_pipe::Sharing sharing;
+        auto report_sharing = [&] {
+            std::fprintf(stderr, "ds4: lane_pipe requests=%lld picks=%lld distinct=%lld shared=%lld "
+                                 "entries=%lld split_entries=%lld\n", sharing.requests, sharing.picks,
+                         sharing.distinct, sharing.shared, sharing.entries, sharing.split_entries);
+        };
         auto last = std::chrono::steady_clock::now();
         // Idle (through a prompt, between requests) the thread backs off in stages instead of waking every 20 us for
         // good - a core of a server busy enough to show in `top` while nothing ran (issue #685).  A decode's routes
@@ -19352,7 +19376,8 @@ struct Model::Impl {
             }
             deep = false;
             std::atomic_thread_fence(std::memory_order_acquire);
-            const int li = layer_of[next % kRing].load(std::memory_order_acquire);
+            const LaneTag tag = layer_of[next % kTags].load(std::memory_order_acquire);
+            const int li = tag.layer;
             Resp& rp = resps[next % kRing];
             const int T = std::max(1, std::min(kWin, r.T));
             for (int t = 0; t < T; ++t) rp.cpu[t] = 0, rp.pmask[t] = 0;
@@ -19489,6 +19514,10 @@ struct Model::Impl {
                     else lane_take_win(l, ln_cls[(size_t) lc], picks, lt, next, r.ids, T);
                 }
                 std::sort(picks.begin(), picks.end());
+                if (tag.cut > 0) {
+                    sharing.add(picks, tag.cut * kPicks, kc::kExl3CpuMaxN);
+                    if (sharing.requests % 1024 == 0) report_sharing();
+                }
                 for (size_t a = 0; a < picks.size();) {
                     Ent en;
                     en.e = picks[a].first;
@@ -19588,6 +19617,7 @@ struct Model::Impl {
             ++next;
             last = std::chrono::steady_clock::now();
         }
+        if (sharing.requests % 1024) report_sharing();
     }
 
     // ---- the decode path's PCIe lane (ds4_pcie.hpp).  A decoded token's routed experts that VRAM does not hold were all
@@ -21237,8 +21267,7 @@ struct Model::Impl {
             const int il = g.nl + i;
             dp.seq[il] = 0;
             if (host_free(L[(size_t) il])) continue;
-            dp.seq[il] = ++seq_issued;
-            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+            dp.seq[il] = reserve_lane(il);
         }
         // (DS4_HELPER_DRAFT: a block with experts in the helper's pool - its requests to the helper's thread, as a
         //  trunk window's; without them the service thread waited for a helper that was never asked)
@@ -21557,8 +21586,7 @@ struct Model::Impl {
             const int il = g.nl + i;
             dp.seq[il] = 0;
             if (host_free(L[(size_t) il])) continue;
-            dp.seq[il] = ++seq_issued;
-            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+            dp.seq[il] = reserve_lane(il);
         }
         // (DS4_HELPER_DRAFT: the blocks' requests to the helper's thread, as draft_'s - a window of NR rows, as the
         //  trunk's multi window of T rows is)
@@ -26558,6 +26586,27 @@ struct Model::Impl {
         return true;
     }
 
+    // Decide once on the planning thread, before issuing any mailbox
+    // sequence. No partial fallback after either rank has started posting.
+    int lane_pipe_cut(int T, const WinPlan& wp) {
+#if defined(MAYA_USE_HIP)
+        return 0;
+#else
+        if (!lane_pipe || T < 2 || (!wp.nrow && !graphs_step) || !wp.par || !wp.async || wp.vl ||
+            !pk.gguf || devs.size() != 2 || groups.size() != 1 || part_srv || part_link() || helper_n ||
+            rh_lead || lane_par || moe_late_part() || disk_skip_auto || !abl_on.empty() ||
+            dump_l || dump_h || dump_d || acc_dump || prof_on || topk_check || index_check)
+            return 0;
+        for (int il = 0; il < g.nl; ++il) {
+            Layer& l = L[(size_t) il];
+            if (l.nm != 2 || l.grp != 0 || l.mtp || away(il) || l.lay.fmt != gg::kFmtMXFP4 ||
+                member(l, 0).dev != groups[0].mem[0] || member(l, 1).dev != groups[0].mem[1])
+                return 0;
+        }
+        return ds4_lane_pipe::cut(T, wp.nrow ? wp.rseq : nullptr);
+#endif
+    }
+
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
     void plan_window(int64_t p0, int T, WinPlan& wp) {
@@ -26568,6 +26617,13 @@ struct Model::Impl {
         wp.vl = 0;
         for (int t = 0; t < T && !imgs.empty() && wp.nrow == 0; ++t)
             if (in_image(p0 + t)) wp.vl |= 1u << t;
+        const int cut = lane_pipe_cut(T, wp);
+        wp.lane_cut = lane_pipe == 1 ? cut : 0;
+        if (cut && !lane_pipe_said) {
+            std::fprintf(stderr, "ds4: DS4_LANE_PIPE=%s active, first window %d + %d rows\n",
+                         wp.lane_cut ? "1" : "stats", cut, T - cut);
+            lane_pipe_said = true;
+        }
         for (int il = 0; il < g.nl; ++il) {
             const Layer& l = L[(size_t) il];
             if (l.ratio > 0) {
@@ -26586,10 +26642,10 @@ struct Model::Impl {
                 }
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
-            wp.seq[il] = 0;
+            wp.seq[il] = wp.seq_b[il] = 0;
             if (wp.async && !host_free(l) && !away(il)) {
-                wp.seq[il] = ++seq_issued;
-                layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                wp.seq[il] = reserve_lane(il, lane_pipe == 2 ? cut : 0);
+                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il);
             }
         }
     }
@@ -26685,7 +26741,7 @@ struct Model::Impl {
 
     // the DSpark drafter's taps: the streams' mean entering target layer il, on device d (after the last seeding read
     // h_taps)
-    bool tap(Dev& d, int il, int T, std::string& err) {
+    bool tap(Dev& d, int il, int T, std::string& err, int row = 0) {
         const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
         if (g.n_mtp == 0 || it == g.d_targets.end()) return true;
         const size_t j = (size_t) (it - g.d_targets.begin()), nt = g.d_targets.size();
@@ -26693,7 +26749,7 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         hc_mean(d.h, T, g.hc, D, d.tap, D, d.st);
         if (!wait_seed(d.st, err)) return false;
-        CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4, (size_t) T,
+        CK(cudaMemcpy2DAsync(h_taps + ((size_t) row * nt + j) * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4, (size_t) T,
                              cudaMemcpyDeviceToHost, d.st));
         return true;
     }
@@ -26751,7 +26807,7 @@ struct Model::Impl {
         prof_T = T;   // (DS4_PROF: the window's rows: Stats::prof_rows)
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
-        if (graphs_want(p0, T)) {   // (MAYA_DS4_GRAPHS: a decode step's window as one replayed graph - one GPU or,
+        if (!wplan.lane_cut && graphs_want(p0, T)) {   // (MAYA_DS4_GRAPHS: a decode step's window as one replayed graph - one GPU or,
             if (!graphs_run(p0, T, err)) return false;   // the threads form, every member's own graph)
         } else if (par) {
             if (!forward_par(p0, T, err)) return false;
@@ -27864,11 +27920,83 @@ struct Model::Impl {
         return x;
     }
 
+    // Only the state that survives from one layer to the next or from
+    // down to combine needs separate rows. All transient GEMV, grouping
+    // and attention scratch is reused in stream order. layer() swaps h
+    // and h2 once before yielding, so restore both even on a launch error.
+    struct LaneRows {
+        Dev& d;
+        float *h, *h2;
+        size_t row, dim, ts, cs;
+        LaneRows(Dev& dev, int r, int D, int H, size_t top, size_t cand)
+            : d(dev), h(d.h), h2(d.h2), row(r), dim(D), ts(top), cs(cand) {
+            d.h += row * H * dim;
+            d.h2 += row * H * dim;
+            d.pre += row * 8;
+            d.f_post += row * 8;
+            d.f_comb += row * 64;
+            d.topk += row * ts;
+            d.cand += row * cs;
+            d.rw += row * kPicks;
+            d.plan_ptr += row * kPicks;
+            d.ed += row * kPicks * dim;
+            d.sh_out += row * dim;
+        }
+        ~LaneRows() {
+            d.h = h;
+            d.h2 = h2;
+            d.pre -= row * 8;
+            d.f_post -= row * 8;
+            d.f_comb -= row * 64;
+            d.topk -= row * ts;
+            d.cand -= row * cs;
+            d.rw -= row * kPicks;
+            d.plan_ptr -= row * kPicks;
+            d.ed -= row * kPicks * dim;
+            d.sh_out -= row * dim;
+        }
+    };
+
+    bool run_lane_pipe(Dev& d, int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+        const int D = g.dim, H = g.hc, mi = d.mi;
+        const int* seq = wp.nrow ? wp.rseq : nullptr;
+        cudaStream_t s = d.st;
+        CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, s));
+        embed(d.emb_rows, T, d.h, D, H, s);
+        init_pre(d.pre, T, s);
+        x3::WinArgs pending[2];
+        auto post = [&](int il, int side) {
+            const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
+            const int64_t pos0 = wp.nrow ? wp.rpos[part.row] : p0 + part.row;
+            LaneRows rows(d, part.row, D, H, topk_stride(), cand_stride());
+            if (!mi && !tap(d, il, part.n, err, part.row)) return false;
+            return layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, &pending[side]);
+        };
+        auto finish = [&](int, int side) {
+            const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
+            const size_t r = part.row;
+            // Keep the original sum order: lane on rank 0, then TP, then
+            // the residual. The next post can now overwrite this side.
+            gg::win_combine(pending[side], s);
+            window_allreduce(d, d.moe_out, part.n * D, mi, groups[0].ar, s);
+            hc_post(d.moe_out, d.h2 + r * H * D, d.f_post + r * 8, d.f_comb + r * 64,
+                    D, H, part.n, d.h + r * H * D, s);
+            return true;
+        };
+        if (!ds4_lane_pipe::run(g.nl, post, finish) || !head_rows_dev(di, T, err)) return false;
+        if (!idle_ev.empty() && d.grp != back_grp) {
+            CK(cudaEventRecord(idle_ev[(size_t) di], s));
+            idle_win[(size_t) di].store(wp.win, std::memory_order_release);
+        }
+        return true;
+    }
+
     bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
+        if (wp.lane_cut) return run_lane_pipe(d, di, p0, T, wp, err);
         bool started = false;
         std::vector<char> got(srcs.size(), 0);
         for (int il = 0; il < g.nl; ++il) {
@@ -28000,7 +28128,9 @@ struct Model::Impl {
     // nsel[t] and the compressed KV it selects from to ckv (a layer without them: neither touched)
     bool attn_sel(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
                   std::string& err, int snap, int* nsel, const void*& ckv, cudaStream_t s_ = nullptr,
-                  cudaEvent_t qev = nullptr, bool skip_indexer = false) {
+                  cudaEvent_t qev = nullptr, bool skip_indexer = false,
+                  const ds4_lane_pipe::Half* half = nullptr) {
+        const int original = r0 + (half ? half->row : 0);
         cudaStream_t s = s_ != nullptr ? s_ : d.st;   // (MAYA_DS4_ATTN_OL: the chain on st2 beside the q side)
         const int D = g.dim, HD = g.hd;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
@@ -28039,29 +28169,37 @@ struct Model::Impl {
                     if (spec_win && l.c_snap != nullptr) {   // to replay the accepted rows if drafts are rejected
                         const size_t ns = (size_t) R * HD * 4, nr = (size_t) T * HD * 4;
                         float* sn = l.c_snap + (size_t) snap * 2 * R * HD;
-                        float* rows = l.c_rows + (size_t) r0 * HD;
+                        float* rows = l.c_rows + (size_t) original * HD;
+                        // B of a single run appends replay rows but must not
+                        // replace the snapshot taken before A.
+                        const bool save = !half || !half->continuation;
                         if (decode_trim & 4) {   // (DS4_DECODE_TRIM 4: the four in one kernel)
                             CopyRegions cr;
-                            cr.dst[0] = sn;
-                            cr.src[0] = A.c_kv;
-                            cr.bytes[0] = ns;
-                            cr.dst[1] = sn + (size_t) R * HD;
-                            cr.src[1] = A.c_score;
-                            cr.bytes[1] = ns;
-                            cr.dst[2] = rows;
-                            cr.src[2] = ckr;
-                            cr.bytes[2] = nr;
-                            cr.dst[3] = rows + (size_t) kWin * HD;
-                            cr.src[3] = cgr;
-                            cr.bytes[3] = nr;
-                            cr.n = 4;
+                            cr.n = 0;
+                            if (save) {
+                                cr.dst[0] = sn;
+                                cr.src[0] = A.c_kv;
+                                cr.bytes[0] = ns;
+                                cr.dst[1] = sn + (size_t) R * HD;
+                                cr.src[1] = A.c_score;
+                                cr.bytes[1] = ns;
+                                cr.n = 2;
+                            }
+                            cr.dst[cr.n] = rows;
+                            cr.src[cr.n] = ckr;
+                            cr.bytes[cr.n++] = nr;
+                            cr.dst[cr.n] = rows + (size_t) kWin * HD;
+                            cr.src[cr.n] = cgr;
+                            cr.bytes[cr.n++] = nr;
                             if (!copy_regions(cr, s)) {
                                 err = "DS4_DECODE_TRIM: the snapshot copies refused";
                                 return false;
                             }
                         } else {
-                            CK(cudaMemcpyAsync(sn, A.c_kv, ns, cudaMemcpyDeviceToDevice, s));
-                            CK(cudaMemcpyAsync(sn + (size_t) R * HD, A.c_score, ns, cudaMemcpyDeviceToDevice, s));
+                            if (save) {
+                                CK(cudaMemcpyAsync(sn, A.c_kv, ns, cudaMemcpyDeviceToDevice, s));
+                                CK(cudaMemcpyAsync(sn + (size_t) R * HD, A.c_score, ns, cudaMemcpyDeviceToDevice, s));
+                            }
                             CK(cudaMemcpyAsync(rows, ckr, nr, cudaMemcpyDeviceToDevice, s));
                             CK(cudaMemcpyAsync(rows + (size_t) kWin * HD, cgr, nr, cudaMemcpyDeviceToDevice, s));
                         }
@@ -28125,8 +28263,8 @@ struct Model::Impl {
                         int nmax = 0;
                         for (int t = 0; t < T; ++t) {
                             cl.n[t] = lim.n[t];
-                            cl.k[t] = wp.cand[l.il][r0 + t];
-                            nmax = std::max(nmax, wp.cand[l.il][r0 + t] * g.cand_blk);
+                            cl.k[t] = wp.cand[l.il][original + t];
+                            nmax = std::max(nmax, wp.cand[l.il][original + t] * g.cand_blk);
                         }
                         index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, cand_r,
                                     (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
@@ -28134,7 +28272,7 @@ struct Model::Impl {
                             index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, nmax, cand_r, g.cand_blk, cl, ss, s);
                         Rows tr{};
                         for (int t = 0; t < T; ++t) {
-                            tr.n[t] = wp.cand[l.il][r0 + t] * g.cand_blk;
+                            tr.n[t] = wp.cand[l.il][original + t] * g.cand_blk;
                             tr.k[t] = lim.k[t];
                         }
                         topk(d.scores, ss, T, tr, cand_r, (int) cand_stride(), g.cand_blk, topk_r, (int) topk_stride(), s,
@@ -28203,7 +28341,7 @@ struct Model::Impl {
                     xfer_put(x, sr.x_flag, wp.win, d.xcnt, s);
                 }
             }
-            for (int t = 0; t < T; ++t) nsel[t] = lim.n[t] > 0 ? wp.topk[l.il][r0 + t] : 0;
+            for (int t = 0; t < T; ++t) nsel[t] = lim.n[t] > 0 ? wp.topk[l.il][original + t] : 0;
             ckv = (*A.ckv)[(size_t) l.dev];
         }
         return true;
@@ -28276,7 +28414,8 @@ struct Model::Impl {
     // (a verify window - spec_win - keeps its backups at its rows r0 .. of the ring's and the compressor's rows, and
     //  the compressor's state in snapshot `snap`: a multi step's windows each their own)
     bool attn_core(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
-                   std::string& err, int snap = 0) {
+                   std::string& err, int snap = 0, const ds4_lane_pipe::Half* half = nullptr) {
+        const int original = r0 + (half ? half->row : 0);
         cudaStream_t s = d.st;
         const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
@@ -28302,7 +28441,7 @@ struct Model::Impl {
         d.q_fin_on = false;
         if (!(kv_one && !l.mtp &&
               kv_rows(A.win, d.ext, p0, g.win, HD, kvr, T, HD, HD, fk,
-                      spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr, s, qp ? d.q : nullptr,
+                      spec_win ? l.ring_bak + (size_t) original * win_rb() : nullptr, s, qp ? d.q : nullptr,
                       qp ? d.q_fin_n : 0, HD, qp ? &d.q_fin : nullptr))) {
             if (qp) finish(d.q, d.q_fin_n, HD, HD, d.q_fin, s);
             ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
@@ -28310,7 +28449,7 @@ struct Model::Impl {
             finish(kvr, T, HD, HD, fk, s);
             if (l.mtp) dchain_kv(l, d, T, true, s);    // (its first block: its own rows kept)
             if (!l.mtp)
-                ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+                ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) original * win_rb() : nullptr);
         }
         AttnRows ar{};   // (MAYA_DS4_GRAPHS: zero-initialized - the rows past T inert, the staged bytes deterministic)
         for (int t = 0; t < T; ++t) {
@@ -28328,7 +28467,7 @@ struct Model::Impl {
         }
         const void* ckv = nullptr;
         int ckv_fmt = kKvFp4;
-        if (!attn_sel(l, mi, d, p0, T, r0, wp, A, err, snap, ar.nsel, ckv)) return false;
+        if (!attn_sel(l, mi, d, p0, T, r0, wp, A, err, snap, ar.nsel, ckv, nullptr, nullptr, false, half)) return false;
         if (l.mtp) {   // the block's rows (BF16), after the ring's in ext, as every query's selection
             ckv = d.ext + (size_t) g.win * HD;
             ckv_fmt = kKvBf16;
@@ -28632,7 +28771,8 @@ struct Model::Impl {
 
     // layer L0 for the window, as group member mi (its share of the heads, of the output projection and of the FFNs;
     // the partial sums all-reduced across the group)
-    bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+    bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err,
+               const ds4_lane_pipe::Half* half = nullptr, x3::WinArgs* pending = nullptr) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);
@@ -28651,7 +28791,7 @@ struct Model::Impl {
         // (DS4_MULTI_ATTN: a multi step's rows' attention in one launch a step - attn_multi - where each conversation's
         //  rows are one run)
         const bool ma =
-            multi_attn && wp.nrow > 0 && d.mext != nullptr && ma_plan(wp.rseq, wp.rpos, T, g.win, l.mtp, d.mplan);
+            !half && multi_attn && wp.nrow > 0 && d.mext != nullptr && ma_plan(wp.rseq, wp.rpos, T, g.win, l.mtp, d.mplan);
         // (MAYA_DS4_ATTN_OL: a single conversation's window, one GPU, the hc mixes not on st2 - its KV / indexer
         // chain beside the q side's GEMVs, the same kernels the same bits, joined before the sparse attention)
         static const bool attn_ol_on = [] {
@@ -28667,7 +28807,7 @@ struct Model::Impl {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
             const size_t per = (size_t) cols * (ehd + ehd / 32);
             eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
-            uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
+            uint8_t* src = h_eg + ((size_t) l.eg * eg_cap + (half ? half->row : 0)) * per;
             for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
                 CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per, (size_t) cols * ehd,
                                    cudaMemcpyHostToDevice, s));
@@ -28749,7 +28889,7 @@ struct Model::Impl {
             fr.pos = (int) p0;
             fr.vpp = NHL;
             fr.freqs = freqs;
-            if (wp.nrow == 0) {
+            if (wp.nrow == 0 || half) {
                 if (fin_fold && kv_one && !l.mtp) {   // (DS4_FIN_FOLD: attn_core's kv_rows launch rotates q)
                     d.q_fin = fr;
                     d.q_fin_n = T * NHL;
@@ -28771,7 +28911,10 @@ struct Model::Impl {
                 }
         }
         prof_mark(d, 9);   // (DS4_PROF: the attention's input GEMVs, q's norm, wq_b and its rotation)
-        if (wp.nrow == 0) {
+        if (half) {
+            const AttnSeq state = wp.nrow ? attn_seq(L0, mi, wp.rseq[half->row]) : attn_bound(l);
+            if (!attn_core(l, mi, d, p0, T, 0, wp, state, err, half->snapshot, half)) return false;
+        } else if (wp.nrow == 0) {
             if (ol) {   // (MAYA_DS4_ATTN_OL: the KV / indexer chain on st2 beside the q side's GEMVs above)
                 int nsel[kWin];
                 const void* ckv = nullptr;
@@ -28863,7 +29006,7 @@ struct Model::Impl {
             // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
             // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
             // router made), and waits for the answer only before the experts' sum
-            const unsigned sq = wp.seq[l.il];
+            const unsigned sq = half && half->row ? wp.seq_b[l.il] : wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0 && sq != 0;   // (sq 0: a host-free layer - no mailbox, no wait)
             // (DS4_ROUTE_FUSE: a decoded token's lead with one layer of lookahead and a next layer to guess - the two
@@ -28951,7 +29094,7 @@ struct Model::Impl {
             //  contract)
             const bool rh_late_tok = rh_mir() && lead && rh_late_on() && rh_direct_on(l);
             const bool hd_tok = lead && helper_direct_on(l);
-            if (T == 1 && moe_token_path && !rh_late_tok && !hd_tok) {
+            if (!pending && T == 1 && moe_token_path && !rh_late_tok && !hd_tok) {
                 const int lc = lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
                 const bool zc_nowait = lc >= 0 && ln_zc_nowait && zc_layer_full(l);
                 if (zc_nowait && !zc_nowait_seen.exchange(true))
@@ -29073,6 +29216,10 @@ struct Model::Impl {
                 wa.n_embd = D;
                 wa.n_ff = FF;
                 wa.limit = g.lim;
+                if (pending) {
+                    wa.do_combine = false;
+                    *pending = wa;
+                }
                 if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
@@ -29082,6 +29229,13 @@ struct Model::Impl {
             }
             if (mi == 0) st.experts += (int64_t) T * l.k_exp;
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
+            if (pending) {
+                // Join before the next half reuses the side stream's mix
+                // scratch. The pending combine reads only its own rows.
+                if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
+                if (!fuse) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+                return true;
+            }
             if (nm > 1) window_allreduce(d, d.moe_out, T * D, mi, ag, s);
             if (nm > 1) prof_mark(d, 11);   // (DS4_PROF: the MoE's all-reduce)
             if (late) {   // (DS4_MOE_LATE_PART: every member, the answer's rows onto the group's sums)

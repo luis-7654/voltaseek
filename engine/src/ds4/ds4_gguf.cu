@@ -2253,6 +2253,13 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
     if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
     else iq::down(ia, groups, a.T, s);
+    if (a.do_combine) win_combine(a, s);
+    check("win_experts");
+    return true;
+}
+
+void win_combine(const x3::WinArgs& a, cudaStream_t s) {
+    graphs::Dyn dyn;
     if (a.wait_ptr != nullptr) pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
@@ -2270,8 +2277,6 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     c.k = a.k;
     c.n_embd = a.n_embd;
     pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
-    check("win_experts");
-    return true;
 }
 
 namespace {
