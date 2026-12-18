@@ -121,7 +121,7 @@ def static_first(history: list[dict]) -> tuple[list[dict], bool]:
         static = [p for i, p in enumerate(static) if i not in fields | moving]
         # Partition leading reminder blocks without promoting user text.
         if user_at == 1:
-            new_user, reminders = _split_reminders(history[user_at], dirs)
+            new_user, reminders = _split_reminders(history[user_at], dirs, first_assistant == len(history))
 
     moved = dynamic or len(picked) > 1 or config
     lead = dict(history[0], content="\n\n".join(static)) if moved else history[0]
@@ -139,40 +139,51 @@ def static_first(history: list[dict]) -> tuple[list[dict], bool]:
 _REMINDER = re.compile(r"\s*(<system-reminder>.*?</system-reminder>)", re.S)
 
 
-def _split_reminders(msg: dict, dirs):
-    """(the user message without its leading reminder blocks, or None when it has none to give; the blocks).  The
-    message keeps at least one part of its own text."""
+_SESSION_LABEL = re.compile(
+    r"(?i)^\s*(?:gitStatus\b|git status at the start|current branch:|recent commits:|"
+    r"today'?s date\b|current (?:date|time)\b|working directory\b|cwd\b)")
+
+
+def _split_reminders(msg: dict, dirs, learn=True):
+    """Keep reminder blocks in the user role, with the actual question last."""
+    from serve.ds_prefix_learning import reminder_layout
     key = "content_blocks" if isinstance(msg.get("content_blocks"), list) else "content"
     content = msg.get(key)
-    blocks, moving = [], []
+    texts = []
     if isinstance(content, str):
-        rest, pos = content, 0
-        while True:
-            m = _REMINDER.match(content, pos)
-            if not m:
-                break
-            text = m.group(1)
-            (moving if is_dynamic(text, dirs) else blocks).append(text)
-            pos = m.end()
+        pos = 0
+        while (match := _REMINDER.match(content, pos)):
+            texts.append(match.group(1))
+            pos = match.end()
         rest = content[pos:].lstrip("\n")
-        if not blocks or not rest.strip():
+        if not rest.strip():
             return None, []
-        return dict(msg, **{key: "\n\n".join(moving + [rest])}), blocks
-    if isinstance(content, list):
-        k = 0
-        while k < len(content):
-            part = content[k]
-            if not (isinstance(part, dict) and part.get("type") in ("text", "input_text") and isinstance(part.get("text"), str)):
+    elif isinstance(content, list):
+        for part in content:
+            if not (isinstance(part, dict) and part.get("type") in ("text", "input_text")
+                    and isinstance(part.get("text"), str)):
                 break
-            t = part["text"].strip()
-            if not _REMINDER.fullmatch(t):
+            text = part["text"].strip()
+            if not _REMINDER.fullmatch(text):
                 break
-            if is_dynamic(t, dirs):
-                moving.append(part)
-            else:
-                blocks.append(t)
-            k += 1
-        if not blocks or k >= len(content):
+            texts.append(text)
+        if len(texts) == len(content):
             return None, []
-        return dict(msg, **{key: moving + content[k:]}), blocks
-    return None, []
+    else:
+        return None, []
+    if not texts:
+        return None, []
+    session = set()
+    for i, text in enumerate(texts):
+        body = text.removeprefix("<system-reminder>").removesuffix("</system-reminder>").strip()
+        if _SESSION_LABEL.match(body) or (len(body) < 512 and is_dynamic(body, dirs)):
+            session.add(i)
+    moving = reminder_layout(texts, session, msg, learn)
+    blocks = [t for i, t in enumerate(texts) if i not in moving]
+    if not blocks:
+        return None, []
+    if isinstance(content, str):
+        tail = "\n\n".join([t for i, t in enumerate(texts) if i in moving] + [rest])
+    else:
+        tail = [part for i, part in enumerate(content) if i >= len(texts) or i in moving]
+    return dict(msg, **{key: tail}), blocks

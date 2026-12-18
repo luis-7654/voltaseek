@@ -534,3 +534,15 @@ common token prefix. Compare greedy output and logprobs with cold reads of
 the identical rendered prompt, solo and paired. Separately test instruction
 following and tool use because static-first changes prompt ordering. No
 latency or output parity guarantee follows from the CPU tests.
+
+### Reminder learning
+
+With tiering enabled, a historical time in a long user-role reminder does
+not exclude the document from the first checkpoint. Leading session labels
+and short dated metadata still follow the checkpoint. The server compares
+hashes of leading blocks within each template and moves changed values to
+the session. Exact input pins keep follow-ups stable. The server never
+substitutes text from another request. A spare checkpoint for large prompts
+can preserve the first 1024 tokens across version differences. When both
+deeper checkpoints are needed they take priority. A new document must be
+read once. Verify the second request with a different directory and question.

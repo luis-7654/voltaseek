@@ -1238,11 +1238,19 @@ def _static_end(ids, first, system_id, user_id, out, least):
         if end is None or ids[end] != system_id:
             return core
     if core >= least:
+        # Spend a spare checkpoint on an exact early match between
+        # different versions of the same client. Keep all existing deep
+        # boundaries when an installation and user layer are both present.
+        early = max(1024, least)
         if end - core < 16:
+            if core >= early + 4096:
+                out["core"] = early
             return core
         out["core"] = core
         if core + 16 <= first <= end - 16:
             out["config_prefix"] = first
+        elif core >= early + 4096:
+            out["config_prefix"] = early
     return end
 
 

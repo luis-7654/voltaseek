@@ -98,3 +98,47 @@ class PrefixTiers(unittest.TestCase):
             self.assertIn(git, str(result[-1]))
             self.assertIn('ask', str(result[-1]))
             self.assertNotIn(stable, str(result[-1]))
+
+    def test_historical_dates_do_not_disable_instructions(self):
+        doc = '<system-reminder>Instructions:\n' + ('History 12:34 UTC.\n' * 19) + 'rules ' * 9000 + '</system-reminder>'
+        def sample(n, answer=False):
+            parts = [doc, '<system-reminder>gitStatus: ' + str(n) + '</system-reminder>', str(n)]
+            history = [dict(role='system', content='base'),
+                       dict(role='user', content_blocks=[dict(type='text', text=p) for p in parts])]
+            if answer:
+                history.append(dict(role='assistant', content='ok'))
+            return static_first(history)[0]
+        a, b = sample(1), sample(2)
+        self.assertEqual(a[:4], b[:4])
+        self.assertEqual(a[2], dict(role='user', content=doc))
+        self.assertIn('gitStatus: 2', str(b[-1]))
+        self.assertEqual(sample(1, True)[:-1], a)
+        self.assertFalse(any(b'History' in f.read_bytes() for f in self.root.iterdir()))
+
+    def test_learn_new_reminder_and_keep_first_turn_pinned(self):
+        def sample(value, answer=False):
+            reminder = '<system-reminder>OpaqueField: ' + value + '</system-reminder>'
+            stable = '<system-reminder>fixed rules</system-reminder>'
+            history = [dict(role='system', content='base'), dict(role='user', content=reminder+stable+'ask')]
+            if answer:
+                history.append(dict(role='assistant', content='ok'))
+            return static_first(history)[0]
+        a = sample('one')
+        b = sample('two')
+        self.assertIn('OpaqueField: two', b[-1]['content'])
+        self.assertIn('fixed rules', b[2]['content'])
+        self.assertNotIn('OpaqueField: one', str(b))
+        self.assertEqual(a, sample('one', True)[:-1])
+        self.assertEqual(b, sample('two', True)[:-1])
+
+    def test_spare_point_before_version_difference(self):
+        for size in (1, 200):
+            a = [1] + [4]*6000 + [1] + [6]*size + [1,8,2,9]
+            b = a.copy()
+            b[1192] = 7
+            for plan in deepseek_restore_points, deepseek_restore_points_fast:
+                points = plan(a, 2, 1, tail=0)
+                self.assertIn(1024, points.values())
+                self.assertEqual(points, plan(b, 2, 1, tail=0))
+                self.assertEqual(a[:1024], b[:1024])
+                self.assertNotEqual(a[:points['shared']], b[:points['shared']])

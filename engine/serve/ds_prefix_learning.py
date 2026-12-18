@@ -88,3 +88,58 @@ def classify(paragraphs, first_user, learn):
             return config - moving, moving
     except (OSError, sqlite3.Error):
         return config, set()
+
+
+def reminder_layout(texts, session, first_user, learn):
+    """Learn which leading user-role blocks vary, without storing their text.
+
+    An isolated timestamp in a document is weak evidence. Give the first
+    occurrence a checkpoint immediately. Learn changes only within the same
+    surrounding template. A repeated exact variant keeps its established
+    layout, and all cache hits still compare the complete token sequence.
+    """
+    default = set(session)
+    root = os.environ.get("MAYA_DS4_PREFIX_LEARNING_DIR", os.environ.get("DS4_PREFIX_LEARNING_DIR"))
+    if not root or not texts or len(texts) > 64:
+        return default
+    # Anchor on the field label or the opening of a document, not on its
+    # value. Independent documents with the same label can remain reusable.
+    def anchor(text):
+        body = text.removeprefix('<system-reminder>').strip()
+        head = re.split(r'[:=\n]', body, maxsplit=1)[0][:96]
+        return digest(head).hex()
+    shape = digest(repr([anchor(t) for t in texts]))
+    values = [digest(t) for t in texts]
+    pin = digest(repr((shape, values, first_user)))
+    try:
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        if os.stat(root).st_mode & 0o077:
+            return default
+        with closing(sqlite3.connect(os.path.join(root, 'fields.db'), timeout=0.25)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS reminder_values(k BLOB UNIQUE,v BLOB)")
+            db.execute("CREATE TABLE IF NOT EXISTS reminder_pins(k BLOB UNIQUE,mask TEXT)")
+            found = db.execute("SELECT mask FROM reminder_pins WHERE k=?", (pin,)).fetchone()
+            if found:
+                return {i for i, bit in enumerate(found[0]) if bit == '1'}
+            if not learn:
+                return default
+            moving = set(default)
+            for i, value in enumerate(values):
+                if i in session:
+                    continue
+                key = digest(shape.hex() + ':' + str(i))
+                row = db.execute("SELECT v FROM reminder_values WHERE k=?", (key,)).fetchone()
+                if row and row[0] != value:
+                    moving.add(i)
+                # Repeated identical documents become eligible again after
+                # edits. A changing value always travels with this request.
+                db.execute("INSERT OR REPLACE INTO reminder_values VALUES(?,?)",
+                           (key, value))
+            db.execute("INSERT INTO reminder_pins VALUES(?,?)",
+                       (pin, ''.join('01'[i in moving] for i in range(len(texts)))))
+            for table in ('reminder_pins', 'reminder_values'):
+                db.execute(f"DELETE FROM {table} WHERE rowid <= (SELECT max(rowid) FROM {table})-16384")
+            return moving
+    except (OSError, sqlite3.Error):
+        return default
