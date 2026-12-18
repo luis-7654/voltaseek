@@ -144,7 +144,7 @@ class PrefixTiers(unittest.TestCase):
                 self.assertNotEqual(a[:points['shared']], b[:points['shared']])
 
     def test_prefaced_git_snapshot_stays_late(self):
-        git = '<system-reminder>Context follows.\n\ngitStatus: ' + 'x'*900 + '</system-reminder>'
+        git = '<system-reminder>Context follows.\n# gitStatus\n' + 'x'*900 + '</system-reminder>'
         stable = '<system-reminder>Rules</system-reminder>'
         result, _ = static_first([dict(role='system', content='base'),
                                   dict(role='user', content=git+stable+'ask')])
