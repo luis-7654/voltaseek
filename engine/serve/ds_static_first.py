@@ -119,7 +119,7 @@ def static_first(history: list[dict]) -> tuple[list[dict], bool]:
         config = [p for i, p in enumerate(static) if i in fields]
         dynamic.extend(p for i, p in enumerate(static) if i in moving)
         static = [p for i, p in enumerate(static) if i not in fields | moving]
-        # Only the contiguous stable blocks, always in the user role.
+        # Partition leading reminder blocks without promoting user text.
         if user_at == 1:
             new_user, reminders = _split_reminders(history[user_at], dirs)
 
@@ -144,18 +144,20 @@ def _split_reminders(msg: dict, dirs):
     message keeps at least one part of its own text."""
     key = "content_blocks" if isinstance(msg.get("content_blocks"), list) else "content"
     content = msg.get(key)
-    blocks = []
+    blocks, moving = [], []
     if isinstance(content, str):
         rest, pos = content, 0
         while True:
             m = _REMINDER.match(content, pos)
-            if not m or is_dynamic(m.group(1), dirs):
+            if not m:
                 break
-            blocks.append(m.group(1)); pos = m.end()
+            text = m.group(1)
+            (moving if is_dynamic(text, dirs) else blocks).append(text)
+            pos = m.end()
         rest = content[pos:].lstrip("\n")
         if not blocks or not rest.strip():
             return None, []
-        return dict(msg, **{key: rest}), blocks
+        return dict(msg, **{key: "\n\n".join(moving + [rest])}), blocks
     if isinstance(content, list):
         k = 0
         while k < len(content):
@@ -163,10 +165,14 @@ def _split_reminders(msg: dict, dirs):
             if not (isinstance(part, dict) and part.get("type") in ("text", "input_text") and isinstance(part.get("text"), str)):
                 break
             t = part["text"].strip()
-            if not _REMINDER.fullmatch(t) or is_dynamic(t, dirs):
+            if not _REMINDER.fullmatch(t):
                 break
-            blocks.append(t); k += 1
+            if is_dynamic(t, dirs):
+                moving.append(part)
+            else:
+                blocks.append(t)
+            k += 1
         if not blocks or k >= len(content):
             return None, []
-        return dict(msg, **{key: content[k:]}), blocks
+        return dict(msg, **{key: moving + content[k:]}), blocks
     return None, []

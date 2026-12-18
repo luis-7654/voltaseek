@@ -88,3 +88,13 @@ class PrefixTiers(unittest.TestCase):
         self.assertNotIn('Skills of one', b)
         self.assertEqual(a.split('<｜System｜>')[1], b.split('<｜System｜>')[1])
         self.assertIn('shared_tool', b.split('<｜System｜>')[1])
+
+    def test_dynamic_before_stable_reminder(self):
+        git = '<system-reminder>gitStatus: clean</system-reminder>'
+        stable = '<system-reminder>project notes</system-reminder>'
+        for value in (git + stable + 'ask', [dict(type='text', text=x) for x in (git, stable, 'ask')]):
+            result, _ = static_first([dict(role='system', content='base'), dict(role='user', content=value)])
+            self.assertEqual(result[2], dict(role='user', content=stable))
+            self.assertIn(git, str(result[-1]))
+            self.assertIn('ask', str(result[-1]))
+            self.assertNotIn(stable, str(result[-1]))
