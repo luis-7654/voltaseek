@@ -176,7 +176,9 @@ def _split_reminders(msg: dict, dirs, learn=True):
     session = set()
     for i, text in enumerate(texts):
         body = text.removeprefix("<system-reminder>").removesuffix("</system-reminder>").strip()
-        if _SESSION_LABEL.match(body) or (len(body) < 512 and is_dynamic(body, dirs)):
+        # Some clients prepend a short explanatory sentence before gitStatus.
+        if (_SESSION_LABEL.match(body) or re.search(r"(?im)^\s*gitStatus\s*:", body[:256])
+                or (len(body) < 512 and is_dynamic(body, dirs))):
             session.add(i)
     moving = reminder_layout(texts, session, msg, learn)
     blocks = [t for i, t in enumerate(texts) if i not in moving]
