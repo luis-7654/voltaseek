@@ -6,7 +6,7 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 
 ## Targets
 
-| Metric | Today | Target | Measured with |
+| Metric | Dec 17 baseline | Target | Measured with |
 |---|---|---|---|
 | Decode, one user | 42–45 tok/s | **75–90**, stretch 100 ([CEILING.md](CEILING.md)) | engine tok/s, per-step anatomy |
 | Decode, two users | ~55 total (~27 each) | **≥ 45 each** | multi-agent load generator, 2 clients |
@@ -22,22 +22,24 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 | Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
 | Correctness | — | pair = solo bit-exact, needle test passes | pair check, `--opt15-check`, needle |
 
-## Status (Dec 17, 2026, evening)
+## Status (Dec 18, 2026)
 
-- **In production since 21:26 UTC: `main`** (image built from `931e451`) with the TP2 decode pipeline on (`DS4_LANE_PIPE=1`, #8). Measured on the box, warm: **two conversations 76.3 tok/s total** (60.1 without the pipeline, +27 %); one user 42–50 tok/s depending on the prompt. All other merged switches are off by default: lane census (#6), opt15 (#9), `DS4_POOL_FETCH` (#1), `DS4_IQ1_FAST` (#4), `DS4_Q4X_FAST` (#3), DeepSeek's `DS4_DSTEST_*` (#7).
-- **Found during the rollout:** at the server level, two identical requests in a row do not always produce identical text, already before this rollout. The engine-level checks (logits, pair vs. solo) are bit-exact; the server-level difference likely comes from timing-dependent draft windows (DraftCost) or concurrent traffic. To be investigated.
+Fixed placement, selective IQ2, IQ1x, XS2, pipeline, FLy 1 and eight graph
+buckets are live. [20 warm blocks and 12 traces](results/2026-12-18/README.md)
+show no consistent solo win from the new adaptive flags. Keep them off.
+Investigate restore and migration separately before changing placement.
 
 ## Open tasks
 
-Pick one, comment on the issue, open a PR against `main`. Everything new lands behind a switch that is off by default. See [CONTRIBUTING.md](../CONTRIBUTING.md).
+| Task | Starting point | Hardware |
+|---|---|---|
+| CPU replay, IQ1x, IQ2_S and NUMA-aware recoding | [#13](https://github.com/luis-7654/voltaseek/issues/13) · [brief and acceptance](CPU-WORK.md) | CPU only, maintainer times on Broadwell |
+| Split the first differing restore state from placement effects | [B8 and B9](BUGS.md#greedy-divergence) | GPU box |
+| Repeat warm paired eager vs replay vs selective admission with identical cache hits | [Dec 18 CSVs](results/2026-12-18/README.md) | GPU box |
+| Complete live tuning coverage and distinguish reload-only options | [#5](https://github.com/luis-7654/voltaseek/issues/5) | CPU tests and GPU validation |
 
-| Task | Issue | Needs the GPU box? | Owner |
-|---|---|---|---|
-| LUT kernel for IQ1_S gate/up (~62 % of the CPU lane), bit-exact, hot experts only | [#10](https://github.com/luis-7654/voltaseek/issues/10) | no (CI + offline bench, timed on the box by the maintainer) | open, good first pick |
-| Faster AVX2 rows for the IQ2 down projections (~34 % of the lane) | [#11](https://github.com/luis-7654/voltaseek/issues/11) | no | open |
-| Live-tunable switches (A/B without restarts) | [#5](https://github.com/luis-7654/voltaseek/issues/5) | for verification | open |
-| CUDA graph replay for split pipeline windows (solo gain) | [#12](https://github.com/luis-7654/voltaseek/issues/12) | yes | maintainer |
-| Live A/B of the merged switches (#1, #3, #4, opt15, #7) | — | yes | maintainer |
+Start from main and follow [the contribution guide](../CONTRIBUTING.md).
+The projections below retain the original Dec 17 baseline.
 
 ## Decode: where the speed has to come from
 
@@ -59,8 +61,8 @@ Estimates from live counters, not measurements; derivation in [CEILING.md](CEILI
 - [ ] B7: stop client system-prompt churn, verify in the reuse log
 
 ### Phase 1: measure opt15 and live switches
-Every switch alone, then the winners together (guide: [`OPT15.md`](../OPT15.md), merged in #9). Overnight A/B with `ab.sh` (control, candidate twice, control):
-- [ ] Merged, not yet measured live (A/B with the resident bench): `DS4_POOL_FETCH` (#1), `DS4_IQ1_FAST` (#4), `DS4_Q4X_FAST` (#3)
+Some knobs had an initial Dec 18 screen. Repeat the comparisons below with matched traces (guide: [`OPT15.md`](../OPT15.md), merged in #9). Overnight A/B with `ab.sh` (control, candidate twice, control):
+- [ ] Repeat with matched traces after initial screening of Q4X. Include `DS4_POOL_FETCH` (#1), `DS4_IQ1_FAST` (#4), `DS4_Q4X_FAST` (#3)
 - [ ] #1 YOCO mask (B5), #2 causal DraftCost (B6), #3 shared TP prefetch (recovers the overlap B2's fix cost)
 - [ ] #4 indexer weights once per chunk, #5 IQ experts by group size, #6 attention FP16 once per layer, #9 top-k filter
 - [ ] #7 heat only from cold prompts, #8 time-budgeted prompt pieces, #10 paired verification, #11 batch-invariance test
@@ -69,11 +71,10 @@ Every switch alone, then the winners together (guide: [`OPT15.md`](../OPT15.md),
 - [ ] Lossy, decision needed: `DS4_PROMPT_ROUTE_PRIOR=0.5` (+18 % prefill measured) with a needle test
 
 ### Phase 2: a shorter CPU lane (~43 → ~53 tok/s)
-Today GPU0 waits ~27 of ~62 ms per step for the CPU lane. The lane is bound by unpacking 1–2-bit IQ weights, not by DDR4. Every millisecond off the lane comes off the step almost one to one.
+In the Dec 17 baseline GPU0 waited ~27 of ~62 ms per step for the CPU lane. The lane is bound by unpacking 1–2-bit IQ weights, not by DDR4. Every millisecond off the lane comes off the step almost one to one.
 - [x] Per-format kernel timings on the real box (Dec 17): `iq1x` only 14–21 % faster than `iq1_s`; `q4x`/`q4x16` are not faster than IQ2 with the old kernels, 8–25 % faster with `DS4_Q4X_FAST`. Recode cache cut 7 → 2 GB (RAM pressure), live
 - [ ] Lane census on real traffic (#6, merged; needs a census run on production traffic): which formats, experts and heat the lane actually computes, as the basis for placement and recoding
-- [ ] **LUT kernel for IQ1_S gate/up** ([#10](https://github.com/luis-7654/voltaseek/issues/10)) (T-MAC style: weights repacked into bit planes, `vpshufb` table lookups, integer sums so the result stays bit-exact). Estimated 1.5–2× on gate/up (~62 % of the lane). Costs ~25–30 % more RAM per repacked expert, so hot experts only, under a RAM budget like the recode cache
-- [ ] Faster IQ2 down kernels (~34 % of the lane, [#11](https://github.com/luis-7654/voltaseek/issues/11))
+- [x] [IQ1 LUT and selective IQ2](CPU-WORK.md) implemented and tested (#10 and #11). Keep iq1x, enable IQ2 only for measured wins.
 - [ ] NUMA-local workers, each socket reads only its own row half; each socket feeds "its" GPU (socket 0 → GPU0 over x8, socket 1 → GPU1 over x16), matching the TP split (#7, draft)
 - [ ] Fewer CPU experts for the same VRAM: placement by real load, recode/LUT by time saved per byte
 
@@ -83,7 +84,7 @@ The one remaining way to hide the lane. Split each decode step into two halves (
 - [x] Same-state logit and rollback check on the box: 57 cases / 590 logit rows bit-identical; pair check 94 rows identical; 58/58 resident runs token-identical
 - [x] Warm interleaved measurement with the resident bench (`--lane-bench`): two conversations +27 % total; one user +5 % / ±0 / +17 % by prompt; `min_rows` 2–5 similar
 - [x] In production since Dec 17, 21:26 UTC (`DS4_LANE_PIPE=1`)
-- [ ] Verify and time [opt-in split CUDA graphs](BENCHMARKS.md#split-cuda-graphs-on-two-v100s) on both V100s ([#12](https://github.com/luis-7654/voltaseek/issues/12))
+- [x] Verify and time [opt-in split CUDA graphs](BENCHMARKS.md#split-cuda-graphs-on-two-v100s) on both V100s ([#12](https://github.com/luis-7654/voltaseek/issues/12))
 - [ ] Measure with the production setting `MAYA_DS4_FLY_WINDOW=1` (the Dec 17 runs used 0) and the real cross-half sharing (`DS4_LANE_PIPE=stats`)
 
 ### Phase 4: GPU side and drafting (~69 → 87–100 tok/s)

@@ -15,3 +15,21 @@ Correctness and cache bugs found since Dec 15, 2026. Several also exist in upstr
 ## Why the built-in checks did not catch B1/B2
 
 `--parts-check`, `--marks-check` and `--multi-check` compare two runs of the same engine. Both runs make the same assignment error, so they agree. Countermeasures: a per-pick coverage counter (`(CPU, GPU0, GPU1)` must be `(1,0,0)` or `(0,1,1)`) and a batch-invariance test (pair vs. solo, swapped slots, reversed order: `--opt15-check`).
+
+## Greedy divergence
+
+Two separate open investigations from [Dec 18](results/2026-12-18/README.md#correctness-and-recovery).
+
+* **B8 · Restore vs full read.** A 1,168-token restore plus one prompt
+  token changed greedy output at index 2 before any swaps, even without
+  speculation. Compare state after the final prompt token, KV ring cursor,
+  compressor snapshots and first disagreeing logits. Require parity on
+  repeated full reads and restores with both single and paired slots.
+* **B9 · Placement changes.** Two full reads with migration active diverged
+  at index 2 without drafting. Repeated reads within each frozen state
+  matched. Keep FLy and routing priors off, then isolate RAM skipping,
+  CPU/GPU arithmetic and publication order. Record expert IDs and logits
+  around a single forced move. Require the no-move control and the
+  move-back control to agree. Byte checks alone cannot prove this.
+
+No causal assignment to graph replay follows from these checks.

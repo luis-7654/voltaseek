@@ -128,7 +128,7 @@ L 601.403889 31.37707
     <g id="ytick_6">
      <g id="line2d_16"/>
      <g id="text_11">
-      <text style="font-size: 11px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #efefef" x="204.975" y="55.535969" transform="rotate(-0 204.975 55.535969)">Today (measured)</text>
+      <text style="font-size: 11px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #efefef" x="204.975" y="55.535969" transform="rotate(-0 204.975 55.535969)">Dec 17 baseline</text>
      </g>
     </g>
    </g>
@@ -199,7 +199,7 @@ z
     <text style="font-size: 10.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #efefef" x="587.651378" y="244.368191" transform="rotate(-0 587.651378 244.368191)">190 tok/s</text>
    </g>
    <g id="text_18">
-    <text style="font-size: 12.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #efefef" x="208.475" y="21.37707" transform="rotate(-0 208.475 21.37707)">Single-user decode: measured today vs. projected</text>
+    <text style="font-size: 12.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #efefef" x="208.475" y="21.37707" transform="rotate(-0 208.475 21.37707)">Single-user decode: Dec 17 vs. projected</text>
    </g>
   </g>
  </g>

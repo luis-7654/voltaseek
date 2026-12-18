@@ -2,7 +2,7 @@
 
 Back-of-the-envelope limits for single-user decode, from live engine counters and datasheets. These are calculations, not measurements (Dec 17, 2026).
 
-## Today, per decode step
+## Dec 17 baseline per decode step
 
 | Quantity | Value |
 |---|---|
@@ -50,7 +50,7 @@ The engine already overlaps inside a layer: the GPU publishes the layer's routin
 | + better drafting (3.3 instead of 2.7 tokens per step) | ~31 ms | ~100+ |
 | Physics (unreachable) | ~14 ms | ~190 |
 
-**Target: 75–90 tok/s for one user, 100 as a stretch.** Beyond ~53 tok/s everything hinges on pipelining, which is unproven here: if the two halves of a step share many experts, the CPU unpacks those twice, and unpacking is the bottleneck. First measurement of the [implementation](BENCHMARKS.md#tp2-decode-pipeline) (Dec 17): +27 % for two conversations, +0–17 % for one user, with split windows still running without CUDA graphs.
+**Target: 75–90 tok/s for one user, 100 as a stretch.** Split windows can unpack an expert twice. The [Dec 18 measurements](results/2026-12-18/README.md) still fall short of the projected solo rate. First measurement of the [implementation](BENCHMARKS.md#tp2-decode-pipeline) (Dec 17): +27 % for two conversations, +0–17 % for one user, with split windows still running without CUDA graphs.
 
 ## Two users
 

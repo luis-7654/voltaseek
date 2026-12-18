@@ -1,6 +1,8 @@
 # Benchmarks
 
-Production build as of Dec 17, 2026 (routing level L1).
+**Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
+
+## Dec 17 production baseline (routing level L1)
 
 | Metric | Value | Source |
 |---|---|---|
@@ -123,7 +125,7 @@ Issue [#12](https://github.com/luis-7654/voltaseek/issues/12) is experimental.
 Set `MAYA_DS4_LANE_PIPE_GRAPHS=1` (fallback `DS4_LANE_PIPE_GRAPHS=1`) in
 addition to the pipeline and CUDA graphs. Only a literal `1` opts in.
 Unset it or set it to `0` to keep split windows eager. The ordinary graph
-path remains available. No split graph speedup or GPU parity is established yet.
+path remains available. Fixed-placement parity passed on both V100s. A repeatable isolated solo speedup remains open.
 
 Each member stream captures the attention, routing, mailbox publication
 and GPU experts for one half of one layer. Before submitting either rank,
@@ -168,7 +170,7 @@ done
 With the experiment on, `--lane-pipe-check` compares the unsplit eager
 reference against the first split run and an actual replay on every case.
 It also forces one refusal on rank 1 after refill at width 16, checks the
-eager result and requires recapture followed by reuse. Expect 57 cases,
+eager result and requires recapture followed by reuse. With adaptive cuts disabled expect 57 cases,
 590 unique logit rows, one deliberate invalidation and one fallback.
 `--multi-check` requires ordinary paired replays and, with DSpark,
 speculative paired replays. With at least 25 output tokens and DSpark it

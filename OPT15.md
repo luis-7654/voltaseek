@@ -1,6 +1,6 @@
 # opt15: eleven changes behind switches
 
-Every change is off by default; with all switches unset the engine behaves as on `main`. Each needs exactly `1` at process start. Nothing here has been measured on a GPU yet. Expected effects are estimates and overlap.
+Every change is off by default; with all switches unset the engine behaves as on `main`. Each needs exactly `1` at process start. Several switches have been screened on two V100s. See the [current measurement status](docs/ROADMAP.md#open-tasks). Expected effects are estimates and overlap.
 
 | # | Area | Switch | Bit-exact vs. off | Check | Expected effect / risk |
 |---|---|---|---|---|---|

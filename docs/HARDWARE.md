@@ -31,7 +31,7 @@ One HPE ProLiant DL380 Gen9, as checked on Dec 17, 2026 (`nvidia-smi`, `dmidecod
 - The RAM copies of the experts are **split by rows across both NUMA nodes**, so each socket reads its half from local memory.
 - Today **GPU0 (the TP leader) collects the CPU lane's result** while GPU1 waits at the all-reduce. The topology allows each socket to feed "its" GPU directly, matching the tensor-parallel split. That is phase 2 of the [roadmap](ROADMAP.md).
 
-## Memory layout (production build, engine start log)
+## Memory layout (Dec 17 production build, engine start log)
 
 | | GPU0 | GPU1 |
 |---|---|---|
@@ -46,3 +46,13 @@ System RAM is nearly full (~152 of 157 GB in use, 120 GB of it the expert tmpfs)
 ## Model
 
 DeepSeek-V4.1-Flash-1214 as GGUF **UD-IQ1_M** (unsloth): ~140 GB core. Routed experts are IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S depending on the layer, dense weights Q5_K to BF16. 40 main layers plus a DSpark/MTP drafter (`dspark-xs2`, 2-bit). 384 routed experts per layer, 6 active per token, hidden size 5,120, expert FFN width 2,304. Engram n-gram tables in Q6_K (~161 GB) on SSD. Context 262,144 tokens.
+
+## Dec 18 deployment and test headroom
+
+The fixed production configuration placed 14,048 CPU experts in RAM
+(121.3 GB) after restart. The two MXFP4 test layouts used 122.2 and
+124.7 GB for the CPU copies. The lowest observed free memory on GPU 1
+during the full MXFP4 run was 89 MiB at four-second sampling intervals.
+Budget each GPU separately. Twenty shared graph slots previously failed
+to cover width 12. Eight passed the fixed correctness suite. Recheck
+headroom after any changes to placement, cache or concurrent contexts.

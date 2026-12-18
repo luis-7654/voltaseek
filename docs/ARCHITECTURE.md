@@ -26,11 +26,11 @@ Engine maya-ds4 (C++/CUDA, src/ds4/)
 **Tensor parallel (TP2).** Every main layer is split across both GPUs. The experts' FFN columns are split in blocks of 256 (`DS4_TP_SHARES`): layers 0–19 3:6 (GPU0:GPU1), layers 20–39 6:3, drafter blocks whole on one GPU each. Each layer does two all-reduces over peer access (`DS4_CUDA_PEER_AR`, `DS4_AR2`).
 
 **Expert placement.** Of ~15,500 expert parts per GPU, ~1,530 live in VRAM (the hottest according to a routing profile). All others live as NUMA copies in a tmpfs volume (121.6 GB, each matrix split by rows across both sockets).
-- **VRAM expert cache with heat:** frequently routed RAM experts are swapped into VRAM slots (`DS4_SESSION_SWAP*`), bit-identical outputs.
+- **VRAM expert cache with heat.** The optional cache moves frequently routed experts into VRAM. Keep placement fixed for the reference run. [Greedy divergence](BUGS.md#greedy-divergence) occurred even with byte-correct copies.
 - **Recode cache:** selected RAM experts are also kept in faster CPU formats (`iq1x`, `q4x`, `q4x16`).
 - **Routing prior (lossy, level "L1"):** `DS4_ROUTE_PRIOR=0.40` slightly prefers VRAM experts in decode, `MAYA_DS4_RAM_SKIP_W=0.22` skips RAM experts with tiny weights. Prefill uses `DS4_PROMPT_ROUTE_PRIOR=0.25` and `DS4_PROMPT_TOPK=4` on layers 2–19.
 
-**CPU lane (decode).** After a layer's routing, the GPUs run the shared expert and VRAM experts while the CPU lane (38 threads, AVX2 kernels for IQ1/IQ2/q4x) computes the RAM experts. GPU0 (leader) collects the CPU result. In production that is **~10–11 % of the expert calls at ~21–25 ms per step**. GPU0 waits ~27 ms per step for it, GPU1 ~28 ms at the all-reduce: **the CPU lane is the critical path of decode**.
+**CPU lane (decode).** After a layer's routing, the GPUs run the shared expert and VRAM experts while the CPU lane (38 threads, AVX2 kernels for IQ1/IQ2/q4x) computes the RAM experts. GPU0 (leader) collects the CPU result. In the Dec 17 profile that was **~10–11 % of the expert calls at ~21–25 ms per step**. GPU0 waits ~27 ms per step for it, GPU1 ~28 ms at the all-reduce: **the CPU lane is the critical path of decode**.
 
 **Prompt path (prefill).** Prompts are read in chunks of up to 8,704 rows. Per layer:
 - **VRAM experts** run on the GPU directly.
@@ -71,3 +71,18 @@ Profile: ~60 % GPU expert compute, ~25 % attention, ~6 % routing.
 ## Live tuning
 
 `DS4_LIVE_TUNE=<file>` is re-read every turn. Many `DS4_*` / `MAYA_DS4_*` switches can change without a restart. Each switch is documented where it is read (`prompt_env_f`, `live_knob` in `src/ds4/`).
+
+## Split windows and graphs
+
+Each TP2 rank records the post per layer and half. The host refreshes
+parameters before dispatch. Mailbox waits and combines run outside capture.
+Keys distinguish cut, shape, ordered slots, compressor boundaries and tuning
+generation. A failed preparation falls back to eager execution. A failure
+after dispatch terminates the process to avoid stranding a peer.
+
+The experimental policy in `src/ds4/ds4_adaptive.hpp` times three solo cuts
+by context band. Paired conversations retain their boundary. Selective
+admission samples eager execution, shares a refill journal per rank and
+reserves at most four split buckets within the common budget. Draft feedback
+uses verified DSpark prefixes. Migration can be paused between requests.
+Freezing preserves placement and heat. See the [experiment guide](BENCHMARKS.md#adaptive-tp2-experiments).

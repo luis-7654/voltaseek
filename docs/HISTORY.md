@@ -1,6 +1,6 @@
 # History
 
-Three days from "it runs" to "it serves agents". Times in UTC, 2026.
+Times in UTC, 2026.
 
 ## Dec 15: getting it running
 
@@ -47,3 +47,13 @@ Three days from "it runs" to "it serves agents". Times in UTC, 2026.
 | More CPU rows in prefill (`FLOW_CPU_MAX_TOKS` 20/40/64) | 658 / 550 / 472 vs ~720 tok/s |
 | Pinned RAM copies | +3 %, not worth the boot cost |
 | Prefill route prior 0.5 (lossy) | **+18 %**, pending a quality decision |
+
+## Dec 18
+
+* Overnight screening favored the pipeline for paired traffic. Morning
+  [Broadwell replay](CPU-WORK.md) favored iq1x and selective IQ2.
+* At 11:37 fixed placement with selective IQ2 and eight split graph
+  buckets went live. XS2 stayed in use.
+* 12:41–14:03. Tested adaptive cuts, graph admission, session migration,
+  draft feedback and two MXFP4 layouts. Restored the same deployment.
+  [Results and machine-readable counters](results/2026-12-18/README.md).

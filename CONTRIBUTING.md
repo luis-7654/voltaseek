@@ -4,7 +4,7 @@ voltaseek serves real traffic on one box (2× V100 16 GB, 2× Xeon E5-2680 v4, 1
 
 ## Where to start
 
-The list of open tasks is in [docs/ROADMAP.md#open-tasks](docs/ROADMAP.md#open-tasks), each with an issue.
+Start with [#13 and its measured CPU baselines](docs/CPU-WORK.md) or the [open tasks](docs/ROADMAP.md#open-tasks). Base changes on current main. IQ1 LUT, IQ2 down kernels and split graph replay are already present. Keep new performance work separate from the [two correctness investigations](docs/BUGS.md#greedy-divergence).
 
 - **`cpu-only`**: CPU-lane kernels and tooling. Fully testable without GPUs: the `cpu-lane` CI job builds and runs the `ds4_*` tests (including an AVX2-forced rerun) and uploads the bench binaries as the `ds4-cpu-benches` artifact. The maintainer times that artifact on the box and posts the numbers in the PR.
 - **`needs-gpu-box`**: correctness and timing need the real GPUs. Usually done by the maintainer.
