@@ -22378,7 +22378,7 @@ struct Model::Impl {
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, hd.logits, hd);
+            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, hd.logits, hd, toks, p0);
             next = h_idx[m];
         } else {
             // row i keeps draft i with probability min(1, p(d) / q(d)), else draws from the residual max(0, p - q)
@@ -22426,7 +22426,7 @@ struct Model::Impl {
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd);
+            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd, toks, p0);
             next = fused || m < n
                        ? h_idx[m]
                        : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, cur_bias,
@@ -22463,14 +22463,18 @@ struct Model::Impl {
         maya::ds4::fly_parse(ds4_env("DS4_FLY_WINDOW"), ds4_env("DS4_FLY_TOPK"), ds4_env("DS4_FLY_MIN_P"));
     const maya::ds4::FlyCfg& fly_cfg() const { return fly_live; }
     maya::ds4::FlyStats fly_st;
+    bool fly_no_repeat = ds4_env("DS4_FLY_NO_REPEAT") != nullptr && std::atoi(ds4_env("DS4_FLY_NO_REPEAT")) != 0;
     std::vector<float> fly_buf;
     // the picks `pick` of a verify window of n drafts, the exact rule keeping m: the drafts FLy keeps; lg: the window's
     // first logits row on the head device (set as the current device by the caller), its stream hd.st
-    int fly_apply(int m, int n, const int* pick, const int* drafts, float temperature, const float* lg, Dev& hd) {
+    int fly_apply(int m, int n, const int* pick, const int* drafts, float temperature, const float* lg, Dev& hd,
+                  const std::vector<int32_t>& history, int64_t p0) {
         const maya::ds4::FlyCfg& c = fly_cfg();
         const int V = g.vocab;
         uint64_t deferred = 0;
         const int kept = maya::ds4::fly_extend(m, n, pick, drafts, c, [&](int row, int tok) {
+            // p0 holds the anchor, draft i is at p0 + 1 + i.
+            if (fly_no_repeat && maya::ds4::fly_repeated(history, p0 + 2 + row)) return false;
             if (c.topk <= 0 && c.min_p <= 0.0f) return true;
             fly_buf.resize((size_t) V);
             if (cudaMemcpyAsync(fly_buf.data(), lg + (size_t) row * V, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost,
@@ -30745,7 +30749,7 @@ struct Model::Impl {
         if (r.prepared && !DS4_OPT15(CHECK)) {
             const int* result = pair_picks + r.r0;
             while (m < n && result[m] == drafts[m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, result, drafts.data(), temperature, lg, hd);
+            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, result, drafts.data(), temperature, lg, hd, q.toks, r.p0);
             next = result[m];
         } else if (temperature <= 0.0f) {
             maya::kernels::SamplerParams sp;
@@ -30758,7 +30762,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd);
+            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd, q.toks, r.p0);
             next = h_idx[m];
         } else {   // (the drafter's argmax: q a point at each draft - verify()'s rule)
             maya::kernels::SamplerParams sp;
@@ -30786,7 +30790,7 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-                if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd);
+                if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd, q.toks, r.p0);
             }
             if (m < n) next = h_idx[m];
             else {   // (every draft kept: the row after them, as sample_row's - its counter counter + n)

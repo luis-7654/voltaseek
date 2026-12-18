@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <vector>
 
 namespace maya::ds4 {
 
@@ -29,6 +30,18 @@ struct FlyCfg {
     int topk = 8;          // DS4_FLY_TOPK: the deferred draft's rank on the target's row must be below it (<= 0: no check)
     float min_p = 0.02f;   // DS4_FLY_MIN_P: p(d) >= min_p * p(max) (<= 0: no check)
 };
+
+// end is exclusive and includes the proposed token. Never inspect unverified
+// lookahead, another sequence's history, or the match itself. Overlap is valid
+// (e.g. a short periodic loop). On missing history keep the exact verifier's pick.
+inline bool fly_repeated(const std::vector<int32_t>& history, int64_t end) {
+    constexpr int64_t span = 4, recent = 16384;  // default lookup trigram plus its continuation
+    if (end < 1 || static_cast<uint64_t>(end) > history.size()) return true;
+    if (end <= span) return false;
+    const auto last = history.begin() + end;
+    const auto first = last - std::min(end, recent + span);
+    return std::search(first, last - 1, last - span, last) != last - 1;
+}
 
 struct FlyStats {
     uint64_t windows = 0, drafts = 0, deferred = 0, rejected = 0;   // rejected: windows that still ended on a mismatch

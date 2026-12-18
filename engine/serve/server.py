@@ -3545,6 +3545,7 @@ class Service:
         # the loop guard (serve/loop_guard.py; MAYA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
         self.loop_guard = True
+        self.guard_parallel = os.getenv("MAYA_LOOP_GUARD_PARALLEL") == "1"
         self.loop_guard_counts = {"detected": 0, "penalised": 0, "thinking_closed": 0, "stopped": 0, "tool_repeats": 0,
                                   "tool_blocked": 0, "collapsed": 0, "kept_going": 0}
         self.loop_guard_storms = 0                       # (of them, the word storms the fragment detector saw)
@@ -5542,9 +5543,10 @@ class Service:
         with self.status_lock:
             self.loop_guard_counts["kept_going"] += 1
 
-    def _tool_blocked(self, rep, tries):
+    def _tool_blocked(self, rep, tries, parallel=False):
+        action = "removed from parallel calls" if parallel else "a note, the thinking steered away and on"
         print(f"[maya] loop guard: `{rep.name}` again after {loop_guard.TOOL_NUDGES} notes ({rep.times} runs, the same "
-              f"result): blocked ({tries}. time in this answer), not run - a note, the thinking steered away and on",
+              f"result): blocked ({tries}. time in this answer), not run - {action}",
               flush=True)
         with self.status_lock:
             self.loop_guard_counts["tool_blocked"] += 1
@@ -6020,6 +6022,23 @@ class Service:
 
                 def flush():
                     nonlocal sent_call, answered
+                    # A blocked call can ride along with a useful one. Its start and
+                    # JSON fragments share the final call's id, not necessarily its object.
+                    if pending and self.guard_parallel:
+                        calls = [e for e in pending if e.kind == "tool_call"]
+                        if len(calls) > 1:
+                            drop = {}
+                            for e in calls:
+                                key = (e.call.name, loop_guard.args_key(e.call.arguments))
+                                if e.complete and key in blocked:
+                                    drop[e.call.id] = blocked[key][0]
+                            if drop:
+                                pending[:] = [e for e in pending if not (e.kind.startswith("tool")
+                                                                         and e.call.id in drop)]
+                                for rep in drop.values():
+                                    self._tool_blocked(rep, 1, parallel=True)
+                                if len(drop) == len(calls):
+                                    pending.append(Event("content", LOOP_STOP_NOTE))
                     for ev in pending:
                         sent_call = sent_call or ev.kind == "tool_call"
                         answered = answered or ev.kind != "reasoning"
