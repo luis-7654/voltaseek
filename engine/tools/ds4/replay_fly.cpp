@@ -37,7 +37,7 @@ static int cycles(int period, int width, int window, bool protect, bool wants_ex
         int m = 0;
         while (m < n && draft[m] == pick[m]) ++m;
         m = maya::ds4::fly_extend(m, n, pick, draft, cfg, [&](int row, int tok) {
-            return !(protect && maya::ds4::fly_repeated(history, start + row + 1)) &&
+            return !maya::ds4::fly_preserve_pick(protect, 0, false, history, start + row + 1) &&
                    maya::ds4::fly_guard_host(logits.data(), logits.size(), tok, 1.f, cfg);
         });
         history.resize(start + m);
@@ -61,6 +61,9 @@ int main() {
                 if (period == 16 || period == 77 || period == 97)
                     std::printf(" p%d=%d", period, rounds);
             }
+            if ((mode == 0 || mode == 2) && any) throw std::runtime_error("unwanted repeat");
+            if (mode == 3 && capped != 126) throw std::runtime_error("target matches must pass");
+            if (mode == 1 && capped == 0) throw std::runtime_error("missing unprotected reproduction");
             std::printf(" any=%d capped=%d /126\n", any, capped);
         }
     }
@@ -77,9 +80,10 @@ int main() {
         float logits[] = {-12,-12,-12,-12,-2.94f,-12,0};
         auto cfg = maya::ds4::fly_parse("1","8","0.02");
         int kept = maya::ds4::fly_extend(0, 2, pick, draft, cfg, [&](int row, int tok) {
-            return !maya::ds4::fly_repeated(h, gap + 4 + row) &&
+            return !maya::ds4::fly_preserve_pick(true, 0, false, h, gap + 4 + row) &&
                    maya::ds4::fly_guard_host(logits, 7, tok, 1.f, cfg);
         });
+        if (kept) throw std::runtime_error("old rejection overridden");
         std::printf("distance=%d protected override=%d\n", gap, kept > 0);
     }
 }

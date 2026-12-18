@@ -470,3 +470,21 @@ the original pack for rollback. Compare warm ABBA runs after at least
 solo and paired, separating thinking, coding and lookup-heavy traffic.
 Keep cold-start figures separate. Unset the experimental switches and
 restore the original pack and placement to return to the control.
+
+## Offline loop reproduction
+
+From the repository root, with Python and Jinja2 installed, run the following.
+
+```sh
+cd engine
+python -m unittest serve.test_loop_guard serve.test_deepseek_tool_block serve.test_ds41_conformance serve.test_ds4_reclose
+python tools/ds4/replay_loops.py
+c++ -std=c++20 -O2 -Isrc/ds4 -Iinclude tools/ds4/replay_fly.cpp src/spec/suffix_drafter.cpp -o /tmp/replay_fly
+/tmp/replay_fly
+```
+
+The Python replay feeds scripted DSML through the DeepSeek template, server and Anthropic adapter. No shell commands run. Each digit counts the repeated call returned on one turn. Other calls must survive. `MAYA_LOOP_GUARD_PARALLEL=1` is simulated alongside the legacy behavior with thinking both on and off. A changed result resets that key's count. The guard cannot see an external state change before it receives a new result. A new substantive user message resets the history. Identical calls can still pass in the same batch before the threshold.
+
+The C++ replay uses the real suffix drafter and FLy helpers, with a synthetic verifier that picks an exit at each cycle boundary. It commits the bonus pick too. It tests periods 3–128 at widths 7 and 15 and caps each run at 12 copies. The target-repeats control deliberately picks the loop itself. `MAYA_DS4_FLY_NO_REPEAT=1` must preserve the target decision in both cases. Long gaps test a copied continuation beyond 16K. The replay models individual windows, without the GPU, scheduling policy or learned logits. Counts are regression fixtures, not a production loop rate.
+
+For model validation compare exact verification, FLy alone, protected FLy, then protected FLy with the parallel guard. Hold prompts, seeds, sampler settings and hardware constant. Measure repeated commands, valid progress, latency and warmed decode throughput separately. Include long sessions since checking the full token prefix can add CPU time. Both protections default off.

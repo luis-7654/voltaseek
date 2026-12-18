@@ -89,12 +89,22 @@ def cycle(width):
         cmd = f"read fixture-{i % width}"
         feed(req, [{"type": "tool_use", "name": "Bash", "id": f"id{i}", "input": {"command": cmd}}], [cmd])
     msgs, _, _ = anthropic_to_messages(req, deepseek=True)
-    return len(guard.tool_blocked(msgs))
+    return len(guard.tool_blocked(msgs)), len(guard.parallel_state(msgs)[0])
 
 
 if __name__ == "__main__":
+    print("case  plain/off  plain/on  thinking/off  thinking/on (calls per turn)")
     for case in ("solo", "pair", "triple", "reversed", "alternating", "twins", "description", "space", "progress"):
         with contextlib.redirect_stdout(io.StringIO()):
             data = [run(case, p, t) for t in (False, True) for p in (False, True)]
         print(case, *("".join(map(str, row)) for row in data), flush=True)
-    print("Blocked keys after six cycles", {w: cycle(w) for w in range(1, 17)})
+        assert data[:2] == data[2:], case
+        if case == "progress":
+            assert data[1] == [1] * 10
+        elif case == "twins":
+            assert data[1] == [2, 2, 2, 0]
+        else:
+            assert data[1][:5] == [1] * 5 and len(data[1]) >= 6 and not any(data[1][5:]), case
+    cycles = {w: cycle(w) for w in range(1, 17)}
+    print("Blocked keys after six cycles (legacy, protected)", cycles)
+    assert all(protected == w for w, (_, protected) in cycles.items())

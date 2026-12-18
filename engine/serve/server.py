@@ -4825,11 +4825,15 @@ class Service:
         answer (kwargs["_blocked"] for run(), _block_suffixes); and in a conversation that repeats itself an answer
         may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix)."""
         on = self.loop_guard if guard is None else guard
-        blocked = loop_guard.tool_blocked(messages) if on else {}
+        if on and self.guard_parallel:
+            blocked, repeat = loop_guard.parallel_state(messages)
+        else:
+            blocked = loop_guard.tool_blocked(messages) if on else {}
+            repeat = loop_guard.tool_repeat(messages) if on else None
         looping = bool(blocked) or bool(on and loop_guard.echoes(messages))
         asked = messages                            # (the request's own, before the prompt leaves anything out)
         if on:
-            noted = self._tool_repeat(messages)
+            noted = self._tool_repeat(messages, repeat)
             if blocked and len(noted) == len(messages) and messages and messages[-1].get("role") == "user" \
                     and loop_guard.go_on(messages[-1]):     # "continue": which calls stay blocked, said at once
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
@@ -5551,13 +5555,12 @@ class Service:
         with self.status_lock:
             self.loop_guard_counts["tool_blocked"] += 1
 
-    def _tool_repeat(self, messages):
+    def _tool_repeat(self, messages, rep):
         """The loop guard across turns (loop_guard.tool_repeat): the request's last tool call, made again and again
         with the same arguments and the same result - a user message with loop_guard.tool_note() follows its result
         (inside the result GLM-5.3 ran the call again; as a message of its own it moved on).  Only this prompt changes:
         the client's conversation stays as it sent it (its next request matches the kept one up to that result, so
         only the tail is read again)."""
-        rep = loop_guard.tool_repeat(messages)
         if rep is None:
             return messages
         print(f"[maya] loop guard: `{rep.name}` {rep.times} times with the same arguments and result: a note after it",
@@ -6026,10 +6029,10 @@ class Service:
                     # JSON fragments share the final call's id, not necessarily its object.
                     if pending and self.guard_parallel:
                         calls = [e for e in pending if e.kind == "tool_call"]
-                        if len(calls) > 1:
+                        if calls:
                             drop = {}
                             for e in calls:
-                                key = (e.call.name, loop_guard.args_key(e.call.arguments))
+                                key = loop_guard.tool_key(e.call.name, e.call.arguments, self.guard_parallel)
                                 if e.complete and key in blocked:
                                     drop[e.call.id] = blocked[key][0]
                             if drop:
@@ -6051,7 +6054,7 @@ class Service:
                     if sent_call or len(calls) != 1 or not calls[0].complete or \
                             any(ev.kind == "content" and ev.text.strip() for ev in pending):
                         return None
-                    key = (calls[0].call.name, loop_guard.args_key(calls[0].call.arguments))
+                    key = loop_guard.tool_key(calls[0].call.name, calls[0].call.arguments, self.guard_parallel)
                     return key if key in blocked else None
 
                 guard_on = self._loop_guard_on(sampling)
@@ -6343,7 +6346,8 @@ class Service:
                             for ev in new_parser(False).feed(thought):
                                 if ev.kind == "tool_call":
                                     last = ev
-                            if last is not None and (not blocked or (last.call.name, loop_guard.args_key(last.call.arguments)) not in blocked):
+                            if last is not None and (not blocked or loop_guard.tool_key(
+                                    last.call.name, last.call.arguments, self.guard_parallel) not in blocked):
                                 called, answered, salvaged = True, True, True
                                 yield "event", last
                         if not salvaged:

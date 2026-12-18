@@ -809,6 +809,50 @@ class LongCycle(unittest.TestCase):
         self.assertIsNone(LG.tool_repeat(self.messages(broken)))
 
 
+class ParallelHistory(unittest.TestCase):
+    def test_interleaved_cycles_and_resets(self):
+        for width in (1, 2, 3, 5, 12, 13):
+            rounds = [(f"read file{i}", "stable") for i in range(width)] * LG.TOOL_BLOCK
+            msgs = ToolRepeat().messages(agent(*rounds))
+            blocked, rep = LG.parallel_state(msgs)
+            self.assertEqual(len(blocked), width)
+            self.assertEqual(rep.times, LG.TOOL_BLOCK)
+            # Other successful commands must not evict this call.
+            later = ToolRepeat().messages(agent(*(rounds + [(f"new {i}", "other") for i in range(20)])))
+            self.assertEqual(LG.parallel_state(later), (blocked, None))
+            self.assertEqual(LG.parallel_state(later + [{"role": "user", "content": "Run it again"}]), ({}, None))
+            changed = ToolRepeat().messages(agent(*(rounds + [("read file0", "changed")])))
+            self.assertEqual(len(LG.parallel_state(changed)[0]), width - 1)
+        progress = ToolRepeat().messages(agent(*[("status", f"{i}%") for i in range(10)]))
+        self.assertEqual(LG.parallel_state(progress), ({}, None))
+
+    def test_bash_identity(self):
+        key = LG.tool_key("Bash", {"command": "ls"}, True)
+        self.assertEqual(LG.tool_key("Bash", '{"description":"again","command":"ls "}', True), key)
+        for args in ({"command": "ls", "timeout": 100}, {"command": "ls", "run_in_background": True},
+                     {"command": "ls other"}):
+            self.assertNotEqual(LG.tool_key("Bash", args, True), key)
+        for command in ("echo 'a '", "echo a\\", "cat <<EOF\ndata\nEOF"):
+            self.assertNotEqual(LG.tool_key("Bash", {"command": command}, True),
+                                LG.tool_key("Bash", {"command": command + " "}, True))
+
+    def test_reversed_results_and_ambiguous_ids(self):
+        from serve.frontend import anthropic_to_messages
+        history = [{"role": "user", "content": "Inspect"}]
+        for i in range(LG.TOOL_BLOCK):
+            use = [{"type": "tool_use", "name": "Bash", "id": f"{i}-{j}",
+                    "input": {"command": cmd}} for j, cmd in enumerate(("status", "ls"))]
+            results = [{"type": "tool_result", "tool_use_id": b["id"], "content": text}
+                       for b, text in zip(use, (f"progress {i}%", "same"))]
+            history.extend([{"role": "assistant", "content": use}, {"role": "user", "content": results[::-1]}])
+        def check():
+            msgs, _, _ = anthropic_to_messages({"messages": history}, deepseek=True)
+            return LG.parallel_state(msgs)
+        self.assertEqual(list(check()[0]), [LG.tool_key("Bash", {"command": "ls"}, True)])
+        results[1]["tool_use_id"] = results[0]["tool_use_id"]
+        self.assertEqual(check(), ({}, None))
+
+
 class ToolBlock(unittest.TestCase):
     """After TOOL_NUDGES notes the model wrote the same call again (GLM-5.3: "the loop guard is right, act
     differently" - and the same grep, ten more times): that call is blocked - it never reaches the client, the server

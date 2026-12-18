@@ -35,12 +35,19 @@ struct FlyCfg {
 // lookahead, another sequence's history, or the match itself. Overlap is valid
 // (e.g. a short periodic loop). On missing history keep the exact verifier's pick.
 inline bool fly_repeated(const std::vector<int32_t>& history, int64_t end) {
-    constexpr int64_t span = 4, recent = 16384;  // default lookup trigram plus its continuation
+    constexpr int64_t span = 4;  // default lookup trigram plus its continuation
     if (end < 1 || static_cast<uint64_t>(end) > history.size()) return true;
     if (end <= span) return false;
     const auto last = history.begin() + end;
-    const auto first = last - std::min(end, recent + span);
-    return std::search(first, last - 1, last - span, last) != last - 1;
+    // Lookup can reach the entire prompt. Search backwards so recent copies
+    // are cheap, with no age at which an old match becomes eligible again.
+    return std::find_end(history.begin(), last - 1, last - span, last) != last - 1;
+}
+
+// The raw-logit gate below cannot see penalties or bias applied by the sampler.
+// In protected mode leave the exact rejection intact throughout those requests.
+inline bool fly_preserve_pick(bool protect, int pen_n, bool biased, const std::vector<int32_t>& history, int64_t end) {
+    return protect && (pen_n > 0 || biased || fly_repeated(history, end));
 }
 
 struct FlyStats {

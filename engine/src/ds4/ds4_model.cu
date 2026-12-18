@@ -22474,7 +22474,8 @@ struct Model::Impl {
         uint64_t deferred = 0;
         const int kept = maya::ds4::fly_extend(m, n, pick, drafts, c, [&](int row, int tok) {
             // p0 holds the anchor, draft i is at p0 + 1 + i.
-            if (fly_no_repeat && maya::ds4::fly_repeated(history, p0 + 2 + row)) return false;
+            if (maya::ds4::fly_preserve_pick(fly_no_repeat, pen_n, cur_bias != nullptr, history, p0 + 2 + row))
+                return false;
             if (c.topk <= 0 && c.min_p <= 0.0f) return true;
             fly_buf.resize((size_t) V);
             if (cudaMemcpyAsync(fly_buf.data(), lg + (size_t) row * V, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost,

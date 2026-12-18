@@ -33,7 +33,11 @@ int main() {
         long_h[7] = long_h.back() = 1;
         CHECK(fly_repeated(long_h, long_h.size()));
         long_h.insert(long_h.begin() + 8, 0);
-        CHECK(!fly_repeated(long_h, long_h.size()));
+        CHECK(fly_repeated(long_h, long_h.size()));
+        CHECK(fly_preserve_pick(true, 128, false, h, 17));
+        CHECK(fly_preserve_pick(true, 0, true, h, 17));
+        CHECK(!fly_preserve_pick(true, 0, false, h, 17));
+        CHECK(!fly_preserve_pick(false, 128, true, long_h, long_h.size()));
     }
     { // w = 0: untouched, whatever the picks
         int d[4] = {1, 2, 3, 4}, p[5] = {1, 9, 3, 4, 5};
