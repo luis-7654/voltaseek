@@ -1202,6 +1202,7 @@ def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTOR
         elif t == system_id and first is not None:
             last = i
     marks, out = [], {}
+    first = _static_end(ids, first, system_id, user_id, out, least)
     if first is not None and first >= least:
         out["shared"] = first
     if last is not None and last >= least and last != first:
@@ -1212,6 +1213,37 @@ def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTOR
     if marks:
         out["marks"] = sorted(marks)
     return out
+
+
+def _static_end(ids, first, system_id, user_id, out, least):
+    """MAYA_DS4_STATIC_FIRST: a second system turn before the first user turn is the session message
+    (serve/ds_static_first.py) - the shared start ends where it begins, not at the first user turn."""
+    if first is None or system_id is None:
+        return first
+    from serve.frontend import deepseek_static_first
+    if not deepseek_static_first():
+        return first
+    from serve.frontend import _live_flag
+    turns = [i for i in range(first) if ids[i] == system_id]
+    if len(turns) < 2:
+        return first
+    if not _live_flag("MAYA_DS4_PREFIX_TIERS"):
+        return turns[1]
+    core = turns[1]
+    if len(turns) >= 3:
+        end = turns[2]
+    else:
+        # Leading user-role reminders, followed by session and actual user.
+        end = next((i for i in range(first + 1, len(ids)) if ids[i] in (system_id, user_id)), None)
+        if end is None or ids[end] != system_id:
+            return core
+    if core >= least:
+        if end - core < 16:
+            return core
+        out["core"] = core
+        if core + 16 <= first <= end - 16:
+            out["config_prefix"] = first
+    return end
 
 
 def ling_restore_points(ids, human_seq, tail=512, least=RESTORE_LEAST) -> dict:
@@ -1924,9 +1956,11 @@ class StrataEngine:
         def pos(v):
             return isinstance(v, int) and not isinstance(v, bool) and v > 0
         marks = [p for p in pts.get("marks") or () if pos(p)]
-        tail, shared = pts.get("tail"), pts.get("shared")
+        tail, shared, core = pts.get("tail"), pts.get("shared"), pts.get("core")
         return ((" marks=" + ",".join(str(p) for p in marks) if marks else "") +
-                (f" tail={tail}" if pos(tail) else "") + (f" shared={shared}" if pos(shared) else ""))
+                (f" tail={tail}" if pos(tail) else "") + (f" shared={shared}" if pos(shared) else "") +
+                (f" core={core}" if pos(core) else "") +
+                (f" config_prefix={pts['config_prefix']}" if pos(pts.get("config_prefix")) else ""))
 
     @staticmethod
     def logprob_key(sampling: dict) -> str:
@@ -3328,6 +3362,7 @@ def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=N
                 last = i
                 break
     marks, out = [], {}
+    first = _static_end(ids, first, system_id, user_id, out, least)
     if first is not None and first >= least:
         out["shared"] = first
     if last is not None and last >= least and last != first:

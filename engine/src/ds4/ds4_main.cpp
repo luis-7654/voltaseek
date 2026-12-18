@@ -32,6 +32,7 @@
 #include "ds4_adaptive.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
+#include "ds4_prefix_disk.hpp"
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
@@ -1018,7 +1019,7 @@ struct Req {
     // message, a point near the prompt's tail; the end of a start other conversations share, given up last) - a later
     // prompt that leaves this one past one of them goes back there (ds4_marks.hpp); none: as before
     std::vector<int64_t> marks;
-    long long shared = -1;
+    long long shared = -1, core = -1, config = -1;
     // tail=<pos>: the point near the prompt's tail (MAYA_DS4_RESTORE_TAIL), kept as the marks are unless its read stop
     // costs more on this PC than reading its tokens again (TailCost, ds4_marks.hpp); -1: none
     long long tail = -1;
@@ -1166,7 +1167,9 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "marks") {
             for (int x : parse_ids(v))
                 if (x > 0) r.marks.push_back(x);
-        } else if (k == "shared") r.shared = std::atoll(v.c_str());
+        } else if (k == "core") r.core = std::atoll(v.c_str());
+        else if (k == "config_prefix") r.config = std::atoll(v.c_str());
+        else if (k == "shared") r.shared = std::atoll(v.c_str());
         else if (k == "tail") r.tail = std::atoll(v.c_str());
         else if (k == "logprobs") {
             const int n = std::atoi(v.c_str());
@@ -1721,7 +1724,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // the rest is read as a cold read of the same prompt reads it: the same tokens.  MAYA_DS4_PREFIX_KEEP (2) starts at
     // most, the least recently used giving way, MAYA_DS4_PREFIX_GB (2) their bytes at most, MAYA_DS4_PREFIX_MIN (1024)
     // the shortest start kept; MAYA_DS4_PREFIX_KEEP=0: none.  Starts with pictures are not kept.
+    maya::ds4::PrefixDisk prefix_disk;
+    const char* epoch = ds4_env("DS4_PREFIX_EPOCH");
+    const char* tier_flag = ds4_env("DS4_PREFIX_TIERS");
+    const bool tiers = tier_flag && std::atoi(tier_flag) > 0;
     struct Prefix {
+        int index = -1;
         std::vector<int32_t> tokens;
         std::vector<uint8_t> data;
         uint64_t used = 0;
@@ -1774,7 +1782,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             for (size_t i = 1; i < prefixes.size(); ++i)
                 if (prefixes[i].used < prefixes[lru].used) lru = i;
             total -= prefixes[lru].data.size();
+            prefix_disk.drop(prefixes[lru].index);
             prefixes.erase(prefixes.begin() + (long) lru);
+        }
+        if (epoch && *epoch) {
+            auto& newest = prefixes.back();
+            int idx = 0;
+            while (std::any_of(prefixes.begin(), prefixes.end(), [&](const Prefix& x){ return x.index == idx; })) ++idx;
+            newest.index = idx;
+            if (!prefix_disk.write(idx, newest.tokens, newest.data))
+                std::fprintf(stderr, "ds4: shared start retained only in RAM\n");
         }
         std::fprintf(stderr, "ds4: kept a %zu-token shared start (%s in RAM in %.2f s); %zu kept, %s\n", t.size(),
                      gb(bytes).c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
@@ -1787,8 +1804,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::string e;
         std::vector<maya::ds4::PicMark> marks;
         if (!m.slot_load(p.data.data(), p.data.size(), (int64_t) p.tokens.size(), e, &marks) || !marks.empty() ||
-            (size_t) m.pos() != p.tokens.size()) {
+            (size_t) m.pos() != p.tokens.size() || m.tokens() != p.tokens) {
             std::fprintf(stderr, "ds4: taking a shared start back failed (%s) - reading it again\n", e.c_str());
+            prefix_disk.drop(p.index);
             prefixes.erase(prefixes.begin() + i);
             m.reset();
             return false;
@@ -1862,6 +1880,20 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             note(msg);
             slot_trim("");   // (the folder over MAYA_DS4_SLOT_GB: the least recently used conversation goes first)
         }
+    }
+    if (slot_max > 0 && prefix_max && epoch && *epoch &&
+        prefix_disk.open(slot_dir, slot_identity + "\n" + MAYA_BUILD_ID + "\n" + epoch)) {
+        uint64_t remaining = prefix_budget;
+        for (int i = 0; i < prefix_max && remaining; ++i) {
+            Prefix p;
+            if (!prefix_disk.read(i, remaining, p.tokens, p.data) || p.tokens.size() < prefix_min) continue;
+            remaining -= p.data.size();
+            p.index = i;
+            p.used = ++prefix_clock;
+            prefixes.push_back(std::move(p));
+            beat();
+        }
+        std::fprintf(stderr, "ds4: restored %zu shared starts from disk\n", prefixes.size());
     }
     if (slot_max > 0 && slot_ram_budget > 0) {
         char msg[256];
@@ -2278,7 +2310,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // the tail point (tail=): only where the read reaches it, and - once two reads measured it - where its run
         // costs no more than reading its tokens again (TailCost: most experts outside VRAM make it a whole pass)
         // MAYA_DS4_RESTORE_SHARED_ONLY=1 (default 0: every point asked for): the marks= points are left out and the
-        // shared start (shared=) kept only from 4,096 tokens on - each point inside a long read cuts the prompt skip
+        // shared start (shared=) kept from 4,096 tokens on (PREFIX_MIN with tiers) - each point inside a long read cuts the prompt skip
         // (MAYA_DS4_PROMPT_SKIP) there and runs the skipped layers (V4.1: 20-39) once more for the stretch before it:
         // a cold 19,902-token prompt with points at 6,803 and 13,605 took 66.7 s against 28.7 s read whole.  =2 leaves
         // the tail point (tail=) out too; 1 keeps it (the next turn's restore point at this prompt's end)
@@ -2301,7 +2333,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             shared_only_said = shared_only;
         }
         std::vector<int64_t> asked = shared_only > 0 ? std::vector<int64_t>{} : r.marks;
-        const long long r_shared = shared_only > 0 && r.shared < 4096 ? -1 : (long long) r.shared;
+        const long long r_shared = shared_only > 0 && r.shared < (tiers ? (long long)prefix_min : 4096) ? -1 : (long long) r.shared;
         if (shared_only < 2 && r.tail > (long long) from && r.tail < (long long) r.ids.size() - 1 && m.marks_cap() > 0) {
             const bool was = tail_cost.costly();
             if (!tail_auto || tail_cost.keep()) asked.push_back(r.tail);
@@ -2320,6 +2352,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::vector<std::pair<int64_t, int64_t>> spans;
             for (const Pic& q : pics) spans.push_back({q.start, (int64_t) q.len});
             cuts = maya::ds4::mark_plan(asked, (int64_t) r_shared, (int64_t) from, (int64_t) r.ids.size(), m.marks_cap(), 16, spans);
+            // The core is an extra stop even with a one-mark model: its slot
+            // is copied before the configuration replaces the active mark.
+            if (tiers && prefix_max && r_shared > 0 && r_shared < (long long)r.ids.size() && pics.empty()) {
+                for (auto point : {r.core, r.config}) {
+                    if (point < (long long)prefix_min || point <= (long long)from || point > r_shared - 16) continue;
+                    auto it = std::lower_bound(cuts.begin(), cuts.end(), point,
+                        [](const auto& cut, int64_t pos){ return cut.pos < pos; });
+                    if (it != cuts.end() && it->pos == point) it->shared = true;
+                    else cuts.insert(it, {point, true});
+                }
+            }
             for (const maya::ds4::MarkAt& c : cuts)
                 if (c.pos == (int64_t) r.tail && c.pos > (int64_t) from) P.tail_at = c.pos;   // (the plan kept it there)
             static bool said = false;
@@ -2392,10 +2435,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             //  CPU lane's experts streamed for it: a point near the prompt's tail read alone cost as much as the rest)
             std::vector<std::pair<int64_t, bool>> inner;
             const size_t rest = total - P.done;
-            // (not past a shared start a read from token 0 reaches first: the read stops there, and its state is kept
-            //  apart for new conversations - prefix_keep keeps the state the model holds then)
-            const bool start_kept = prefix_max > 0 && P.from == 0 && P.next_cut == 0 && P.next_cut < P.cuts.size() &&
-                                    P.cuts[0].shared && (size_t) P.cuts[0].pos >= prefix_min;
+            // Keep the live state at each shared boundary, including the
+            // configuration reached after restoring a shorter core.
+            const bool start_kept = prefix_max > 0 && (tiers ?
+                std::any_of(P.cuts.begin() + P.next_cut, P.cuts.end(), [](const auto& c){ return c.shared; }) :
+                (P.from == 0 && P.next_cut == 0 && !P.cuts.empty() &&
+                 P.cuts[0].shared && (size_t) P.cuts[0].pos >= prefix_min));
             if (P.next_cut < P.cuts.size() && !last_window && !start_kept && rest <= (size_t) m.feed_unit() &&
                 rest <= piece - (P.done - start)) {
                 std::vector<int64_t> rel;
@@ -2465,11 +2510,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (ok && P.next_cut < P.cuts.size() && P.done == (size_t) P.cuts[P.next_cut].pos) {
                 const bool sh = P.cuts[P.next_cut].shared;
                 m.mark(sh);
-                // (a shared start read from token 0 with no stop before it: the state a cold read keeps there - kept
-                //  apart for new conversations, #607)
+                // Only extend cold reads and exact shared slots, never an arbitrary conversation.
                 bool pic = false;
                 for (const Pic& q : P.pics) pic = pic || (size_t) q.start < P.done;
-                if (sh && P.from == 0 && P.next_cut == 0 && !pic) prefix_keep();
+                if (sh && !pic && ((P.from == 0 && P.next_cut == 0) ||
+                    (tiers && (P.from == 0 || std::strcmp(P.rc_from, "prefix") == 0)))) prefix_keep();
                 ++P.next_cut;
             }
             if (ok && (P.done >= P.next_pp || P.done == total)) {

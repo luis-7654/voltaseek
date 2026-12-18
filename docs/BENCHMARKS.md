@@ -488,3 +488,49 @@ The Python replay feeds scripted DSML through the DeepSeek template, server and 
 The C++ replay uses the real suffix drafter and FLy helpers, with a synthetic verifier that picks an exit at each cycle boundary. It commits the bonus pick too. It tests periods 3–128 at widths 7 and 15 and caps each run at 12 copies. The target-repeats control deliberately picks the loop itself. `MAYA_DS4_FLY_NO_REPEAT=1` must preserve the target decision in both cases. Long gaps test a copied continuation beyond 16K. The replay models individual windows, without the GPU, scheduling policy or learned logits. Counts are regression fixtures, not a production loop rate.
 
 For model validation compare exact verification, FLy alone, protected FLy, then protected FLy with the parallel guard. Hold prompts, seeds, sampler settings and hardware constant. Measure repeated commands, valid progress, latency and warmed decode throughput separately. Include long sessions since checking the full token prefix can add CPU time. Both protections default off.
+
+## Persistent shared starts (experimental, off by default)
+
+Use a private slot volume and a single writer. Treat the files like conversation
+slots. A model slot contains recoverable token IDs and KV state. The separate
+learning database stores only SHA-256 fingerprints and layout masks. Users
+sharing a cache may infer a hit from timing. Use separate volumes and engine
+processes across trust boundaries.
+
+Enable these settings in both the server and engine environment before startup.
+
+- `MAYA_DS4_STATIC_FIRST=1` moves session metadata behind system text and tools.
+  `MAYA_DS4_PREFIX_TIERS=1` separates the core, installation (secondary system
+  messages and MCP tools), stable user-role reminders and session. A shared
+  start must reach the server minimum of 1024 tokens and the engine's
+  `MAYA_DS4_PREFIX_MIN`. Tiering replaces the shared-only mode's 4096 floor.
+- Set `MAYA_DS4_PREFIX_LEARNING_DIR` to a private 0700 directory on persistent
+  storage. On a new conversation the server compares structured metadata with
+  the same template seen earlier. Changed fields move to the session section.
+  The initial layout is pinned by input fingerprint. Each table holds up to
+  16384 entries. Eviction or unavailable storage can cost reuse. Free prose and
+  arbitrary instructions are not candidates for learned reordering.
+- Set `MAYA_DS4_RESTORE_POINTS=4`, `MAYA_DS4_SLOT_KEEP=1`,
+  `MAYA_DS4_SLOT_DIR` to a private volume and `MAYA_DS4_PREFIX_KEEP=32`.
+  `MAYA_DS4_PREFIX_GB` bounds the RAM payload (default 2 GiB).
+  Set `MAYA_DS4_PREFIX_EPOCH` to an immutable model, tokenizer and build
+  revision. Rotate it when weights or computation change, including in-place
+  replacements with identical file sizes. The engine also checks its slot
+  identity and build ID. Files in `shared-prefix-v1` are written via rename
+  and restored at startup. An unreadable file produces a miss.
+- To disable, unset the static, tier, learning and epoch settings and restart.
+  Existing slot files remain intact. Disable automatic seed requests when
+  measuring recovery from disk.
+
+Run `python -m unittest serve.test_prefix_tiers serve.test_ds4_restore_points`
+from engine/. Compile tests/test_prefix_disk.cpp with C++17 and -Isrc/ds4,
+then run the executable with `save` and `load` in the same **empty temporary**
+directory. This exercises the container format with synthetic slots.
+
+For GPU validation capture TTFT from submission to first generated token for
+a cold start, a different user with changed tools and a second directory.
+Restart without prewarming and repeat. Check the reuse count against the exact
+common token prefix. Compare greedy output and logprobs with cold reads of
+the identical rendered prompt, solo and paired. Separately test instruction
+following and tool use because static-first changes prompt ordering. No
+latency or output parity guarantee follows from the CPU tests.

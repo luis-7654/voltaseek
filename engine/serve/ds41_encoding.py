@@ -1,5 +1,5 @@
 # Copyright (c) 2023 DeepSeek. Licensed under the MIT License; see LICENSE.deepseek-v41.
-# Vendored without functional changes from deepseek-ai/DeepSeek-V4.1-Flash-1214,
+# Adapted for optional static-first rendering from deepseek-ai/DeepSeek-V4.1-Flash-1214,
 # encoding/encoding.py at revision 8108c1f477ea07125394e8be834696f6f9b13cfe (prompt text is byte-identical to 1017
 # revision 1bae0e1088993b9b82de08f59de5be5a34e42170; adds _Prompt control-token spans
 # and tokenize_prompt).
@@ -732,9 +732,12 @@ def render_message(
     drop_thinking: bool = True,
     reasoning_effort: Union[str, int, None] = None,
     effort_after_system: bool = False,
+    effort_message: Optional[int] = None,
 ) -> str:
     """
     Render a single message at the given index into its V4.1 encoded string form.
+    effort_message (TLLX, MAYA_DS4_STATIC_FIRST): the effort line goes at the end of that system message (the session
+    message after the leading one) and nowhere else, so the leading message and its tools are the same at every level.
     effort_after_system (TLLX opt-in, MAYA_DS4_EFFORT_AFTER_SYSTEM): a leading system message's effort line goes after
     its text and tools instead of before them, so conversations at different effort levels share that start.
     """
@@ -763,6 +766,9 @@ def render_message(
     # or the first message is a system message.
     prompt = _special(SYSTEM_SP_TOKEN if index == 0 and (reasoning_effort_prompt or role == "system") else "")
     effort_late = effort_after_system and index == 0 and role == "system" and bool(reasoning_effort_prompt)
+    if effort_message is not None and index == 0:
+        effort_late = False
+        reasoning_effort_prompt = ""
     if not effort_late:
         prompt += reasoning_effort_prompt
 
@@ -771,6 +777,10 @@ def render_message(
             # Mid-conversation system message
             prompt += _special(SYSTEM_SP_TOKEN)
         prompt += _format_prompt(system_msg_template, content=content or "")
+        if effort_message is not None and index == effort_message:
+            line = render_reasoning_effort(0, thinking_mode, reasoning_effort).rstrip("\n")
+            if line:
+                prompt += "\n\n" + line
         if tools:
             prompt += "\n\n" + render_tools(tools)
         if response_format:
@@ -878,6 +888,9 @@ def render_message(
             prompt += _special(thinking_end_token if thinking_mode != "thinking" else thinking_start_token)
             prompt += _special(task_sp_token)
 
+    elif effort_message is not None and 0 < index < effort_message:
+        # Internal prefix boundaries do not open assistant turns.
+        pass
     elif role == "user" or (role == "system" and index > 0):
         # Normal generation: append Assistant + thinking token
         # (mid-conversation system messages also trigger the assistant header)
@@ -925,6 +938,7 @@ def _encode_messages_text(
     add_default_bos_token: bool = True,
     reasoning_effort: Union[str, int, None] = None,
     effort_after_system: bool = False,
+    effort_message: Optional[int] = None,
 ) -> str:
     """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
     context = context if context else []
@@ -957,6 +971,7 @@ def _encode_messages_text(
             drop_thinking=effective_drop_thinking,
             reasoning_effort=reasoning_effort,
             effort_after_system=effort_after_system,
+            effort_message=effort_message,
         ))
 
     return _join_prompts(parts)
@@ -971,6 +986,7 @@ def encode_messages(
     reasoning_effort: Union[str, int, None] = None,
     effort_after_system: bool = False,
     return_multi_modal_data: bool = False,
+    effort_message: Optional[int] = None,
 ) -> Any:
     """Encode text or multimodal messages into the DeepSeek-V4.1 prompt format.
 
@@ -995,6 +1011,7 @@ def encode_messages(
         add_default_bos_token=add_default_bos_token,
         reasoning_effort=reasoning_effort,
         effort_after_system=effort_after_system,
+        effort_message=effort_message,
     )
     if return_multi_modal_data:
         return prompt, {"images": images}
