@@ -2657,6 +2657,8 @@ struct Model::Impl {
         double pf_recent = 0;       // DS4_PF_RECENT: weight of the last slices' own routing in the guess (0: profile)
         double va_mb = 0;           // DS4_VA_MB: MB of the byte ring's tail kept for VRAM experts computed ahead (0: off)
         bool ar_slab = false;       // DS4_AR_SLAB2: two members' attention sums slab by slab on ar_s (as three or more)
+        bool attn_w16 = false;      // DS4_ATTN_W16: DS4_OPT15_ATTN_W16 live (a layer's attention weights decoded once)
+        bool index_w16 = false;     // DS4_INDEX_W16: DS4_OPT15_INDEX_W16 live (the indexer's i_wq_b decoded once a chunk)
     } w4;
     // (w4pre) a switch's value: the live-tune file's line (Model::live_knob's map), else the environment, else def
     double w4_knob(const char* name, double def) const {
@@ -2711,6 +2713,8 @@ struct Model::Impl {
         w.pf_recent = std::max(0.0, std::min(1.0, w4_knob("DS4_PF_RECENT", 0)));
         w.va_mb = std::max(0.0, w4_knob("DS4_VA_MB", 0));
         w.ar_slab = w4_knob("DS4_AR_SLAB2", 0) != 0;
+        w.attn_w16 = w4_knob("DS4_ATTN_W16", 0) != 0;
+        w.index_w16 = w4_knob("DS4_INDEX_W16", 0) != 0;
         const std::string ls = w4_str("DS4_W4_LINK_GBS");
         for (size_t di = 0; di < 8; ++di) w.link_gbs[di] = di < link_meas.size() ? link_meas[di] / 1e9 : 0.0;
         {
@@ -2733,6 +2737,10 @@ struct Model::Impl {
                          (int) w.rv, (int) w.tail, w.tail_mb, (int) w.tp_prefetch, w.spec_max, (int) w.lane_side,
                          (int) w.bounds_ev, (int) w.sum_rows, w.lane_mi, w.split, (int) w.split_ccl, w.cpu_gbs, w.row_us,
                          w.item_us, w.split_rows, w.link_gbs[0], w.link_gbs[1], (int) w.lane_early);
+        if ((!w4_said || w4_gen != live_tune_gen) && (w.attn_w16 || w.index_w16))
+            std::fprintf(stderr, "ds4 w4: DS4_ATTN_W16=%d DS4_INDEX_W16=%d - attention / indexer weights decoded to FP16 once "
+                                 "a layer, not once a slab (the same values into the same GEMMs)\n",
+                         (int) w.attn_w16, (int) w.index_w16);
         if ((!w4_said || w4_gen != live_tune_gen) && w.ar_slab)
             std::fprintf(stderr, "ds4 w4: DS4_AR_SLAB2=1 - two members' attention all-reduce slab by slab beside the next "
                                  "slab's compute (exact: the same element-wise sums)\n");
@@ -24994,7 +25002,7 @@ struct Model::Impl {
                         air = (int) std::min<long long>(c.AIM, std::max<long long>(c.AI, (long long) c.AI * ss / ssr / 32 * 32));
                     }
                     // Scores, picks and Finish never write w16 between these slices.
-                    auto* iq_cache = DS4_OPT15(INDEX_W16) && T > air &&
+                    auto* iq_cache = (DS4_OPT15(INDEX_W16) || w4.index_w16) && T > air &&
                         (size_t) l.i_wq_b.k * l.i_wq_b.n <= c.w16_elems ? c.w16 : nullptr;
                     for (int a0 = 0; a0 < T; a0 += air) {
                         const int na = std::min(air, T - a0);
@@ -25104,7 +25112,7 @@ struct Model::Impl {
         // Both layouts place the FFN buffers sg..h16 consecutively before y.
         // Leave y for DMA. A short borrowed chunk may only fit some matrices.
         uint16_t *qb = nullptr, *ob = nullptr, *oa[16] = {};
-        if (DS4_OPT15(ATTN_W16) && NHL && T > c.A) {
+        if ((DS4_OPT15(ATTN_W16) || w4.attn_w16) && NHL && T > c.A) {
             // The indexer's score slab is idle too. Its final picks live
             // separately in c.topk/c.cand. Best fit leaves larger spans intact.
             uintptr_t next[] = {(uintptr_t) c.sg, (uintptr_t) c.iq};
