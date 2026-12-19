@@ -72,3 +72,5 @@ Times in UTC, 2026.
 * 10:20 UTC: production on `trace-draft-1a964c7adc7b` (GPU step trace #20 and `DS4_DSPARK_CUM_LIVE`, both off). The trace
   shows attention at 44 % of a step and the CPU lane at 3.6 % wait: the lane is off the critical path since the
   pipeline. A fixed draft cut of 0.35 lost to the cost plan.
+* Docs corrected: the CPU lane is no longer described as the bottleneck. It has been hidden by the pipeline since Dec 17;
+  the CPU-lane project (#13) is parked and Phase 4 (GPU side) comes first.

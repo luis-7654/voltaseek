@@ -44,20 +44,38 @@ where a step goes: attention 44 %, VRAM experts 21 %, routing/combine/TP 27 %, w
 lane is no longer the bottleneck; next are faster V100 kernels for attention, MoE and the all-reduce
 ([details](docs/BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026)).
 
-**Contributor project** · [Broadwell CPU replay, kernels and NUMA placement](docs/CPU-WORK.md) · [#13](https://github.com/luis-7654/voltaseek/issues/13)
+**Where help counts now** · faster V100 (sm_70) kernels for attention, VRAM experts and the all-reduce ([Phase 4](docs/ROADMAP.md#phase-4-gpu-side-and-drafting-current-priority-since-dec-19)). The CPU-lane project ([#13](https://github.com/luis-7654/voltaseek/issues/13)) is parked: since the decode pipeline the lane is no longer on the critical path.
 
-The model is ~140 GB at ~1.7 bits/weight (unsloth `UD-IQ1_M`). Only 32 GB fit in VRAM, so most experts live in system RAM and are computed by a **CPU expert lane** on two 2016 Xeons, while the GPUs run attention, the shared expert and the hottest ~10 % of routed experts. Everything else in this repo is about making that split fast: kernels, placement, overlap, speculative decoding, caching for agent workloads, and correctness under two concurrent users.
+The model is ~140 GB at ~1.7 bits/weight (unsloth `UD-IQ1_M`). Only 32 GB fit in VRAM, so most experts live in system RAM and are computed by a **CPU expert lane** on two 2016 Xeons, while the GPUs run attention, the shared expert and the hottest ~10 % of routed experts. Since Dec 17 a decode pipeline overlaps the two: the lane runs while the GPUs work, so the GPU side sets the step today. Everything else in this repo is about making that split fast: kernels, placement, overlap, speculative decoding, caching for agent workloads, and correctness under two concurrent users.
 
 voltaseek is a fork of [Project Maya](https://github.com/mw00/project-maya) (v1.2.17) specialised for one model on one kind of box. It serves real traffic: Claude Code, agents, long contexts, two users at once.
 
 ## Where the time goes
+
+**Today (Dec 19, GPU step trace on production, 6 warm replays).** A decode step takes 84 ms and yields 3.77 tokens.
+The host waits 61 ms of it for the GPUs, 17 ms go to dispatch, 4 ms to the drafter. Of the GPUs' 58 ms sync time:
+
+| Section | ms a step | Share |
+|---|---|---|
+| Attention (projections, indexer, top-k, sparse attention) | 25.7 | 44 % |
+| Experts in VRAM | 12.2 | 21 % |
+| Routing + combine + TP all-reduce + residual | 16.9 | 29 % |
+| **Waiting for the CPU lane** | **2.1** | **3.6 %** |
+| Head, gaps | 1.3 | 2 % |
+
+The CPU lane still needs ~36 ms a step, but the pipeline hides it behind the GPU work. The lever is the GPU side
+(Phase 4). Once it drops under ~40 ms, the lane sets the step again.
+[Data](docs/data/2026-12-19-gpu-trace/README.md) · [roadmap](docs/ROADMAP.md).
+
+**Before the pipeline (Dec 17, historical).** The chart below is the state that the lane work of Dec 17–19 was based on.
+It no longer describes production.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/decode-step-dark.svg">
   <img alt="One decode step before the decode pipeline: 28 ms GPU work, 27 ms GPUs idle waiting for the CPU lane, 4.5 ms drafter, 2.5 ms other; target 36 ms" src="assets/decode-step-light.svg">
 </picture>
 
-A decode step produces ~2.7 tokens (DSpark drafts + exact verification). Before the decode pipeline (chart above, Dec 17) the GPUs sat idle for almost half of every step, waiting for the CPU lane, which computes only ~11 % of the expert calls but on 2016-era cores. That is the main lever. The lane is bound by unpacking the 1–2-bit IQ weights (~17 GB/s per socket), not by DDR4 (~55 GB/s), so faster kernels and cheaper-to-decode formats for hot experts are where the time is. The engine already overlaps GPU and CPU inside each layer, but the GPU has too little of its own work there to hide the lane; beyond a shorter lane, the TP2 pipeline overlaps work on two halves of each step. See [the split graph design](docs/ARCHITECTURE.md#split-windows-and-graphs).
+Back then a decode step produced ~2.7 tokens and the GPUs sat idle for almost half of every step, waiting for the CPU lane, which computes only ~11 % of the expert calls but on 2016-era cores. That was the main lever until the pipeline went live the same evening. The lane is bound by unpacking the 1–2-bit IQ weights (~17 GB/s per socket), not by DDR4 (~55 GB/s), so faster kernels and cheaper-to-decode formats for hot experts are where the time is. The engine already overlaps GPU and CPU inside each layer, but the GPU has too little of its own work there to hide the lane; beyond a shorter lane, the TP2 pipeline overlaps work on two halves of each step. See [the split graph design](docs/ARCHITECTURE.md#split-windows-and-graphs).
 
 ## How far this hardware can go
 
@@ -66,7 +84,7 @@ A decode step produces ~2.7 tokens (DSpark drafts + exact verification). Before 
   <img alt="Single-user decode: 43 tok/s in the Dec 17 baseline, 53 with a shorter CPU lane, 69 with GPU and CPU pipelined over two halves of each step, 87 with a leaner GPU path, 100 with better drafting, physical limit 190 (unreachable)" src="assets/ceiling-light.svg">
 </picture>
 
-The full derivation (HBM at 1,078 GB/s per GPU after a memory overclock, ~55 GB/s per NUMA node, PCIe x8/x16 latencies, 80 all-reduces per step) is in [docs/CEILING.md](docs/CEILING.md).
+This projection is from Dec 17 and assumed the lane would be shortened first. The pipeline came first and moved the bottleneck to the GPUs, so the GPU-side stages now come before the lane (see the [roadmap](docs/ROADMAP.md#decode-where-the-speed-has-to-come-from)). The full derivation (HBM at 1,078 GB/s per GPU after a memory overclock, ~55 GB/s per NUMA node, PCIe x8/x16 latencies, 80 all-reduces per step) is in [docs/CEILING.md](docs/CEILING.md).
 
 ## What is in here
 

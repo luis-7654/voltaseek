@@ -4,9 +4,9 @@ voltaseek serves real traffic on one box (2× V100 16 GB, 2× Xeon E5-2680 v4, 1
 
 ## Where to start
 
-Start with [#13 and its measured CPU baselines](docs/CPU-WORK.md) or the [open tasks](docs/ROADMAP.md#open-tasks). Base changes on current main. IQ1 LUT, IQ2 down kernels and split graph replay are already present. Keep new performance work separate from the [two correctness investigations](docs/BUGS.md#greedy-divergence).
+Start with the [open tasks](docs/ROADMAP.md#open-tasks). Since Dec 19 the GPU side sets the decode step (attention 44 %, VRAM experts 21 %, routing/combine/TP 29 %; the CPU lane is hidden by the pipeline), so V100 kernel work counts most. The CPU-lane project [#13](docs/CPU-WORK.md) is parked until the GPU side is under ~40 ms a step. Before optimizing anything, measure where the step goes with the GPU step trace (`TLLX_LIVE_gpu_trace`, [BENCHMARKS](docs/BENCHMARKS.md)). Base changes on current main. IQ1 LUT, IQ2 down kernels and split graph replay are already present. Keep new performance work separate from the [two correctness investigations](docs/BUGS.md#greedy-divergence).
 
-- **`cpu-only`**: CPU-lane kernels and tooling. Fully testable without GPUs: the `cpu-lane` CI job builds and runs the `ds4_*` tests (including an AVX2-forced rerun) and uploads the bench binaries as the `ds4-cpu-benches` artifact. The maintainer times that artifact on the box and posts the numbers in the PR.
+- **`cpu-only`**: CPU-lane kernels and tooling (parked for decode, see above). Fully testable without GPUs: the `cpu-lane` CI job builds and runs the `ds4_*` tests (including an AVX2-forced rerun) and uploads the bench binaries as the `ds4-cpu-benches` artifact. The maintainer times that artifact on the box and posts the numbers in the PR.
 - **`needs-gpu-box`**: correctness and timing need the real GPUs. Usually done by the maintainer.
 
 Comment on the issue before you start, so two people do not build the same thing.
