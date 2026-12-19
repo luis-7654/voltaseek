@@ -861,3 +861,85 @@ substitutes text from another request. A spare checkpoint for large prompts
 can preserve the first 1024 tokens across version differences. When both
 deeper checkpoints are needed they take priority. A new document must be
 read once. Verify the second request with a different directory and question.
+
+## GPU-Zeiten im TP2-Split-Pfad
+
+Im laufenden Prozess in der von `DS4_LIVE_TUNE` bezeichneten Datei eine eigene Zeile
+`TLLX_LIVE_gpu_trace=64` setzen. Beim nächsten Request liest der vorhandene
+Live-Tuner die Datei neu ein. Zum Abschalten die Zeile auf 0 setzen oder aus
+der Datei entfernen. Ohne Eintrag ist die Messung aus. Ein geänderter Wert
+setzt den Zähler zurück. Zulässig sind 1 bis 1000000. Die Datei selbst muss
+lesbar bleiben. Ein Reload ändert wie bisher die Graph-Generation und kann
+die adaptive Fensterwahl zurücksetzen. Nach jeder Änderung neu aufwärmen.
+
+Der Zähler läuft über Anfragen hinweg und erfasst jedes N-te geteilte
+Solo-Forward mit zwei GPUs. `DS4_LANE_PIPE=1`, `DS4_PROF=0` und die oben
+beschriebenen Split-Graph-Schalter verwenden. Ungesplittete Schritte,
+Prefill und Multi sind ausgeschlossen. Bei ausgeschalteter Messung werden
+keine Trace-Events erzeugt oder aufgezeichnet. Der Trace fügt beim Capture
+vier explizite Event-Knoten pro Post ein. Der Cache unterscheidet Graphen
+mit und ohne Zeitmessung. Fill reiht keine Events ein. Die übrigen Marken
+liegen auf dem Hauptstream außerhalb des Graphen. Ein abgelehnter Capture
+folgt dem vorhandenen Eager-Rückweg. `mode=eager`, `capture` und `replay`
+getrennt auswerten. Nur Replay beschreibt den warmen Graph-Pfad.
+
+Eine Zeile `ds4: gpu_trace step=… n=… rows=A+B layers=… mode=… head_rank=…`
+je Stichprobe. `sync_ms` ist derselbe Zeitraum wie der einzelne Hosttimer
+für `head_ms`. Die Abschnittsfelder enthalten der Reihe nach, durch Schrägstriche getrennt,
+
+1. Millisekunden auf dem Head-Rank innerhalb des Host-Syncs,
+2. Prozent des Syncs,
+3. Millisekunden über den gesamten gemessenen Ablauf von Rank 0,
+4. dasselbe für Rank 1,
+5. bei den wiederholten Abschnitten die mittlere Dauer auf dem Head-Rank
+   in µs je Halbblock über alle Schichten und A/B, einschließlich Nullzeiten.
+
+| Feld | Intervall |
+|---|---|
+| embed | Eingabekopie, Embedding und Initialisierung |
+| attn | Post bis Attention-Reduktion und deren Nacharbeit |
+| route | FFN-Vorbereitung, Router und Veröffentlichung |
+| experts | Shared- und VRAM-Experten einschließlich Stream-Join |
+| wait | mx_wait_kernel vor Combine, bei fehlender Mailbox exakt null |
+| combine | Ergebnissumme nach dem Wait |
+| tp | beide All-Reduces samt Peer-Wartezeit und ggf. fusioniertem Post |
+| residual | letzte Residual-Aktualisierung |
+| head | Head-Aufruf einschließlich Norm und Logits |
+| gap | zwischen den markierten Post-, Finish- und Head-Abschnitten, inklusive Tap-Kopien |
+| outside | Teil des Host-Syncs außerhalb der GPU-Marken |
+
+Nur die erste Spalte je Abschnitt summieren. Der Peer kann während des
+Lane-Waits in TP stehen. `peer_overlap_ms` ist deren zeitlicher Schnitt im
+Sync und bereits enthalten. Je Gerät wird nach Stream-Ende ein Event zwischen
+zwei Host-Zeitstempeln verankert. `align_us` summiert die halben Klammerbreiten
+ohne Taktdrift. Events messen Stream-Zeit einschließlich Launch-Lücken im
+Abschnitt. Reine aktive Kernelzeit und alle einzelnen Leerlaufintervalle
+erfordern zusätzlich einen Kernel-Trace. Der Wait enthält auch die Kosten
+einer sofort erfolgreichen Prüfung.
+
+### Prüfung auf isolierten GPUs
+
+Mit den Variablen aus [GPU verification](#gpu-verification) eine eigene
+Tune-Datei nutzen. Der Referenzpfad ohne Split bleibt in beiden Läufen
+ohne Events. Der Check vergleicht aus demselben Slot die Verify-Ergebnisse,
+Logits und Folgetokens auch bei Capture und Replay.
+
+```bash
+export DS4_LIVE_TUNE="$(mktemp)" MAYA_DS4_LANE_PIPE_GRAPHS=1
+unset MAYA_DS4_LIVE_TUNE
+for n in 0 1; do
+  printf 'TLLX_LIVE_gpu_trace=%s\n' "$n" >"$DS4_LIVE_TUNE"
+  timeout -k 30s 30m maya-ds4 "${common[@]}" --ids "@$IDS" --lane-pipe-check 2>"trace-$n.log" || exit 1
+done
+! grep -q 'ds4: gpu_trace ' trace-0.log || exit 1
+grep -q 'ds4: gpu_trace .*mode=replay' trace-1.log || exit 1
+```
+
+Danach warm mit festen Prompts, Seeds und identischer Fensterwahl A/B/B/A
+bei 0/64/64/0 messen. Schritte, Wandzeit, Capture- und Replay-Anteile sowie
+Tokenparität prüfen. Bei 84 ms je Schritt liegt die 3-%-Grenze bei
+161,28 ms Zusatzzeit je 64 Schritte. Beispielrechnung für warme Treffer
+mit 1770 Event-Slots, je 10 µs für Aufzeichnung und Auslesen zusammen
+und weiteren 5 ms pro Probe ergibt 22,7 ms bzw. 0,42 %. Diese Annahmen
+sind ungemessen. Zusätzliche Verdrängungen und Captures im Graph-Cache
+können den Ansatz übersteigen. Bei mehr als 3 % seltener messen.

@@ -20,6 +20,7 @@
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
 #include "ds4_fly.hpp"
+#include "ds4_step_trace.cuh"
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
@@ -2377,6 +2378,7 @@ struct Model::Impl {
     std::atomic<bool> ps_said{false}, pt_said{false};   // (DS4_PROMPT_SINGLETON_TOKS' / DS4_PROMPT_TOPK's first use)
     std::atomic<bool> chain_said{false};   // (DS4_DSPARK_CHAIN's first chained round)
     std::atomic<bool> chain2_said{false};  // (DS4_DSPARK_CHAIN=2's)
+    ds4_trace::Trace gpu_trace;
     uint32_t live_tune_gen = 0;
     // (DS4_LIVE_TUNE's other DS4_ / MAYA_ keys, as written: the serve loop's own knobs read them - Model::live_knob)
     mutable std::mutex live_extra_mu;
@@ -2413,6 +2415,7 @@ struct Model::Impl {
         live_tune_size = sz;
         std::unordered_map<std::string, std::string> extra;
         int yoco_min_new = -1;
+        unsigned trace_every = 0;
         int iq_new = 0;
         double settle_new = -1.0;
         int late_part_new = -1;
@@ -2518,6 +2521,7 @@ struct Model::Impl {
                 fuse_new[3] = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "DS4_MOE_LATE_PART") == 0 || std::strcmp(k, "MAYA_DS4_MOE_LATE_PART") == 0)
                 late_part_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_gpu_trace") == 0) trace_every = ds4_trace::interval(v);
             else if (std::strcmp(k, "DS4_IQ_STATS_EVERY") == 0) {
                 const long rate = std::strtol(v, nullptr, 10);
                 iq_new = rate >= 16 && rate <= 65536 ? (int) rate : 0;
@@ -2563,6 +2567,7 @@ struct Model::Impl {
             }
             for (auto& band : lane_cost) for (auto& item : band) item = {};
         }
+        gpu_trace.configure(trace_every);
         yoco_min_live.store(yoco_min_new);
         iq_every.store(iq_new, std::memory_order_relaxed);
         settle_ms_live.store(settle_new);
@@ -27318,6 +27323,13 @@ struct Model::Impl {
         prof_T = T;   // (DS4_PROF: the window's rows: Stats::prof_rows)
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
+        // Only solo split forwards own a matching host head timer.
+        struct TraceScope {
+            ds4_trace::Trace& trace;
+            ~TraceScope() { trace.active = false; }
+        } trace_scope{gpu_trace};
+        if (wplan.lane_cut && gpu_trace.every && ++gpu_trace.step % gpu_trace.every == 0)
+            gpu_trace.start(devs, g.nl);
         if (!wplan.lane_cut && graphs_want(p0, T)) {   // (MAYA_DS4_GRAPHS: a decode step's window as one replayed graph - one GPU or,
             if (!graphs_run(p0, T, err)) return false;   // the threads form, every member's own graph)
         } else if (par) {
@@ -27336,7 +27348,9 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
-        st.head_ms += now_ms() - th;
+        const double sync_end = now_ms();
+        st.head_ms += sync_end - th;
+        if (gpu_trace.active) gpu_trace.report(devs, g.nl, head_dev, T, wplan.lane_cut, th, sync_end);
         prof_collect(false);
         if (wplan.lane_cut) {
             ++st.lane_pipe_solo;
@@ -28485,6 +28499,7 @@ struct Model::Impl {
         for (auto& w : workers) w->wait();
 #if !defined(MAYA_USE_HIP)
         if (lane_active) {
+            if (gpu_trace.active) gpu_trace.mode = hit ? "replay" : "capture";
             const auto count = lane_active->mem.size();
             lane_hit = hit;
             // Each graph binds the stable vram_tab, not a particular entry.
@@ -28670,6 +28685,8 @@ struct Model::Impl {
         key.layers.reserve(3 * g.nl);
         for (int il = 0; il < g.nl; ++il)
             key.layer(L[(size_t) il].ratio, pa, pb, wp.seq[il] != 0);
+        // Distinct length keeps timed nodes out of ordinary replays.
+        if (gpu_trace.active) key.layers.push_back(1);
         GraphWin* w = nullptr;
         for (auto& b : gwins) if (b.key == key) { w = &b; break; }
         if (lane_hot && !admission.admit(key, w != nullptr)) {
@@ -28711,39 +28728,57 @@ struct Model::Impl {
         const int D = g.dim, H = g.hc, mi = d.mi;
         const int* seq = wp.nrow ? wp.rseq : nullptr;
         cudaStream_t s = d.st;
+        auto* tr = gpu_trace.active ? &gpu_trace.rank[di] : nullptr;
+        if (tr) tr->mark(tr->events[0], s);
         CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, s));
         embed(d.emb_rows, T, d.h, D, H, s);
         init_pre(d.pre, T, s);
+        if (tr) tr->mark(tr->events[1], s);
         x3::WinArgs pending[2];
         auto post = [&](int il, int side) {
             const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
             const int64_t pos0 = wp.nrow ? wp.rpos[part.row] : p0 + part.row;
             LaneRows rows(d, part.row, D, H, topk_stride(), cand_stride());
             if (!mi && !tap(d, il, part.n, err, part.row)) return false;
+            if (tr) tr->mark(tr->half(il, side)[ds4_trace::Post], s);
 #if !defined(MAYA_USE_HIP)
             if (lane_active) {
                 const size_t i = lane_index(di, il, side);
                 pending[side] = lane_active->pending[i];
                 CK(cudaGraphLaunch(lane_active->mem[i].x, s));
+                if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
                 ++d.ar_seq;   // the attention reduction inside the post
                 if (!mi) st.experts += (int64_t) part.n * L[(size_t) il].k_exp;
                 return true;
             }
 #endif
-            return layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, &pending[side]);
+            if (!layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, &pending[side])) return false;
+            if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
+            return true;
         };
-        auto finish = [&](int, int side) {
+        auto finish = [&](int il, int side) {
             const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
             const size_t r = part.row;
             // Keep the original sum order: lane on rank 0, then TP, then
             // the residual. The next post can now overwrite this side.
-            gg::win_combine(pending[side], s);
+            auto* m = tr ? tr->half(il, side) : nullptr;
+            if (tr) {
+                tr->waited[2 * il + side] = pending[side].wait_ptr != nullptr;
+                tr->mark(m[ds4_trace::Finish], s);
+                gg::win_combine(pending[side], s, pending[side].wait_ptr ? m[ds4_trace::Ready] : nullptr, &tr->valid);
+                tr->mark(m[ds4_trace::Combined], s);
+            } else gg::win_combine(pending[side], s);
             window_allreduce(d, d.moe_out, part.n * D, mi, groups[0].ar, s);
+            if (tr) tr->mark(m[ds4_trace::Reduced], s);
             hc_post(d.moe_out, d.h2 + r * H * D, d.f_post + r * 8, d.f_comb + r * 64,
                     D, H, part.n, d.h + r * H * D, s);
+            if (tr) tr->mark(m[ds4_trace::Done], s);
             return true;
         };
-        if (!ds4_lane_pipe::run(g.nl, post, finish) || !head_rows_dev(di, T, err)) return false;
+        if (!ds4_lane_pipe::run(g.nl, post, finish)) return false;
+        if (tr) tr->mark(tr->events[tr->events.size()-3], s);
+        if (!head_rows_dev(di, T, err)) return false;
+        if (tr) tr->mark(tr->events[tr->events.size()-2], s);
         if (!idle_ev.empty() && d.grp != back_grp) {
             CK(cudaEventRecord(idle_ev[(size_t) di], s));
             idle_win[(size_t) di].store(wp.win, std::memory_order_release);
@@ -29721,6 +29756,12 @@ struct Model::Impl {
             if (!mv_n(d, j, OG, err)) return false;
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
         } else if (!dry) CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
+        auto trace_post = [&](ds4_trace::Mark mark) {
+            if (!half || dry || !gpu_trace.active) return true;
+            auto& tr = gpu_trace.rank[l.dev];
+            return tr.inside(tr.half(L0.il, half->row != 0)[mark], s, graphs::t_mode == graphs::Mode::kCapture);
+        };
+        if (!trace_post(ds4_trace::ArBegin)) return false;
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
             // (DS4_HIP_PEER_AR_DECODE: a window the peer pool takes goes there - its kernel sums alone, hc_post below)
@@ -29736,12 +29777,14 @@ struct Model::Impl {
             } else
                 window_allreduce(d, d.ao, T * D, mi, ag, s);
         }
+        if (!trace_post(ds4_trace::ArEnd)) return false;
         if (hs && !dry) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
         ablate(d, d.ao, T, wp, s);
         if (!ap) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         prof_mark(d, 1);
+        if (!trace_post(ds4_trace::Route)) return false;
         // the MoE
         // (the same beside the MoE: f_post / f_comb / f_pre are read from its hc_post on)
         if (hs && !dry) {
@@ -29851,6 +29894,7 @@ struct Model::Impl {
                               prior_for(l));
             }
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
+            if (!trace_post(ds4_trace::Experts)) return false;
             {
                 x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
                 if (!mv_n(d, js, 2, err, ffn_q8)) return false;
