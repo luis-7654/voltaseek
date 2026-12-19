@@ -4046,6 +4046,8 @@ struct Model::Impl {
     // (DS4_PP_PROF: each device's host thread in the routing turn - the wait for the bounds, the stream's pumping
     //  inside it, its longest single pump, and from the bounds to the experts' first launch)
     double pp_host_ms[2][4] = {};
+    bool pp_slab_used[2] = {};                  // (DS4_PP_PROF: DS4_AR_SLAB2 took the slab path on that device)
+    std::atomic<bool> ar_slab_said{false};      // (DS4_AR_SLAB2: a group with unequal slabs reported once)
     // (a decode window is every T now - the verify windows too: under DSpark the T==1-only gate profiled
     //  the drafter's rare resting steps alone, and its between-layers sums ran to the whole request's wall clock; the
     //  rows a window the counter, the six segments read per window and per row)
@@ -4317,6 +4319,20 @@ struct Model::Impl {
         //  stop before the copies they read and the staging they write are freed - DS4_PF_CACHE's reads among them)
         for (auto& c : chunks)
             if (c) c->io.reset();
+        for (auto& c : chunks)   // (DS4_W4_SUM_ROWS' row ids and row flags, made on first use)
+            if (c && (c->sum_idx_pin != nullptr || c->sum_idx_dev != nullptr || c->sum_has_dev != nullptr ||
+                      c->sum_ev != nullptr) &&
+                c->dev >= 0 && (size_t) c->dev < devs.size() && cudaSetDevice(devs[(size_t) c->dev].id) == cudaSuccess) {
+                (void) cudaDeviceSynchronize();
+                if (c->sum_ev != nullptr) (void) cudaEventDestroy(c->sum_ev);
+                if (c->sum_idx_dev != nullptr) (void) cudaFree(c->sum_idx_dev);
+                if (c->sum_has_dev != nullptr) (void) cudaFree(c->sum_has_dev);
+                if (c->sum_idx_pin != nullptr) (void) cudaFreeHost(c->sum_idx_pin);
+                c->sum_ev = nullptr;
+                c->sum_idx_dev = nullptr;
+                c->sum_has_dev = nullptr;
+                c->sum_idx_pin = nullptr;
+            }
         for (size_t i = 0; i < ram_chunks.size(); ++i) {
             if (i < zc_chunk.size() && zc_chunk[i]) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
@@ -10367,7 +10383,7 @@ struct Model::Impl {
         cudaStream_t s = d.st;
         const int D = g.dim, n = (int) rows.size();
         if (n == 0) return true;
-        if (c.sum_idx_cap < n) {
+        if (c.sum_idx_cap < std::max(n, T)) {
             if (c.sum_idx_pin != nullptr) {
                 CK(cudaStreamSynchronize(s));
                 cudaFreeHost(c.sum_idx_pin);
@@ -24975,7 +24991,20 @@ struct Model::Impl {
         }();
         // (DS4_AR_SLAB2, live: two members as well - ar2_kernel sums element by element, so a slab's sum is the whole
         //  sum's rows; both members run the same slabs, so their sequence numbers stay in step)
-        const bool slab_ar = overlap && (nm > 2 || (nm == 2 && w4.ar_slab)) && c.ar_s != nullptr;
+        //  (only where every member slabs alike: c.A follows each device's free memory at the chunks' setup - unequal
+        //  slabs would pair rows that do not match, so those groups keep the whole sum, every member alike)
+        const auto same_a = [&]() {
+            for (int m = 0; m < nm; ++m) {
+                const Chunk* o = chunks[(size_t) member(L0, m).dev].get();
+                if (o == nullptr || o->A != c.A) return false;
+            }
+            return true;
+        };
+        const bool slab2 = nm == 2 && w4.ar_slab && same_a();
+        if (nm == 2 && w4.ar_slab && !slab2 && !ar_slab_said.exchange(true))
+            std::fprintf(stderr, "ds4 w4: DS4_AR_SLAB2 off for this group: its members' attention slabs differ in rows\n");
+        if (slab2 && d.id >= 0 && d.id < 2) pp_slab_used[d.id] = true;
+        const bool slab_ar = overlap && (nm > 2 || slab2) && c.ar_s != nullptr;
         // Both layouts place the FFN buffers sg..h16 consecutively before y.
         // Leave y for DMA. A short borrowed chunk may only fit some matrices.
         uint16_t *qb = nullptr, *ob = nullptr, *oa[16] = {};
@@ -25226,11 +25255,18 @@ struct Model::Impl {
         } else {
             if (c.flow && pump_wait)
                 while (cudaStreamQuery(s) == cudaErrorNotReady) {
+                    const double t1 = ppd >= 0 ? now_ms() : 0.0;
                     if (!flow_pump(c, err)) return false;
+                    if (ppd >= 0) {
+                        const double dt = now_ms() - t1;
+                        pp_host_ms[ppd][1] += dt;
+                        pp_host_ms[ppd][2] = std::max(pp_host_ms[ppd][2], dt);
+                    }
                     std::this_thread::yield();
                 }
             CK(cudaStreamSynchronize(s));
         }
+        const double pp_t1 = ppd >= 0 ? now_ms() : 0.0;
         std::vector<int> b(c.bounds_pin, c.bounds_pin + n_vs + 1);
         bool hp_ran = false;
         if (hpp && !hp_launch(L0, T, b.data(), hp_v0, hp_ran, err)) return false;
@@ -25259,7 +25295,6 @@ struct Model::Impl {
             std::fwrite(gb.data(), 4, gb.size(), dump_r);
             std::fflush(dump_r);
         }
-        const double pp_t1 = ppd >= 0 ? now_ms() : 0.0;
         if (!chunk_profile(c, L0, l, mi, T, k_eff, b, wp.k + 1 == (int) c.fl_T.size(), err)) return false;
         if (pp_prof) prof_mark(d, 10, true);   // (DS4_PP_PROF: the GPU idle since the shared expert, the host's turn)
         if (ppd >= 0) {
@@ -28268,6 +28303,9 @@ struct Model::Impl {
         //  marks' records cost next to nothing there; the decode windows stay unmarked)
         pp_prof = !prof_on && w4_knob("DS4_PP_PROF", 0) != 0;
         prof_chunk = prof_on || pp_prof;
+        for (auto& r : pp_host_ms)   // (a run that failed midway leaves its host times too)
+            for (double& v : r) v = 0;
+        pp_slab_used[0] = pp_slab_used[1] = false;
         prof_clear(true);   // (a prompt run that failed midway leaves its marks)
         hprof_last = 0;
         const bool lm = lm_begin(run);
@@ -28583,13 +28621,15 @@ struct Model::Impl {
                                  devs[(size_t) dv].id, n, now_ms() - tl, x[4] + x[5] + x[6] + x[7] + x[1] + x[11], x[4],
                                  x[5], x[6], x[7], x[1], x[2], x[10], cprof_layers[dv][0], x[8], cprof_layers[dv][1], x[9],
                                  x[3], x[0]);
-                    const double* h = pp_host_ms[dv];
+                    const int di = devs[(size_t) dv].id;
+                    static const double none[4] = {};
+                    const double* h = di >= 0 && di < 2 ? pp_host_ms[di] : none;
                     std::fprintf(stderr,
                                  "ds4 pp_prof CUDA%d: the attention's all-reduce + HC %.0f ms (in its total above); host "
                                  "thread: waited for the routing bounds %.0f ms (pumping the stream inside it %.0f ms, the "
                                  "longest pump %.1f ms), from the bounds to the experts' launch %.0f ms%s\n",
                                  devs[(size_t) dv].id, x[11], h[0], h[1], h[2], h[3],
-                                 w4.ar_slab ? " (DS4_AR_SLAB2: sums slab by slab)" : "");
+                                 di >= 0 && di < 2 && pp_slab_used[di] ? " (DS4_AR_SLAB2: sums slab by slab)" : "");
                 }
             for (double& v : cprof_ms) v = 0;
             for (double& v : hprof_ms) v = 0;
