@@ -1,0 +1,2 @@
+IQ1_S, iq1x and iq1_lut: bit-exact (1-16 tokens)
+IQ2 rows: bit-exact

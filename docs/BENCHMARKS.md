@@ -696,6 +696,25 @@ IQ2_XXS 40 %, IQ1_S 36 %, IQ2_XS 14 % and IQ2_S 8 %. The 2 GB recode cache serve
 0.00 ms per step in the model; 0.66 GB of it is slower than the raw rows. A bandwidth model predicts 20 ms per step
 against about 41 ms measured: at one token per call the lane is compute-bound.
 
+### Ein Token auf Broadwell (19.12.2026)
+
+Beide AVX2-Schalter sind standardmäßig aus. `MAYA_DS4_…` hat Vorrang vor `DS4_…`. Eine 1 schaltet den jeweiligen Pfad ein.
+
+* `MAYA_DS4_IQ1_ONE` / `DS4_IQ1_ONE` nutzt im IQ1_S-Prefetch-Pfad (`IQ1_PF=1`) bei genau einem Token und Breite 5120 den vorhandenen Kern mit gepackten Q8-Aktivierungen. Die Zeilen eines Jobs teilen sich das gepackte Q8 und die Paarsummen. Der allgemeine Schalter `IQ1_FAST` bleibt aus.
+* `MAYA_DS4_IQ2_ONE` / `DS4_IQ2_ONE` greift nur bei einem Token für IQ2_XXS Down, wenn die bisherige Auswahl `IQ2_FAST` ergibt. Der Kern liest Q8 direkt, hält die Skalen in Registern, lädt zwei Zeilen voraus und addiert gerade und ungerade 32er-Gruppen getrennt als Integer. Die Reihenfolge der Gleitkommaoperationen bleibt erhalten. `IQ2_FAST2` und die Formatauswahl haben weiter Vorrang.
+
+Für einen Vergleich im selben Prozess unterstützen neue Builds `TLLX_LIVE_iq1_one` und `TLLX_LIVE_iq2_one` in der bestehenden Live-Tune-Datei. Nach dem Wechsel das Abfrageintervall von zwei Sekunden abwarten. Entfernen der Zeile stellt den Umgebungswert wieder her.
+
+[Messdaten und Anleitung](data/lane-one-2026-12-19/README.md) · [Replay-Skript](data/lane-one-2026-12-19/replay.sh). Der Kontrollarm verwendet `iq1s_rows=0`, `MAYA_IQ1S_MULTI=1`, `MAYA_DS4_IQ1_PF=1`, `MAYA_DS4_IQ2_FAST=1` und `MAYA_DS4_IQ2_SELECTIVE=1`. Drei Threads, ein NUMA-Teil, neun Schritte pro Segment, drei Runden ABBA/BAAB nach mindestens vier Sekunden Aufwärmen. Zeiten je Schritt sind Mediane. Die letzte Spalte zeigt Median und Spannweite der zwölf paarweisen Änderungen.
+
+| B | A (ms) | B (ms) | Änderung B/A |
+|---|---:|---:|---:|
+| [IQ1_ONE](data/lane-one-2026-12-19/iq1.log) | 159,46 | 158,32 | -0,42 % (-3,49 bis +9,04 %) |
+| [IQ2_ONE](data/lane-one-2026-12-19/iq2.log) | 164,59 | 164,02 | +0,03 % (-3,69 bis +2,67 %) |
+| [Beide](data/lane-one-2026-12-19/both.log) | 170,79 | 170,40 | -0,25 % (-5,22 bis +2,23 %) |
+
+Alle 72 Segmente ergaben denselben Ausgabe-Hash `e22d4857b8a59c07`. Für das Formatpaar IQ1_S/IQ2_XXS sank im kombinierten Lauf der Median für Gate/Up von 2,458 auf 2,404 ms und für Down von 1,489 auf 1,438 ms. In der gesamten Lane gewann B in jedem Versuch nur sechs von zwölf Paaren. Damit bleibt der Nutzen unter Last offen. Die Produktionswerte bleiben unverändert.
+
 ### DeepSeek answer boundaries (#1392)
 
 Set `MAYA_DS4_RECLOSE_STRICT=1` (fallback `DS4_RECLOSE_STRICT=1`) for

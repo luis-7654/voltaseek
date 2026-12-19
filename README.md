@@ -30,7 +30,7 @@ fixed seeds, three repeats after a discarded warm-up) on the production box. Sin
 | Decode, thinking | **43.5 tok/s** | 75–90 tok/s | 44.3–49.1 |
 | Decode, code answers | **60.0 tok/s** | 75–90 tok/s | 61.4–63.8 |
 | Decode, edits (high draft acceptance) | **105 tok/s** | — | 106–108 |
-| Decode step (round) / CPU lane | **86 ms / 40 ms** | — | 82–93 ms / 39–43 ms |
+| Decode step (round) / [CPU lane](docs/BENCHMARKS.md#ein-token-auf-broadwell-19122026) | **86 ms / 40 ms** | — | 82–93 ms / 39–43 ms |
 | Prefill | **859 tok/s** | ≥ 1,000 tok/s | 840–856 |
 | Decode, two users total | 69–76 tok/s | 2 × 45 tok/s | Dec 17 |
 

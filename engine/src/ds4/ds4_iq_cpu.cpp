@@ -74,7 +74,7 @@ void iq_cpu_switches(int lut, int fast) {
 // (iq1s_rows: the engine's own switch, iq_cpu_iq1s_rows - 0 = ggml-cpu's dot for IQ1_S, as on the TP2 path unless
 //  DS4_IQ1S_ROWS=1; -1 = its default, on)
 namespace {
-std::atomic<int> live_iq1_fast{-1};
+std::atomic<int> live_iq1_fast{-1}, live_iq1_one{-1}, live_iq2_one{-1};
 struct LiveSwitch {
     const char* name;
     std::atomic<int>* live;
@@ -82,6 +82,7 @@ struct LiveSwitch {
 };
 const LiveSwitch kLive[] = {{"iq1_lut", &live_iq1_lut, nullptr}, {"iq2_fast", &live_iq2_fast, nullptr},
                             {"iq2_fast2", &live_iq2_fast2, nullptr}, {"iq1_fast", &live_iq1_fast, nullptr},
+                            {"iq1_one", &live_iq1_one, nullptr}, {"iq2_one", &live_iq2_one, nullptr},
                             {"iq1_pf", &live_iq1_variant[kIq1Pf], nullptr},
                             {"iq1x_pf", &live_iq1_variant[kIq1xPf], nullptr},
                             {"iq1_fast8", &live_iq1_variant[kIq1Fast8], nullptr},
@@ -100,13 +101,14 @@ bool iq_cpu_live_set(const char* name, int value) {
 int iq_cpu_live_count() { return (int) (sizeof kLive / sizeof kLive[0]); }
 const char* iq_cpu_live_name(int i) { return i >= 0 && i < iq_cpu_live_count() ? kLive[i].name : nullptr; }
 // TLLX: in-process A/B of the PR-14 kernels without a restart - lines TLLX_LIVE_<name>=0|1 in the DS4_LIVE_TUNE file
-// (iq1_fast, iq1_pf, iq1x_pf, iq1_fast8, iq2_fast2) override that switch; a line removed restores the environment's
+// (names in kTllxLive) override that switch; a line removed restores the environment's
 // value.  Read at most every 2 s, by one caller at a time; no line: nothing changes.
 namespace {
 std::atomic<long long> g_live_next_ns{0};
 std::atomic<bool> g_live_busy{false};
 std::atomic<unsigned> g_live_set_mask{0};
-constexpr const char* kTllxLive[] = {"iq1_fast", "iq1_pf", "iq1x_pf", "iq1_fast8", "iq2_fast2"};
+constexpr const char* kTllxLive[] = {"iq1_fast", "iq1_pf", "iq1x_pf", "iq1_fast8", "iq2_fast2", "iq1_one", "iq2_one"};
+constexpr int kLiveCount = sizeof kTllxLive / sizeof kTllxLive[0];
 void tllx_live_poll() {
     const long long now = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -117,13 +119,13 @@ void tllx_live_poll() {
     const char* path = std::getenv("DS4_LIVE_TUNE");
     if (path == nullptr) path = std::getenv("MAYA_DS4_LIVE_TUNE");
     unsigned seen = 0;
-    int val[5] = {-1, -1, -1, -1, -1};
+    int val[kLiveCount] = {};
     if (path != nullptr) {
         if (FILE* f = std::fopen(path, "r")) {
             char line[256];
             while (std::fgets(line, sizeof line, f)) {
                 if (std::strncmp(line, "TLLX_LIVE_", 10) != 0) continue;
-                for (int i = 0; i < 5; ++i) {
+                for (int i = 0; i < kLiveCount; ++i) {
                     const size_t n = std::strlen(kTllxLive[i]);
                     if (std::strncmp(line + 10, kTllxLive[i], n) == 0 && line[10 + n] == '=') {
                         val[i] = line[11 + n] == '1' ? 1 : 0;
@@ -135,7 +137,7 @@ void tllx_live_poll() {
         }
     }
     const unsigned before = g_live_set_mask.load(std::memory_order_relaxed);
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < kLiveCount; ++i)
         if ((seen | before) & (1u << i)) iq_cpu_live_set(kTllxLive[i], (seen & (1u << i)) ? val[i] : -1);
     g_live_set_mask.store(seen, std::memory_order_relaxed);
     g_live_busy.store(false, std::memory_order_release);
@@ -2052,6 +2054,14 @@ void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int
     if (nt >= 5 && nt <= 16 && n <= 20 * QK_K && iq_cpu_iq1_variant(kIq1Fast8))
         return iq1_fast8_rows(w, rb, n, act, nt, out, r0, r1);
     if (iq_cpu_iq1_variant(kIq1Pf)) {
+        // Reuse the packed Q8 kernel only for a single gate/up token. Keep the
+        // existing PF rows for down, prefill and speculative multi-token jobs.
+        if (nt == 1 && n == 5120) {
+            static const bool env = iq_switch("MAYA_DS4_IQ1_ONE", "DS4_IQ1_ONE");
+            const int live = live_iq1_one.load(std::memory_order_relaxed);
+            if (live < 0 ? env : live != 0)
+                return iq1_fast_rows<1>(w, rb, n / QK_K, act, out, r0, r1);
+        }
         if (iq_wide_enabled(nt, true))
             return iq_wide_passes<iq1s_rows_avx2<7, 2>, iq1s_rows_avx2<8, 2>, iq1s_short_rows_t<2>>(
                 w, rb, n, act, nt, out, r0, r1);
@@ -3418,9 +3428,16 @@ bool iq_cpu_iq2_fast_use(int type, int nt) { return iq_cpu_iq2_down_kernel(type,
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
 #if defined(IQ_X86)
     if (r1 > r0 && nt > 0) {
-        if (const int k2 = iq_cpu_iq2_down_kernel(f.td, nt))
+        if (const int k2 = iq_cpu_iq2_down_kernel(f.td, nt)) {
+            if (k2 == 1 && nt == 1 && f.td == GGML_TYPE_IQ2_XXS) {
+                static const bool env = iq_switch("MAYA_DS4_IQ2_ONE", "DS4_IQ2_ONE");
+                const int live = live_iq2_one.load(std::memory_order_relaxed);
+                if (live < 0 ? env : live != 0)
+                    return kc::iq2v::xxs_one(down, f.d_row, f.n_ff, hq, out, r0, r1);
+            }
             return k2 == 2 ? kc::iq2v::fast_down2(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1)
                            : kc::iq2v::fast_down(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
+        }
         if (f.td == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
             kc::iq1v::iq1m_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1, fast_iq1m_cfg().fma != 0);
             return;

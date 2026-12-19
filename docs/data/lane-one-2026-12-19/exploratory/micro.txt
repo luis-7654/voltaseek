@@ -1,0 +1,18 @@
+IQ1_S, iq1x and iq1_lut: bit-exact (1-16 tokens)
+iq1_s_pf k=5120 nt=1 threads=3 min/median 7.597/8.116 ns/block 6.581/6.161 GB/s (weight bytes)
+iq1_one k=5120 nt=1 threads=3 min/median 7.848/8.160 ns/block 6.371/6.128 GB/s (weight bytes)
+iq1_fast k=5120 nt=1 threads=3 min/median 7.168/7.556 ns/block 6.976/6.617 GB/s (weight bytes)
+iq2_xxs  fast  5120x2304 threads 3 nt 1 ns/block min/median 10.06 10.44 GB/s best/median 6.56 6.32
+iq2_xxs  def   5120x2304 threads 3 nt 1 ns/block min/median 9.43 9.97 GB/s best/median 7.00 6.62
+IQ1_S, iq1x and iq1_lut: bit-exact (1-16 tokens)
+iq1_s_pf k=5120 nt=1 threads=3 min/median 7.581/8.017 ns/block 6.595/6.237 GB/s (weight bytes)
+iq1_one k=5120 nt=1 threads=3 min/median 7.681/8.157 ns/block 6.509/6.130 GB/s (weight bytes)
+iq1_fast k=5120 nt=1 threads=3 min/median 7.221/7.645 ns/block 6.925/6.540 GB/s (weight bytes)
+iq2_xxs  fast  5120x2304 threads 3 nt 1 ns/block min/median 10.19 10.34 GB/s best/median 6.48 6.38
+iq2_xxs  def   5120x2304 threads 3 nt 1 ns/block min/median 9.88 9.98 GB/s best/median 6.68 6.61
+IQ1_S, iq1x and iq1_lut: bit-exact (1-16 tokens)
+iq1_s_pf k=5120 nt=1 threads=3 min/median 7.461/7.933 ns/block 6.702/6.303 GB/s (weight bytes)
+iq1_one k=5120 nt=1 threads=3 min/median 7.568/7.868 ns/block 6.606/6.355 GB/s (weight bytes)
+iq1_fast k=5120 nt=1 threads=3 min/median 7.346/7.680 ns/block 6.807/6.510 GB/s (weight bytes)
+iq2_xxs  fast  5120x2304 threads 3 nt 1 ns/block min/median 9.67 10.63 GB/s best/median 6.82 6.21
+iq2_xxs  def   5120x2304 threads 3 nt 1 ns/block min/median 9.21 9.79 GB/s best/median 7.17 6.74

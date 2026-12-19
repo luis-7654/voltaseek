@@ -74,3 +74,4 @@ Times in UTC, 2026.
   pipeline. A fixed draft cut of 0.35 lost to the cost plan.
 * Docs corrected: the CPU lane is no longer described as the bottleneck. It has been hidden by the pipeline since Dec 17;
   the CPU-lane project (#13) is parked and Phase 4 (GPU side) comes first.
+* [Offline-Replay mit einem Token](BENCHMARKS.md#ein-token-auf-broadwell-19122026). IQ1_ONE und IQ2_ONE zusammen ergaben −0,25 % im Median der Paare. Beide bleiben aus. Keine Änderung der Produktionswerte.
