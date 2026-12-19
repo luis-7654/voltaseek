@@ -209,7 +209,8 @@ or output drift needs investigation before interpreting throughput.
 
 ### Several conversations in one step (`DS4_MULTI_GRAPHS`, `DS4_MULTI_PIPE`)
 
-Off by default; both also live (`TLLX_LIVE_multi_graphs`, `TLLX_LIVE_multi_pipe`, read between requests).
+Off by default; all also live (`TLLX_LIVE_multi_graphs`, `TLLX_LIVE_multi_unsplit`, `TLLX_LIVE_multi_pipe`, read between
+requests).
 
 **Why.** The production process's DraftCost table on Dec 19 (`gov-sched-2-engine.log`, process from 08:16 to 14:55
 UTC) prices a step of two conversations at 9–12 rows at **150–175 ms** (ctx ≥ 64K, 37–175 rounds each), a solo step at
@@ -224,6 +225,7 @@ each side, so a pair's shape seldom repeats; every miss captures (host_timing `p
 | `DS4_MULTI_GRAPHS` | 1 (default) | as before: every new multi shape is captured | – |
 | | 0 | a multi step's split window runs eager, no lookup, no capture, no eviction | same launches, same bits |
 | | 2 | replays a resident multi bucket; a missing shape is captured only after it came 3 times among the last 32 multi shapes, into a free bucket or the least recently used multi bucket, never a solo one; else eager | same |
+| `DS4_MULTI_UNSPLIT` | 1 | every multi step runs unsplit, as before the pipeline: dense weights and shared experts once for all rows, attention in one launch (`DS4_MULTI_ATTN`), the CPU lane not hidden; solo windows keep the pipeline | the path of Dec 17 (token-identical to the pipeline then) |
 | `DS4_MULTI_PIPE` | 1 | a step of 3+ conversations is cut at the most even conversation boundary (`cut_multi`); a half that holds several conversations rotates q by each row's position and runs attention a conversation at a time, each with its own snapshot (as the unsplit multi step does); these windows always run eager | must match the unsplit path; **check with `--multi-check` at `--parallel 3/4` before timing** |
 
 Counters: one line per request, `ds4: multi rid=… graph_skips=… graph_captures=… pipe3=…`, next to the `split` line.
@@ -236,6 +238,7 @@ TLLX_LIVE_host_timing=50
 TLLX_LIVE_multi_graphs=1   # control
 TLLX_LIVE_multi_graphs=0   # eager pairs
 TLLX_LIVE_multi_graphs=2   # admission (with TLLX_LIVE_graph_wins=16 for room beside the solo buckets)
+TLLX_LIVE_multi_unsplit=1  # pairs unsplit (shared weights and experts, lane in series)
 TLLX_LIVE_multi_pipe=1     # 3+ conversations through the pipeline (needs --parallel 3 or 4)
 ```
 

@@ -2176,6 +2176,14 @@ struct Model::Impl {
         return v != nullptr && std::atoi(v) != 0;
     }
     bool multi_pipe = multi_pipe_env();
+    // DS4_MULTI_UNSPLIT / TLLX_LIVE_multi_unsplit=1 (off by default): every multi step runs unsplit, as before the TP2
+    // pipeline - its rows' dense weights and shared experts once, its attention in one launch (DS4_MULTI_ATTN), the
+    // CPU lane not hidden; the pipeline keeps solo windows.  For the A/B against the pipelined pairs
+    static bool multi_unsplit_env() {
+        const char* v = ds4_env("DS4_MULTI_UNSPLIT");
+        return v != nullptr && std::atoi(v) != 0;
+    }
+    bool multi_unsplit = multi_unsplit_env();
     // (w9host) TLLX_LIVE_head_poll_us=N (1 .. 2000; 0 off): the decode window's head wait - ~50-65 ms a round on the
     // serve thread - polls the head stream every N us asleep in between, instead of cudaStreamSynchronize, which
     // with the runtime's default (auto: spin while contexts <= CPUs) keeps a logical CPU busy for the whole wait.  The
@@ -2736,6 +2744,7 @@ struct Model::Impl {
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
         int mg_new = -1;          // (TLLX_LIVE_multi_graphs; -1: DS4_MULTI_GRAPHS)
         int mp_new = -1;          // (TLLX_LIVE_multi_pipe; -1: DS4_MULTI_PIPE)
+        int mu_new = -1;          // (TLLX_LIVE_multi_unsplit; -1: DS4_MULTI_UNSPLIT)
         unsigned ht_new = 0;      // (w9host: TLLX_LIVE_host_timing)
         int poll_new = 0;         // (w9host: TLLX_LIVE_head_poll_us)
         int steal_new = 0, lane_workers_new = 0;   // (w10lane: TLLX_LIVE_lane_steal, TLLX_LIVE_lane_workers)
@@ -2904,6 +2913,8 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_multi_graphs") == 0) mg_new = ds4_multi_graphs::parse(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_pipe") == 0)
                 mp_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_multi_unsplit") == 0)
+                mu_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_head_poll_us") == 0) poll_new = std::max(0, std::min(2000, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_steal") == 0)   // (w10lane: 0 off, k >= 1 while k left)
                 steal_new = std::max(0, std::min(4096, std::atoi(v)));
@@ -3061,6 +3072,9 @@ struct Model::Impl {
             const bool mp = mp_new >= 0 ? mp_new != 0 : multi_pipe_env();
             if (mp != multi_pipe) std::fprintf(stderr, "ds4: TLLX_LIVE_multi_pipe=%d\n", int(mp));
             multi_pipe = mp;
+            const bool mu = mu_new >= 0 ? mu_new != 0 : multi_unsplit_env();
+            if (mu != multi_unsplit) std::fprintf(stderr, "ds4: TLLX_LIVE_multi_unsplit=%d\n", int(mu));
+            multi_unsplit = mu;
         }
         n8_hc = hc_new;
         n8_pair = pair_new;
@@ -28442,6 +28456,7 @@ struct Model::Impl {
                 member(l, 0).dev != groups[0].mem[0] || member(l, 1).dev != groups[0].mem[1])
                 return 0;
         }
+        if (wp.nrow && multi_unsplit) return 0;   // (DS4_MULTI_UNSPLIT: a multi step as before the pipeline)
         const int c = ds4_lane_pipe::cut(T, wp.nrow ? wp.rseq : nullptr);
         if (c || !wp.nrow || !multi_pipe) return c;
         // (DS4_MULTI_PIPE: three or more conversations, cut at the most even boundary between two of them)
