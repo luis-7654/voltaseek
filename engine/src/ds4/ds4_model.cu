@@ -994,6 +994,10 @@ struct Chunk {
     std::atomic<bool> pf_bad[kPfStage] = {};
     cudaEvent_t pf_sev[kPfStage] = {nullptr, nullptr};
     uint64_t pf_issued = 0, pf_landed = 0, pf_hit = 0, pf_late = 0, pf_unused = 0;
+    // (DS4_PF_RECENT) each layer's picks a row by expert over the device's last flow slices (an average that halves
+    // the older ones each slice), and whether the layer has one yet - kept across runs: an agent's turns route alike
+    std::vector<float> pf_hist;
+    std::vector<char> pf_hist_on;
     // (w4pre) the byte ring (DS4_W4_RING_VAR, per run): every item takes align256(its part's bytes) of [rr_base,
     // rr_base + rr_bytes) at push, in order, wrapping to 0 - so a layer whose parts are smaller than the device's widest
     // (an uneven split's 3/9 member on layers 0-19) holds more of them.  The ring's events are per item, item i at
@@ -2567,6 +2571,7 @@ struct Model::Impl {
         int pf_max = 0;             // DS4_PF_MAX: at most this many experts read ahead a slice (0: what the cache holds)
         double pf_min_rows = 0;     // DS4_PF_MIN_ROWS: expected rows an expert needs (0: 3 x DS4_FLOW_CPU_MAX_TOKS)
         int pf_min_t = 512;         // DS4_PF_MIN_T: slices of fewer rows read nothing ahead
+        double pf_recent = 0;       // DS4_PF_RECENT: weight of the last slices' own routing in the guess (0: profile)
     } w4;
     // (w4pre) a switch's value: the live-tune file's line (Model::live_knob's map), else the environment, else def
     double w4_knob(const char* name, double def) const {
@@ -2617,6 +2622,7 @@ struct Model::Impl {
         w.pf_max = std::max(0, (int) w4_knob("DS4_PF_MAX", 0));
         w.pf_min_rows = std::max(0.0, w4_knob("DS4_PF_MIN_ROWS", 0));
         w.pf_min_t = std::max(1, (int) w4_knob("DS4_PF_MIN_T", 512));
+        w.pf_recent = std::max(0.0, std::min(1.0, w4_knob("DS4_PF_RECENT", 0)));
         const std::string ls = w4_str("DS4_W4_LINK_GBS");
         for (size_t di = 0; di < 8; ++di) w.link_gbs[di] = di < link_meas.size() ? link_meas[di] / 1e9 : 0.0;
         {
@@ -2640,8 +2646,9 @@ struct Model::Impl {
                          (int) w.bounds_ev, (int) w.sum_rows, w.lane_mi, w.split, (int) w.split_ccl, w.cpu_gbs, w.row_us,
                          w.item_us, w.split_rows, w.link_gbs[0], w.link_gbs[1]);
         if ((!w4_said || w4_gen != live_tune_gen) && w.pf_mb > 0)
-            std::fprintf(stderr, "ds4 pf: DS4_PF_CACHE=%g MB max=%d min_rows=%g (0: 3 x DS4_FLOW_CPU_MAX_TOKS) min_t=%d%s\n",
-                         w.pf_mb, w.pf_max, w.pf_min_rows, w.pf_min_t,
+            std::fprintf(stderr, "ds4 pf: DS4_PF_CACHE=%g MB max=%d min_rows=%g (0: 3 x DS4_FLOW_CPU_MAX_TOKS) min_t=%d "
+                                 "recent=%g%s\n",
+                         w.pf_mb, w.pf_max, w.pf_min_rows, w.pf_min_t, w.pf_recent,
                          w.rv && w.tail ? "" : " - off: it needs DS4_W4_RING_VAR=1 and DS4_W4_TAIL_RING=1");
         w4_said = true;
         w4_gen = live_tune_gen;
@@ -9048,6 +9055,21 @@ struct Model::Impl {
             if (b[(size_t) v + 1] == b[(size_t) v]) ++c.it_spec_unused;
         }
         const bool fcl = flow_cpu_layer(c, l, T);
+        if (c.pf && w4.pf_recent > 0 && T >= w4.pf_min_t) {   // (DS4_PF_RECENT: this slice's picks a row, by expert)
+            const size_t ne = (size_t) g.n_exp, ho = (size_t) il * ne;
+            if (c.pf_hist.size() < (size_t) g.nl * ne) {
+                c.pf_hist.assign((size_t) g.nl * ne, 0.0f);
+                c.pf_hist_on.assign((size_t) g.nl, 0);
+            }
+            const bool had = c.pf_hist_on[(size_t) il] != 0;
+            for (int e : l.host_list) {
+                const int v = vs[e];
+                const float r = (float) (b[(size_t) v + 1] - b[(size_t) v]) / (float) T;
+                float& h = c.pf_hist[ho + (size_t) e];
+                h = had ? 0.5f * h + 0.5f * r : r;
+            }
+            c.pf_hist_on[(size_t) il] = 1;
+        }
         std::vector<uint8_t> cpu;   // (w4pre: the lane's set, DS4_W4_SPLIT's or the thin ones)
         if (fcl && w4.split > 0) w4_cpu_set(c, l, mi, b, cpu);
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
@@ -9451,10 +9473,15 @@ struct Model::Impl {
                              il >= pp_run.prompt_topk_from && il <= pp_run.prompt_topk_to;
         const double picks = (double) (reduced ? pp_run.prompt_topk : L0.k_exp) * T;
         const double min_rows = w4.pf_min_rows > 0 ? w4.pf_min_rows : 3.0 * std::max(1, pp_run.flow_cpu_max_toks);
+        // (DS4_PF_RECENT: the last slices' own picks a row, where the layer has them, blended in)
+        const size_t ho = (size_t) il * (size_t) g.n_exp;
+        const bool recent = w4.pf_recent > 0 && ho + (size_t) L0.n_exp <= c.pf_hist.size() &&
+                            (size_t) il < c.pf_hist_on.size() && c.pf_hist_on[(size_t) il];
         std::vector<std::pair<double, int>> cand;
         for (int e : L0.host_list) {
             if (vs[e] < L0.pv_n || L0.ram[(size_t) e] < 0) continue;   // (in VRAM, or not a RAM copy)
-            const double rows = picks * pr[e] / sum;
+            double rows = picks * pr[e] / sum;
+            if (recent) rows = (1.0 - w4.pf_recent) * rows + w4.pf_recent * (double) T * c.pf_hist[ho + (size_t) e];
             if (rows >= min_rows) cand.push_back({rows, e});
         }
         std::stable_sort(cand.begin(), cand.end(),
