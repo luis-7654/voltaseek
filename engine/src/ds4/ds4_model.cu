@@ -999,6 +999,19 @@ struct Chunk {
     // the older ones each slice), and whether the layer has one yet - kept across runs: an agent's turns route alike
     std::vector<float> pf_hist;
     std::vector<char> pf_hist_on;
+    // (DS4_VA_MB, needs the byte ring's tail like DS4_PF_CACHE) a flow slice's VRAM experts computed ahead: while the
+    // host waits for a batch of streamed experts, the VRAM share flow_layer runs after that batch is computed now, its
+    // pieces' outputs (y) kept in this stash instead of the scratch, and added into acc (moe_combine) where the share
+    // would have run - the same pieces, the same kernels, the same adds in the same order: bit for bit the same sums
+    struct VaRec {
+        int a = 0, nrows = 0;
+        float* y = nullptr;
+    };
+    float* va_base = nullptr;
+    size_t va_bytes = 0, va_off = 0;
+    bool va_on = false;                 // (this run: the stash laid out)
+    std::vector<VaRec>* va_rec = nullptr;   // (run_set: record its pieces here, no adds)
+    uint64_t va_shares = 0, va_rows = 0;
     // (w4pre) the byte ring (DS4_W4_RING_VAR, per run): every item takes align256(its part's bytes) of [rr_base,
     // rr_base + rr_bytes) at push, in order, wrapping to 0 - so a layer whose parts are smaller than the device's widest
     // (an uneven split's 3/9 member on layers 0-19) holds more of them.  The ring's events are per item, item i at
@@ -2594,6 +2607,7 @@ struct Model::Impl {
         double pf_min_rows = 0;     // DS4_PF_MIN_ROWS: expected rows an expert needs (0: 3 x DS4_FLOW_CPU_MAX_TOKS)
         int pf_min_t = 512;         // DS4_PF_MIN_T: slices of fewer rows read nothing ahead
         double pf_recent = 0;       // DS4_PF_RECENT: weight of the last slices' own routing in the guess (0: profile)
+        double va_mb = 0;           // DS4_VA_MB: MB of the byte ring's tail kept for VRAM experts computed ahead (0: off)
     } w4;
     // (w4pre) a switch's value: the live-tune file's line (Model::live_knob's map), else the environment, else def
     double w4_knob(const char* name, double def) const {
@@ -2645,6 +2659,7 @@ struct Model::Impl {
         w.pf_min_rows = std::max(0.0, w4_knob("DS4_PF_MIN_ROWS", 0));
         w.pf_min_t = std::max(1, (int) w4_knob("DS4_PF_MIN_T", 512));
         w.pf_recent = std::max(0.0, std::min(1.0, w4_knob("DS4_PF_RECENT", 0)));
+        w.va_mb = std::max(0.0, w4_knob("DS4_VA_MB", 0));
         const std::string ls = w4_str("DS4_W4_LINK_GBS");
         for (size_t di = 0; di < 8; ++di) w.link_gbs[di] = di < link_meas.size() ? link_meas[di] / 1e9 : 0.0;
         {
@@ -9471,6 +9486,8 @@ struct Model::Impl {
         c.pf_il = -1;
         c.pf_q.clear();
         c.pf_issued = c.pf_landed = c.pf_hit = c.pf_late = c.pf_unused = 0;
+        c.va_shares = c.va_rows = 0;
+        c.va_rec = nullptr;
         if (!c.pf) return true;
         c.pf_slot.assign((size_t) c.pf_n, Chunk::PfSlot{});
         int ne = 0;
@@ -9679,6 +9696,69 @@ struct Model::Impl {
         const size_t s_l = c.rv ? align256(unit(vx)) : c.ring_stride;
         const size_t bmax = std::max<size_t>(1, R / 2);
         int v_done = 0;
+        // (DS4_VA_MB) the layer's VRAM shares, [v0, v1) each, as the loop below runs them: one after each batch, the
+        // rest after the last - fixed by the stream alone; va_next: the first share not computed ahead yet
+        struct VaShare {
+            int v0 = 0, v1 = 0;
+            bool ahead = false;
+            std::vector<Chunk::VaRec> rec;
+        };
+        std::vector<VaShare> va_sh;
+        size_t va_next = 0, va_cur = 0;
+        const bool va = c.va_on && c.rv && rh_vt == nullptr && !c.xw.piece && c.n_comp == lb;
+        if (va) {
+            c.va_off = 0;
+            size_t i = c.n_comp;
+            int vd = 0;
+            while (i < le) {
+                const size_t i1 = std::min({le, i + bmax, (i / R + 1) * R});
+                const int vt = (int) ((int64_t) L0.pv_n * (int64_t) (i1 - lb) / (int64_t) std::max<size_t>(1, n_lay));
+                va_sh.push_back({vd, vt, false, {}});
+                vd = vt;
+                i = i1;
+            }
+            va_sh.push_back({vd, L0.pv_n, false, {}});
+        }
+        // a share's pieces: computed ahead into the stash (when it holds them), or added now - in place
+        const auto va_ahead = [&]() -> bool {
+            while (va_next < va_sh.size() && va_sh[va_next].v1 <= va_sh[va_next].v0) ++va_next;
+            if (va_next >= va_sh.size()) return true;
+            VaShare& sh = va_sh[va_next];
+            const size_t rows = (size_t) (b[(size_t) sh.v1] - b[(size_t) sh.v0]);
+            // (each piece's room rounded up: at most one piece a slot, C rows a piece)
+            const size_t need = rows * (size_t) g.dim * sizeof(float) +
+                                ((size_t) (sh.v1 - sh.v0) + 2) * 256;
+            if (c.va_off + need > c.va_bytes) return true;   // (no room: it runs in place)
+            c.va_rec = &sh.rec;
+            const bool ok = run_vram(d, c, L0, vx, vx, b.data(), sh.v0, sh.v1, T, err);
+            c.va_rec = nullptr;
+            if (!ok) return false;
+            sh.ahead = true;
+            ++c.va_shares;
+            c.va_rows += rows;
+            ++va_next;
+            kick(s);
+            return true;
+        };
+        const auto va_run = [&](int v0, int v1) -> bool {
+            if (va && va_cur < va_sh.size() && va_sh[va_cur].v0 == v0 && va_sh[va_cur].v1 == v1) {
+                VaShare& sh = va_sh[va_cur++];
+                if (sh.ahead) {
+                    for (const Chunk::VaRec& r : sh.rec) {
+                        if (c.acc64 != nullptr && chunk_par())
+                            moe_combine_x(c.acc64, r.y, c.pos, c.rw, T, vx.k_exp, r.a, r.a + r.nrows, g.dim, s);
+                        else
+                            moe_combine(c.acc, r.y, c.pos, c.rw, T, vx.k_exp, r.a, r.a + r.nrows, g.dim, s);
+                    }
+                    return true;
+                }
+                if (va_next < va_cur) va_next = va_cur;   // (never ahead of one run in place)
+            } else if (va) {   // (the schedule is the loop's own: out of step, a share computed ahead would be lost)
+                err = "DS4_VA_MB: the VRAM shares are out of step (layer " + std::to_string(L0.il) + ")";
+                return false;
+            }
+            return run_vram(d, c, L0, vx, vx, b.data(), v0, v1, T, err);
+        };
         while (c.n_comp < le) {
             // a batch's bounds are fixed by the stream alone (bmax items, never across the ring's end), never by what
             // has landed: the experts' outputs are summed batch after batch (the VRAM ones' shares between them), so
@@ -9686,6 +9766,7 @@ struct Model::Impl {
             const size_t i0 = c.n_comp, i1 = std::min({le, i0 + bmax, (i0 / R + 1) * R});
             if (!flow_pump(c, err)) return false;
             if (c.n_dma < i1) {   // not all of the batch landed: wait for a read, or for a staging slot's copy
+                if (va && !va_ahead()) return false;   // (DS4_VA_MB: the device works on a later VRAM share meanwhile)
                 const double tw = now_ms();
                 kick(s);
                 if (c.n_read > c.n_dma) c.io->wait_any(500);
@@ -9751,13 +9832,11 @@ struct Model::Impl {
             c.n_comp = i1;
             if (!flow_pump(c, err)) return false;
             const int v_to = (int) ((int64_t) L0.pv_n * (int64_t) (c.n_comp - lb) / (int64_t) std::max<size_t>(1, n_lay));
-            if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, v_to, T, err)
-                        : run_vram(d, c, L0, vx, vx, b.data(), v_done, v_to, T, err)))
+            if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, v_to, T, err) : va_run(v_done, v_to)))
                 return false;
             v_done = v_to;
         }
-        if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, L0.pv_n, T, err)
-                    : run_vram(d, c, L0, vx, vx, b.data(), v_done, L0.pv_n, T, err)))
+        if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, L0.pv_n, T, err) : va_run(v_done, L0.pv_n)))
             return false;
         while (c.base < c.n_comp && c.items.size() > 4096) {   // (done with: read, copied and used)
             flow_unpin(c.items.front());
@@ -10299,6 +10378,17 @@ struct Model::Impl {
                 write_bc64_kernel<<<1, 64, 0, d.st>>>(c.xw.bounds, bp, 2);
                 max_rows = nrows;
             }
+            // (DS4_VA_MB: a piece computed ahead - its output into the stash, its add recorded for later)
+            float* const va_y_save = c.y;
+            if (nrows > 0 && c.va_rec != nullptr) {
+                c.y = c.va_base + c.va_off / sizeof(float);
+                c.va_off += ((size_t) nrows * D * sizeof(float) + 255) & ~(size_t) 255;
+            }
+            struct VaBack {
+                Chunk& c;
+                float* y;
+                ~VaBack() { c.y = y; }
+            } va_back{c, va_y_save};
             if (nrows > 0) {
                 x3::SetArgs sa;
 #if defined(MAYA_USE_HIP)
@@ -10415,7 +10505,9 @@ struct Model::Impl {
                     std::fwrite(yv.data(), 4, yv.size(), dump_y);
                     std::fflush(dump_y);
                 }
-                if (c.acc64 != nullptr && chunk_par())
+                if (c.va_rec != nullptr)   // (DS4_VA_MB: added where the share would have run)
+                    c.va_rec->push_back({a, nrows, c.y});
+                else if (c.acc64 != nullptr && chunk_par())
                     moe_combine_x(c.acc64, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
                 else
                     moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
@@ -25676,6 +25768,25 @@ struct Model::Impl {
             }
             c.pf = false;
             c.pf_n = 0;
+            c.va_on = false;
+            c.va_bytes = 0;
+            if (tail && w4.va_mb > 0) {   // (DS4_VA_MB: the tail's end, at most a quarter of it)
+                const size_t want = ((size_t) (w4.va_mb * 1048576.0)) & ~(size_t) 255;
+                const size_t keep = std::max<size_t>(c.ring_base_bytes(), (c.rr_bytes / 4) * 3);
+                const size_t room = c.rr_bytes > keep ? (c.rr_bytes - keep) & ~(size_t) 255 : 0;
+                const size_t vb = std::min(want, room);
+                if (vb >= ((size_t) g.dim * 4 * 64)) {   // (64 rows at least)
+                    c.rr_bytes = (c.rr_bytes - vb) & ~(size_t) 255;
+                    c.va_base = (float*) (c.rr_base + c.rr_bytes);
+                    c.va_bytes = vb;
+                    c.va_on = true;
+                }
+                if (!va_said[di % 8]) {
+                    va_said[di % 8] = true;
+                    std::fprintf(stderr, "ds4 va: CUDA%d VRAM experts computed ahead (DS4_VA_MB): %.0f MB stash%s\n",
+                                 devs[di].id, c.va_bytes / 1048576.0, c.va_on ? "" : " - off: no room");
+                }
+            }
             if (tail && w4.pf_mb > 0) {   // (DS4_PF_CACHE: the tail's end, whole slots of the device's widest part)
                 size_t us = 0;
                 for (const Layer& l : L)
@@ -25718,6 +25829,7 @@ struct Model::Impl {
     }
     bool w4_ring_said[8] = {};
     bool pf_said[8] = {};
+    bool va_said[8] = {};
     // (w4pre) the device's side of w4_ring_plan, at its run's start with its streams idle: the room cleared after a
     // new layout, the byte ring's state and its events (more than the ring's live items can be)
     bool w4_ring_start(Dev& d, Chunk& c, std::string& err) {
@@ -28320,6 +28432,10 @@ struct Model::Impl {
                              (unsigned long long) c.it_file, fb, fb / std::max(1e-3, ms / 1000.0), db, bb,
                              (unsigned long long) c.it_ram, rb, hps, lcs, (unsigned long long) c.it_spec,
                              (unsigned long long) c.it_spec_unused, c.wait_ms);
+                if (c.va_on)
+                    std::fprintf(stderr, "ds4 prompt stream, CUDA%d: VRAM experts computed ahead (DS4_VA_MB): %llu shares, "
+                                         "%llu rows\n",
+                                 devs[di].id, (unsigned long long) c.va_shares, (unsigned long long) c.va_rows);
                 if (c.pf)
                     std::fprintf(stderr, "ds4 prompt stream, CUDA%d: read-ahead cache (DS4_PF_CACHE): %llu experts read "
                                          "ahead, %llu landed, %llu of them used, %llu picked before they landed, %llu "
