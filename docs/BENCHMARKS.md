@@ -292,6 +292,36 @@ precedence over the matching `DS4_...` variable. The two switches are independen
   leaves IQ2_FAST off until explicitly enabled. Without the restriction
   IQ2_FAST retains its original coverage. Cached down rows are unchanged.
   Dispatch and fast-row accounting use the same eligibility check.
+* `MAYA_DS4_IQ2_FAST2=1` (default off) takes a second AVX2 form of the same
+  raw IQ2_XXS / IQ2_XS / IQ2_S down rows (`iq2v::fast_down2`). It packs Q8_K
+  per pass like IQ2_FAST but takes up to eight tokens per pass (nt 1–16 are
+  cut into balanced passes: 9 = 5 + 4, 13 = 7 + 6, never 4 + 1), decodes the
+  next block ahead and keeps the eight chunk sums of a token in registers. It
+  is bit-exact to ggml-cpu's dot like the other forms (same int32 lanes, same
+  float steps) and needs F16C. IQ2_FAST2 wins over IQ2_FAST where both are on.
+  `iq_cpu_iq2_fast2_live(0 / 1 / -1)` is its live override (as
+  `iq_cpu_switches`'). The `DS4_LIVE_TUNE` key lives in `ds4_model.cu` and
+  is not wired here.
+* `MAYA_DS4_IQ2_SELECT=<spec>` (default unset) names, per format, the token
+  counts that take IQ2_FAST2 (else IQ2_FAST): `xxs:5-16|xs:2-16|s:5,7-16`
+  (`;` separates formats too; widths `n`, `a-b` within 1–16, `all`, `none`; a
+  format left out takes none). It generalises `MAYA_DS4_IQ2_SELECTIVE`, which
+  is its fixed table and keeps working without it. A spec that does not parse
+  is reported once and ignored. The table is static: nothing is timed at run
+  time. The spec above is what the Haswell development box measured as >= 3 %
+  faster than the lane's default rows in every repeat at 14 and 18 threads;
+  the Broadwell box has to confirm it.
+* IQ1_S gate/up row variants. Each is off by default and reads `MAYA_DS4_<NAME>` first, then `DS4_<NAME>`. Each is bit-exact
+  to the rows it replaces and needs no stored copy:
+  * `MAYA_DS4_IQ1_FAST8=1` extends the existing `MAYA_DS4_IQ1_FAST` (packed activations, 1–4 tokens) to 5–16 tokens. It
+    takes up to eight tokens per pass. Calls of 1–4 tokens still follow `MAYA_DS4_IQ1_FAST`.
+  * `MAYA_DS4_IQ1_PF=1` makes the raw IQ1_S rows prefetch, for each block, the lines of the same block two rows ahead while they work on the
+    current one. With `MAYA_IQ1S_MULTI=1` it also takes the one-token calls that otherwise go to ggml-cpu's dot.
+  * `MAYA_DS4_IQ1X_PF=1` does the same for the iq1x recode.
+
+  These rows only run where the IQ1_S own rows run. On the TP2 path that means `DS4_IQ1S_ROWS=1`, or `MAYA_IQ1S_MULTI=1`
+  for calls of two or more tokens. Otherwise ggml-cpu's dot computes IQ1_S and the switches have no effect.
+  `ds4_lane_bench --replay` reports the jobs per kernel, so check that the candidate actually ran.
 * In serve mode, set either switch in the `DS4_LIVE_TUNE` file for the next
   request boundary. The prefixed key wins within the file. Removing a key
   on reload restores its environment value. Switching the LUT on needs the
@@ -322,6 +352,14 @@ for on in 0 1 1 0; do
   MAYA_DS4_IQ2_FAST=$on numactl -N0 -m0 ./ds4_iq2_rows_test --bench --threads 14
 done
 ```
+
+`ds4_iq2_rows_test --bench --threads N` times, for nt 1–16, the lane's
+default rows (`def`: `iq_cpu_down` as the switches leave it), ggml-cpu's dot
+(`ggml`), IQ2_FAST (`fast`) and IQ2_FAST2 (`fast2`); the kernels take turns
+within each nt. `--kernels`, `--formats xxs,xs,s`, `--nt a-b` and `--width`
+narrow a run (keep each run under three minutes under the bench lock).
+`--abba SPEC` runs A B B A of the default against FAST2 + `SELECT=SPEC`
+through the live switches and prints the ratio per format and token count.
 
 Compare median ns/block separately for each token count. Use IQ1 width
 5120 and IQ2 shape 5120×2304. The IQ1 test always prints raw and iq1x and
@@ -380,6 +418,232 @@ Use measured `--bw iq1_lut=...` for a lane census containing cache kind 5.
 ## Lane census (where the CPU lane's time goes)
 
 `DS4_LANE_CENSUS=<file>` (off by default) counts, per layer and expert, the decode lane's calls, rows and how many of them the recode cache served. The engine writes the file every `DS4_LANE_CENSUS_SEC` seconds (60) and at exit. `python3 engine/tools/ds4_lane_census.py <file> --bw iq1_s=…,iq1x=…` turns it into lane time by format, heat concentration, the ms per step that more recode budget would save (best value per GB first), how well the current recode budget is spent, and how much RAM cold copies hold. Calibrate `--bw` (GB/s per socket, in each format's own bytes) on the box with `ds4_iq1_fast_test --bench` and `ds4_iq2_rows_test --bench`.
+
+### Replay bench (census profile)
+
+`ds4_lane_bench --replay` times the CPU lane on the calls a real decode made, without a model, a GPU or any prompt: the
+census's *shape* (format per layer, experts per call, tokens per expert, expert reuse, heat) is replayed on synthetic
+weights through the same `gg::iq_cpu_*` entry points the engine uses, so every kernel switch runs through the real dispatch.
+
+1. Count on the box. The totals of `DS4_LANE_CENSUS` are enough (the histograms are then estimated and marked `est=1`);
+   `DS4_LANE_CENSUS_GROUPS=1` (`MAYA_DS4_` first, off by default, no engine decision reads it) adds the counted ones:
+   tokens per expert (`G`), experts per call (`C`), reuse distance in lane calls (`R`):
+   `MAYA_DS4_LANE_CENSUS=/tmp/census.csv MAYA_DS4_LANE_CENSUS_GROUPS=1 maya-ds4 ...`
+2. Export the anonymised profile (counts only, no expert ids, tokens or prompts):
+   `python3 engine/tools/ds4_lane_census.py /tmp/census.csv --export-profile lane_profile.txt`
+   (`--synthetic --seed 7 --layers 8 --export-profile out.txt` writes a plausible one; `engine/tests/data/ds4_lane_profile_ci.txt` is CI's).
+3. Replay it, one socket (14 cores) or both, after a 65 s warm-up, ABBA / BAAB of live switches over an identical sequence:
+
+```bash
+numactl -N0,1 -m0,1 build/cpu/ds4_lane_bench --replay lane_profile.txt --seed 1 --steps 100 --parts 2 --threads 28 \
+  --warmup-s 65 --abba "iq1_lut=0;iq1_lut=1" --rounds 3 --recode iq1_lut --recode-mb 400 --json replay.jsonl
+numactl -N0 -m0 build/cpu/ds4_lane_bench --replay lane_profile.txt --parts 1 --threads 14 --check --recode iq1x --recode-mb 400
+```
+
+`--parts 2` is the engine's NUMA split (part X: gate / up rows `FF/2`, down rows `E/2`, weights on node X, one pool a node on
+its physical cores). `--abba "<A>;<B>"` takes comma lists of live switches (`name=value`; `iq1_lut`, `iq2_fast`; one line in
+`ds4_iq_cpu.cpp`'s `kLive` adds a switch; unnamed ones stay on their environment). A round is ABBA then BAAB; every segment
+replays the same steps, and the arms' output hashes must be bit-identical (exit 3 otherwise). `--check` runs the sequence once
+and compares every arm and the recoded copies with a raw control (all live switches 0, no recoded copy). `--recode iq1x|iq1_lut|none`
+with `--recode-mb` emulates the recode cache (`--recode-policy prof`: the engine's preload, `(heat+1) x 2.5` for iq1x / iq1_lut
+layers, x 1.0 others, greedy to the budget; reported in bytes). Same `--seed` = same sequence (the hash is printed); the
+generator uses its own PRNG. Each layer samples by heat among experts whose last use falls in the drawn reuse bucket.
+An empty bucket falls back to the remaining heat. The summary counts distinct layer/expert pairs and shared pool
+experts per step and overall. Each arm reports row jobs by raw format and recoded or fast kernel so you can check
+which switches actually ran.
+
+Weights are a pool of `--experts-per-layer P` experts per distinct format pair (layers with the same pair share it; the
+default keeps the set near 400 MB, far above L3 so it streams from DRAM; a real expert comes back ~40 layers later, never
+cache-resident, so reuse only matters for which experts the recode cache holds). Tokens per expert above 8 are split into
+entries of 8 (`kMxCpuMaxN`), as the chunk path does. MXFP4 layers are skipped. The batches are the steps arrangement
+(`DS4_CPU_FLOW=0`): same jobs and arithmetic as the flow tickets, but the phases do not overlap, so they time apart.
+
+Columns (ms a decode step = one pass over all replayed layers; median, min, max, IQR over steps and segments):
+`total` the calls' wall; `x-quant`, `h-quant` the serial activation quantisations on the caller; `gate/up`, `down` the phases'
+wall; `dispatch ovh` phase wall minus the busiest thread's job time (pool start, tail, stragglers); `wait` threads x phase wall
+minus all job time (idle threads); `kernel (sum)` the job times summed over threads. Then the call wall (median, IQR), per
+format pair, and per tokens-per-expert bucket the entries' kernel time (gate/up, down, per token; summed over threads), and the
+B/A ratio of the steps' median `total` for each adjacent segment pair and its median.
+
+A kernel gain measured here is the lane's, not the model's: the lane is ~40 layers x ~3 experts of a decode step that also
+spends time on GPU work, transfers and waits, so a few percent here is a fraction of that in tok/s. Decide on repeated ABBA,
+never on one run; the CI profile is synthetic, so use a census of the box for numbers worth quoting.
+
+### Recode plan (`MAYA_DS4_Q4X_PLAN=gain`)
+
+The recode cache's preload ranks experts by `(profile hits + 1) x 2.5` (iq1x / iq1_lut layers) or `x 1.0` and converts both roles
+(gate+up, down) of every pick. `MAYA_DS4_Q4X_PLAN=gain` (fallback `DS4_Q4X_PLAN`; off by default: unset = the score above, byte for
+byte) instead plans over *roles*: a copy of one expert's gate+up or down is worth
+
+```
+saving = horizon x rate x sum_nt share(nt) x blocks x (t_raw(role, kind, nt) - t_recoded(role, kind, nt))
+build  = conversion ns a block x blocks x nodes / conversion threads
+```
+
+and the roles with the most `(saving - build)` per byte are taken under the same slab cap (`MAYA_DS4_Q4X_GB` x
+`MAYA_DS4_Q4X_PRELOAD` %). A role whose recoded form is not faster than the raw rows at the token counts it will see, or too cold to
+repay its build within the horizon, is never chosen; a pick may hold gate+up only or down only (the lane serves `gu_p` / `dn_p`
+independently). The rate is the layer's `entries_per_layer_step` (3) spread by the profile's hits; the token mix is a documented
+default (the CI profile's). Runtime promotion (`MAYA_DS4_Q4X_HITS`) is unchanged: it fills what the preload left, whole experts,
+never evicts. The preload logs `ds4: recode plan (gain): ...` with the bytes and the expected saving a decode step. Code:
+`src/ds4/ds4_recode_plan.hpp` (pure C++, tests in `tests/ds4_recode_plan_test.cpp`).
+
+The gain table is ns a 256-weight block, raw and recoded, per role, kind (1 q4x, 2 iq1x, 3 / 4 q4x16, 5 iq1_lut) and tokens an entry.
+The built-in one was measured on the dev machine (Haswell-EP): **calibrate your own** on the box, one socket, idle, under the bench
+lock, then point the engine at it:
+
+```bash
+numactl -N0 -m0 build/cpu/ds4_lane_bench --gain-calibrate gain.csv --threads 14      # ~10 s; --only gu:2,dn:1 for a subset
+MAYA_DS4_Q4X_PLAN=gain MAYA_DS4_Q4X_GAIN=gain.csv MAYA_DS4_Q4X_GB=... maya-ds4 ...
+```
+
+`--gain-calibrate` streams whole experts' matrices (more than L3) through the lane's 64-row jobs for nt = 1..8, raw rows (the
+production dispatch with the environment's switches) against each recoded form, and writes the median of the passes.
+Raw IQ1_S defaults to `--iq1s-rows 0` like TP2. Pass `--iq1s-rows 1` to match an engine running with
+`DS4_IQ1S_ROWS=1`. The bench prints this setting. Keep other overrides such as `MAYA_IQ1S_MULTI` consistent with the engine.
+The CSV
+(`#` comments; a file replaces the built-in points of every `(role, kind)` it mentions, interpolating between the nt it gives):
+
+```
+gain,<gu|dn>,<kind 1-5>,<nt 1-16>,<raw ns a block>,<recoded ns a block>
+conv,<kind 1-5>,<ns a block, one thread's conversion>
+param,<horizon_steps|entries_per_layer_step|conv_threads>,<value>     # defaults 20000, 3, 16
+```
+
+A malformed file is reported (`ds4: recode plan: <file>: line N: ...`) and the built-in table stays. Offline, the replay bench
+compares the policies at an identical byte budget: `--recode-policy prof|gain [--recode-gain gain.csv] [--recode-horizon N]
+--recode-pct P` (P % of what every candidate needs; `--recode-mb` as before), `--recode-seed S` (the policy sees seed S's hot set
+while the replay runs another: the hot set moved), `--job-rows GU,DN` and `--act-local` (job size / remote-activation
+sensitivity, bench only). Use `numactl -N1 -m1 ... --parts 1 --threads 14` on a machine whose node 0 is short of RAM: a part that
+spills to the other node (`MPOL_PREFERRED`) makes the recoded copies, allocated last, slower than they are.
+
+### Offline lane results (Dec 18, 2026, development box)
+
+**This is not the production box.** The development machine is 2× Xeon E5-2699 v3 (Haswell-EP: same AVX2 + FMA + BMI2 ISA as
+Broadwell, 18 cores and 45 MB L3 per socket, DDR4). The replay uses the synthetic CI profile
+(`engine/tests/data/ds4_lane_profile_ci.txt`: 8 layers, IQ1_S gate/up with IQ2_XXS / IQ2_XS / IQ2_S down), seed 1, 390 MB of
+weights. That is about 20 pool experts (~150 MB) per step, so the data is read from DRAM. No recode copy was used. Each row
+below is one process:
+
+1. 65 s of warm-up.
+2. ABBA then BAAB, twice (16 segments of identical work). The output hashes of the two arms matched in every segment.
+
+The ratio is B/A of the step's median `total`, taken over the 8 adjacent A/B pairs, as median (min–max). Raw output is in
+[`docs/data/cpu-lane-2026-12-18/`](data/cpu-lane-2026-12-18/).
+
+The arms are live switches, with `MAYA_DS4_IQ2_SELECT='xxs:5-16|xs:2-16|s:5,7-16'` exported and LUT, IQ2_FAST and both PF
+switches set to 0:
+
+| Arm | Live switches | Meaning |
+|---|---|---|
+| `own` | `iq1s_rows=1`, rest 0 | IQ1_S own rows (one-GPU path, or `DS4_IQ1S_ROWS=1`) |
+| `ggml` | `iq1s_rows=0`, rest 0 | IQ1_S through ggml-cpu's dot (TP2 path default) |
+| `cand` | `iq1s_rows=1 iq1_fast=1 iq1_fast8=1 iq2_fast2=1` | all candidates |
+| `iq1` | `cand` without `iq2_fast2` | IQ1 candidates only |
+| `iq2` | `own` + `iq2_fast2=1` | IQ2 candidate only |
+
+| Run | Pinning, threads | A → B | B/A median (min–max) | A ms per step (gate/up, down) | B ms per step (gate/up, down) |
+|---|---|---|---:|---:|---:|
+| own_cand_14a | `-N0 -m0`, 14 | own → cand | **0.925** (0.917–0.931) | 13.10 (7.70, 4.54) | 12.11 (6.99, 4.28) |
+| own_cand_14b | `-N0 -m0`, 14 | own → cand | **0.923** (0.916–0.932) | 13.18 (7.75, 4.58) | 12.18 (7.03, 4.31) |
+| own_iq1_14 | `-N0 -m0`, 14 | own → iq1 | 0.946 (0.937–0.949) | 13.21 (7.75, 4.58) | 12.47 (7.02, 4.61) |
+| own_iq2_14 | `-N0 -m0`, 14 | own → iq2 | 0.974 (0.966–0.979) | 13.16 (7.73, 4.58) | 12.83 (7.72, 4.27) |
+| own_cand_18 | `-N0 -m0`, 18 | own → cand | 0.948 (0.914–0.980) | 11.14 (6.38, 3.92) | 10.50 (5.91, 3.72) |
+| own_cand_28 | `-N0,1 -m0,1`, 28, 2 parts | own → cand | 0.937 (0.928–0.987) | 7.46 (4.16, 2.43) | 7.10 (3.92, 2.30) |
+| own_cand_1 | `-C2 -m0`, 1 | own → cand | 0.914 (0.853–0.975) | 127.3 (82.3, 45.0) | 117.9 (75.4, 41.7) |
+| ggml_cand_14 | `-N0 -m0`, 14 | ggml → cand | **0.586** (0.582–0.589) | 20.75 (15.22, 4.59) | 12.15 (7.01, 4.31) |
+| ggml_cand_28 | `-N0,1 -m0,1`, 28, 2 parts | ggml → cand | 0.598 (0.593–0.611) | 11.43 (8.15, 2.39) | 6.85 (3.76, 2.26) |
+| ggml_cand_1 | `-C2 -m0`, 1 | ggml → cand | 0.534 (0.518–0.561) | 216.8 (170.3, 44.8) | 116.1 (74.1, 41.5) |
+
+Other phases, both arms, 14 threads:
+
+| Phase | ms per step |
+|---|---:|
+| Activation quantisation (x + h) | ~0.80 |
+| Dispatch overhead | ~0.05 |
+| Wait (idle threads × phase wall) | ~6 |
+
+The idle share comes from small groups: most entries have 1–2 tokens.
+
+Memory: weights were 390.1 MB in every arm. The candidates add no stored copies, only per-call scratch. An earlier campaign, before the review fixes, gave the same ratios within ±0.02 (0.928, 0.596,
+0.950, 0.976, 0.935, 0.616, 0.896, 0.552).
+
+What this does and does not say:
+
+* Against the IQ1_S own rows, the candidates take **6–9 % off the lane's wall** here. Two thirds of that comes from IQ1
+  (FAST + FAST8) and one third from IQ2_FAST2. This is short of a 15 % target.
+* Against ggml-cpu's IQ1_S dot, the candidates take about **40 %** off. On this machine ggml-cpu's dot is about 2× slower
+  than the own rows at every token count, including one token. A source comment in `own_nt` claims the opposite for
+  Broadwell at nt = 1 ("native wins"). That claim and the path the box actually runs (`DS4_IQ1S_ROWS`, `MAYA_IQ1S_MULTI`)
+  decide which of the two rows applies. Measure it on the box with the campaign below.
+* These are lane numbers from a synthetic profile on another CPU. Do not derive model tok/s from them (see the replay
+  section above).
+
+Kernel microbenchmarks (one socket, 14 threads, ns per 256-weight block, ABBA medians; IQ1 width 5120, IQ2 5120×2304):
+
+| Kernel | Result |
+|---|---|
+| IQ1_FAST vs raw IQ1_S | −9 to −13 % at nt 2–4; about −4 % at nt 1 |
+| IQ1_FAST8 vs raw IQ1_S | −8 to −13 % at nt 6–16; nt 5 is within noise |
+| IQ2_FAST2 + SELECT vs lane default | in-spec cells 0.69–0.90 (XS 2–16: 0.69–0.76; XXS / S 5–16: 0.69–0.90); out-of-spec cells 1.00 ± 0.02 |
+| IQ1_PF | −3 to −4 % at nt 1 on an idle socket, inconsistent under contention |
+| IQ1X_PF | no consistent gain |
+| `iq1_lut` vs iq1x | never faster at any nt |
+
+Negative results (built, measured, not kept):
+
+* For IQ1:
+  * Broadcast + blend unpacking, `vpgatherqq` grid loads, fused gate + up over two rows, and a joint-unpack LUT across tokens.
+  * Chunk pairing, which was not bit-exact.
+* For IQ2: IQ2_S under IQ2_FAST loses because GCC turns its index loads into `vpextrw`. FAST2 at 1–4 tokens gains at most
+  0–8 % (except IQ2_XS at 2–4), so those widths stay on the proven rows.
+* For the recode budget: iq1x is DRAM-bound at nt = 1 from about 8 threads, so a recode only pays at nt ≥ 3.
+* For the plan: `MAYA_DS4_Q4X_PLAN=gain` against the profile preload at the same byte budget was 3–14 % faster in the replay
+  with about half the bytes and build time. Against no recode it was a wash on the CI profile and about −10 % on a
+  high-token profile.
+* `--act-local` (node-local activations) was slower. Job rows gu 8 / dn 64 looked about 4 % better in 2 repeats. That is not
+  a result, and the engine is unchanged.
+
+Gaps:
+
+* No Broadwell, so the E5-2680 v4's 14 cores, DDR4-2133 and pdep timing are unmeasured.
+* No real census, so the token and reuse mix is synthetic.
+* The flow tickets' overlap of the GU, Q and DN phases is not replayed; the replay runs the steps arrangement.
+* The MSVC build is unverified.
+* IQ1_PF is unproven.
+* No GPU window, so the engine path was not timed end to end.
+
+#### Reproducing on the box
+
+One command runs the correctness checks (exit 2 before any timing if one fails), the replay ABBA runs on one socket, both
+sockets and one thread, the kernel microbenchmarks and a `MAYA_DS4_Q4X_GAIN` calibration. It takes about 40 min. Run it on an
+idle box, from the repository root, with a CPU build directory or the unpacked CI artifact `ds4-cpu-benches`:
+
+```bash
+engine/tools/ds4/cpu_lane_campaign.sh build/cpu lane-campaign-$(hostname)-$(date +%Y%m%d) \
+  --profile lane_profile.txt        # optional: a profile exported from the box's census (default: the CI profile)
+```
+
+`--dry-run` prints the commands and `--quick` is a 5-minute smoke test. `summary.txt` lists the B/A median per run, and every
+run's `.txt` / `.jsonl`, `env.txt` and `gain14.csv` are in the output directory.
+
+#### A/B for the next GPU window
+
+This uses the resident A/B protocol above: warm, control, candidate, candidate, control, the planner fixed, and identical IDs
+and pair logits required. Keep all GPU, CUDA Graph, session and draft settings as in production.
+
+```bash
+# control: production environment unchanged
+# candidate (CPU kernels only; everything else identical):
+DS4_IQ1S_ROWS=1 MAYA_DS4_IQ1_FAST=1 MAYA_DS4_IQ1_FAST8=1 \
+MAYA_DS4_IQ2_FAST2=1 MAYA_DS4_IQ2_SELECT='xxs:5-16|xs:2-16|s:5,7-16'
+```
+
+If the box already runs `DS4_IQ1S_ROWS=1` or `MAYA_IQ1S_MULTI=1`, keep that in both arms and add only the other four. Use
+the campaign's `s14_ggml_cand` and `s14_own_cand` ratios to predict which case applies. Optional later arms, one change at a time:
+
+* `MAYA_DS4_Q4X_PLAN=gain MAYA_DS4_Q4X_GAIN=gain14.csv` against the current preload, with the same `MAYA_DS4_Q4X_GB`.
+* `MAYA_IQ1S_MULTI=1 MAYA_DS4_IQ1_PF=1` instead of `DS4_IQ1S_ROWS=1`.
 
 ### DeepSeek answer boundaries (#1392)
 

@@ -112,12 +112,40 @@ void iq_cpu_q4x16_down(const IqCpu& f, const uint8_t* down, const void* const* h
                        int r1);
 /// Decode experiments. -1 restores the environment, 0/1 override at request boundaries.
 void iq_cpu_switches(int lut, int fast);
+/// One live switch by name (iq_cpu_live_name lists them; a new one is a line in ds4_iq_cpu.cpp's kLive):
+/// value -1 = back to its environment switch, 0 / 1 force it; false for an unknown name or value.  For in-process A/B
+/// benches (not the engine).
+bool iq_cpu_live_set(const char* name, int value);
+int iq_cpu_live_count();
+const char* iq_cpu_live_name(int i);   // (the registry's names, 0 <= i < iq_cpu_live_count())
 bool iq_cpu_iq1_lut_enabled();
+/// IQ1_S row variants (each default off; MAYA_DS4_<NAME> / DS4_<NAME> in the environment, bit-exact like the rows they
+/// replace). kIq1Pf: the raw rows prefetch the next row's lines while they work on this one (MAYA_DS4_IQ1_PF);
+/// kIq1xPf: the same for the iq1x recode (MAYA_DS4_IQ1X_PF); kIq1Fast8: IQ1_FAST's packed-activation rows for 5-16
+/// tokens, up to eight a pass (MAYA_DS4_IQ1_FAST8; one to four tokens stay with MAYA_DS4_IQ1_FAST).
+/// The setter takes -1 (the environment's value), 0 or 1.
+enum Iq1Variant { kIq1Pf = 0, kIq1xPf, kIq1Fast8, kIq1Variants };
+void iq_cpu_iq1_variant_set(int variant, int value);
+bool iq_cpu_iq1_variant(int variant);
 bool iq_cpu_iq2_fast_enabled();
 bool iq_cpu_iq2_fast_ok(int type);
 /// Restrict the IQ2_FAST switch to measured AVX2 wins. Shared by dispatch and lane accounting.
 bool iq_cpu_iq2_selective();
 bool iq_cpu_iq2_fast_use(int type, int nt);
+/// MAYA_DS4_IQ2_FAST2 (default off): the second AVX2 form of the IQ2 down rows (iq2v::fast_down2), live override as
+/// iq_cpu_switches' (-1 restores the environment). fast2_ok: whether it gave ggml-cpu's bits here (a one-time check).
+bool iq_cpu_iq2_fast2_enabled();
+void iq_cpu_iq2_fast2_live(int on);
+bool iq_cpu_iq2_fast2_ok(int type);
+/// MAYA_DS4_IQ2_SELECT=<spec> (default unset: nothing changes) names the widths each IQ2 format takes the fast kernel
+/// (FAST2's, else FAST's) at, e.g. "xxs:1-4,8;xs:2-4;s:none"; a format left out takes none.  Formats xxs, xs, s;
+/// widths: n, a-b (1-16), all, none.  A bad spec is reported once and ignored.  It replaces IQ2_SELECTIVE's table.
+/// parse: spec -> the bit masks (bit nt) of IQ2_XXS, IQ2_XS, IQ2_S; select_live: a live spec (nullptr: the
+/// environment's), false when it does not parse.
+bool iq_cpu_iq2_select_parse(const char* spec, uint32_t masks[3], std::string* err);
+bool iq_cpu_iq2_select_live(const char* spec);
+/// The AVX2 down kernel for (type, nt) of one down call: 0 the lane's usual rows, 1 IQ2_FAST's, 2 IQ2_FAST2's.
+int iq_cpu_iq2_down_kernel(int type, int nt);
 /// IQ1_S gate/up recode. Allocate row_bytes(n) * round_up(rows, 16).
 bool iq_cpu_iq1_lut_ok(int type);
 size_t iq_cpu_iq1_lut_row_bytes(int n);

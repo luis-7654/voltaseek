@@ -42,6 +42,7 @@
 #define IQX_TARGET(s)
 #endif
 #define IQ_AVX2 IQX_TARGET("avx2,fma")
+#define IQ_AVX2F IQX_TARGET("avx2,fma,f16c")
 // AVX-VNNI's intrinsics: GCC 11, Clang 12, MSVC 2022 (as ds4_gguf_cpu.cpp's MXFP4 tier)
 // (MAYA_NO_AVXVNNI: the assembler has no AVX-VNNI - Rocky / RHEL 9's binutils 2.35 - so the tier is left out,
 //  vnni_form() says so and the AVX2 form runs in its place; CMake checks it)
@@ -152,6 +153,7 @@ constexpr Tabs kT{};
 #include "iq2v_avx2.inc"
 #endif
 #include "iq2v_down.inc"
+#include "iq2v_down2.inc"
 #endif
 
 // ---- the AVX-512 form (3)
@@ -349,6 +351,22 @@ void fast_down(int type, const uint8_t* w, size_t rb, int n, const void* const* 
     for (int t = 0; t < nt; t += 4) {
         const auto fn = nt - t >= 4 ? down::run<4> : nt - t == 3 ? down::run<3> : nt - t == 2 ? down::run<2> : down::run<1>;
         fn(type, w, rb, n / QK_K, act + t, out + t, r0, r1);
+    }
+}
+
+void fast_down2(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out,
+                int r0, int r1) {
+    // balanced passes of at most kMax tokens (9 = 5 + 4, 13 = 7 + 6, 15 = 8 + 7: a block is decoded once a pass, so
+    // no 4 + 1 or 6 + 1 split that decodes it again for one token)
+    const int groups = (nt + down2::kMax - 1) / down2::kMax;
+    int t = 0;
+    for (int g = 0; g < groups; ++g) {
+        const int c = (nt - t) / (groups - g) + ((nt - t) % (groups - g) != 0);
+        using F = void (*)(int, const uint8_t*, size_t, int, const void* const*, float* const*, int, int);
+        static constexpr F fns[9] = {nullptr, down2::run<1>, down2::run<2>, down2::run<3>, down2::run<4>, down2::run<5>,
+                                     down2::run<6>, down2::run<7>, down2::run<8>};
+        fns[c](type, w, rb, n / QK_K, act + t, out + t, r0, r1);
+        t += c;
     }
 }
 

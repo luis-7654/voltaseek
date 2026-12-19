@@ -23,6 +23,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -54,7 +55,9 @@
 namespace maya::ds4::gguf {
 
 namespace {
-std::atomic<int> live_iq1_lut{-1}, live_iq2_fast{-1};
+std::atomic<int> live_iq1_lut{-1}, live_iq2_fast{-1}, live_iq2_fast2{-1};
+std::atomic<uint64_t> live_iq2_select{0};   // (0: the environment's; else iq2_select_pack)
+std::atomic<int> live_iq1_variant[kIq1Variants] = {-1, -1, -1};
 
 bool iq_switch(const char* primary, const char* alias) {
     const char* v = std::getenv(primary);
@@ -67,10 +70,50 @@ void iq_cpu_switches(int lut, int fast) {
     live_iq1_lut.store(lut, std::memory_order_relaxed);
     live_iq2_fast.store(fast, std::memory_order_relaxed);
 }
+// Live switches for the in-process A/B benches (ds4_lane_bench --replay): one line a switch below, name -> its override.
+// (iq1s_rows: the engine's own switch, iq_cpu_iq1s_rows - 0 = ggml-cpu's dot for IQ1_S, as on the TP2 path unless
+//  DS4_IQ1S_ROWS=1; -1 = its default, on)
+namespace {
+std::atomic<int> live_iq1_fast{-1};
+struct LiveSwitch {
+    const char* name;
+    std::atomic<int>* live;
+    void (*set)(int);
+};
+const LiveSwitch kLive[] = {{"iq1_lut", &live_iq1_lut, nullptr}, {"iq2_fast", &live_iq2_fast, nullptr},
+                            {"iq2_fast2", &live_iq2_fast2, nullptr}, {"iq1_fast", &live_iq1_fast, nullptr},
+                            {"iq1_pf", &live_iq1_variant[kIq1Pf], nullptr},
+                            {"iq1x_pf", &live_iq1_variant[kIq1xPf], nullptr},
+                            {"iq1_fast8", &live_iq1_variant[kIq1Fast8], nullptr},
+                            {"iq1s_rows", nullptr, [](int v) { iq_cpu_iq1s_rows(v != 0); }}};
+}  // namespace
+bool iq_cpu_live_set(const char* name, int value) {
+    if (name == nullptr || value < -1 || value > 1) return false;
+    for (const LiveSwitch& l : kLive)
+        if (std::strcmp(name, l.name) == 0) {
+            if (l.live != nullptr) l.live->store(value, std::memory_order_relaxed);
+            else l.set(value);
+            return true;
+        }
+    return false;
+}
+int iq_cpu_live_count() { return (int) (sizeof kLive / sizeof kLive[0]); }
+const char* iq_cpu_live_name(int i) { return i >= 0 && i < iq_cpu_live_count() ? kLive[i].name : nullptr; }
 bool iq_cpu_iq1_lut_enabled() {
     static const bool env = iq_switch("MAYA_DS4_IQ1_LUT", "DS4_IQ1_LUT");
     const int live = live_iq1_lut.load(std::memory_order_relaxed);
     return live < 0 ? env : live != 0;
+}
+void iq_cpu_iq1_variant_set(int v, int value) {
+    if (v >= 0 && v < kIq1Variants) live_iq1_variant[v].store(value, std::memory_order_relaxed);
+}
+bool iq_cpu_iq1_variant(int v) {
+    static const bool env[kIq1Variants] = {iq_switch("MAYA_DS4_IQ1_PF", "DS4_IQ1_PF"),
+                                           iq_switch("MAYA_DS4_IQ1X_PF", "DS4_IQ1X_PF"),
+                                           iq_switch("MAYA_DS4_IQ1_FAST8", "DS4_IQ1_FAST8")};
+    if (v < 0 || v >= kIq1Variants) return false;
+    const int live = live_iq1_variant[v].load(std::memory_order_relaxed);
+    return live < 0 ? env[v] : live != 0;
 }
 bool iq_cpu_iq2_fast_enabled() {
     static const bool env = iq_switch("MAYA_DS4_IQ2_FAST", "DS4_IQ2_FAST");
@@ -81,6 +124,100 @@ bool iq_cpu_iq2_fast_enabled() {
 bool iq_cpu_iq2_selective() {
     static const bool selective = iq_switch("MAYA_DS4_IQ2_SELECTIVE", "DS4_IQ2_SELECTIVE");
     return selective;
+}
+
+bool iq_cpu_iq2_fast2_enabled() {
+    static const bool env = iq_switch("MAYA_DS4_IQ2_FAST2", "DS4_IQ2_FAST2");
+    const int live = live_iq2_fast2.load(std::memory_order_relaxed);
+    return live < 0 ? env : live != 0;
+}
+void iq_cpu_iq2_fast2_live(int on) { live_iq2_fast2.store(on, std::memory_order_relaxed); }
+
+bool iq_cpu_iq2_select_parse(const char* spec, uint32_t m[3], std::string* err) {
+    const auto fail = [&](const std::string& why) {
+        if (err != nullptr) *err = why;
+        return false;
+    };
+    std::string s;
+    for (const char* c = spec; c != nullptr && *c; ++c)
+        if (!std::isspace((unsigned char) *c)) s += (char) std::tolower((unsigned char) *c);
+    uint32_t out[3] = {0, 0, 0};
+    bool seen[3] = {false, false, false}, any = false;
+    for (size_t pos = 0; pos < s.size();) {
+        size_t semi = s.find_first_of(";|", pos);   // ('|' as ';': a shell / CMake list needs no quoting)
+        if (semi == std::string::npos) semi = s.size();
+        const std::string part = s.substr(pos, semi - pos);
+        pos = semi + 1;
+        if (part.empty()) continue;   // (a trailing or doubled separator)
+        const size_t colon = part.find(':');
+        if (colon == std::string::npos) return fail("'" + part + "': expected <format>:<widths>");
+        const std::string name = part.substr(0, colon);
+        const int k = name == "xxs" || name == "iq2_xxs" ? 0 : name == "xs" || name == "iq2_xs" ? 1
+                    : name == "s" || name == "iq2_s" ? 2 : -1;
+        if (k < 0) return fail("unknown format '" + name + "' (xxs, xs, s)");
+        if (seen[k]) return fail("format '" + name + "' twice");
+        seen[k] = any = true;
+        const std::string w = part.substr(colon + 1);
+        if (w == "none") continue;
+        if (w == "all") {
+            out[k] = 0x1fffeu;
+            continue;
+        }
+        for (size_t q = 0; q <= w.size();) {
+            size_t comma = w.find(',', q);
+            if (comma == std::string::npos) comma = w.size();
+            const std::string item = w.substr(q, comma - q);
+            q = comma + 1;
+            const size_t dash = item.find('-');
+            const auto num = [&](const std::string& t, int& v) {
+                if (t.empty() || t.size() > 2 || t.find_first_not_of("0123456789") != std::string::npos) return false;
+                v = std::atoi(t.c_str());
+                return v >= 1 && v <= 16;
+            };
+            int lo = 0, hi = 0;
+            if (dash == std::string::npos ? !num(item, lo) || (hi = lo, false)
+                                          : !num(item.substr(0, dash), lo) || !num(item.substr(dash + 1), hi) || hi < lo)
+                return fail("bad width '" + item + "' in '" + part + "' (1-16, a-b, all, none)");
+            for (int nt = lo; nt <= hi; ++nt) out[k] |= 1u << nt;
+        }
+    }
+    if (!any) return fail("empty spec");
+    std::memcpy(m, out, sizeof(out));
+    return true;
+}
+namespace {
+uint64_t iq2_select_pack(const uint32_t m[3]) {
+    // (16 bits a format: bit nt - 1 is width nt)
+    return (1ull << 63) | (uint64_t) ((m[0] >> 1) & 0xffffu) | (uint64_t) ((m[1] >> 1) & 0xffffu) << 16 |
+           (uint64_t) ((m[2] >> 1) & 0xffffu) << 32;
+}
+// MAYA_DS4_IQ2_SELECT (read once; an empty value is the same as unset, an invalid one is reported and ignored)
+uint64_t iq2_select_env() {
+    static const uint64_t env = [] {
+        const char* v = std::getenv("MAYA_DS4_IQ2_SELECT");
+        const char* name = "MAYA_DS4_IQ2_SELECT";
+        if (!v) v = std::getenv("DS4_IQ2_SELECT"), name = "DS4_IQ2_SELECT";
+        uint32_t m[3];
+        std::string err;
+        if (v == nullptr || *v == 0) return (uint64_t) 0;
+        if (!iq_cpu_iq2_select_parse(v, m, &err)) {
+            std::fprintf(stderr, "ds4: %s ignored (%s): the IQ2 down kernels are chosen as without it\n", name, err.c_str());
+            return (uint64_t) 0;
+        }
+        return iq2_select_pack(m);
+    }();
+    return env;
+}
+}  // namespace
+bool iq_cpu_iq2_select_live(const char* spec) {
+    if (spec == nullptr) {
+        live_iq2_select.store(0, std::memory_order_relaxed);
+        return true;
+    }
+    uint32_t m[3];
+    if (!iq_cpu_iq2_select_parse(spec, m, nullptr)) return false;
+    live_iq2_select.store(iq2_select_pack(m), std::memory_order_relaxed);
+    return true;
 }
 
 #if defined(MAYA_NATIVE_EXPERTS)
@@ -1099,7 +1236,12 @@ inline float mul_exact(float a, float b) {   // a * b rounded on its own (never 
 #define IQ_F16C IQ_AVX2
 #endif
 
-template <int NT>
+// PFD > 0 (MAYA_DS4_IQ1_PF, PFD = 2): each block also prefetches the two lines it spans of the row PFD rows on. The
+// unprefetched kernel meets every row cold: its staging pass waits one DRAM latency a row (the L2 streamer restarts at
+// each 4 KB page, three rows), which is why it falls from 19 ns a block on one thread to 3.1 (3.0 / 14) on 14 with DRAM
+// resident weights, ~17 GB/s of a ~38 GB/s socket. With the prefetch: 2.05 ns at one token (-35 %; one row ahead 2.15,
+// IQ1_FAST's 1.99); nothing at one thread or in cache, nothing from two tokens (compute bound there). E5-2699 v3.
+template <int NT, int PFD = 0>
 IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
                             int r1) {
     const bool fa = (g_iq1_fma & 1) != 0, ff = (g_iq1_fma & 2) != 0;
@@ -1128,6 +1270,7 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
             acc1[t] = 0.0f;
         }
         alignas(32) uint16_t ix[S * 32];
+        [[maybe_unused]] const bool pf = PFD > 0 && r + PFD < r1;
         for (int i0 = 0; i0 < nb; i0 += S) {
             const int ns = nb - i0 < S ? nb - i0 : S;
             for (int k = 0; k < ns; ++k) {   // (stored: the table loads take them as address registers)
@@ -1142,6 +1285,13 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
             }
             for (int k = 0; k < ns; ++k) {
                 const int i = i0 + k;
+                if constexpr (PFD > 0) {
+                    if (pf) {
+                        const char* const ahead = (const char*) x + (size_t) PFD * rb;
+                        _mm_prefetch(ahead + (size_t) i * sizeof(block_iq1_s), _MM_HINT_T0);
+                        _mm_prefetch(ahead + (size_t) i * sizeof(block_iq1_s) + sizeof(block_iq1_s) - 1, _MM_HINT_T0);
+                    }
+                }
                 const __m128i qh = _mm_loadu_si128((const __m128i*) x[i].qh);
                 const __m128i ls16 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(qh, 11), k14), k1);
                 const __m128i sl16 = _mm_sign_epi16(ls16, _mm_or_si128(qh, k1));
@@ -1242,7 +1392,10 @@ IQ_F16C void iq1x_convert_row(const uint8_t* src, int n, uint8_t* dst) {
     }
 }
 
-template <int NT>
+// PFD > 0 (MAYA_DS4_IQ1X_PF, PFD = 1): as iq1s_rows_avx2's. The recode is DRAM bound already at one token (80 B a block,
+// ~36 GB/s from 8 threads): -2 % there, -3.5 / -4 / -6 % at 2 / 3 / 4 tokens on 14 threads, nothing from 6. Distance
+// 2 / 3 were no better. E5-2699 v3.
+template <int NT, int PFD = 0>
 IQ_F16C void iq1x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
                             int r1) {
     const bool fa = (g_iq1x_fma & 1) != 0, ff = (g_iq1x_fma & 2) != 0;
@@ -1264,7 +1417,15 @@ IQ_F16C void iq1x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
             accf[t] = _mm256_setzero_ps();
             acc1[t] = 0.0f;
         }
+        [[maybe_unused]] const bool pf = PFD > 0 && r + PFD < r1;
         for (int i = 0; i < nb; ++i) {
+            if constexpr (PFD > 0) {
+                if (pf) {
+                    const char* const ahead = (const char*) x + (size_t) PFD * rb;
+                    _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x), _MM_HINT_T0);
+                    _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x) + sizeof(BlockIq1x) - 1, _MM_HINT_T0);
+                }
+            }
             const BlockIq1x& b = x[i];
             const __m128i sl16 = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*) b.sl));
             // Accumulate scaled pairs as int16, then widen once.
@@ -1312,7 +1473,8 @@ bool iq1_fast_enabled() {
         if (!v) v = std::getenv("DS4_IQ1_FAST");
         return v && std::atoi(v) != 0;
     }();
-    return enabled;
+    const int live = live_iq1_fast.load(std::memory_order_relaxed);   // (the replay bench's in-process A/B)
+    return live < 0 ? enabled : live != 0;
 }
 
 // The same signed byte products and int16 sums as iq1s_rows_avx2. Keep the eight float lanes per token in their
@@ -1320,12 +1482,14 @@ bool iq1_fast_enabled() {
 template <int NT>
 IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* const* act, float* const* out, int r0,
                            int r1) {
+    static_assert(NT >= 1 && NT <= 8, "iq1_fast_rows: 1-8 tokens");
+    constexpr int G = (NT + 3) / 4;   // groups of four tokens: the delta sums of each in one register
     const int fm = g_iq1_fma;
     const bool fa = fm & 1, ff = fm & 2;
     struct alignas(32) Act {
         __m256i q[8][NT];
         __m128i p[NT];
-        alignas(16) float d[4];   // (unused lanes zero-initialized by resize)
+        alignas(16) float d[4 * G];   // (unused lanes zero-initialized by resize)
     };
     thread_local std::vector<Act> buf;
     buf.resize(nb);
@@ -1346,7 +1510,8 @@ IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* cons
     for (int r = r0; r < r1; ++r) {
         const auto* raw = (const block_iq1_s*) (w + r * rb);
         __m256 acc[NT] = {};
-        __m128 acc1 = _mm_setzero_ps();
+        __m128 acc1[G];
+        for (int g = 0; g < G; ++g) acc1[g] = _mm_setzero_ps();
         alignas(32) uint16_t ix[20 * 32];
         {   // (as in iq1s_rows_avx2, one segment: nb <= 20)
             for (int i = 0; i < nb; ++i) {
@@ -1386,32 +1551,34 @@ IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* cons
             }
             // Each token's eight signed scales times its eight bsums pairs. The two hadd levels leave one
             // integer sum per token, so the scalar FMAs across blocks can run together without reassociation.
-            __m128i ps[4] = {};
-            for (int t = 0; t < NT; ++t) ps[t] = _mm_madd_epi16(sl, a[i].p[t]);
-            __m128 corr;
-            if constexpr (NT == 1) {
-                const auto p = _mm_add_epi32(ps[0], _mm_shuffle_epi32(ps[0], 0x4e));
-                corr = _mm_cvtepi32_ps(_mm_add_epi32(p, _mm_shuffle_epi32(p, 0xb1)));
-            } else {
-                corr = _mm_cvtepi32_ps(_mm_hadd_epi32(_mm_hadd_epi32(ps[0], ps[1]), _mm_hadd_epi32(ps[2], ps[3])));
-            }
-            const auto d = _mm_mul_ps(_mm_set1_ps(dx), _mm_load_ps(a[i].d));
-            alignas(16) float ds[4];
-            _mm_store_ps(ds, d);
-            if (fa) acc1 = _mm_fmadd_ps(d, corr, acc1);
-            else {
-                alignas(16) float prod[4] = {}, c[4];
-                _mm_store_ps(c, corr);
-                for (int t = 0; t < NT; ++t) prod[t] = mul_exact(ds[t], c[t]);
-                acc1 = _mm_add_ps(acc1, _mm_load_ps(prod));
+            alignas(16) float ds[4 * G];
+            for (int g = 0; g < G; ++g) {
+                __m128i ps[4] = {};
+                for (int t = 0; t < 4 && 4 * g + t < NT; ++t) ps[t] = _mm_madd_epi16(sl, a[i].p[4 * g + t]);
+                __m128 corr;
+                if constexpr (NT == 1) {
+                    const auto p = _mm_add_epi32(ps[0], _mm_shuffle_epi32(ps[0], 0x4e));
+                    corr = _mm_cvtepi32_ps(_mm_add_epi32(p, _mm_shuffle_epi32(p, 0xb1)));
+                } else {
+                    corr = _mm_cvtepi32_ps(_mm_hadd_epi32(_mm_hadd_epi32(ps[0], ps[1]), _mm_hadd_epi32(ps[2], ps[3])));
+                }
+                const auto d = _mm_mul_ps(_mm_set1_ps(dx), _mm_load_ps(a[i].d + 4 * g));
+                _mm_store_ps(ds + 4 * g, d);
+                if (fa) acc1[g] = _mm_fmadd_ps(d, corr, acc1[g]);
+                else {
+                    alignas(16) float prod[4] = {}, c[4];
+                    _mm_store_ps(c, corr);
+                    for (int t = 0; t < 4 && 4 * g + t < NT; ++t) prod[t] = mul_exact(ds[4 * g + t], c[t]);
+                    acc1[g] = _mm_add_ps(acc1[g], _mm_load_ps(prod));
+                }
             }
             for (int t = 0; t < NT; ++t) {
                 const auto dot = _mm256_madd_epi16(sums[t], _mm256_set1_epi16(1));
                 acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(ds[t]), _mm256_cvtepi32_ps(dot), acc[t]);
             }
         }
-        alignas(16) float delta[4];
-        _mm_store_ps(delta, acc1);
+        alignas(16) float delta[4 * G];
+        for (int g = 0; g < G; ++g) _mm_store_ps(delta + 4 * g, acc1[g]);
         for (int t = 0; t < NT; ++t) {
             const float s = hsum_ggml(acc[t]);
             out[t][r - r0] = ff ? std::fma(IQ1S_DELTA, delta[t], s) : s + mul_exact(IQ1S_DELTA, delta[t]);
@@ -1419,7 +1586,28 @@ IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* cons
     }
 }
 
-void iq1x_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+// MAYA_DS4_IQ1_FAST8: iq1_fast_rows for 5-16 tokens, in the fewest passes of up to eight tokens (9 -> 5 + 4, 13 -> 7 + 6),
+// n <= 20 blocks. Where IQ1_FAST's four tokens stop the plain rows decode a block's grids once per six or eight tokens
+// but run every token's delta sum and activation reads on their own; packed activations and one delta register per four
+// tokens were 8 / 9 / 9 / 12 % faster at 5 / 6 / 7 / 8 tokens on one core (E5-2699 v3, weights in L2).
+void iq1_fast8_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    const int nb = n / QK_K, passes = (nt + 7) / 8;
+    for (int p = 0; p < passes; ++p) {
+        const int c = nt / passes + (p < nt % passes ? 1 : 0);
+        switch (c) {
+            case 4: iq1_fast_rows<4>(w, rb, nb, act, out, r0, r1); break;
+            case 5: iq1_fast_rows<5>(w, rb, nb, act, out, r0, r1); break;
+            case 6: iq1_fast_rows<6>(w, rb, nb, act, out, r0, r1); break;
+            case 7: iq1_fast_rows<7>(w, rb, nb, act, out, r0, r1); break;
+            default: iq1_fast_rows<8>(w, rb, nb, act, out, r0, r1); break;
+        }
+        act += c;
+        out += c;
+    }
+}
+
+template <int PFD>
+void iq1x_short_rows_t(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += 6) {
         const int m = nt - t0 < 6 ? nt - t0 : 6;
@@ -1430,17 +1618,26 @@ void iq1x_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act,
             o[i] = out[t0 + i];
         }
         switch (m) {
-            case 1: iq1x_rows_avx2<1>(w, rb, nb, y, o, r0, r1); break;
-            case 2: iq1x_rows_avx2<2>(w, rb, nb, y, o, r0, r1); break;
-            case 3: iq1x_rows_avx2<3>(w, rb, nb, y, o, r0, r1); break;
-            case 4: iq1x_rows_avx2<4>(w, rb, nb, y, o, r0, r1); break;
-            case 5: iq1x_rows_avx2<5>(w, rb, nb, y, o, r0, r1); break;
-            default: iq1x_rows_avx2<6>(w, rb, nb, y, o, r0, r1); break;
+            case 1: iq1x_rows_avx2<1, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 2: iq1x_rows_avx2<2, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 3: iq1x_rows_avx2<3, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 4: iq1x_rows_avx2<4, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 5: iq1x_rows_avx2<5, PFD>(w, rb, nb, y, o, r0, r1); break;
+            default: iq1x_rows_avx2<6, PFD>(w, rb, nb, y, o, r0, r1); break;
         }
     }
 }
+void iq1x_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    iq1x_short_rows_t<0>(w, rb, n, act, nt, out, r0, r1);
+}
 
 void iq1x_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    if (iq_cpu_iq1_variant(kIq1xPf)) {
+        if (iq_wide_enabled(nt))
+            return iq_wide_passes<iq1x_rows_avx2<7, 1>, iq1x_rows_avx2<8, 1>, iq1x_short_rows_t<1>>(
+                w, rb, n, act, nt, out, r0, r1);
+        return iq1x_short_rows_t<1>(w, rb, n, act, nt, out, r0, r1);
+    }
     if (iq_wide_enabled(nt))
         return iq_wide_passes<iq1x_rows_avx2<7>, iq1x_rows_avx2<8>, iq1x_short_rows>(
             w, rb, n, act, nt, out, r0, r1);
@@ -1773,7 +1970,8 @@ void iq_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int n
     }
 }
 
-void iq1s_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+template <int PFD>
+void iq1s_short_rows_t(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += 6) {
         const block_q8_K* y[6];
@@ -1784,14 +1982,17 @@ void iq1s_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act,
             o[t] = out[t0 + t];
         }
         switch (c) {
-            case 1: iq1s_rows_avx2<1>(w, rb, nb, y, o, r0, r1); break;
-            case 2: iq1s_rows_avx2<2>(w, rb, nb, y, o, r0, r1); break;
-            case 3: iq1s_rows_avx2<3>(w, rb, nb, y, o, r0, r1); break;
-            case 4: iq1s_rows_avx2<4>(w, rb, nb, y, o, r0, r1); break;
-            case 5: iq1s_rows_avx2<5>(w, rb, nb, y, o, r0, r1); break;
-            default: iq1s_rows_avx2<6>(w, rb, nb, y, o, r0, r1); break;
+            case 1: iq1s_rows_avx2<1, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 2: iq1s_rows_avx2<2, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 3: iq1s_rows_avx2<3, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 4: iq1s_rows_avx2<4, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 5: iq1s_rows_avx2<5, PFD>(w, rb, nb, y, o, r0, r1); break;
+            default: iq1s_rows_avx2<6, PFD>(w, rb, nb, y, o, r0, r1); break;
         }
     }
+}
+void iq1s_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    iq1s_short_rows_t<0>(w, rb, n, act, nt, out, r0, r1);
 }
 
 void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
@@ -1802,6 +2003,14 @@ void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int
             case 3: return iq1_fast_rows<3>(w, rb, n / QK_K, act, out, r0, r1);
             case 4: return iq1_fast_rows<4>(w, rb, n / QK_K, act, out, r0, r1);
         }
+    }
+    if (nt >= 5 && nt <= 16 && n <= 20 * QK_K && iq_cpu_iq1_variant(kIq1Fast8))
+        return iq1_fast8_rows(w, rb, n, act, nt, out, r0, r1);
+    if (iq_cpu_iq1_variant(kIq1Pf)) {
+        if (iq_wide_enabled(nt, true))
+            return iq_wide_passes<iq1s_rows_avx2<7, 2>, iq1s_rows_avx2<8, 2>, iq1s_short_rows_t<2>>(
+                w, rb, n, act, nt, out, r0, r1);
+        return iq1s_short_rows_t<2>(w, rb, n, act, nt, out, r0, r1);
     }
     if (iq_wide_enabled(nt, true))
         return iq_wide_passes<iq1s_rows_avx2<7>, iq1s_rows_avx2<8>, iq1s_short_rows>(
@@ -2713,7 +2922,9 @@ bool own_nt(int type, int nt) {
             const char* e = std::getenv("MAYA_IQ1S_MULTI");
             return e != nullptr && std::atoi(e) != 0;
         }();
-        if (!iq1s_multi || nt < 2) return false;
+        // (with MAYA_DS4_IQ1_PF the one-token rows prefetch the next rows and beat ggml-cpu's dot on a Haswell-EP socket,
+        //  2.1 against 4.1 ns a block on 14 threads, 19.6 against 28 on one - so MULTI takes them for nt=1 as well)
+        if (!iq1s_multi || (nt < 2 && !iq_cpu_iq1_variant(kIq1Pf))) return false;
     }
 #if defined(IQ_X86)
     if (!own(type)) return false;
@@ -3116,22 +3327,55 @@ bool iq_cpu_iq2_fast_ok(int type) {
     return false;
 }
 
-bool iq_cpu_iq2_fast_use(int type, int nt) {
-    if (nt < 1 || nt > 16 || !iq_cpu_iq2_fast_enabled()) return false;
-    // Keep only widths that won on both Broadwell sockets in both independent runs.
-    if (iq_cpu_iq2_selective()) {
+bool iq_cpu_iq2_fast2_ok(int type) {
+#if defined(IQ_X86)
+    if (!isa().avx2 || !isa().f16c) return false;
+    const auto check = [](int ty) {
+        for (int nt : {1, 2, 3, 5, 7, 8, 9, 16})
+            if (!iq1v_check_exact(ty, [ty](const uint8_t* w, size_t rb, int n, const void* const* ap, int count,
+                                           float* const* op, int r0, int r1) {
+                    kc::iq2v::fast_down2(ty, w, rb, n, ap, count, op, r0, r1);
+                }, nt)) return false;
+        return true;
+    };
+    if (type == GGML_TYPE_IQ2_XXS) { static const bool ok = check(GGML_TYPE_IQ2_XXS); return ok; }
+    if (type == GGML_TYPE_IQ2_XS) { static const bool ok = check(GGML_TYPE_IQ2_XS); return ok; }
+    if (type == GGML_TYPE_IQ2_S) { static const bool ok = check(GGML_TYPE_IQ2_S); return ok; }
+#else
+    (void) type;
+#endif
+    return false;
+}
+
+int iq_cpu_iq2_down_kernel(int type, int nt) {
+    const bool f1 = iq_cpu_iq2_fast_enabled(), f2 = iq_cpu_iq2_fast2_enabled();
+    if (nt < 1 || nt > 16 || (!f1 && !f2)) return 0;
+    const int k = type == GGML_TYPE_IQ2_XXS ? 0 : type == GGML_TYPE_IQ2_XS ? 1 : type == GGML_TYPE_IQ2_S ? 2 : -1;
+    // MAYA_DS4_IQ2_SELECT names the widths of each format that take the kernel (any other: the lane's usual rows); it
+    // replaces MAYA_DS4_IQ2_SELECTIVE's fixed table, which stays the choice without it
+    uint64_t sel = live_iq2_select.load(std::memory_order_relaxed);
+    if (sel == 0) sel = iq2_select_env();
+    if (sel != 0) {
+        if (k < 0 || !((sel >> (16 * k)) & (1u << (nt - 1)))) return 0;
+    } else if (iq_cpu_iq2_selective()) {
+        // Keep only widths that won on both Broadwell sockets in both independent runs.
         const bool xxs = type == GGML_TYPE_IQ2_XXS && (nt == 1 || nt == 2 || nt == 4 || nt == 8);
         const bool xs = type == GGML_TYPE_IQ2_XS && nt >= 2 && nt <= 4;
-        if (!xxs && !xs) return false;
+        if (!xxs && !xs) return 0;
     }
-    return iq_cpu_iq2_fast_ok(type);
+    if (f2 && iq_cpu_iq2_fast2_ok(type)) return 2;
+    if (f1 && iq_cpu_iq2_fast_ok(type)) return 1;
+    return 0;
 }
+
+bool iq_cpu_iq2_fast_use(int type, int nt) { return iq_cpu_iq2_down_kernel(type, nt) != 0; }
 
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
 #if defined(IQ_X86)
     if (r1 > r0 && nt > 0) {
-        if (iq_cpu_iq2_fast_use(f.td, nt))
-            return kc::iq2v::fast_down(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
+        if (const int k2 = iq_cpu_iq2_down_kernel(f.td, nt))
+            return k2 == 2 ? kc::iq2v::fast_down2(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1)
+                           : kc::iq2v::fast_down(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
         if (f.td == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
             kc::iq1v::iq1m_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1, fast_iq1m_cfg().fma != 0);
             return;
@@ -3552,6 +3796,8 @@ void iq_cpu_q4x16_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const vo
 void iq_cpu_q4x16_down(const IqCpu&, const uint8_t*, const void* const*, int, float* const*, int, int) {}
 bool iq_cpu_iq2_fast_ok(int) { return false; }
 bool iq_cpu_iq2_fast_use(int, int) { return false; }
+bool iq_cpu_iq2_fast2_ok(int) { return false; }
+int iq_cpu_iq2_down_kernel(int, int) { return 0; }
 bool iq_cpu_iq1_lut_ok(int) { return false; }
 size_t iq_cpu_iq1_lut_row_bytes(int) { return 0; }
 void iq_cpu_iq1_lut_convert(const uint8_t*, size_t, int, int, uint8_t*) {}

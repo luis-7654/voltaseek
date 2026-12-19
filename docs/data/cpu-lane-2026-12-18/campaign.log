@@ -1,0 +1,21 @@
+=== own_cand_14a 18:06:41
+exit 0   median 0.9247, min 0.9167, max 0.9306
+=== ggml_cand_14 18:08:08
+exit 0   median 0.5861, min 0.5821, max 0.5890
+=== own_iq1_14 18:09:42
+exit 0   median 0.9463, min 0.9368, max 0.9485
+=== own_iq2_14 18:11:09
+exit 0   median 0.9744, min 0.9655, max 0.9792
+=== own_cand_28 18:12:36
+exit 0   median 0.9370, min 0.9275, max 0.9867
+=== ggml_cand_28 18:13:55
+exit 0   median 0.5984, min 0.5931, max 0.6105
+=== own_cand_1 18:15:16
+exit 0   median 0.9138, min 0.8529, max 0.9746
+=== ggml_cand_1 18:17:02
+exit 0   median 0.5342, min 0.5180, max 0.5611
+=== own_cand_14b 18:19:02
+exit 0   median 0.9231, min 0.9157, max 0.9323
+=== own_cand_18 18:20:29
+exit 0   median 0.9475, min 0.9144, max 0.9798
+DONE
