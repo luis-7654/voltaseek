@@ -14,6 +14,8 @@ void rows(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int
 /// AVX2 down rows for IQ2_XXS, IQ2_XS and IQ2_S. Writes absolute out[t][r].
 void fast_down(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out,
                int r0, int r1);
+/// AVX2 IQ2_XXS down for one token, absolute output indices.
+void xxs_one(const uint8_t* w, size_t rb, int n, const void* const* act, float* const* out, int r0, int r1);
 /// The same rows by a second form (MAYA_DS4_IQ2_FAST2): up to 8 tokens a pass, balanced over nt = 1..16 tokens.
 void fast_down2(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1);

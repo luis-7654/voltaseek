@@ -69,3 +69,4 @@ Times in UTC, 2026.
   unchanged.
 * 08:28–08:34 UTC warm production run with `iq1_pf`: inside the spread of the previous build's warm runs across restarts
   (thinking 43.5 tok/s, lane 40 ms). README table updated.
+* [Offline-Replay mit einem Token](BENCHMARKS.md#ein-token-auf-broadwell-19122026). IQ1_ONE und IQ2_ONE zusammen ergaben −0,25 % im Median der Paare. Beide bleiben aus. Keine Änderung der Produktionswerte.

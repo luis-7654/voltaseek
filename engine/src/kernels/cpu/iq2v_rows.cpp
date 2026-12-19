@@ -354,6 +354,35 @@ void fast_down(int type, const uint8_t* w, size_t rb, int n, const void* const* 
     }
 }
 
+// No interleaving needed at nt=1. Read Q8 directly, keep scales in registers and
+// split the integer reduction into even and odd chunks. Preserve block FMA order.
+IQ_AVX2 void xxs_one(const uint8_t* w, size_t rb, int n, const void* const* act, float* const* out, int r0, int r1) {
+    const a2::K2 k;
+    const auto* y = (const block_q8_K*) act[0];
+    const int nb = n / QK_K;
+    for (int r = r0; r < r1; ++r) {
+        __m256 acc = _mm256_setzero_ps();
+        const auto* b = w + r * rb;
+        for (int i = 0; i < nb; ++i, b += sizeof(block_iq2_xxs)) {
+            if (r + 2 < r1) _mm_prefetch((const char*) (b + 2 * rb), _MM_HINT_T0);
+            const auto pr = a2::prep2<2>(k, b + 2, nullptr);
+            __m256i sum[2] = {};
+            a2::chunk2<0, 1, 1, 2>(k, b + 2, pr, nullptr, &y, i, sum);
+            a2::chunk2<1, 1, 1, 2>(k, b + 2, pr, nullptr, &y, i, sum);
+            a2::chunk2<2, 1, 1, 2>(k, b + 2, pr, nullptr, &y, i, sum);
+            a2::chunk2<3, 1, 1, 2>(k, b + 2, pr, nullptr, &y, i, sum);
+            a2::chunk2<4, 1, 1, 2>(k, b + 2, pr, nullptr, &y, i, sum);
+            a2::chunk2<5, 1, 1, 2>(k, b + 2, pr, nullptr, &y, i, sum);
+            a2::chunk2<6, 1, 1, 2>(k, b + 2, pr, nullptr, &y, i, sum);
+            a2::chunk2<7, 1, 1, 2>(k, b + 2, pr, nullptr, &y, i, sum);
+            const float dx = h2f((uint16_t) (b[0] | (b[1] << 8)));
+            const auto v = _mm256_cvtepi32_ps(_mm256_add_epi32(sum[0], sum[1]));
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[i].d), v, acc);
+        }
+        out[0][r] = 0.125f * hsum_ggml(acc);
+    }
+}
+
 void fast_down2(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
     // balanced passes of at most kMax tokens (9 = 5 + 4, 13 = 7 + 6, 15 = 8 + 7: a block is decoded once a pass, so
