@@ -63,9 +63,35 @@ A wrong guess costs a read in idle link time and RAM bandwidth the CPU lane also
 
 `DS4_FLOW_STATS` adds a line per device: experts read ahead, landed, used, picked before they landed, landed unused.
 
+## `DS4_VA_MB=<MB>` (live, needs `DS4_W4_RING_VAR=1 DS4_W4_TAIL_RING=1`)
+
+VRAM experts computed ahead, bit-identical. `flow_layer` runs a slice's VRAM experts in shares, one after each
+batch of streamed experts, and the shares' bounds follow from the stream alone, so the whole schedule is known
+once the slice routes. While the host waits for a batch, the next share not run yet is computed now: its pieces'
+outputs go to a stash at the tail ring's end (at most a quarter of the tail) instead of the scratch `c.y`, and their
+adds into `acc` are made later, where the share would have run, in the same order. Same pieces, kernels and adds:
+the sums are bit for bit the same. A share that does not fit the stash runs in place. Three independent research
+reports (1Cat/vLLM, SGLang, TRT-LLM/KTransformers) named this the first lever; estimate 0.10-0.21 s an agent turn.
+
+`DS4_FLOW_STATS` adds a line per device: shares and rows computed ahead.
+
+## `DS4_RUN_POLL_MS` (now also live)
+
+`forward_chunks` looks every 50 ms whether the devices are done, so a prompt run waits 25 ms on average after its
+last layer. 2-5 ms costs a few wake-ups a run. Default unchanged.
+
+## Review
+
+An Astra review (19 Dec 2026) of both switches before their first GPU run found three issues, fixed before the
+window: the cache's pinned staging was made on two device threads at once (now on the main thread before the
+devices start); its reads could outlive a run or the model's RAM at teardown (drained at the run's end, readers
+stopped before the RAM is freed); and the carve-outs shrank `flow_spec`'s room (it keeps the ring's size from
+before them).
+
 ## Measuring
 
 1. Parity with FLy off: all off against `main`, then `DS4_W4_RING_VAR=1 DS4_W4_TAIL_RING=1`, then
    `+ DS4_PF_CACHE=512`, then `+ DS4_PF_RECENT=0.7`: each 667/667, Δ 0.
-2. ABAB on the agent suite with `DS4_PP_PROF=1` in every arm: A = ring/tail alone, B = A + `DS4_PF_CACHE=512`.
-   Watch the read-ahead line (used vs read ahead) and the hosts' waits.
+2. ABAB on the agent suite with `DS4_PP_PROF=1` in every arm: A = ring/tail alone, B = A + `DS4_VA_MB=256`,
+   then B + `DS4_PF_CACHE=512 DS4_PF_RECENT=0.7`. Watch the read-ahead line (used vs read ahead), the rows computed
+   ahead and the hosts' waits. `DS4_RUN_POLL_MS=2` in every arm, or as its own pair.
