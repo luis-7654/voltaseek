@@ -32759,6 +32759,17 @@ struct Model::Impl {
         if (host_timing) ht_pre = now_ms() - ht_entry;
         const double tl = now_ms();
         spec_win = spec;
+        // (TLLX_LIVE_gpu_trace: a step of two conversations through the pipeline is traced as the solo split's is,
+        //  its line's mode pair-<mode>; three or more conversations are not)
+        struct PairTraceScope {
+            ds4_trace::Trace& trace;
+            ~PairTraceScope() { trace.active = false; }
+        } pair_trace_scope{gpu_trace};
+        if (par && wp.lane_cut && ds4_lane_pipe::runs(T, wp.rseq) == 2 && gpu_trace.every &&
+            ++gpu_trace.step % gpu_trace.every == 0) {
+            gpu_trace.start(devs, g.nl);
+            gpu_trace.pair = gpu_trace.active;
+        }
         {
             PriorScope ps(prior_now, route_prior);   // (a multi step's rows are decoded tokens or verify windows)
             ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
@@ -32780,6 +32791,8 @@ struct Model::Impl {
             const cudaError_t se = head_wait(d.st);   // (w9host: TLLX_LIVE_head_poll_us)
             if (host_timing) ht_sync += now_ms() - ht_sync_start;
             st.head_ms += now_ms() - th;
+            if (gpu_trace.active && se == cudaSuccess)
+                gpu_trace.report(devs, g.nl, head_dev, T, wp.lane_cut, th, now_ms());
             if (se != cudaSuccess) {
                 err = std::string("the multi step: ") + cudaGetErrorString(se);
                 wp.nrow = 0;
