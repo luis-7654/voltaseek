@@ -1,0 +1,25 @@
+capture 34 Proben
+embed 0.0 ms 0.0 %
+attn 26.4746 ms 42.57 %
+route 5.6043 ms 9.01 %
+experts 13.5915 ms 21.86 %
+wait 3.9988 ms 6.43 %
+combine 5.3614 ms 8.62 %
+tp 4.4335 ms 7.13 %
+residual 1.1756 ms 1.89 %
+head 0.9449 ms 1.52 %
+gap 0.5893 ms 0.95 %
+outside 0.0149 ms 0.02 %
+replay 6 Proben
+embed 0.0 ms 0.0 %
+attn 25.7288 ms 44.05 %
+route 5.7854 ms 9.91 %
+experts 12.2353 ms 20.95 %
+wait 2.0859 ms 3.57 %
+combine 5.5406 ms 9.49 %
+tp 4.3327 ms 7.42 %
+residual 1.3391 ms 2.29 %
+head 0.7525 ms 1.29 %
+gap 0.5879 ms 1.01 %
+outside 0.0158 ms 0.03 %
+10:47:59 Draft-Urteil: Thinking -13.1% / +4.1% Other -11.2% / -6.1% Akzeptanz A/B 0.711/0.785 0.675/0.826 no
