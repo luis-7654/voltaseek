@@ -2377,6 +2377,7 @@ struct Model::Impl {
     std::atomic<bool> ps_said{false}, pt_said{false};   // (DS4_PROMPT_SINGLETON_TOKS' / DS4_PROMPT_TOPK's first use)
     std::atomic<bool> chain_said{false};   // (DS4_DSPARK_CHAIN's first chained round)
     std::atomic<bool> chain2_said{false};  // (DS4_DSPARK_CHAIN=2's)
+    bool index_tile128 = false;
     uint32_t live_tune_gen = 0;
     // (DS4_LIVE_TUNE's other DS4_ / MAYA_ keys, as written: the serve loop's own knobs read them - Model::live_knob)
     mutable std::mutex live_extra_mu;
@@ -2413,6 +2414,7 @@ struct Model::Impl {
         live_tune_size = sz;
         std::unordered_map<std::string, std::string> extra;
         int yoco_min_new = -1;
+        bool tile_new = false;
         int iq_new = 0;
         double settle_new = -1.0;
         int late_part_new = -1;
@@ -2518,6 +2520,8 @@ struct Model::Impl {
                 fuse_new[3] = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "DS4_MOE_LATE_PART") == 0 || std::strcmp(k, "MAYA_DS4_MOE_LATE_PART") == 0)
                 late_part_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_index_tile128") == 0)
+                tile_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
             else if (std::strcmp(k, "DS4_IQ_STATS_EVERY") == 0) {
                 const long rate = std::strtol(v, nullptr, 10);
                 iq_new = rate >= 16 && rate <= 65536 ? (int) rate : 0;
@@ -2583,6 +2587,7 @@ struct Model::Impl {
         if (!std::isfinite(prompt_light_w)) prompt_light_w = 0.0f;
         std::fclose(f);
         set_resident_skip(res_skip_w_live, res_topk_live);
+        index_tile128 = tile_new;  // generation is part of both graph keys
         ++live_tune_gen;
         std::fprintf(stderr, "ds4: live_tune #%u: prior=%g ram_skip=%g keep_min=%d topp=%g from=%d to=%d res_k=%d res_w=%g fly=%d conf=%g"
                              " p_prior=%g p_light=%g p_keep=%d cc_max=%d fc_toks=%d fc_rows=%d p_sing=%d p_sw=%g"
@@ -29031,7 +29036,7 @@ struct Model::Impl {
                             nmax = std::max(nmax, wp.cand[l.il][original + t] * g.cand_blk);
                         }
                         index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, cand_r,
-                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
+                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s, kKvFp4p, true, index_tile128);
                         if (index_check)
                             index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, nmax, cand_r, g.cand_blk, cl, ss, s);
                         Rows tr{};
@@ -29043,7 +29048,7 @@ struct Model::Impl {
                              &d.tks);
                     } else {
                         index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
-                                    lim, d.scores, ss, s);
+                                    lim, d.scores, ss, s, kKvFp4p, true, index_tile128);
                         if (index_check)
                             index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, clen_max, nullptr, 1, lim, ss, s);
                         if (l.cand_src) {
