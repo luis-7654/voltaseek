@@ -1045,3 +1045,36 @@ Memory pro Block können den Vorteil aufheben. Noch keine GPU-Messung.
   Attention im Sync um mindestens 0,25 ms verbessern, bei höchstens 1 %
   Verschlechterung von Sync und Decode-Zeit je Token. Abweichungen bei
   Ausgaben, fehlende Stichproben oder Fehler schließen eine Freigabe aus.
+
+### Kleine IQ-Gruppen im Split-Decode auf sm_70
+
+Im bestehenden `DS4_LIVE_TUNE`-File schaltet `TLLX_LIVE_moe_skinny=1` ab
+Request-Beginn um. Standard aus. Bei erfolgreichem Neuladen deaktivieren
+`0` oder Entfernen der Zeile den Pfad. Die Datei selbst muss lesbar bleiben.
+Die Generation im Graph-Schlüssel ändert sich bei jedem Reload.
+
+Nur Split-Hälften mit 2–4 Zeilen, D=5120, lokalem FFN 768 oder 1536,
+sechs Picks, zwei Low-Bit-Rollen und Q8_K. Gate/Up und Down verwenden
+die vorhandene NE=1-Schleife anstelle von NE=4. Doppelte Experten
+durchlaufen mehrere Iterationen. Das spart Akkumulatoren bei einzelnen
+Treffern, kostet bei Wiederholungen zusätzliche Gewichtslesevorgänge.
+Die Zwischenquantisierung startet 6 statt 8 Blockzeilen pro Token und
+behält den Achterstride. Die übrigen Grids und die Reihenfolge der
+Summen je Pick bleiben erhalten. Die Idee aus [1CatRT #1754](https://github.com/1CatAI/1CatRT/pull/1754)
+betrifft dort eine Schranke über alle Experten. Hier ist die Obergrenze
+für die IQ-Gruppen bereits die Zahl der Picks. Herkunft siehe [NOTICE](../NOTICE).
+
+Vor einer Übernahme den CPU-Adressentest aus CI sowie auf einer isolierten
+V100 mit Tests im CUDA-Build `MAYA_IQ_DN_PAIR=1 MAYA_IQ_GU_PAIR_EX=1 DS4_IQ_Q8K=1 ds4_gguf_test --moe-skinny`
+ausführen. Der CUDA-Test vergleicht Zwischenwerte, Picks und Ausgabe bitweise.
+Der CPU-Test allein belegt keine CUDA-Parität.
+
+Für ein freigegebenes Fenster mit [GPU-Trace #20](https://github.com/luis-7654/voltaseek/pull/20)
+A/B/A/B im selben Prozess mit Trace-Intervall 8, identischen Aufgaben,
+Seeds und Kontexten. Nach jedem Wechsel Warmlauf verwerfen. Pro Block
+mindestens 20 Replays mit 3+2 Zeilen, je Abschnitt erste Spalte in ms.
+In beiden Paaren mindestens 5 % weniger Median für `experts`, mindestens
+1 % weniger Median für `sync_ms`, kein Rückgang der Decode-Tokens/s.
+Bei fremder Last, fehlenden Replays, Fehlern oder abweichenden Tokens
+verwerfen. Pair/Solo separat prüfen. Anschließend Ausgangsdatei wiederherstellen.
+Kein gemessener Gewinn für diesen Schalter.
