@@ -1402,6 +1402,21 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_peer_calibrate.cu)
       target_link_libraries(maya-ds4 PRIVATE maya_mmq)
     endif()
+    if(NOT MAYA_ENABLE_HIP)   # (TLLX_LIVE_plugin: runtime kernel plugins, src/ds4/ds4_plugin.hpp; tools/ds4/plugin)
+      target_sources(maya-ds4 PRIVATE src/ds4/ds4_plugin.cu)
+      # (the registry's checks on the CPU alone: an ABI mismatch refused, a plugin's descriptor read from its cubin)
+      #  (the test includes ds4_plugin.cu itself, built with DS4_PLUGIN_CPU_ONLY: no CUDA call, no GPU)
+      add_executable(ds4_plugin_cpu_test EXCLUDE_FROM_ALL tests/ds4_plugin_cpu_test.cpp)
+      target_include_directories(ds4_plugin_cpu_test PRIVATE ${_maya_gpu_include_directories})
+      # (w3q6k) the Q6_K GEMVs alone on the five TP2 decode shapes: the existing kernels, the warp GEMV and the
+      # repacked layout, bit for bit and timed (needs a GPU, ~300 MB of VRAM, no model; built by name).
+      # tests/ds4_iq_bench.cu is ds4_iq.cu with the dispatch cut to Q6_K (generated: tools/ds4/mk_bench_iq.py)
+      add_executable(ds4_q6k_bench EXCLUDE_FROM_ALL tests/q6k_bench.cu tests/ds4_iq_bench.cu)
+      target_compile_definitions(ds4_q6k_bench PRIVATE DS4_Q6_BENCH)
+      target_include_directories(ds4_q6k_bench PRIVATE src/ds4 include ${_maya_gpu_include_directories} third_party/ggml
+                                                       ${CMAKE_CURRENT_BINARY_DIR}/generated)
+      add_dependencies(ds4_q6k_bench maya_build_id)
+    endif()
     include(cmake/ds4_cpu.cmake)
     # the GGUF kernels (BF16 matrices, MXFP4 experts) against a double-precision reference, and the packed KV caches
     # against the BF16 rows bit for bit (needs a GPU, no model)

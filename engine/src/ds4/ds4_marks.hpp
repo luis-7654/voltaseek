@@ -147,4 +147,50 @@ inline int mark_victim(const std::vector<MarkUse>& v) {
     return -1;
 }
 
+// DS4_LADDER (w5kv): the restore point that gives way when the conversation keeps a ladder of them - one at the start
+// of each prompt that continued it in place - so a history the client rewrites far back (an old tool result cleared,
+// a compaction that keeps the start, an older turn's reasoning dropped) goes back to a point near the change instead
+// of the shared start.  The points' gaps grow with their distance from the conversation's end (`end`: the position
+// of the point about to be kept): of the points that are not a shared start, and not the newest of them (the last
+// turn's), the one whose loss adds the least to the tokens read again, as a share of the change's distance from the
+// end, over changes equally likely at every distance scale (score below).  A history of n tokens keeps rungs about log(n) apart (each gap about a fixed share of what lies after it):
+// a change d tokens before the end costs about that share of d read again, not the history since the shared start.
+// -1: no such point (mark_victim's choice then).
+inline int ladder_victim(const std::vector<MarkUse>& v, int64_t end) {
+    std::vector<int> idx;
+    for (size_t i = 0; i < v.size(); ++i) idx.push_back((int) i);
+    std::sort(idx.begin(), idx.end(), [&](int a, int b) { return v[(size_t) a].pos < v[(size_t) b].pos; });
+    int newest = -1;   // (the newest point that is not a shared start: kept)
+    for (int i : idx)
+        if (!v[(size_t) i].shared) newest = i;
+    int best = -1;
+    double best_score = 0.0;
+    for (size_t k = 0; k < idx.size(); ++k) {
+        const int i = idx[k];
+        if (v[(size_t) i].shared || i == newest) continue;
+        const int64_t prev = k > 0 ? v[(size_t) idx[k - 1]].pos : 0;
+        const int64_t next = k + 1 < idx.size() ? v[(size_t) idx[k + 1]].pos : std::max(end, v[(size_t) i].pos);
+        // (the cost of giving it up: a change between it and the next point then goes back to the previous one,
+        //  p - prev more tokens, for a change that lies end - x before the end - as a share of that distance, over
+        //  changes equally likely at every distance scale: (p - prev) * (1 / (end - next) - 1 / (end - p)))
+        const double p = (double) v[(size_t) i].pos;
+        //  (distances under kNear count as kNear: the last turn's own changes go back to its checkpoints and tail)
+        constexpr double kNear = 2048.0;
+        const double score = (p - (double) prev) * (1.0 / std::max(kNear, (double) (end - next)) -
+                                                    1.0 / std::max(kNear, (double) end - p));
+        if (best < 0 || score < best_score) best = i, best_score = score;
+    }
+    return best;
+}
+
+// the rung a prompt that continues its conversation in place keeps at its start (DS4_LADDER=<gap>, 0: none): the
+// position `from` when it lies at least `gap` tokens past the newest point the conversation keeps (`marks`), and short
+// of the prompt's last token; -1: none
+inline int64_t ladder_rung(const std::vector<int64_t>& marks, int64_t from, int64_t total, int64_t gap) {
+    if (gap <= 0 || from < gap || from + 1 >= total) return -1;
+    int64_t newest = 0;
+    for (int64_t p : marks) newest = std::max(newest, p);
+    return from - newest >= gap ? from : -1;
+}
+
 }  // namespace maya::ds4

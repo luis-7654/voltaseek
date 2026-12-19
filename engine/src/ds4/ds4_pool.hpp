@@ -43,10 +43,47 @@ public:
         if (!v) v = std::getenv("DS4_POOL_FETCH");
         fetch_ = v && std::strcmp(v, "1") == 0;
         for (int i = 0; i < n; ++i) {
-            th_.emplace_back([this] { loop(); });
+            th_.emplace_back([this, i] { loop(i); });
             if (!cpus.empty()) os::pin_thread(th_.back(), cpus[(size_t) i % cpus.size()]);
         }
     }
+    // (w10lane, all default off, live: the engine's TLLX_LIVE_lane_* lines)
+    // lane_steal(k): a lane pool's worker (or the caller helping it) whose own batch has no ticket left takes the
+    //   tickets of its sibling pools' batches (the other NUMA nodes' parts of the same call) while one has at least k
+    //   unclaimed - each job its own rows and sums whichever thread runs it, so the same bits; 0 (default): never.
+    // set_active(n): only the first n workers of this pool take tickets (the others sleep until the next batch after
+    //   it is lifted); n <= 0: all (default).  The lane's pools list a core's first CPUs before their siblings, so a
+    //   smaller n leaves the SMT siblings out first.
+    static std::atomic<int>& lane_steal() {
+        static std::atomic<int> k{0};
+        return k;
+    }
+    // lane_pause(n): an idle worker's poll for the next batch pauses n times between its looks (1: as before).  Broadwell's
+    //   PAUSE is ~10 cycles, so a worker polling next to a busy SMT sibling takes a good share of that core's issue slots
+    //   - the sibling's last jobs of a batch (the call's tail) run slower; a longer poll leaves them the core.  Every
+    //   pool reads it (the readers' too); the next batch is seen at most n pauses later.
+    static std::atomic<int>& lane_pause() {
+        static std::atomic<int> n{1};
+        return n;
+    }
+    void set_siblings(const std::vector<Pool*>& sib) {
+        nsib_ = 0;
+        for (Pool* p : sib)
+            if (p != nullptr && p != this && nsib_ < 4) sib_[nsib_++] = p;
+    }
+    void set_active(int n) { active_.store(n <= 0 ? 0x7fffffff : n, std::memory_order_relaxed); }
+    int active() const {
+        const int a = active_.load(std::memory_order_relaxed);
+        return a >= (int) th_.size() ? (int) th_.size() : a;
+    }
+    // (w10lane) the workers pinned again, worker i on cpus[i % size] (empty: left as they are) - any time, from any
+    // thread: the kernel moves a running worker at its next tick
+    void repin(const std::vector<int>& cpus) {
+        if (cpus.empty()) return;
+        for (size_t i = 0; i < th_.size(); ++i) os::pin_thread(th_[i], cpus[i % cpus.size()]);
+    }
+    // (stats) the tickets this pool's workers and its caller took from siblings since construction
+    uint64_t stolen() const { return stolen_.load(std::memory_order_relaxed); }
     ~Pool() {
         quit_.store(true);
         {
@@ -93,6 +130,7 @@ public:
     }
     void help() {
         if (n_ > 0) work(gen_.load(std::memory_order_acquire));
+        else steal();   // (a caller whose own batch is empty helps the siblings, w10lane lane_steal)
     }
     void wait() {
         if (n_ <= 0) return;
@@ -141,8 +179,38 @@ private:
             local_done += take;
         }
         if (local_done > 0) done_.fetch_add(local_done, std::memory_order_acq_rel);
+        steal();
     }
-    void loop() {
+    // (w10lane, lane_steal) the siblings' unclaimed tickets, each claimed by the same generation-checked CAS their own
+    // workers use: a claim succeeds only while that batch is the sibling's current one and the ticket is below its size
+    // (its start() publishes fn_ and total_ before the ticket's release store), so fn_ is that batch's and alive - the
+    // sibling's caller waits for done_ to reach the size, and this thread's count is part of it.  A job only waits on
+    // jobs of tickets claimed before it (both pools' orders), and a thread steals only after its own pool's tickets are
+    // all claimed, so every wait still ends.
+    void steal() {
+        if (nsib_ == 0) return;
+        const int k = lane_steal().load(std::memory_order_relaxed);
+        if (k <= 0) return;
+        for (int s = 0; s < nsib_; ++s) {
+            Pool& p = *sib_[s];
+            int took = 0;
+            for (;;) {
+                uint64_t t = p.ticket_.load(std::memory_order_acquire);
+                const uint32_t i0 = (uint32_t) t;
+                if (i0 == 0x7fffffffu) break;   // (a start() under way)
+                const int n = p.total_.load(std::memory_order_acquire);
+                if ((int) i0 >= n || n - (int) i0 < k) break;
+                if (!p.ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
+                (*p.fn_)((int) i0);
+                ++took;
+            }
+            if (took > 0) {
+                p.done_.fetch_add(took, std::memory_order_acq_rel);
+                stolen_.fetch_add((uint64_t) took, std::memory_order_relaxed);
+            }
+        }
+    }
+    void loop(int idx) {
         uint64_t seen = 0;   // (gen_ at construction: a batch start()ed before this thread first ran is still new)
         for (;;) {
             const auto t0 = std::chrono::steady_clock::now();
@@ -152,8 +220,11 @@ private:
                 g = gen_.load(std::memory_order_acquire);
                 if (g != seen || quit_.load(std::memory_order_relaxed)) break;
                 cpu_relax();
-                if ((++spin & 0xffu) == 0 &&
-                    std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
+                for (int k = lane_pause().load(std::memory_order_relaxed); k > 1; --k) cpu_relax();   // (w10lane)
+                // (w10lane set_active: a parked worker sleeps at once - its core's sibling keeps the core's ports)
+                const bool parked = idx >= active_.load(std::memory_order_relaxed);
+                if (parked || ((++spin & 0xffu) == 0 &&
+                               std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_))) {
                     std::unique_lock<std::mutex> lk(mu_);
                     sleeping_.fetch_add(1);
                     cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });
@@ -162,6 +233,7 @@ private:
             }
             if (quit_.load()) return;
             seen = g;
+            if (idx >= active_.load(std::memory_order_relaxed)) continue;   // (parked: this batch is the others')
             work(g);
         }
     }
@@ -177,6 +249,10 @@ private:
     alignas(64) std::atomic<int> done_{0};
     std::atomic<int> sleeping_{0};
     std::atomic<bool> quit_{false};
+    Pool* sib_[4] = {nullptr, nullptr, nullptr, nullptr};   // (w10lane lane_steal: the other nodes' lane pools)
+    int nsib_ = 0;
+    std::atomic<int> active_{0x7fffffff};   // (w10lane set_active)
+    std::atomic<uint64_t> stolen_{0};
     std::mutex mu_;
     std::condition_variable cv_;
     std::mutex call_mu_;                     // run()'s callers, one at a time

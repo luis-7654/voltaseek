@@ -2333,6 +2333,22 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             shared_only_said = shared_only;
         }
         std::vector<int64_t> asked = shared_only > 0 ? std::vector<int64_t>{} : r.marks;
+        // DS4_RESTORE_NEAR=<n> (w5kv; MAYA_DS4_RESTORE_NEAR, DS4_LIVE_TUNE; 0, the default: off): with
+        // MAYA_DS4_RESTORE_SHARED_ONLY the marks= points within <n> tokens of the prompt's end are still kept - the start
+        // of the last user turn: a side request that forks the conversation (the same history, its own instruction
+        // last) and the next one of its kind go back there instead of reading the whole history again.  A point that
+        // close to the end lies past the long prompt's skip (the last ~2,700 rows run every layer anyway) and is
+        // usually kept inside the last run (Model::marks_inside), so it costs no read stop of its own.
+        if (shared_only > 0) {
+            static const double near_start = [] {
+                const char* v = ds4_env("DS4_RESTORE_NEAR");   // (MAYA_DS4_RESTORE_NEAR)
+                return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
+            }();
+            const int64_t near = (int64_t) std::max(0.0, m.live_knob("DS4_RESTORE_NEAR", near_start));
+            if (near > 0)
+                for (int64_t p : r.marks)
+                    if (p > (int64_t) from && (int64_t) r.ids.size() - p <= near) asked.push_back(p);
+        }
         const long long r_shared = shared_only > 0 && r.shared < (tiers ? (long long)prefix_min : 4096) ? -1 : (long long) r.shared;
         if (shared_only < 2 && r.tail > (long long) from && r.tail < (long long) r.ids.size() - 1 && m.marks_cap() > 0) {
             const bool was = tail_cost.costly();
@@ -2371,6 +2387,34 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                      "%.1f MB of RAM each (MAYA_DS4_RESTORE_POINTS)\n",
                              m.marks_cap(), (double) m.check_bytes() / 1e6);
             said = true;
+        }
+        // DS4_LADDER=<gap> (w5kv; MAYA_DS4_LADDER, DS4_LIVE_TUNE; 0, the default: off): a prompt that continues its
+        // conversation in place keeps the state it starts from as a restore point - the state as it is, no read stop,
+        // the rings copied (check_bytes, ~2.9 MB) - when that lies <gap> tokens or more past the conversation's newest
+        // mark, and the marks then give way so their gaps grow with the distance from the end (ds4_marks.hpp
+        // ladder_victim).  A client that rewrites its history further back than the last turn (an old tool result
+        // cleared, a compaction, a turn's reasoning dropped) goes back to the rung before the change, not to the
+        // shared start: a 300K conversation changed 20K tokens before its end reads ~20-40K again, not ~290K.  The
+        // rungs travel with the conversation's slot (MAYA_DS4_RESTORE_POINTS caps them with the other marks).
+        {
+            static const double ladder_start = [] {
+                const char* v = ds4_env("DS4_LADDER");   // (MAYA_DS4_LADDER)
+                return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
+            }();
+            const int64_t gap = (int64_t) std::max(0.0, m.live_knob("DS4_LADDER", ladder_start));
+            m.set_ladder(gap);
+            const int64_t rung = continued && m.marks_cap() > 0 && !r.cold
+                                     ? maya::ds4::ladder_rung(m.mark_positions(), (int64_t) from, (int64_t) r.ids.size(), gap)
+                                     : -1;
+            if (rung > 0 && (cuts.empty() || cuts[0].pos != rung)) {
+                cuts.insert(cuts.begin(), maya::ds4::MarkAt{rung, false});
+                static bool said_ladder = false;
+                if (!said_ladder)
+                    std::fprintf(stderr, "maya ds4 serve: restore ladder: a rung at each prompt's start %lld tokens or "
+                                         "more past the newest (DS4_LADDER), up to %d a conversation\n",
+                                 (long long) gap, m.marks_cap());
+                said_ladder = true;
+            }
         }
         P.next_cut = 0;
         if (!cuts.empty() && cuts[0].pos == (int64_t) from) m.mark(cuts[P.next_cut++].shared);   // (the state as it is)

@@ -425,6 +425,11 @@ public:
     size_t check_bytes() const;
     /// The positions restore() can go back to, latest first (a slot keeps them: it can be taken back at any of them).
     std::vector<int64_t> check_positions() const;
+    /// DS4_LADDER (w5kv): > 0 - the restore points give way so that their gaps grow with the distance from the
+    /// conversation's end (ds4_marks.hpp ladder_victim) instead of the least recently used; 0: as before.
+    void set_ladder(int64_t gap);
+    /// The positions of the bound conversation's marks (the restore points besides its three).
+    std::vector<int64_t> mark_positions() const;
 
     /// The conversation in the model into `out` (slot_save): its position, its tokens, its pictures' marks (`pics`:
     /// what the caller's state holds), every window ring (the DSpark blocks' included), the compressors' partial groups

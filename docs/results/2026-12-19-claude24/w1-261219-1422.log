@@ -1,0 +1,321 @@
+14:21:06 Fence gesetzt
+14:21:06 drain: 0 aktiv
+14:22:50 Dump geprüft
+14:22:50 Referenz alt: Parität + Bench (warm)
+think 111 tokens
+code 300 tokens
+de 249 tokens
+tool 7 tokens
+think 111 tokens
+code 300 tokens
+de 249 tokens
+tool 7 tokens
+think  common  111/111/111  max|dlp| 0.0000  mean TV(top5) 0.00000
+code   common  300/300/300  max|dlp| 0.0000  mean TV(top5) 0.00000
+de     common  249/249/249  max|dlp| 0.0000  mean TV(top5) 0.00000
+tool   common    7/7/7  max|dlp| 0.0000  mean TV(top5) 0.00000
+ALL common 667/667 max|dlp| 0.0000
+14:30:13 fertig: /root/ds4-bench/results/w1-261219-1422-old.json
+ Container tllx-strata Started 
+14:30:28 Neustart mit tllx-ds4-bridge:cl1-de13c3b521e8 
+de13c3b521e8def90f32653a9b74fa8baf0d2c12b7ed51fe35d931e41666e265  /opt/maya/build/maya-ds4
+14:34:07 Aufwärmen
+14:39:00 fertig: /root/ds4-bench/results/w1-261219-1422-warm.json
+14:39:00 Basis cl1 (alles aus)
+think 111 tokens
+code 300 tokens
+de 249 tokens
+tool 7 tokens
+think 111 tokens
+code 300 tokens
+de 249 tokens
+tool 7 tokens
+think  common  111/111/111  max|dlp| 0.0000  mean TV(top5) 0.00000
+code   common  300/300/300  max|dlp| 0.0000  mean TV(top5) 0.00000
+de     common  249/249/249  max|dlp| 0.0000  mean TV(top5) 0.00000
+tool   common    7/7/7  max|dlp| 0.0000  mean TV(top5) 0.00000
+ALL common 667/667 max|dlp| 0.0000
+think  common  111/111/111  max|dlp| 0.0000  mean TV(top5) 0.00000
+code   common  300/300/300  max|dlp| 0.0000  mean TV(top5) 0.00000
+de     common  249/249/249  max|dlp| 0.0000  mean TV(top5) 0.00000
+tool   common    7/7/7  max|dlp| 0.0000  mean TV(top5) 0.00000
+ALL common 667/667 max|dlp| 0.0000
+14:44:15 fertig: /root/ds4-bench/results/w1-261219-1422-base.json
+14:45:36 fertig: /root/ds4-bench/results/w1-261219-1422-trace-base.json
+14:45:36 == q6k_fast: Parität
+think 111 tokens
+code 300 tokens
+de 249 tokens
+tool 7 tokens
+think  common  111/111/111  max|dlp| 0.0000  mean TV(top5) 0.00000
+code   common  300/300/300  max|dlp| 0.0000  mean TV(top5) 0.00000
+de     common  249/249/249  max|dlp| 0.0000  mean TV(top5) 0.00000
+tool   common    7/7/7  max|dlp| 0.0000  mean TV(top5) 0.00000
+ALL common 667/667 max|dlp| 0.0000
+14:46:09 q6k_fast A1
+14:47:35 fertig: /root/ds4-bench/results/w1-261219-1422-q6k_fast-a1.json
+14:47:35 q6k_fast B1
+14:48:56 fertig: /root/ds4-bench/results/w1-261219-1422-q6k_fast-b1.json
+14:48:56 q6k_fast A2
+14:50:19 fertig: /root/ds4-bench/results/w1-261219-1422-q6k_fast-a2.json
+14:50:19 q6k_fast B2
+14:51:35 fertig: /root/ds4-bench/results/w1-261219-1422-q6k_fast-b2.json
+== q6k_fast a1 -> b1
+think tok/s                           30.65          34.28   +11.8%
+code tok/s                            48.89          48.13    -1.6%
+round ms (median)                      92.9          81.75   -12.0%
+thinking tok/s (engine)               30.69          34.33   +11.9%
+thinking ms/round                     90.96          83.33    -8.4%
+other tok/s (engine)                  68.67          65.67    -4.4%
+other ms/round                       108.85          98.28    -9.7%
+GATE: FAIL - other tok/s (engine) (worse by more than 3.0%)
+== q6k_fast a2 -> b2
+think tok/s                           32.84          38.17   +16.2%
+code tok/s                            50.14          52.05    +3.8%
+round ms (median)                      75.0          89.55   +19.4%
+thinking tok/s (engine)               32.89          38.23   +16.2%
+thinking ms/round                     76.09          86.94   +14.3%
+other tok/s (engine)                  69.15          67.59    -2.3%
+other ms/round                        90.07         112.16   +24.5%
+GATE: FAIL - round ms (median) (worse by more than 3.0%)
+== q6k_fast a1 -> a2
+think tok/s                           30.65          32.84    +7.1%
+code tok/s                            48.89          50.14    +2.6%
+round ms (median)                      92.9           75.0   -19.3%
+thinking tok/s (engine)               30.69          32.89    +7.2%
+thinking ms/round                     90.96          76.09   -16.3%
+other tok/s (engine)                  68.67          69.15    +0.7%
+other ms/round                       108.85          90.07   -17.3%
+GATE: PASS
+14:51:35 == index_tile128: Parität
+think 111 tokens
+code 300 tokens
+de 249 tokens
+tool 7 tokens
+think  common  111/111/111  max|dlp| 0.0000  mean TV(top5) 0.00000
+code   common  300/300/300  max|dlp| 0.0000  mean TV(top5) 0.00000
+de     common  249/249/249  max|dlp| 0.0000  mean TV(top5) 0.00000
+tool   common    7/7/7  max|dlp| 0.0000  mean TV(top5) 0.00000
+ALL common 667/667 max|dlp| 0.0000
+14:52:07 index_tile128 A1
+14:53:26 fertig: /root/ds4-bench/results/w1-261219-1422-index_tile128-a1.json
+14:53:26 index_tile128 B1
+14:54:41 fertig: /root/ds4-bench/results/w1-261219-1422-index_tile128-b1.json
+14:54:41 index_tile128 A2
+14:56:01 fertig: /root/ds4-bench/results/w1-261219-1422-index_tile128-a2.json
+14:56:01 index_tile128 B2
+14:57:21 fertig: /root/ds4-bench/results/w1-261219-1422-index_tile128-b2.json
+== index_tile128 a1 -> b1
+think tok/s                           35.38          36.49    +3.1%
+code tok/s                            52.15          56.27    +7.9%
+round ms (median)                     92.95          86.45    -7.0%
+thinking tok/s (engine)               35.43          36.54    +3.1%
+thinking ms/round                     87.97          82.04    -6.7%
+other tok/s (engine)                  70.87          74.82    +5.6%
+other ms/round                       111.16          105.8    -4.8%
+GATE: PASS
+== index_tile128 a2 -> b2
+think tok/s                           34.01          34.93    +2.7%
+code tok/s                            52.38          50.43    -3.7%
+round ms (median)                     81.55          80.65    -1.1%
+thinking tok/s (engine)               34.07          34.98    +2.7%
+thinking ms/round                     83.64          79.66    -4.8%
+other tok/s (engine)                  70.65          68.76    -2.7%
+other ms/round                        98.04          99.04    +1.0%
+GATE: FAIL - code tok/s (worse by more than 3.0%)
+== index_tile128 a1 -> a2
+think tok/s                           35.38          34.01    -3.9%
+code tok/s                            52.15          52.38    +0.4%
+round ms (median)                     92.95          81.55   -12.3%
+thinking tok/s (engine)               35.43          34.07    -3.8%
+thinking ms/round                     87.97          83.64    -4.9%
+other tok/s (engine)                  70.87          70.65    -0.3%
+other ms/round                       111.16          98.04   -11.8%
+GATE: FAIL - think tok/s, thinking tok/s (engine) (worse by more than 3.0%)
+14:57:22 == moe_skinny: Parität
+think 111 tokens
+code 300 tokens
+de 249 tokens
+tool 7 tokens
+think  common  111/111/111  max|dlp| 0.0000  mean TV(top5) 0.00000
+code   common  300/300/300  max|dlp| 0.0000  mean TV(top5) 0.00000
+de     common  249/249/249  max|dlp| 0.0000  mean TV(top5) 0.00000
+tool   common    7/7/7  max|dlp| 0.0000  mean TV(top5) 0.00000
+ALL common 667/667 max|dlp| 0.0000
+14:57:56 moe_skinny A1
+14:59:18 fertig: /root/ds4-bench/results/w1-261219-1422-moe_skinny-a1.json
+14:59:18 moe_skinny B1
+15:00:32 fertig: /root/ds4-bench/results/w1-261219-1422-moe_skinny-b1.json
+15:00:32 moe_skinny A2
+15:02:02 fertig: /root/ds4-bench/results/w1-261219-1422-moe_skinny-a2.json
+15:02:02 moe_skinny B2
+15:03:22 fertig: /root/ds4-bench/results/w1-261219-1422-moe_skinny-b2.json
+== moe_skinny a1 -> b1
+think tok/s                            30.7           37.9   +23.5%
+code tok/s                            55.25          57.42    +3.9%
+round ms (median)                      92.2           86.3    -6.4%
+thinking tok/s (engine)               34.06          37.96   +11.5%
+thinking ms/round                     87.09          81.59    -6.3%
+other tok/s (engine)                  73.77          75.33    +2.1%
+other ms/round                       106.78         106.13    -0.6%
+GATE: PASS
+== moe_skinny a2 -> b2
+think tok/s                           27.48          34.11   +24.1%
+code tok/s                            55.86          54.56    -2.3%
+round ms (median)                      98.0          86.15   -12.1%
+thinking tok/s (engine)               27.51          34.17   +24.2%
+thinking ms/round                     107.9          80.95   -25.0%
+other tok/s (engine)                  73.46          71.25    -3.0%
+other ms/round                       104.67         109.48    +4.6%
+GATE: FAIL - other tok/s (engine) (worse by more than 3.0%)
+== moe_skinny a1 -> a2
+think tok/s                            30.7          27.48   -10.5%
+code tok/s                            55.25          55.86    +1.1%
+round ms (median)                      92.2           98.0    +6.3%
+thinking tok/s (engine)               34.06          27.51   -19.2%
+thinking ms/round                     87.09          107.9   +23.9%
+other tok/s (engine)                  73.77          73.46    -0.4%
+other ms/round                       106.78         104.67    -2.0%
+GATE: FAIL - think tok/s, round ms (median), thinking tok/s (engine) (worse by more than 3.0%)
+15:03:22 == n8_sign: Parität
+think 111 tokens
+code 300 tokens
+de 249 tokens
+tool 7 tokens
+think  common  111/111/111  max|dlp| 0.0000  mean TV(top5) 0.00000
+code   common  300/300/300  max|dlp| 0.0000  mean TV(top5) 0.00000
+de     common  249/249/249  max|dlp| 0.0000  mean TV(top5) 0.00000
+tool   common    7/7/7  max|dlp| 0.0000  mean TV(top5) 0.00000
+ALL common 667/667 max|dlp| 0.0000
+15:03:55 n8_sign A1
+15:05:16 fertig: /root/ds4-bench/results/w1-261219-1422-n8_sign-a1.json
+15:05:16 n8_sign B1
+15:06:34 fertig: /root/ds4-bench/results/w1-261219-1422-n8_sign-b1.json
+15:06:34 n8_sign A2
+15:07:55 fertig: /root/ds4-bench/results/w1-261219-1422-n8_sign-a2.json
+15:07:55 n8_sign B2
+15:09:14 fertig: /root/ds4-bench/results/w1-261219-1422-n8_sign-b2.json
+== n8_sign a1 -> b1
+think tok/s                            32.2          34.52    +7.2%
+code tok/s                            57.02          58.19    +2.1%
+round ms (median)                      85.6          90.55    +5.8%
+thinking tok/s (engine)               32.25          34.57    +7.2%
+thinking ms/round                     81.98          89.04    +8.6%
+other tok/s (engine)                  75.22          74.89    -0.4%
+other ms/round                       104.72         108.92    +4.0%
+GATE: FAIL - round ms (median) (worse by more than 3.0%)
+== n8_sign a2 -> b2
+think tok/s                           32.86          32.47    -1.2%
+code tok/s                            53.18          55.35    +4.1%
+round ms (median)                     86.95           86.6    -0.4%
+thinking tok/s (engine)                32.9          36.01    +9.5%
+thinking ms/round                     79.65          82.23    +3.2%
+other tok/s (engine)                  72.75          73.27    +0.7%
+other ms/round                       107.75         108.05    +0.3%
+GATE: PASS
+== n8_sign a1 -> a2
+think tok/s                            32.2          32.86    +2.0%
+code tok/s                            57.02          53.18    -6.7%
+round ms (median)                      85.6          86.95    +1.6%
+thinking tok/s (engine)               32.25           32.9    +2.0%
+thinking ms/round                     81.98          79.65    -2.8%
+other tok/s (engine)                  75.22          72.75    -3.3%
+other ms/round                       104.72         107.75    +2.9%
+GATE: FAIL - code tok/s, other tok/s (engine) (worse by more than 3.0%)
+15:09:14 == n8_pair: Parität
+think 111 tokens
+code 300 tokens
+de 249 tokens
+tool 7 tokens
+think  common  111/111/111  max|dlp| 0.0000  mean TV(top5) 0.00000
+code   common  300/300/300  max|dlp| 0.0000  mean TV(top5) 0.00000
+de     common  249/249/249  max|dlp| 0.0000  mean TV(top5) 0.00000
+tool   common    7/7/7  max|dlp| 0.0000  mean TV(top5) 0.00000
+ALL common 667/667 max|dlp| 0.0000
+15:09:48 n8_pair A1
+15:11:02 fertig: /root/ds4-bench/results/w1-261219-1422-n8_pair-a1.json
+15:11:02 n8_pair B1
+15:12:19 fertig: /root/ds4-bench/results/w1-261219-1422-n8_pair-b1.json
+15:12:19 n8_pair A2
+15:13:35 fertig: /root/ds4-bench/results/w1-261219-1422-n8_pair-a2.json
+15:13:35 n8_pair B2
+15:14:54 fertig: /root/ds4-bench/results/w1-261219-1422-n8_pair-b2.json
+== n8_pair a1 -> b1
+think tok/s                           38.57          35.37    -8.3%
+code tok/s                            51.99          56.58    +8.8%
+round ms (median)                      83.2           85.7    +3.0%
+thinking tok/s (engine)               38.63          35.42    -8.3%
+thinking ms/round                     80.84          78.22    -3.2%
+other tok/s (engine)                  71.35           75.5    +5.8%
+other ms/round                       100.54         107.51    +6.9%
+GATE: FAIL - think tok/s, round ms (median), thinking tok/s (engine) (worse by more than 3.0%)
+== n8_pair a2 -> b2
+think tok/s                           36.76          35.21    -4.2%
+code tok/s                            55.77          50.99    -8.6%
+round ms (median)                     84.95          82.75    -2.6%
+thinking tok/s (engine)               36.82          35.26    -4.2%
+thinking ms/round                     82.09          81.13    -1.2%
+other tok/s (engine)                  74.06          70.35    -5.0%
+other ms/round                       104.32          99.32    -4.8%
+GATE: FAIL - think tok/s, code tok/s, thinking tok/s (engine), other tok/s (engine) (worse by more than 3.0%)
+== n8_pair a1 -> a2
+think tok/s                           38.57          36.76    -4.7%
+code tok/s                            51.99          55.77    +7.3%
+round ms (median)                      83.2          84.95    +2.1%
+thinking tok/s (engine)               38.63          36.82    -4.7%
+thinking ms/round                     80.84          82.09    +1.5%
+other tok/s (engine)                  71.35          74.06    +3.8%
+other ms/round                       100.54         104.32    +3.8%
+GATE: FAIL - think tok/s, thinking tok/s (engine) (worse by more than 3.0%)
+15:14:54 == n8_hc: Parität
+think 111 tokens
+code 300 tokens
+de 249 tokens
+tool 7 tokens
+think  common  111/111/111  max|dlp| 0.0000  mean TV(top5) 0.00000
+code   common  300/300/300  max|dlp| 0.0000  mean TV(top5) 0.00000
+de     common  249/249/249  max|dlp| 0.0000  mean TV(top5) 0.00000
+tool   common    7/7/7  max|dlp| 0.0000  mean TV(top5) 0.00000
+ALL common 667/667 max|dlp| 0.0000
+15:15:28 n8_hc A1
+15:16:50 fertig: /root/ds4-bench/results/w1-261219-1422-n8_hc-a1.json
+15:16:50 n8_hc B1
+15:18:08 fertig: /root/ds4-bench/results/w1-261219-1422-n8_hc-b1.json
+15:18:08 n8_hc A2
+15:19:30 fertig: /root/ds4-bench/results/w1-261219-1422-n8_hc-a2.json
+15:19:30 n8_hc B2
+15:20:50 fertig: /root/ds4-bench/results/w1-261219-1422-n8_hc-b2.json
+== n8_hc a1 -> b1
+think tok/s                           33.18          34.46    +3.9%
+code tok/s                            47.63          54.04   +13.5%
+round ms (median)                     79.75           87.3    +9.5%
+thinking tok/s (engine)               33.23          34.51    +3.9%
+thinking ms/round                     80.14          78.69    -1.8%
+other tok/s (engine)                   67.9          73.64    +8.5%
+other ms/round                        93.55         110.22   +17.8%
+GATE: FAIL - round ms (median) (worse by more than 3.0%)
+== n8_hc a2 -> b2
+think tok/s                           33.74          33.73    -0.0%
+code tok/s                            45.24           53.6   +18.5%
+round ms (median)                      83.1           81.8    -1.6%
+thinking tok/s (engine)               33.79          33.78    -0.0%
+thinking ms/round                     80.07          81.26    +1.5%
+other tok/s (engine)                   66.3          72.96   +10.0%
+other ms/round                        98.53          97.45    -1.1%
+GATE: PASS
+== n8_hc a1 -> a2
+think tok/s                           33.18          33.74    +1.7%
+code tok/s                            47.63          45.24    -5.0%
+round ms (median)                     79.75           83.1    +4.2%
+thinking tok/s (engine)               33.23          33.79    +1.7%
+thinking ms/round                     80.14          80.07    -0.1%
+other tok/s (engine)                   67.9           66.3    -2.4%
+other ms/round                        93.55          98.53    +5.3%
+GATE: FAIL - code tok/s, round ms (median) (worse by more than 3.0%)
+15:20:56 == Prefill: FLOW_CPU_MAX_ROWS 14000 vs 2048 (agent)
+15:22:24 fertig: /root/ds4-bench/results/w1-261219-1422-fcr-a1.json
+15:24:03 fertig: /root/ds4-bench/results/w1-261219-1422-fcr-b1.json
+15:25:38 fertig: /root/ds4-bench/results/w1-261219-1422-fcr-a2.json
+15:27:11 fertig: /root/ds4-bench/results/w1-261219-1422-fcr-b2.json
+tllx-ds4-bridge:cl1-de13c3b521e8 healthy
+15:27:16 FERTIG

@@ -1,0 +1,206 @@
+// src/ds4/ds4_q6k_repack.hpp - a ggml Q6_K matrix in a 16-byte-aligned, plane-split layout ("Q6_K_R", w3q6k), the
+// same 210 bytes every 256 values, the same codes, scales and d bit for bit: DS4_Q6K_REPACK=1 converts the dense Q6_K
+// matrices once at load (on the host, before their upload: no VRAM beyond the matrix itself) and ds4_iq's GEMV and FP16
+// rows read this layout instead (iq::kQ6_KR).
+//
+// Rows go in groups of G = 8 / gcd(K / 256, 8) (K = 1280: 8, 5120: 2, 4096 / 6144: 1) so that a group is a whole number
+// of 16-byte chunks: group g is the byte range [g G ld, (g + 1) G ld) of the original matrix (ld = K / 256 * 210) - a
+// view of rows [c0, c0 + n) with c0 a multiple of G is again such a matrix, and the conversion works group by group in
+// place.  Inside a group (nsb = K / 32 sub-blocks a row, nb = K / 256 blocks), row i of G:
+//   QA  [G][nsb][16]  at 0              four code words of each sub-block (values 0..15 and the leftovers' a / b bits)
+//   QB  [G][nsb][8]   at G nsb 16       two code words (values 16..23)
+//   SC  [G][nsb][2]   at G nsb 24       the sub-block's two int8 scales (ggml's scales[2 ib], [2 ib + 1])
+//   D   [G][nb][2]    at G nsb 26       the block's F16 d
+// A sub-block's 32 codes v (0..63, ggml's ql / qh) become u = v ^ 32 = (v - 32) & 63, the 6-bit two's complement of
+// q = v - 32, kept in 6 words W0..W5: byte e of W_t (t < 6) is u[4 t + e] << 2 | f(t, e), and the 2-bit leftovers f
+// hold the last 8 values: u[24 + e] = f(0, e) + 4 f(1, e) + 16 f(2, e), u[28 + e] = f(3, e) + 4 f(4, e) + 16 f(5, e).
+// Decoded (q6r_words): eight dp4a words whose bytes are 4 q (W_t & 0xFCFCFCFC: one LOP each; the last two: 6 ops) - the
+// dot of them is 4 times the dot of q, exactly, and d / 4 (exact) takes the 4 back out: d/4 * float(4 n) rounds the same
+// real number d n as ggml's d * float(n) (|n| <= 2^24: both integers exact in F32), so every sum is the old kernels'.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+#if defined(__CUDACC__)
+#define Q6R_HD __host__ __device__ __forceinline__
+#else
+#define Q6R_HD inline
+#endif
+
+namespace maya::ds4::q6r {
+
+constexpr int kBlockBytes = 210;
+
+/// rows a group: the fewest whose bytes are a multiple of 16 (k a multiple of 256)
+Q6R_HD int group_rows(int k) {
+    const int nb = k / 256;
+    int g = 1;
+    while (g < 8 && nb % (2 * g) == 0) g *= 2;   // g = gcd(nb, 8)
+    return 8 / g;
+}
+Q6R_HD size_t row_bytes(int k) { return (size_t) (k / 256) * kBlockBytes; }
+
+/// row i (of G) of a group: its planes' offsets from the group's first byte
+struct RowOff {
+    size_t qa, qb, sc, d;
+};
+Q6R_HD RowOff row_off(int k, int G, int i) {
+    const size_t nsb = (size_t) k / 32, nb = (size_t) k / 256;
+    RowOff o;
+    o.qa = (size_t) i * nsb * 16;
+    o.qb = (size_t) G * nsb * 16 + (size_t) i * nsb * 8;
+    o.sc = (size_t) G * nsb * 24 + (size_t) i * nsb * 2;
+    o.d = (size_t) G * nsb * 26 + (size_t) i * nb * 2;
+    return o;
+}
+/// row r of a repacked matrix at w (rows ld = row_bytes(k) apart in the original's terms): its planes' addresses
+Q6R_HD RowOff row_at(int k, int r, size_t ld) {
+    const int G = group_rows(k);
+    const int i = r % G;
+    RowOff o = row_off(k, G, i);
+    const size_t base = (size_t) (r - i) * ld;
+    o.qa += base;
+    o.qb += base;
+    o.sc += base;
+    o.d += base;
+    return o;
+}
+
+/// the 8 dp4a words (bytes 4 q, q = v - 32) of a sub-block from its 6 stored words
+Q6R_HD void q6r_words(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t w4, uint32_t w5, uint32_t (&q)[8]) {
+    const uint32_t H = 0xFCFCFCFCu, M = 0x03030303u;
+    q[0] = w0 & H;
+    q[1] = w1 & H;
+    q[2] = w2 & H;
+    q[3] = w3 & H;
+    q[4] = w4 & H;
+    q[5] = w5 & H;
+    q[6] = ((w0 & M) << 2) | ((w1 & M) << 4) | ((w2 & M) << 6);
+    q[7] = ((w3 & M) << 2) | ((w4 & M) << 4) | ((w5 & M) << 6);
+}
+
+// ---------------------------------------------------------------- host: the conversion and its inverse
+/// ggml's 6-bit code v (0..63) of value i (0..31) of sub-block ib (0..7) of a Q6_K block
+inline int q6k_code(const uint8_t* blk, int ib, int i) {
+    const int hf = ib >> 2, qt = ib & 3;
+    const int l = (blk[64 * hf + 32 * (qt & 1) + i] >> (4 * (qt >> 1))) & 15;
+    const int h = (blk[128 + 32 * hf + i] >> (2 * qt)) & 3;
+    return l | (h << 4);
+}
+/// a sub-block's 32 codes as its 6 stored words (24 bytes, little-endian words)
+inline void encode_sub(const int (&v)[32], uint8_t (&out)[24]) {
+    int u[32];
+    for (int i = 0; i < 32; ++i) u[i] = (v[i] ^ 32) & 63;
+    for (int t = 0; t < 6; ++t)
+        for (int e = 0; e < 4; ++e) {
+            const int src = t < 3 ? 24 + e : 28 + e;    // (the leftover value whose 2-bit field this byte keeps)
+            const int f = (u[src] >> (2 * (t % 3))) & 3;
+            out[4 * t + e] = (uint8_t) ((u[4 * t + e] << 2) | f);
+        }
+}
+inline void decode_sub(const uint8_t (&in)[24], int (&v)[32]) {
+    for (int t = 0; t < 6; ++t)
+        for (int e = 0; e < 4; ++e) v[4 * t + e] = ((in[4 * t + e] >> 2) & 63) ^ 32;
+    for (int e = 0; e < 4; ++e) {
+        const int a = (in[e] & 3) | (in[4 + e] & 3) << 2 | (in[8 + e] & 3) << 4;
+        const int b = (in[12 + e] & 3) | (in[16 + e] & 3) << 2 | (in[20 + e] & 3) << 4;
+        v[24 + e] = a ^ 32;
+        v[28 + e] = b ^ 32;
+    }
+}
+/// one group (G rows of k values) from the original bytes src to the repacked bytes dst (same size, not overlapping)
+inline void repack_group(const uint8_t* src, uint8_t* dst, int k, int G) {
+    const int nsb = k / 32, nb = k / 256;
+    const size_t ld = row_bytes(k);
+    for (int i = 0; i < G; ++i) {
+        const uint8_t* row = src + (size_t) i * ld;
+        const RowOff o = row_off(k, G, i);
+        for (int kb = 0; kb < nsb; ++kb) {
+            const uint8_t* blk = row + (size_t) (kb >> 3) * kBlockBytes;
+            int v[32];
+            for (int j = 0; j < 32; ++j) v[j] = q6k_code(blk, kb & 7, j);
+            uint8_t w[24];
+            encode_sub(v, w);
+            std::memcpy(dst + o.qa + (size_t) kb * 16, w, 16);
+            std::memcpy(dst + o.qb + (size_t) kb * 8, w + 16, 8);
+            dst[o.sc + (size_t) kb * 2] = blk[192 + 2 * (kb & 7)];
+            dst[o.sc + (size_t) kb * 2 + 1] = blk[192 + 2 * (kb & 7) + 1];
+        }
+        for (int b = 0; b < nb; ++b) {
+            dst[o.d + (size_t) b * 2] = row[(size_t) b * kBlockBytes + 208];
+            dst[o.d + (size_t) b * 2 + 1] = row[(size_t) b * kBlockBytes + 209];
+        }
+    }
+}
+/// the inverse: the original Q6_K bytes of a group
+inline void unpack_group(const uint8_t* src, uint8_t* dst, int k, int G) {
+    const int nsb = k / 32, nb = k / 256;
+    const size_t ld = row_bytes(k);
+    for (int i = 0; i < G; ++i) {
+        uint8_t* row = dst + (size_t) i * ld;
+        std::memset(row, 0, ld);
+        const RowOff o = row_off(k, G, i);
+        for (int kb = 0; kb < nsb; ++kb) {
+            uint8_t* blk = row + (size_t) (kb >> 3) * kBlockBytes;
+            const int ib = kb & 7, hf = ib >> 2, qt = ib & 3;
+            uint8_t w[24];
+            std::memcpy(w, src + o.qa + (size_t) kb * 16, 16);
+            std::memcpy(w + 16, src + o.qb + (size_t) kb * 8, 8);
+            int v[32];
+            decode_sub(w, v);
+            for (int j = 0; j < 32; ++j) {
+                blk[64 * hf + 32 * (qt & 1) + j] |= (uint8_t) ((v[j] & 15) << (4 * (qt >> 1)));
+                blk[128 + 32 * hf + j] |= (uint8_t) (((v[j] >> 4) & 3) << (2 * qt));
+            }
+            blk[192 + 2 * ib] = src[o.sc + (size_t) kb * 2];
+            blk[192 + 2 * ib + 1] = src[o.sc + (size_t) kb * 2 + 1];
+        }
+        for (int b = 0; b < nb; ++b) {
+            row[(size_t) b * kBlockBytes + 208] = src[o.d + (size_t) b * 2];
+            row[(size_t) b * kBlockBytes + 209] = src[o.d + (size_t) b * 2 + 1];
+        }
+    }
+}
+/// a whole matrix of n rows (n a multiple of group_rows(k)) in place, through one group's scratch (<= 8 rows) a thread;
+/// groups are independent, so a large matrix is split over up to DS4_Q6K_REPACK_THREADS (default 8) host threads - the
+/// bytes are the same whatever the split
+inline bool repack_matrix(uint8_t* w, int n, int k, bool back = false) {
+    if (k <= 0 || k % 256 != 0 || n <= 0) return false;
+    const int G = group_rows(k);
+    if (n % G != 0) return false;
+    const size_t gb = (size_t) G * row_bytes(k);
+    const int ng = n / G;
+    auto run = [=](int g0, int g1) {
+        std::vector<uint8_t> tmp(gb);
+        for (int g = g0; g < g1; ++g) {
+            uint8_t* p = w + (size_t) g * gb;
+            if (back) unpack_group(p, tmp.data(), k, G);
+            else repack_group(p, tmp.data(), k, G);
+            std::memcpy(p, tmp.data(), gb);
+        }
+    };
+    static const int env_threads = [] {
+        const char* v = std::getenv("DS4_Q6K_REPACK_THREADS");
+        const int t = v != nullptr ? std::atoi(v) : 8;
+        return t < 1 ? 1 : t > 64 ? 64 : t;
+    }();
+    int nt = (int) std::min<size_t>((size_t) env_threads, (size_t) n * row_bytes(k) / ((size_t) 4 << 20) + 1);
+    nt = std::max(1, std::min(nt, ng));
+    if (nt == 1) {
+        run(0, ng);
+        return true;
+    }
+    std::vector<std::thread> th;
+    th.reserve((size_t) nt);
+    for (int t = 0; t < nt; ++t) th.emplace_back(run, (int) ((long long) ng * t / nt), (int) ((long long) ng * (t + 1) / nt));
+    for (auto& x : th) x.join();
+    return true;
+}
+
+}  // namespace maya::ds4::q6r
