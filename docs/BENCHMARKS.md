@@ -680,6 +680,17 @@ acceptance 0.736 / 0.718. The new run lies inside that restart spread, so it sho
 acceptance is plausible because `iq1_pf` with `MAYA_IQ1S_MULTI=1` moves one-token IQ1_S calls from ggml-cpu's dot to
 the own rows. Those rows are not bit-identical to ggml, so greedy answers and drafts change.
 
+**Where a decode step's GPU time goes (Dec 19, 10:26 UTC, GPU step trace, 6 warm replays).** Sync time 58 ms a step:
+attention 25.7 ms (44 %), VRAM experts 12.2 (21 %), routing 5.8 (10 %), combine 5.5 (9.5 %), TP all-reduce 4.3 (7 %),
+**waiting for the CPU lane 2.1 ms (3.6 %)**, residual 1.3, head 0.8, gaps 0.6 ms. The 34 captured steps agree (lane wait
+4.0 ms). Since the pipeline went live (Dec 17) the CPU lane is off the critical path, which is why the lane work of
+Dec 18–19 barely moved decode. The GPU side, above all attention, sets the step now.
+[Data](data/2026-12-19-gpu-trace/README.md).
+
+**Fixed draft cut against the cost plan (same window, in one process).** `DS4_DSPARK_CUM_LIVE=0.35` against the
+production cost window: acceptance up (0.71 → 0.79, 0.68 → 0.83), but fewer tokens a round and longer rounds; thinking
+−13.1 / +4.1 %, other −11.2 / −6.1 %. The cost plan stays.
+
 **Census (5,141 decode steps).** Each step makes 113 expert calls with 1.18 tokens per call. By bytes the formats are
 IQ2_XXS 40 %, IQ1_S 36 %, IQ2_XS 14 % and IQ2_S 8 %. The 2 GB recode cache serves about 3 % of the calls and saves
 0.00 ms per step in the model; 0.66 GB of it is slower than the raw rows. A bandwidth model predicts 20 ms per step

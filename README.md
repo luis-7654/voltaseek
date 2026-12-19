@@ -39,6 +39,11 @@ runs of the previous build on two different restarts the same night. Expert plac
 moves these numbers by up to ±10 %, so a single run cannot show a 4 % CPU-lane gain. In one process, `iq1_pf` cut lane
 time by 4.1 % ([details](docs/BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026)).
 
+**Since Dec 19, 10:20 UTC** production also carries a GPU step trace and a live draft switch (both off). The trace shows
+where a step goes: attention 44 %, VRAM experts 21 %, routing/combine/TP 27 %, waiting for the CPU lane under 4 %. The
+lane is no longer the bottleneck; next are faster V100 kernels for attention, MoE and the all-reduce
+([details](docs/BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026)).
+
 **Contributor project** · [Broadwell CPU replay, kernels and NUMA placement](docs/CPU-WORK.md) · [#13](https://github.com/luis-7654/voltaseek/issues/13)
 
 The model is ~140 GB at ~1.7 bits/weight (unsloth `UD-IQ1_M`). Only 32 GB fit in VRAM, so most experts live in system RAM and are computed by a **CPU expert lane** on two 2016 Xeons, while the GPUs run attention, the shared expert and the hottest ~10 % of routed experts. Everything else in this repo is about making that split fast: kernels, placement, overlap, speculative decoding, caching for agent workloads, and correctness under two concurrent users.

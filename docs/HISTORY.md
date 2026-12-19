@@ -69,3 +69,6 @@ Times in UTC, 2026.
   unchanged.
 * 08:28–08:34 UTC warm production run with `iq1_pf`: inside the spread of the previous build's warm runs across restarts
   (thinking 43.5 tok/s, lane 40 ms). README table updated.
+* 10:20 UTC: production on `trace-draft-1a964c7adc7b` (GPU step trace #20 and `DS4_DSPARK_CUM_LIVE`, both off). The trace
+  shows attention at 44 % of a step and the CPU lane at 3.6 % wait: the lane is off the critical path since the
+  pipeline. A fixed draft cut of 0.35 lost to the cost plan.

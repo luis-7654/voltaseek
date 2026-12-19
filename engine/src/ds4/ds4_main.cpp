@@ -2641,6 +2641,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             dc->prune_live((int) m.live_knob("DS4_DRAFT_PRUNE", -1));
             dc->warm_reset(m.live_knob("DS4_DRAFT_WARM_RESET", warm_reset_env()));
         }
+        {   // TLLX: DS4_DSPARK_CUM_LIVE=F (DS4_LIVE_TUNE) - the fixed cut F for a request without its own dspark_cum
+            const double lc = m.live_knob("DS4_DSPARK_CUM_LIVE", -1.0);
+            if (r.cum < 0 && lc >= 0.0 && lc <= 1.0) r.cum = (float) lc;
+        }
         if (round_log().f != nullptr) round_log().tag = "r" + std::to_string(++log_req);   // (DS4_ROUND_LOG)
         // a request's own seed: its draws from the start of its stream, so the same seed gives the same answer (the
         // counter ran on across requests: a seed was not reproducible); without one the stream runs on as before
@@ -3313,6 +3317,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     dc->prune_live((int) m.live_knob("DS4_DRAFT_PRUNE", -1));
                     dc->warm_reset(m.live_knob("DS4_DRAFT_WARM_RESET", warm_reset_env()));
                 }
+            }
+            {   // TLLX: DS4_DSPARK_CUM_LIVE=F (DS4_LIVE_TUNE) - the fixed cut F for a request without its own dspark_cum
+                const double lc = m.live_knob("DS4_DSPARK_CUM_LIVE", -1.0);
+                if (r.cum < 0 && lc >= 0.0 && lc <= 1.0) r.cum = (float) lc;
             }
             const long long rid = r.rid;
             if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P)) {

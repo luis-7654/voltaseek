@@ -29,6 +29,13 @@ persistent shared starts with learned reminders (PR #15) and `MAYA_DS4_IQ1_PF=1`
 the [README table](../README.md#current-speed-vs-goal). Decode for one user has barely moved since the Dec 17 baseline.
 The big steps below (shorter lane, leaner GPU path, better drafting) are still open.
 
+**Where the time goes now (GPU step trace, Dec 19).** Of an 84 ms step the host waits 61 ms for the GPUs; of their
+58 ms sync, attention takes 44 %, VRAM experts 21 %, routing/combine/TP 27 %, and waiting for the CPU lane only 3.6 %.
+The pipeline (Phase 3) moved the bottleneck from the lane to the GPU side, so **Phase 4 comes first now**: port
+[1CatRT](https://github.com/1CatAI/1CatRT)'s SM70 kernels for DeepSeek-V4.1 (attention, indexer, top-k, MoE decode,
+fused all-reduce; Apache-2.0) behind live switches. Once the GPU side drops under ~40 ms the lane (36 ms a step) sets the
+step again and Phase 2 matters again.
+
 **How we measure (since Dec 19).** Every restart places the CPU lane's memory differently. The same build, warmed up,
 moved round time by +13 % and lane time by +11 % between two restarts. Right after a restart the engine is cold (second
 run +92 % prefill). Greedy runs with fixed seeds still differ in length, so tok/s gates fail even A against A. A
@@ -44,8 +51,8 @@ switch is therefore measured in one process, ABAB, on CPU-lane ms (±1.5 % A/A),
 | Split the first differing restore state from placement effects | [B8 and B9](BUGS.md#greedy-divergence) | GPU box |
 | Repeat warm paired eager vs replay vs selective admission with identical cache hits | [Dec 18 CSVs](results/2026-12-18/README.md) | GPU box |
 | Complete live tuning coverage and distinguish reload-only options | [#5](https://github.com/luis-7654/voltaseek/issues/5) | CPU tests and GPU validation |
-| Decode round anatomy: what sets the 90 ms round (GPU part, lane, syncs, drafts), the 2–3 largest levers | Phase 4, in progress (Dec 19) | analysis on production logs |
-| Faster one-token rows for IQ2_XXS and IQ1_S (76 % of the lane's bytes), bit-exact, behind switches | Phase 2, in progress (Dec 19) | CPU only, timed on Broadwell |
+| Port 1CatRT's SM70 attention / indexer / top-k kernels (attention is 44 % of a step) | Phase 4, in progress (Dec 19) | offline, then ABAB in one process |
+| Port 1CatRT's SM70 MoE decode and fused all-reduce + residual + mHC (VRAM experts 21 %, routing/combine/TP 27 %) | Phase 4, in progress (Dec 19) | offline, then ABAB in one process |
 | Decision: `DS4_PROMPT_ROUTE_PRIOR=0.5` for small prompt reads (lossy, +18 % prefill on Dec 17) | Phase 1, needs the owner | live tune, ABAB with quality check |
 
 Start from main and follow [the contribution guide](../CONTRIBUTING.md).
@@ -85,7 +92,7 @@ In the Dec 17 baseline GPU0 waited ~27 of ~62 ms per step for the CPU lane. The 
 - [x] Per-format kernel timings on the real box (Dec 17): `iq1x` only 14–21 % faster than `iq1_s`; `q4x`/`q4x16` are not faster than IQ2 with the old kernels, 8–25 % faster with `DS4_Q4X_FAST`. Recode cache cut 7 → 2 GB (RAM pressure), live
 - [x] Lane census (#6), Dec 19 on the production box with benchmark traffic: 113 expert calls a step, 1.18 tokens a call; bytes IQ2_XXS 40 %, IQ1_S 36 %, IQ2_XS 14 %, IQ2_S 8 %; the lane is compute-bound (~41 ms measured vs ~20 ms bandwidth model); the 2 GB recode cache saves ~0 ms a step (decision: turn it off and free the RAM?)
 - [x] `iq1_pf` (#14) live since Dec 19 (−4.1 % lane, five ABAB pairs). Rejected on the box: IQ1_S rows + `IQ1_FAST` (+8.9 % lane), lane on physical cores only (+6.4 %), `iq2_fast2` (0 / +5.4 %)
-- [ ] Faster one-token rows for IQ2_XXS and IQ1_S (in progress)
+- [x] Faster one-token rows for IQ2_XXS and IQ1_S (#19): bit-exact, offline −0.4 / ±0 / −0.3 %, off. The lane was not on the critical path
 - [x] [IQ1 LUT and selective IQ2](CPU-WORK.md) implemented and tested (#10 and #11). Keep iq1x, enable IQ2 only for measured wins.
 - [ ] NUMA-local workers, each socket reads only its own row half; each socket feeds "its" GPU (socket 0 → GPU0 over x8, socket 1 → GPU1 over x16), matching the TP split (#7, draft)
 - [ ] Fewer CPU experts for the same VRAM: placement by real load, recode/LUT by time saved per byte
@@ -100,7 +107,8 @@ The one remaining way to hide the lane. Split each decode step into two halves (
 - [ ] Measure with the production setting `MAYA_DS4_FLY_WINDOW=1` (the Dec 17 runs used 0) and the real cross-half sharing (`DS4_LANE_PIPE=stats`)
 
 ### Phase 4: GPU side and drafting (~69 → 87–100 tok/s)
-- [ ] Decode round anatomy on production (Dec 19: 90 ms a round, lane 38 ms; the rest unexplained), in progress
+- [x] Decode round anatomy and GPU step trace (#20, Dec 19): attention 44 %, VRAM experts 21 %, routing/combine/TP 27 %, lane wait 3.6 %
+- [x] Fixed draft cut 0.35 vs. cost plan (Dec 19, in one process): cost plan wins; `DS4_DRAFT_PRUNE` no clear gain
 - [ ] GPU work per step ~28 → ~20 ms: fewer syncs, fusions (all-reduce + residual + RMSNorm + Q8), CUDA graphs over more of the step
 - [ ] Balance TP in decode as well (GPU1 waits at the all-reduce today)
 - [ ] More tokens per step: 2-branch tree verify, stronger drafter, cost pruning. Every +0.3 tokens per step ≈ +10 %
