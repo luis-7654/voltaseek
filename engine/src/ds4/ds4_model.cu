@@ -2580,6 +2580,13 @@ struct Model::Impl {
     bool window_ok = true;   // serial CLI/serve; the parallel scheduler opts in only for solo runs
     int eg_prefetch_on = prompt_env_i("DS4_ENGRAM_PREFETCH");
     int eg_late0 = prompt_env_i("DS4_EG_LATE0");
+    // DS4_EG_LATE_TP1CH=1 (TTFT; live, default 0): DS4_EG_LATE's table-by-table wait also for a run of one chunk whose
+    // Engram rows the shared tensor-parallel prefetch reads (production: TP2 with DS4_ENGRAM_PREFETCH=1, where
+    // DS4_EG_LATE does not apply and DS4_EG_LATE0 needs two chunks) - layer 0 and layers 1-13 run while the tables are
+    // read, instead of both GPUs waiting for every row before layer 0 (a new text's rows come from the SSD).  The reader
+    // still reads the tables in order and each Engram layer waits for its own table's rows: the same bytes in, the same
+    // bits out
+    int eg_late_tp1ch = prompt_env_i("DS4_EG_LATE_TP1CH");
     int eg_hint = prompt_env_i("DS4_ENGRAM_HINT");
     int eg_prio = prompt_env_i("DS4_EG_PRIO");
     int xw_chunks = prompt_env_i("DS4_FLOW_LM_CHUNKS");
@@ -2930,6 +2937,8 @@ struct Model::Impl {
                 eg_prefetch_on = std::atoi(v);
             else if (std::strcmp(k, "DS4_EG_LATE0") == 0 || std::strcmp(k, "MAYA_DS4_EG_LATE0") == 0)
                 eg_late0 = std::atoi(v);
+            else if (std::strcmp(k, "DS4_EG_LATE_TP1CH") == 0 || std::strcmp(k, "MAYA_DS4_EG_LATE_TP1CH") == 0)
+                eg_late_tp1ch = std::atoi(v);
             else if (std::strcmp(k, "DS4_ENGRAM_HINT") == 0 || std::strcmp(k, "MAYA_DS4_ENGRAM_HINT") == 0)
                 eg_hint = std::atoi(v);
             else if (std::strcmp(k, "DS4_EG_PRIO") == 0 || std::strcmp(k, "MAYA_DS4_EG_PRIO") == 0)
@@ -26267,7 +26276,8 @@ struct Model::Impl {
             const bool last_k = k + 1 == nk;
             // (DS4_EG_LATE: a run of one chunk - its Engram layers wait for their own tables' rows instead)
             const bool eg_late = (k == 0 && late0) ||
-                                 (!egs.empty() && eg_late_on() && nk == 1 && eg_pf == nullptr && pk.eg_layers <= 8);
+                                 (!egs.empty() && nk == 1 && pk.eg_layers <= 8 &&
+                                  ((eg_late_on() && eg_pf == nullptr) || (eg_late_tp1ch && eg_pf != nullptr)));
             if (!egs.empty() && !eg_late) {   // chunk k's rows ready, chunk k + 1's on their way
                 const double te = now_ms();
                 if (eg_src == di) {
@@ -28137,6 +28147,7 @@ struct Model::Impl {
         } else if (eg_pre && !(whole != nullptr && sq_bound == eg_pre->seq && fp.at == eg_pre->at && eg_pre->k > k0))
             eg_ahead_end();
         const double trc_t0 = now_ms();
+        const double trc_eg0 = st.engram_ms;   // (DS4_TURN_TRACE: the run's Engram waits, the lead rank's)
         blas_wait();   // (the prompt path's GEMM warm-up, if it still runs: finished first)
         warm_end();   // (the last prompt's warm-up: this one streams what it needs)
         // (DS4_SETTLE_MS: the profile's counts before the run - what the run picked is the difference)
@@ -28639,9 +28650,11 @@ struct Model::Impl {
         static const bool turn_trace = std::getenv("DS4_TURN_TRACE") != nullptr;
         if (turn_trace)
             std::fprintf(stderr, "ds4 trace run: %d tokens: before the run %.1f, the devices %.1f, hand-back %.1f, head + stats %.1f, "
-                                 "cache tick %.1f, warm %.1f, drafter seed %.1f, snapshots %.1f ms\n",
+                                 "cache tick %.1f, warm %.1f, drafter seed %.1f, snapshots %.1f ms; Engram waits %.1f ms "
+                                 "(DS4_EG_LATE_TP1CH %d)\n",
                          n, tl - trc_t0, trc_done - tl, trc_back - trc_done, trc_head - trc_back, trc_tick - trc_head,
-                         trc_warm - trc_tick, trc_seed - trc_warm, now_ms() - trc_seed);
+                         trc_warm - trc_tick, trc_seed - trc_warm, now_ms() - trc_seed, st.engram_ms - trc_eg0,
+                         eg_late_tp1ch);
         return true;
     }
     // the state before position `at` from the layers' snapshot set ix (the drafter's blocks: as they are - the next
