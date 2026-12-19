@@ -624,7 +624,11 @@ class Http(unittest.TestCase):
     def setUpClass(cls):
         cls.eng = LoopingEngine(Tok(), HEAD, BLOCK, escape=ESCAPE)
         cls.svc = Service(cls.eng, cls.eng.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        cls.httpd = serve(cls.svc, port=0)
+        # Exercise the stock HTTP handler. The optional deployment bridge wraps
+        # real engine internals that this scripted engine does not have.
+        bridge = mock.Mock(install=lambda svc, handler, **kwargs: handler)
+        with mock.patch.dict(sys.modules, {"tllx_maya_bridge": bridge}):
+            cls.httpd = serve(cls.svc, port=0)
         cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
 
     @classmethod
@@ -803,6 +807,50 @@ class LongCycle(unittest.TestCase):
         broken = self.rounds(13, 3)
         broken[20] = ("cat other.txt", "something else")
         self.assertIsNone(LG.tool_repeat(self.messages(broken)))
+
+
+class ParallelHistory(unittest.TestCase):
+    def test_interleaved_cycles_and_resets(self):
+        for width in (1, 2, 3, 5, 12, 13):
+            rounds = [(f"read file{i}", "stable") for i in range(width)] * LG.TOOL_BLOCK
+            msgs = ToolRepeat().messages(agent(*rounds))
+            blocked, rep = LG.parallel_state(msgs)
+            self.assertEqual(len(blocked), width)
+            self.assertEqual(rep.times, LG.TOOL_BLOCK)
+            # Other successful commands must not evict this call.
+            later = ToolRepeat().messages(agent(*(rounds + [(f"new {i}", "other") for i in range(20)])))
+            self.assertEqual(LG.parallel_state(later), (blocked, None))
+            self.assertEqual(LG.parallel_state(later + [{"role": "user", "content": "Run it again"}]), ({}, None))
+            changed = ToolRepeat().messages(agent(*(rounds + [("read file0", "changed")])))
+            self.assertEqual(len(LG.parallel_state(changed)[0]), width - 1)
+        progress = ToolRepeat().messages(agent(*[("status", f"{i}%") for i in range(10)]))
+        self.assertEqual(LG.parallel_state(progress), ({}, None))
+
+    def test_bash_identity(self):
+        key = LG.tool_key("Bash", {"command": "ls"}, True)
+        self.assertEqual(LG.tool_key("Bash", '{"description":"again","command":"ls "}', True), key)
+        for args in ({"command": "ls", "timeout": 100}, {"command": "ls", "run_in_background": True},
+                     {"command": "ls other"}):
+            self.assertNotEqual(LG.tool_key("Bash", args, True), key)
+        for command in ("echo 'a '", "echo a\\", "cat <<EOF\ndata\nEOF"):
+            self.assertNotEqual(LG.tool_key("Bash", {"command": command}, True),
+                                LG.tool_key("Bash", {"command": command + " "}, True))
+
+    def test_reversed_results_and_ambiguous_ids(self):
+        from serve.frontend import anthropic_to_messages
+        history = [{"role": "user", "content": "Inspect"}]
+        for i in range(LG.TOOL_BLOCK):
+            use = [{"type": "tool_use", "name": "Bash", "id": f"{i}-{j}",
+                    "input": {"command": cmd}} for j, cmd in enumerate(("status", "ls"))]
+            results = [{"type": "tool_result", "tool_use_id": b["id"], "content": text}
+                       for b, text in zip(use, (f"progress {i}%", "same"))]
+            history.extend([{"role": "assistant", "content": use}, {"role": "user", "content": results[::-1]}])
+        def check():
+            msgs, _, _ = anthropic_to_messages({"messages": history}, deepseek=True)
+            return LG.parallel_state(msgs)
+        self.assertEqual(list(check()[0]), [LG.tool_key("Bash", {"command": "ls"}, True)])
+        results[1]["tool_use_id"] = results[0]["tool_use_id"]
+        self.assertEqual(check(), ({}, None))
 
 
 class ToolBlock(unittest.TestCase):
@@ -990,6 +1038,28 @@ class ToolBlock(unittest.TestCase):
         svc, eng, kw, calls, text, done = self.answer(talk, "Next I read bridge.py itself.", rounds=(NMCLI,) * 4)
         self.assertEqual((calls, len(eng.prompts), done["finish"]), ([], 2, "stop"))
         self.assertEqual(text, talk + "\n\nNext I read bridge.py itself.")
+
+    @mock.patch.dict(os.environ, {"MAYA_LOOP_GUARD_PARALLEL": "1"})
+    def test_parallel_removes_only_blocked_streams(self):
+        from serve.frontend import openai_to_messages
+        old = GREP[0]
+        rounds = [(item, "ok") for i in range(5) for item in (f"read {i}", old)]
+        for commands in (["ls", old], [old, "ls"], [old, "ls", old, "pwd"], [old, old]):
+            script = "\n".join(map(call_text, commands))
+            svc = Server().service(ScriptEngine(Tok(), script))
+            msgs, tools, kw = openai_to_messages(agent(*rounds))
+            ids, thinking, max_new = svc.prepare(msgs, tools, kw, 2000)
+            events = [ev for k, ev in svc.run(ids, thinking, tools, max_new,
+                      {"_blocked": kw["_blocked"]}, threading.Event()) if k == "event"]
+            done = [e.call for e in events if e.kind == "tool_call"]
+            self.assertEqual([c.arguments["command"] for c in done], [c for c in commands if c != old])
+            self.assertEqual({e.call.id for e in events if e.kind.startswith("tool")}, {c.id for c in done})
+            self.assertEqual([e.call.id for e in events if e.kind == "tool_start"], [c.id for c in done])
+            for c in done:
+                pieces = "".join(e.text for e in events if e.kind == "tool_args" and e.call.id == c.id)
+                self.assertEqual(json.loads(pieces), c.arguments)
+            self.assertEqual(svc.metrics()["loop_guard"]["tool_blocked"], commands.count(old))
+            self.assertEqual(any(e.text == LOOP_STOP_NOTE for e in events), not done)
 
     def test_what_is_not_blocked(self):
         # four runs: notes only, the call goes out

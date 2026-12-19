@@ -576,15 +576,54 @@ def ends_with_results(messages: list[dict]) -> bool:
     return last.get("role") == "user" and len(messages) > 1 and messages[-2].get("role") == "tool" and _side_text(last)
 
 
-def _tool_calls(messages: list[dict]) -> list[tuple]:
+def tool_key(name, arguments, parallel=False):
+    """Match the actual Bash invocation even if the UI description changes.
+    Only trim trailing blanks on simple commands. Quoted and escaped text,
+    here-docs, execution flags and other tools keep their original semantics.
+    """
+    if parallel and name in ("Bash", "bash"):
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError:
+                pass
+        if isinstance(arguments, dict) and isinstance(arguments.get("command"), str):
+            arguments = dict(arguments)
+            arguments.pop("description", None)
+            cmd = arguments["command"]
+            if re.fullmatch(r"[a-zA-Z0-9_./ =:@+,-]+", cmd):
+                arguments["command"] = cmd.rstrip(" ")
+    return name, _akey(arguments)
+
+
+def _ordered_results(m, ids, results):
+    """Anthropic may return parallel results out of order. Never guess on ambiguous IDs."""
+    blocks = [b for b in m["content_blocks"] if isinstance(b, dict) and b.get("type") == "tool_result"]
+    keys = [b.get("tool_use_id") for b in blocks]
+    if not any(keys) and not any(ids):
+        return results
+    if not all(isinstance(k, str) and k for k in keys + ids):
+        return []
+    if len(set(keys)) != len(keys) or len(set(ids)) != len(ids) or set(ids) != set(keys):
+        return []
+    by_id = dict(zip(keys, results))
+    return [by_id[k] for k in ids]
+
+
+def _tool_calls(messages: list[dict], parallel=False) -> list[tuple]:
     """(name, arguments, result, gist) of each tool call since the user's last message (one that says more than
     "continue"), in order.  Tool results come as tool messages or - DeepSeek over the Anthropic API - as a user
     message's tool_result content_blocks; a client's side text beside them is not the user speaking."""
     calls, pending, after = [], [], False
+    ids = []
     for m in messages:
         role = m.get("role")
         results = _blocks_results(m) if role == "user" else []
         if results:                             # DeepSeek: the results in one user turn, in the calls' order
+            if parallel:
+                results = _ordered_results(m, ids, results)
+                if not results:
+                    calls, pending = [], []
             for content in results:
                 if not pending:
                     break
@@ -599,8 +638,11 @@ def _tool_calls(messages: list[dict]) -> list[tuple]:
                 calls, pending = [], []
             after = False
         elif role == "assistant":
-            pending = [((c.get("function") or c).get("name"), _akey((c.get("function") or c).get("arguments")))
-                       for c in m.get("tool_calls") or []]
+            batch = m.get("tool_calls") or []
+            if parallel:
+                ids = [c.get("id") for c in batch]
+            pending = [tool_key(f.get("name"), f.get("arguments"), parallel)
+                       for f in (c.get("function") or c for c in batch)]
             after = False
         elif role == "tool" and pending:        # results answer the calls in their order
             name, args = pending.pop(0)
@@ -608,6 +650,29 @@ def _tool_calls(messages: list[dict]) -> list[tuple]:
             calls.append((name, args, result, _gist(result)))
             after = True
     return calls
+
+
+def parallel_state(messages):
+    """Count each invocation independently since the last user instruction.
+    A changed result resets only its own streak, including numeric progress.
+    Only newly returned calls earn notes. Suppressed calls stay blocked as
+    unrelated results arrive. No state persists across requests or sessions.
+    """
+    calls = _tool_calls(messages, parallel=True)
+    streaks = {}
+    for name, args, result, _ in calls:
+        key = (name, args)
+        old, count = streaks.get(key, (None, 0))
+        streaks[key] = (result, count + 1 if old == result else 1)
+    blocked = {k: ToolRepeat(k[0], n) for k, (_, n) in streaks.items() if n >= TOOL_BLOCK}
+    rep = None
+    if calls and ends_with_results(messages):
+        size = len(_blocks_results(messages[-1])) or 1
+        for name, args, _, _ in calls[-size:]:
+            n = streaks[name, args][1]
+            if n >= TOOL_REPS and (not rep or n > rep.times):
+                rep = ToolRepeat(name, n)
+    return blocked, rep
 
 
 def _times(window: list[tuple], c: tuple) -> int:

@@ -157,18 +157,34 @@ class ChatTemplate:
             history = copy.deepcopy(messages)
             if history and history[0].get("role") == "system" and deepseek_strip_billing():
                 history[0]["content"] = strip_billing_header(history[0].get("content"))
+            session = False
+            if deepseek_static_first():
+                if tools and history and history[0].get("role") != "system":
+                    history.insert(0, {"role": "system", "content": ""})
+                from serve.ds_static_first import static_first
+                history, session = static_first(history)
             schemas = [t if "function" in t else {"type": "function", "function": t}
                        for t in tools or []]
             if schemas:
                 if not history or history[0].get("role") != "system":
                     history.insert(0, {"role": "system", "content": ""})
+                if session and _live_flag("MAYA_DS4_PREFIX_TIERS"):
+                    # Stable across restarts and independent of extra MCP servers.
+                    def schema_name(t):
+                        return str(t["function"].get("name") or "")
+                    schemas.sort(key=schema_name)
+                    addons = [t for t in schemas if schema_name(t).startswith("mcp__")]
+                    if addons:
+                        history[1]["tools"] = addons
+                        schemas = [t for t in schemas if not schema_name(t).startswith("mcp__")]
                 history[0]["tools"] = schemas
             options = deepseek_effort_kwargs(kwargs.get("reasoning_effort"))
             thinking = kwargs.get("enable_thinking") is not False and options.get("enable_thinking") is not False
             prompt = encode_messages(history, thinking_mode="thinking" if thinking else "chat",
                                      reasoning_effort=options.get("reasoning_effort"),
                                      drop_thinking=not deepseek_keep_thinking(),
-                                     effort_after_system=deepseek_effort_after_system())
+                                     effort_after_system=deepseek_effort_after_system(),
+                                     effort_message=next(i for i, m in enumerate(history) if m.get("_session")) if session else None)
             # The reference encoder always opens a generation turn after a user,
             # tool result or late system message. Expose Jinja's opt-out without
             # changing the pinned encoder or removing explicit task tokens.
@@ -430,6 +446,8 @@ def deepseek_keep_thinking() -> bool:
 def _live_flag(name: str) -> bool:
     """A TLLX frontend switch: the environment's value wins, else the DS4_LIVE_TUNE file's (from the next request on)."""
     v = os.environ.get(name)
+    if v is None and name in ("MAYA_DS4_STATIC_FIRST", "MAYA_DS4_PREFIX_TIERS"):
+        v = os.environ.get(name[5:])
     if v is None:
         v = _live_tune_value(name)
     return (v or "0") not in ("", "0")
@@ -440,6 +458,13 @@ def deepseek_strip_billing() -> bool:
     and checksum, no instruction for the model) is left out of the system prompt, so a harness's sessions share their
     start and its kept prompt state (16.12.2026: the first difference between Claude Code sessions sat at token 42)."""
     return _live_flag("MAYA_DS4_STRIP_BILLING")
+
+
+def deepseek_static_first() -> bool:
+    """MAYA_DS4_STATIC_FIRST=1: the per-session paragraphs of the system text sent before the first answer (paths,
+    dates, git state) in a system message after the leading one, the effort line at its end - so every new conversation
+    of a harness shares the leading system message and its tools (serve/ds_static_first.py).  Not DeepSeek's own order."""
+    return _live_flag("MAYA_DS4_STATIC_FIRST")
 
 
 def deepseek_effort_after_system() -> bool:
@@ -872,6 +897,9 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
         for message in messages:
             if message.get("role") == "developer":
                 message["role"] = "system"
+            if isinstance(message.get("content"), list):   # (TLLX: Responses' parts, as chat's text parts)
+                message["content"] = [dict(p, type="text") if isinstance(p, dict) and p.get("type") in ("input_text", "output_text")
+                                      else p for p in message["content"]]
             if _has_media(message.get("content")):
                 message["content"] = _parts_of(message["content"])
             for call in message.get("tool_calls") or []:
@@ -893,6 +921,11 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
         # Unlike the legacy adapter, preserve tool IDs, namespaces, content_blocks,
         # mid-system roles, latest_reminder and task fields for the reference encoder.
         declared = copy.deepcopy(req.get("tools") or [])
+        # (TLLX: the Responses API's flat function tools - serve/responses.py flat_tools - in chat's form: the encoder
+        #  reads tool["function"], so every Responses request with tools failed before the template)
+        declared = [{"type": "function", "function": {k: v for k, v in t.items() if k not in ("type", "strict")}}
+                    if isinstance(t, dict) and "function" not in t and t.get("type") == "function" and "name" in t else t
+                    for t in declared]
         # same stabilization as the legacy branch - the encoder renders tools at the prompt's head,
         # so a client's registration-order swap would otherwise break the engine's prompt-prefix reuse.
         # tools_from_openai_format already returns flat dicts keyed by the namespace-qualified name.

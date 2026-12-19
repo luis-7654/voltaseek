@@ -1202,6 +1202,7 @@ def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTOR
         elif t == system_id and first is not None:
             last = i
     marks, out = [], {}
+    first = _static_end(ids, first, system_id, user_id, out, least)
     if first is not None and first >= least:
         out["shared"] = first
     if last is not None and last >= least and last != first:
@@ -1212,6 +1213,45 @@ def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTOR
     if marks:
         out["marks"] = sorted(marks)
     return out
+
+
+def _static_end(ids, first, system_id, user_id, out, least):
+    """MAYA_DS4_STATIC_FIRST: a second system turn before the first user turn is the session message
+    (serve/ds_static_first.py) - the shared start ends where it begins, not at the first user turn."""
+    if first is None or system_id is None:
+        return first
+    from serve.frontend import deepseek_static_first
+    if not deepseek_static_first():
+        return first
+    from serve.frontend import _live_flag
+    turns = [i for i in range(first) if ids[i] == system_id]
+    if len(turns) < 2:
+        return first
+    if not _live_flag("MAYA_DS4_PREFIX_TIERS"):
+        return turns[1]
+    core = turns[1]
+    if len(turns) >= 3:
+        end = turns[2]
+    else:
+        # Leading user-role reminders, followed by session and actual user.
+        end = next((i for i in range(first + 1, len(ids)) if ids[i] in (system_id, user_id)), None)
+        if end is None or ids[end] != system_id:
+            return core
+    if core >= least:
+        # Spend a spare checkpoint on an exact early match between
+        # different versions of the same client. Keep all existing deep
+        # boundaries when an installation and user layer are both present.
+        early = max(1024, least)
+        if end - core < 16:
+            if core >= early + 4096:
+                out["core"] = early
+            return core
+        out["core"] = core
+        if core + 16 <= first <= end - 16:
+            out["config_prefix"] = first
+        elif core >= early + 4096:
+            out["config_prefix"] = early
+    return end
 
 
 def ling_restore_points(ids, human_seq, tail=512, least=RESTORE_LEAST) -> dict:
@@ -1924,9 +1964,11 @@ class StrataEngine:
         def pos(v):
             return isinstance(v, int) and not isinstance(v, bool) and v > 0
         marks = [p for p in pts.get("marks") or () if pos(p)]
-        tail, shared = pts.get("tail"), pts.get("shared")
+        tail, shared, core = pts.get("tail"), pts.get("shared"), pts.get("core")
         return ((" marks=" + ",".join(str(p) for p in marks) if marks else "") +
-                (f" tail={tail}" if pos(tail) else "") + (f" shared={shared}" if pos(shared) else ""))
+                (f" tail={tail}" if pos(tail) else "") + (f" shared={shared}" if pos(shared) else "") +
+                (f" core={core}" if pos(core) else "") +
+                (f" config_prefix={pts['config_prefix']}" if pos(pts.get("config_prefix")) else ""))
 
     @staticmethod
     def logprob_key(sampling: dict) -> str:
@@ -3328,6 +3370,7 @@ def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=N
                 last = i
                 break
     marks, out = [], {}
+    first = _static_end(ids, first, system_id, user_id, out, least)
     if first is not None and first >= least:
         out["shared"] = first
     if last is not None and last >= least and last != first:
@@ -3545,6 +3588,7 @@ class Service:
         # the loop guard (serve/loop_guard.py; MAYA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
         self.loop_guard = True
+        self.guard_parallel = os.getenv("MAYA_LOOP_GUARD_PARALLEL") == "1"
         self.loop_guard_counts = {"detected": 0, "penalised": 0, "thinking_closed": 0, "stopped": 0, "tool_repeats": 0,
                                   "tool_blocked": 0, "collapsed": 0, "kept_going": 0}
         self.loop_guard_storms = 0                       # (of them, the word storms the fragment detector saw)
@@ -4824,11 +4868,15 @@ class Service:
         answer (kwargs["_blocked"] for run(), _block_suffixes); and in a conversation that repeats itself an answer
         may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix)."""
         on = self.loop_guard if guard is None else guard
-        blocked = loop_guard.tool_blocked(messages) if on else {}
+        if on and self.guard_parallel:
+            blocked, repeat = loop_guard.parallel_state(messages)
+        else:
+            blocked = loop_guard.tool_blocked(messages) if on else {}
+            repeat = loop_guard.tool_repeat(messages) if on else None
         looping = bool(blocked) or bool(on and loop_guard.echoes(messages))
         asked = messages                            # (the request's own, before the prompt leaves anything out)
         if on:
-            noted = self._tool_repeat(messages)
+            noted = self._tool_repeat(messages, repeat)
             if blocked and len(noted) == len(messages) and messages and messages[-1].get("role") == "user" \
                     and loop_guard.go_on(messages[-1]):     # "continue": which calls stay blocked, said at once
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
@@ -5542,20 +5590,20 @@ class Service:
         with self.status_lock:
             self.loop_guard_counts["kept_going"] += 1
 
-    def _tool_blocked(self, rep, tries):
+    def _tool_blocked(self, rep, tries, parallel=False):
+        action = "removed from parallel calls" if parallel else "a note, the thinking steered away and on"
         print(f"[maya] loop guard: `{rep.name}` again after {loop_guard.TOOL_NUDGES} notes ({rep.times} runs, the same "
-              f"result): blocked ({tries}. time in this answer), not run - a note, the thinking steered away and on",
+              f"result): blocked ({tries}. time in this answer), not run - {action}",
               flush=True)
         with self.status_lock:
             self.loop_guard_counts["tool_blocked"] += 1
 
-    def _tool_repeat(self, messages):
+    def _tool_repeat(self, messages, rep):
         """The loop guard across turns (loop_guard.tool_repeat): the request's last tool call, made again and again
         with the same arguments and the same result - a user message with loop_guard.tool_note() follows its result
         (inside the result GLM-5.3 ran the call again; as a message of its own it moved on).  Only this prompt changes:
         the client's conversation stays as it sent it (its next request matches the kept one up to that result, so
         only the tail is read again)."""
-        rep = loop_guard.tool_repeat(messages)
         if rep is None:
             return messages
         print(f"[maya] loop guard: `{rep.name}` {rep.times} times with the same arguments and result: a note after it",
@@ -6020,6 +6068,23 @@ class Service:
 
                 def flush():
                     nonlocal sent_call, answered
+                    # A blocked call can ride along with a useful one. Its start and
+                    # JSON fragments share the final call's id, not necessarily its object.
+                    if pending and self.guard_parallel:
+                        calls = [e for e in pending if e.kind == "tool_call"]
+                        if calls:
+                            drop = {}
+                            for e in calls:
+                                key = loop_guard.tool_key(e.call.name, e.call.arguments, self.guard_parallel)
+                                if e.complete and key in blocked:
+                                    drop[e.call.id] = blocked[key][0]
+                            if drop:
+                                pending[:] = [e for e in pending if not (e.kind.startswith("tool")
+                                                                         and e.call.id in drop)]
+                                for rep in drop.values():
+                                    self._tool_blocked(rep, 1, parallel=True)
+                                if len(drop) == len(calls):
+                                    pending.append(Event("content", LOOP_STOP_NOTE))
                     for ev in pending:
                         sent_call = sent_call or ev.kind == "tool_call"
                         answered = answered or ev.kind != "reasoning"
@@ -6032,7 +6097,7 @@ class Service:
                     if sent_call or len(calls) != 1 or not calls[0].complete or \
                             any(ev.kind == "content" and ev.text.strip() for ev in pending):
                         return None
-                    key = (calls[0].call.name, loop_guard.args_key(calls[0].call.arguments))
+                    key = loop_guard.tool_key(calls[0].call.name, calls[0].call.arguments, self.guard_parallel)
                     return key if key in blocked else None
 
                 guard_on = self._loop_guard_on(sampling)
@@ -6324,7 +6389,8 @@ class Service:
                             for ev in new_parser(False).feed(thought):
                                 if ev.kind == "tool_call":
                                     last = ev
-                            if last is not None and (not blocked or (last.call.name, loop_guard.args_key(last.call.arguments)) not in blocked):
+                            if last is not None and (not blocked or loop_guard.tool_key(
+                                    last.call.name, last.call.arguments, self.guard_parallel) not in blocked):
                                 called, answered, salvaged = True, True, True
                                 yield "event", last
                         if not salvaged:
