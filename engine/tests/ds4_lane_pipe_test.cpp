@@ -191,8 +191,65 @@ static void trace_test() {
     REQUIRE(!invalid.build(t, 40, 0, tick));
 }
 
+// Attention parts: one unit per sub-interval, in stream order inside each
+// post. They must add up to attn exactly and never change the sections.
+static void trace_parts_test() {
+    using namespace ds4_trace;
+    const int layers = 40;
+    std::vector<double> t(4 + 2*layers*Width), sub(2*layers*SubWidth);
+    double tick = 0;
+    t[0] = tick++;
+    t[1] = tick++;
+    auto post = [&](int l, int b) {
+        double* m = &t[2 + Width*(2*l+b)];
+        double* s = &sub[SubWidth*(2*l+b)];
+        m[Post] = tick++;
+        for (int k = 0; k < SubWidth; ++k) s[k] = tick++;
+        for (int k = ArBegin; k < Finish; ++k) m[k] = tick++;
+        return true;
+    };
+    auto finish = [&](int l, int b) {
+        for (int k = Finish; k < Width; ++k) t[2 + Width*(2*l+b) + k] = tick++;
+        return true;
+    };
+    REQUIRE(lp::run(layers, post, finish));
+    t[t.size()-2] = tick++;
+    t.back() = tick;
+    Timeline plain, split;
+    REQUIRE(plain.build(t, layers, 0, tick) && !plain.parts);
+    REQUIRE(split.build(t, layers, 0, tick, &sub) && split.parts);
+    REQUIRE(split.full == plain.full && split.sync == plain.sync);
+    const double halves = 2*layers;
+    REQUIRE(split.part_full[PartEngram] == halves && split.part_full[PartHc] == halves);
+    REQUIRE(split.part_full[PartProj] == 2*halves && split.part_full[PartWin] == 2*halves);
+    REQUIRE(split.part_full[PartIdx] == halves && split.part_full[PartTopk] == halves);
+    REQUIRE(split.part_full[PartSparse] == halves && split.part_full[PartOut] == 3*halves);
+    REQUIRE(split.part_full[PartRest] == halves);
+    double sum = 0, sync = 0;
+    for (int k = 0; k < PartCount; ++k) sum += split.part_full[k], sync += split.part_sync[k];
+    REQUIRE(sum == split.full[Attention] && sync == split.sync[Attention]);
+    for (int k = 0; k < DetailCount; ++k) REQUIRE(split.detail_full[k] == halves);
+    // Clipped to a host sync that starts inside layer 0's first post.
+    Timeline clipped;
+    const double lo = sub[SubHc] + 0.5;
+    REQUIRE(clipped.build(t, layers, lo, tick, &sub) && clipped.parts);
+    sync = 0;
+    for (int k = 0; k < PartCount; ++k) sync += clipped.part_sync[k];
+    REQUIRE(sync == clipped.sync[Attention] && clipped.part_sync[PartHc] == halves - 1);
+    REQUIRE(clipped.part_sync[PartEngram] == halves - 1 && clipped.part_sync[PartProj] == 2*halves - 0.5);
+    // A stale sub-mark drops the parts, not the step.
+    sub[SubWidth*7 + SubSparse] = -1;
+    Timeline stale;
+    REQUIRE(stale.build(t, layers, 0, tick, &sub) && !stale.parts && stale.sync == plain.sync);
+    // Too few sub-marks: no parts.
+    sub.resize(10);
+    Timeline shortened;
+    REQUIRE(shortened.build(t, layers, 0, tick, &sub) && !shortened.parts);
+}
+
 int main() {
     trace_test();
+    trace_parts_test();
     adaptive();
     graph_keys();
     for (int n : {1, 2, 40, 64}) {
