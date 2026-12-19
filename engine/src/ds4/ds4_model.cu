@@ -28316,11 +28316,10 @@ struct Model::Impl {
                     progress(run.p0[reported - 1] + run.T[reported - 1] - run.p0[0]);
             }
             if (all) break;
-            // (DS4_RUN_POLL_MS, 50: how often it looks whether the devices are done; the progress stays at 50 ms)
-            static const int run_poll = [] {
-                const char* v = std::getenv("DS4_RUN_POLL_MS");
-                return v != nullptr ? std::max(1, std::min(50, std::atoi(v))) : 50;
-            }();
+            // (DS4_RUN_POLL_MS, 50: how often it looks whether the devices are done; the progress stays at 50 ms - a
+            //  live switch too: the live-tune file's line, else the environment.  A run that ends right after a look
+            //  waited up to 50 ms here for nothing, 25 ms a prompt read on average)
+            const int run_poll = std::max(1, std::min(50, (int) w4_knob("DS4_RUN_POLL_MS", 50)));
             for (int waited = 0; waited < 50; waited += run_poll) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(run_poll));
                 if (run_poll >= 50) break;
