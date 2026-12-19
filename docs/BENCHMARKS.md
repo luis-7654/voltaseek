@@ -645,6 +645,39 @@ the campaign's `s14_ggml_cand` and `s14_own_cand` ratios to predict which case a
 * `MAYA_DS4_Q4X_PLAN=gain MAYA_DS4_Q4X_GAIN=gain14.csv` against the current preload, with the same `MAYA_DS4_Q4X_GB`.
 * `MAYA_IQ1S_MULTI=1 MAYA_DS4_IQ1_PF=1` instead of `DS4_IQ1S_ROWS=1`.
 
+### Production A/B on the Broadwell box (Dec 19, 2026)
+
+Raw data: [docs/data/night-2026-12-19](data/night-2026-12-19/README.md). Greedy load with fixed seeds, admission closed,
+engine idle otherwise. Metric: median CPU-lane ms per decode step.
+
+**Method findings.**
+
+* Right after a restart the engine is cold: the second identical run had +92 % prefill and 33 % shorter agent wall
+  time. Discard one warm-up gate per arm.
+* Every restart places experts differently between VRAM and RAM. The same build, warmed up, moved round time by
+  +13 % and lane time by +11 % between two restarts. A restart A/B cannot resolve effects of a few percent.
+* tok/s gates fail even A against A: greedy answers still differ in length between runs. Compare lane ms in one
+  process instead. The `TLLX_LIVE_<kernel>=0|1` lines in the live-tune file switch the PR #14 kernels while the
+  engine runs, which allows ABAB without a restart.
+
+| Change | Kind | CPU-lane ms, B vs A |
+|---|---|---|
+| `DS4_IQ1S_ROWS=1` + `MAYA_DS4_IQ1_FAST=1` | restart A/B, both arms warm | **+8.9 %** (38.9 → 42.4), round +7.3 % |
+| `MAYA_DS4_CPU_LANE=cores` (no SMT) | restart A/B, both arms warm | **+6.4 %** (43.3 → 46.1) |
+| `MAYA_DS4_Q4X_MODE=iq1x` | restart A/B | −1.5 %, inside restart noise |
+| `DS4_IQ2_FAST` on vs off | ABAB, one process | +2.7 % / −2.6 %: no effect |
+| `iq2_fast2` | ABAB, one process | −0.0 % / +5.4 % |
+| `iq1_pf` | ABAB, one process, 5 pairs | −4.2 / −2.4 / −8.3 / **+3.9** / −9.5 %, mean **−4.1 %** |
+
+The rule fixed before the runs (every pair faster, mean ≤ −3 %) failed on one `iq1_pf` pair. The owner adopted
+`iq1_pf` anyway: production runs `MAYA_DS4_IQ1_PF=1` since Dec 19, 08:16 UTC (image `pr14live-57e4305`, engine binary
+`57e43058…`).
+
+**Census (5,141 decode steps).** Each step makes 113 expert calls with 1.18 tokens per call. By bytes the formats are
+IQ2_XXS 40 %, IQ1_S 36 %, IQ2_XS 14 % and IQ2_S 8 %. The 2 GB recode cache serves about 3 % of the calls and saves
+0.00 ms per step in the model; 0.66 GB of it is slower than the raw rows. A bandwidth model predicts 20 ms per step
+against about 41 ms measured: at one token per call the lane is compute-bound.
+
 ### DeepSeek answer boundaries (#1392)
 
 Set `MAYA_DS4_RECLOSE_STRICT=1` (fallback `DS4_RECLOSE_STRICT=1`) for
