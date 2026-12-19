@@ -10,16 +10,22 @@ struct Rank {
     int device = -1;
     std::vector<cudaEvent_t> events;
     std::vector<unsigned char> waited;
-    bool valid = true;
+    std::vector<cudaEvent_t> sub;   // attention sub-marks, SubWidth a half
+    bool valid = true, sub_valid = true;
+    int sub_next = SubWidth;        // the half's next sub-mark (layer() resets it)
     double uncertainty = 0;
 
     bool allocate(int id, int layers) {
         device = id;
         valid = true;
+        sub_valid = true;
         waited.resize(2 * layers);
         events.resize(5 + Width * 2 * layers); // embed pair, halves, head pair, clock anchor
+        sub.resize(SubWidth * 2 * layers);
         if (cudaSetDevice(id) != cudaSuccess) return false;
         for (auto& e : events)
+            if (!e && cudaEventCreate(&e) != cudaSuccess) return false;
+        for (auto& e : sub)
             if (!e && cudaEventCreate(&e) != cudaSuccess) return false;
         return true;
     }
@@ -27,10 +33,23 @@ struct Rank {
         if (device < 0) return;
         cudaSetDevice(device);
         for (auto e : events) if (e) cudaEventDestroy(e);
+        for (auto e : sub) if (e) cudaEventDestroy(e);
     }
     cudaEvent_t* half(int il, int side) { return events.data() + 2 + Width * (2 * il + side); }
+    cudaEvent_t* sub_half(int il, int side) { return sub.data() + SubWidth * (2 * il + side); }
     void mark(cudaEvent_t e, cudaStream_t s) {
         if (cudaEventRecord(e, s) != cudaSuccess) valid = false;
+    }
+    // Record the half's sub-marks up to `upto`; skipped ones last zero.
+    // A failed eager record drops only the attention parts.
+    bool sub_marks(int il, int side, int upto, cudaStream_t s, bool capture) {
+        cudaEvent_t* e = sub_half(il, side);
+        for (; sub_next <= upto && sub_next < SubWidth; ++sub_next) {
+            if (capture) {
+                if (!inside(e[sub_next], s, true)) return false;
+            } else if (cudaEventRecord(e[sub_next], s) != cudaSuccess) sub_valid = false;
+        }
+        return true;
     }
     // Insert an explicit timed node on the captured stream's frontier.
     // Plain capture of cudaEventRecord encodes dependencies only.
@@ -72,7 +91,17 @@ struct Rank {
             if (cudaEventElapsedTime(&ms, events[i], anchor) != cudaSuccess) return false;
             t[i] = (a+b)/2 - ms;
         }
-        return out.build(t, layers, lo, hi);
+        std::vector<double> st(sub_valid ? sub.size() : 0);
+        for (size_t i = 0; i < st.size(); ++i) {
+            float ms;
+            if (cudaEventElapsedTime(&ms, sub[i], anchor) != cudaSuccess) {
+                (void) cudaGetLastError();   // (a sub-mark never recorded: not this step's error)
+                st.clear();
+                break;
+            }
+            st[i] = (a+b)/2 - ms;
+        }
+        return out.build(t, layers, lo, hi, st.empty() ? nullptr : &st);
     }
 };
 
@@ -120,6 +149,21 @@ struct Trace {
                 line += buf;
             }
         }
+        // Appended: attn split into parts with the same columns (they sum to
+        // attn), then the Q6_K calls inside attn_proj / attn_out. Colons, not
+        // slashes: parsers that sum every slash field to sync_ms stay right.
+        if (t[0].parts && t[1].parts) {
+            auto field = [&](const char* name, double sync, double r0, double r1, double head_full) {
+                std::snprintf(buf, sizeof buf, " %s=%.4f:%.2f:%.4f:%.4f:%.2f", name, sync,
+                              hi > lo ? 100*sync/(hi-lo) : 0, r0, r1, 1000*head_full/(2*layers));
+                line += buf;
+            };
+            for (int k = 0; k < PartCount; ++k)
+                field(part_names[k], t[head].part_sync[k], t[0].part_full[k], t[1].part_full[k], t[head].part_full[k]);
+            for (int k = 0; k < DetailCount; ++k)
+                field(detail_names[k], t[head].detail_sync[k], t[0].detail_full[k], t[1].detail_full[k],
+                      t[head].detail_full[k]);
+        } else line += " attn_split=discarded";
         std::fprintf(stderr, "%s\n", line.c_str());
     }
 };

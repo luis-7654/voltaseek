@@ -963,6 +963,64 @@ und weiteren 5 ms pro Probe ergibt 22,7 ms bzw. 0,42 %. Diese Annahmen
 sind ungemessen. Zusätzliche Verdrängungen und Captures im Graph-Cache
 können den Ansatz übersteigen. Bei mehr als 3 % seltener messen.
 
+### Attention-Unterabschnitte
+
+Bei aktivem `TLLX_LIVE_gpu_trace` zerlegt derselbe Trace den Abschnitt `attn`
+ohne eigenen Schalter weiter. `layer()`, `attn_core()` und `attn_sel()` setzen
+je Halbblock elf weitere Marken auf den Hauptstream, beim Capture als
+explizite Event-Knoten wie ArBegin bis Experts. Fill reiht keine ein. Eine
+Marke, deren Teil die Schicht überspringt, folgt direkt der nächsten und
+zählt null. Ohne Trace gibt es weder Events noch Knoten noch andere
+Graph-Schlüssel.
+
+Die Zeile `ds4: gpu_trace` bekommt am Ende neue Felder. Ihre Spalten sind
+dieselben wie bei `attn` (Sync-ms Head-Rank, Prozent des Syncs, volle
+Stream-Zeit Rank 0, Rank 1, µs je Halbblock auf dem Head-Rank), aber durch
+**Doppelpunkte** getrennt. Auswertungen, die alle Schrägstrich-Felder zu
+`sync_ms` summieren, bleiben damit richtig. Die neun `attn_*`-Felder ergeben
+zusammen exakt `attn`.
+
+| Feld | Intervall im Code | Kernel |
+|---|---|---|
+| attn_engram | Post bis nach `engram_gate` | Hostkopien, `engram_dequant`, Q6_K 6144→25600, `engram_gate` (nur Schichten mit Engram) |
+| attn_hc | bis nach `hc_pre_norm` | HC-Eingang und Norm auf dem Hauptstream. Mix und Split laufen mit `hc_side` auf `st2` und erscheinen nur, wenn `attn_rest` auf sie wartet |
+| attn_proj | bis nach Q-B und Q-RoPE | `attn_in_jobs` (Q-A+KV als Q6_K, in Schichten mit Kompressor dazu dessen BF16-KV und -Gate), Q-Norm/INT8 (`finish`), Q-B (Q6_K), Q-RoPE (`finish`) |
+| attn_win | Ring bis Index-Keys, dazu Schreiben der komprimierten KV | `ring_to_ext`, KV-`finish`, `ext_to_ring` bzw. `kv_rows`; Kompressorzustand (`copy_regions`, `compress` bzw. `finish`); Index-Key-Projektion und `finish`, `replicate`; nach Top-k das KV-`finish` mit FP4 und `replicate` |
+| attn_idx | Index-Query und Scores | `i_wq_b` (BF16), `finish` (RoPE, FP4p), `gemv_f16_rows`, `index_score` |
+| attn_topk | Kandidaten und Auswahl | `block_max`/`cand_blocks`, `topk` bzw. `topk_seg`/`topk_merge` |
+| attn_sparse | Sparse-Kern | `unpack_sel` + `sparse_attn` bzw. `sparse_attn_packed` |
+| attn_out | inverse RoPE bis ArBegin | `finish` (inverse RoPE, FP8), O-A (8 Q6_K-Jobs), O-B (Q6_K) |
+| attn_rest | ArEnd bis Route | Warten auf den HC-Nebenstrom, Ablation, `hc_post` |
+
+Danach folgen vier Q6_K-Details, die bereits in `attn_proj` bzw. `attn_out`
+enthalten sind und nicht addiert werden: `proj_qakv` (`q8_quant` plus Q-A+KV, ggf. Kompressorprojektionen),
+`proj_qb` (Q-Norm, Q-B, Q-RoPE), `out_oa` (O-A), `out_ob` (O-B). Mit
+`DS4_FIN_FOLD` und `DS4_KV_ONE` wandert die Q-RoPE nach `attn_win`, mit
+`DS4_FIN_FOLD` die inverse RoPE in `attn_sparse`. In Produktion sind beide aus.
+Sind Teilmarken auf einem Rank ungeordnet oder nicht lesbar, entfallen nur
+die neuen Felder und die Zeile endet auf `attn_split=discarded`. Die
+Basisfelder bleiben gültig.
+
+```bash
+python3 engine/tools/ds4/gpu_trace_attn.py engine.log           # je Modus
+python3 engine/tools/ds4/gpu_trace_attn.py engine.log --rows    # je Modus und Zeilen
+python3 engine/tools/ds4/gpu_trace_attn.py engine.log --json
+```
+
+Das Skript prüft je Zeile, dass die Basisfelder `sync_ms` und die Teile
+`attn` ergeben. Nur `replay` beschreibt den warmen Graph-Pfad.
+
+**Aufschlag, Schätzung, ungemessen.** Je Rank kommen 11×80 = 880 Event-Slots
+hinzu, zusammen 3530 statt 1770. Mit denselben Annahmen wie oben (10 µs je
+Slot für Aufzeichnung und Auslesen, 5 ms je Probe) sind das 40,3 ms je
+64 Schritte bzw. 0,75 % bei 84 ms je Schritt, unter der 3-%-Grenze. Die
+Knoten liegen im Graphen auf dem kritischen Pfad. Bei angenommenen 0,5–2 µs
+GPU-Zeit je Knoten verlängern sie den gemessenen Schritt um 0,4–1,8 ms.
+Diese Zeit steckt in den Teilen selbst. Daher im Messfenster `attn` und
+`sync_ms` mit dem Trace ohne Unterteilung vergleichen (19.12.2026:
+`attn` 25,73 ms, Replay) und Teile unter etwa 0,1 ms nur als Größenordnung
+lesen.
+
 ## Q6_K auf Volta messen
 
 Der Versuch ist standardmäßig aus. `MAYA_DS4_Q6K_FAST=1` hat Vorrang vor
