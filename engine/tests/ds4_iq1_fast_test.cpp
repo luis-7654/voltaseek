@@ -168,6 +168,24 @@ struct Rows {
                 std::fprintf(stderr, "iq1_lut mismatch n=%d nt=%d\n", n, nt);
                 return false;
             }
+            if (nt == 1) {
+                std::vector<float> base = got;
+                for (int on : {0, 1}) {
+                    std::fill(got.begin(), got.end(), -7.f);
+                    gg::iq_cpu_live_set("iq1_fast", 0);
+                    gg::iq_cpu_live_set("iq1_pf", 1);
+                    gg::iq_cpu_live_set("iq1_one", on);
+                    gg::iq1s_rows_n(raw.data(), rb, n, act, nt, gp, r0, r1);
+                    gg::iq_cpu_live_set("iq1_one", -1);
+                    gg::iq_cpu_live_set("iq1_pf", -1);
+                    gg::iq_cpu_live_set("iq1_fast", -1);
+                    if (!on) base = got;
+                    else if (std::memcmp(base.data(), got.data(), got.size() * sizeof(float))) {
+                        std::fprintf(stderr, "IQ1_ONE differs from IQ1_PF n=%d mode=%d\n", n, mode);
+                        return false;
+                    }
+                }
+            }
             for (const auto& impl : impls()) {
                 std::fill(got.begin(), got.end(), -7.f);
                 force(impl);

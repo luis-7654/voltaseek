@@ -1,0 +1,121 @@
+replay: profile profile.txt (census_v1, 40 layers, 5141 steps), seed 19: 9 steps = 334 lane calls, 1019 entries, 1176 tokens, sequence hash ecec96c4d956d100
+replay: step 1 distinct layer/expert=109 pool experts=36
+replay: step 2 distinct layer/expert=110 pool experts=40
+replay: step 3 distinct layer/expert=118 pool experts=39
+replay: step 4 distinct layer/expert=114 pool experts=35
+replay: step 5 distinct layer/expert=111 pool experts=37
+replay: step 6 distinct layer/expert=108 pool experts=40
+replay: step 7 distinct layer/expert=113 pool experts=37
+replay: step 8 distinct layer/expert=120 pool experts=36
+replay: step 9 distinct layer/expert=116 pool experts=38
+replay: overall distinct layer/expert=715 pool experts=45
+replay: 3 threads (3 a node, 1 part), 5 format pairs, P = 9 experts a pair, weights 379.0 MB, row jobs lane_rows()
+  iq1_s/iq1_s         5 layers, expert 6.59 MB raw
+  iq1_s/iq2_xxs      15 layers, expert 7.29 MB raw
+  iq2_xxs/iq2_s      10 layers, expert 9.40 MB raw
+  iq2_xxs/iq2_xs      8 layers, expert 9.05 MB raw
+  iq2_xs/iq2_xs       2 layers, expert 9.76 MB raw
+warm-up: 3 replays in 4.5 s
+segment  0 round 0 arm A: 1495.4 ms, outputs e22d4857b8a59c07
+jobs arm A: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment  1 round 0 arm B: 1493.8 ms, outputs e22d4857b8a59c07
+jobs arm B: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment  2 round 0 arm B: 1478.5 ms, outputs e22d4857b8a59c07
+jobs arm B: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment  3 round 0 arm A: 1495.0 ms, outputs e22d4857b8a59c07
+jobs arm A: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment  4 round 0 arm B: 1485.2 ms, outputs e22d4857b8a59c07
+jobs arm B: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment  5 round 0 arm A: 1480.5 ms, outputs e22d4857b8a59c07
+jobs arm A: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment  6 round 0 arm A: 1492.6 ms, outputs e22d4857b8a59c07
+jobs arm A: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment  7 round 0 arm B: 1477.4 ms, outputs e22d4857b8a59c07
+jobs arm B: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment  8 round 1 arm A: 1507.6 ms, outputs e22d4857b8a59c07
+jobs arm A: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment  9 round 1 arm B: 1485.3 ms, outputs e22d4857b8a59c07
+jobs arm B: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 10 round 1 arm B: 1497.0 ms, outputs e22d4857b8a59c07
+jobs arm B: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 11 round 1 arm A: 1488.6 ms, outputs e22d4857b8a59c07
+jobs arm A: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 12 round 1 arm B: 1495.5 ms, outputs e22d4857b8a59c07
+jobs arm B: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 13 round 1 arm A: 1517.8 ms, outputs e22d4857b8a59c07
+jobs arm A: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 14 round 1 arm A: 1484.0 ms, outputs e22d4857b8a59c07
+jobs arm A: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 15 round 1 arm B: 1473.1 ms, outputs e22d4857b8a59c07
+jobs arm B: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 16 round 2 arm A: 1507.6 ms, outputs e22d4857b8a59c07
+jobs arm A: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 17 round 2 arm B: 1476.0 ms, outputs e22d4857b8a59c07
+jobs arm B: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 18 round 2 arm B: 1483.2 ms, outputs e22d4857b8a59c07
+jobs arm B: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 19 round 2 arm A: 1475.5 ms, outputs e22d4857b8a59c07
+jobs arm A: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 20 round 2 arm B: 1505.8 ms, outputs e22d4857b8a59c07
+jobs arm B: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 21 round 2 arm A: 1499.9 ms, outputs e22d4857b8a59c07
+jobs arm A: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 22 round 2 arm A: 1495.8 ms, outputs e22d4857b8a59c07
+jobs arm A: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+segment 23 round 2 arm B: 1473.9 ms, outputs e22d4857b8a59c07
+jobs arm B: lut=0 iq2_fast=34080 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=23988 raw_iq2_s=20800 raw_iq2_xs=22344 raw_iq2_xxs=16992
+
+arm A [iq1s_rows=0,iq1_one=0,iq2_one=0]: 12 segments x 9 steps, 4008 calls; ms a step (median, min, max, IQR over steps and segments)
+  total           164.5920  153.3846  185.7298    9.3620
+  x-quant           0.5258    0.4706    0.7646    0.0438
+  gate/up         106.4018   99.4050  119.4826    6.0191
+  h-quant           0.5490    0.5055    0.6339    0.0337
+  down             56.9551   52.3190   65.0074    3.4423
+  dispatch ovh      0.7273    0.6500    0.8206    0.0489
+  wait              5.2612    4.2545   29.3706    0.4900
+  kernel (sum)    485.2799  452.0071  547.2970   27.5756
+  call wall      median 4.4350 ms, IQR 1.6517, min 2.0808, max 14.6113; weight 379.0 MB
+  by format          calls  call ms (med)  gate/up ms  down ms   kernel us/entry (med)
+    iq1_s/iq1_s         432       2.7632      1.8086   0.9412         3345.0
+    iq1_s/iq2_xxs      1536       3.9649      2.4202   1.4865         3657.4
+    iq2_xxs/iq2_s      1008       4.7427      3.1870   1.5133         4449.6
+    iq2_xxs/iq2_xs      816       4.7971      3.2000   1.5581         4358.6
+    iq2_xs/iq2_xs       216       5.9126      3.9615   1.8892         4213.9
+  by tokens/expert   entries  kernel us (med): gate/up  down   per token
+    n 1           10344                2678.9 1386.4     4082.9
+    n 2            1884                3568.9 1754.4     2672.8
+
+arm B [iq1s_rows=0,iq1_one=0,iq2_one=1]: 12 segments x 9 steps, 4008 calls; ms a step (median, min, max, IQR over steps and segments)
+  total           164.0170  150.3351  176.0866    7.8676
+  x-quant           0.5231    0.4561    5.0825    0.0410
+  gate/up         106.5383   98.5013  114.7913    5.1888
+  h-quant           0.5550    0.5017    0.6194    0.0319
+  down             55.7714   50.8078   60.6838    3.0457
+  dispatch ovh      0.7348    0.6705    0.8795    0.0416
+  wait              5.2628    4.5483    7.2031    0.4524
+  kernel (sum)    482.5512  442.5600  518.9646   23.5325
+  call wall      median 4.4003 ms, IQR 1.7035, min 2.0928, max 9.0336; weight 379.0 MB
+  by format          calls  call ms (med)  gate/up ms  down ms   kernel us/entry (med)
+    iq1_s/iq1_s         432       2.7926      1.8280   0.9414         3339.0
+    iq1_s/iq2_xxs      1536       3.8952      2.4240   1.4293         3551.3
+    iq2_xxs/iq2_s      1008       4.7551      3.1849   1.5159         4441.2
+    iq2_xxs/iq2_xs      816       4.7674      3.2013   1.5487         4356.3
+    iq2_xs/iq2_xs       216       6.1619      4.1257   1.8972         4246.7
+  by tokens/expert   entries  kernel us (med): gate/up  down   per token
+    n 1           10344                2690.6 1346.9     4069.7
+    n 2            1884                3598.6 1755.6     2688.4
+
+B/A ratio of the steps' median total, each adjacent pair of segments (<1: B faster):
+  segments 0 (A) 1 (B): 1.0182
+  segments 3 (A) 2 (B): 0.9697
+  segments 5 (A) 4 (B): 1.0112
+  segments 6 (A) 7 (B): 0.9728
+  segments 8 (A) 9 (B): 0.9631
+  segments 11 (A) 10 (B): 1.0022
+  segments 13 (A) 12 (B): 1.0138
+  segments 14 (A) 15 (B): 0.9861
+  segments 16 (A) 17 (B): 0.9787
+  segments 19 (A) 18 (B): 1.0183
+  segments 21 (A) 20 (B): 1.0267
+  segments 22 (A) 23 (B): 0.9984
+  median 1.0003, min 0.9631, max 1.0267

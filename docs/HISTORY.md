@@ -74,3 +74,17 @@ Times in UTC, 2026.
   pipeline. A fixed draft cut of 0.35 lost to the cost plan.
 * Docs corrected: the CPU lane is no longer described as the bottleneck. It has been hidden by the pipeline since Dec 17;
   the CPU-lane project (#13) is parked and Phase 4 (GPU side) comes first.
+* [Offline-Replay mit einem Token](BENCHMARKS.md#ein-token-auf-broadwell-19122026). IQ1_ONE und IQ2_ONE zusammen ergaben −0,25 % im Median der Paare. Beide bleiben aus. Keine Änderung der Produktionswerte.
+* Evening: the open experiment branches were merged into `main` in one pass (PRs #19, #21, #22, #24, #26, #27, #28,
+  #30), so `main` holds every result and switch from Dec 19. Every switch is off by default; production is unchanged.
+
+  | PR | What | Switch (off by default) | Status |
+  |---|---|---|---|
+  | #19 | AVX2 one-token paths for IQ1_S and IQ2_XXS | `MAYA_DS4_IQ1_ONE`, `MAYA_DS4_IQ2_ONE` | measured: −0.25 % lane, gain not shown ([details](BENCHMARKS.md#ein-token-auf-broadwell-19122026)) |
+  | #21 | Decode attention on V100: kernels, roofline, three test proposals | docs only | [2026-12-19-attention-v100.md](2026-12-19-attention-v100.md) |
+  | #22 | FP4p indexer with 128 keys per block (after 1CatRT, Apache 2.0, see `NOTICE`) | `TLLX_LIVE_index_tile128` | CPU simulation and CI only, no GPU window yet ([details](BENCHMARKS.md#fp4p-indexer-auf-volta-mit-128-keys-pro-block)) |
+  | #24 | Small IQ groups and compact Q8_K grid in split decode | `TLLX_LIVE_moe_skinny` | CI checks the addressing; CUDA bit test and ABAB window pending ([details](BENCHMARKS.md#kleine-iq-gruppen-im-split-decode-auf-sm_70)) |
+  | #26 | V100 guide | docs only | [V100-GUIDE.md](V100-GUIDE.md) |
+  | #27 | Q6_K GEMV with cooperative 128-bit loads | `TLLX_LIVE_q6k_fast` | CPU probe passed, GPU window pending ([details](BENCHMARKS.md#q6_k-auf-volta-messen)) |
+  | #28 | Night8 sub-warps, IQ2 signs, HC fusion in the split | `TLLX_LIVE_n8_pair`, `TLLX_LIVE_n8_sign`, `TLLX_LIVE_n8_hc` | no GPU measurement yet ([details](BENCHMARKS.md#night8-auf-sm_70--noch-ohne-gpu-messung)) |
+  | #30 | Attention split in the GPU step trace | part of `TLLX_LIVE_gpu_trace` | runs in production ([details](BENCHMARKS.md#attention-unterabschnitte)) |

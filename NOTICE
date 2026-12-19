@@ -1,0 +1,20 @@
+1CatRT (formerly 1Cat-vLLM V2)
+Copyright (c) 2025-2026 1CatAI and contributors
+Licensed under the Apache License, Version 2.0 (see third_party/1catrt/LICENSE).
+
+Quelle https://github.com/1CatAI/1CatRT/blob/1232761c4a84a85207a166845e8cbd6ed491e360/csrc/sm70/kernels/attention/mla_indexer_v4.cu
+Änderungen in engine/src/ds4/ds4_kernels.cu (index_score_tile128_kernel)
+Die Mode-A-Kachelung und das kooperative Laden der Key-Zeilen wurden für
+FP4p, direkte Zeilenadressen, 128 Threads und FP32-Summen angepasst.
+
+Hinweis zum optionalen MoE-Decode für sm_70
+
+Inspiration für die Begrenzung der Kachelzahl und den Vergleich der
+Decode-Pfade war 1CatRT (vormals 1Cat-vLLM V2).
+Copyright (c) 2025-2026 1CatAI and contributors
+Apache License, Version 2.0, https://www.apache.org/licenses/LICENSE-2.0
+https://github.com/1CatAI/1CatRT/commit/d99642fd65b5acbd28acb6599f0f26ac1a4d318f
+https://github.com/1CatAI/1CatRT/commit/1be92a93f94061b4f5d5a722994978c1569a9fcc
+
+Die Änderungen an den vorhandenen Maya-Kerneln sind eine eigene Umsetzung.
+Kein Quellcode, keine Tabellen und keine Gewichte aus 1CatRT übernommen.

@@ -111,6 +111,21 @@ int main() {
         }
         const Rows& r = cs.cand ? cl : lim;
         index_score(dq, dw, dk, H, HD, T, ncols, dc, cmax, cs.cand ? blk : 1, r, o1, ncols, nullptr, kKvFp4p, false);
+#if !defined(MAYA_USE_HIP)
+        if (T <= 8 && prop.major == 7 && prop.minor == 0) {
+            index_score(dq, dw, dk, H, HD, T, ncols, dc, cmax, cs.cand ? blk : 1, r, o2, ncols, nullptr,
+                        kKvFp4p, false, true);
+            std::vector<float> ref((size_t) T * ncols), tile(ref.size());
+            const size_t bytes = ref.size() * sizeof(float);
+            if (cudaGetLastError() != cudaSuccess ||
+                cudaMemcpy(ref.data(), o1, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(tile.data(), o2, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                std::memcmp(ref.data(), tile.data(), bytes) != 0) {
+                std::fprintf(stderr, "tile128 mismatch or CUDA error T=%d n=%d cand=%d\n", T, n, cs.cand);
+                return 1;
+            }
+        }
+#endif
         cudaEvent_t a, b;
         cudaEventCreate(&a);
         cudaEventCreate(&b);

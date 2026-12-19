@@ -30,7 +30,7 @@ fixed seeds, three repeats after a discarded warm-up) on the production box. Sin
 | Decode, thinking | **43.5 tok/s** | 75–90 tok/s | 44.3–49.1 |
 | Decode, code answers | **60.0 tok/s** | 75–90 tok/s | 61.4–63.8 |
 | Decode, edits (high draft acceptance) | **105 tok/s** | — | 106–108 |
-| Decode step (round) / CPU lane | **86 ms / 40 ms** | — | 82–93 ms / 39–43 ms |
+| Decode step (round) / [CPU lane](docs/BENCHMARKS.md#ein-token-auf-broadwell-19122026) | **86 ms / 40 ms** | — | 82–93 ms / 39–43 ms |
 | Prefill | **859 tok/s** | ≥ 1,000 tok/s | 840–856 |
 | Decode, two users total | 69–76 tok/s | 2 × 45 tok/s | Dec 17 |
 
@@ -100,6 +100,8 @@ This projection is from Dec 17 and assumed the lane would be shortened first. Th
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the engine runs the model: TP2 across two V100s, CPU expert lane, VRAM expert cache, YOCO prefill, DSpark drafting, restore points, two-user scheduling |
 | [docs/HARDWARE.md](docs/HARDWARE.md) | The box: NUMA, PCIe topology, HBM overclock, memory layout |
 | [docs/CEILING.md](docs/CEILING.md) | What the hardware can do in theory and in practice |
+| [docs/V100-GUIDE.md](docs/V100-GUIDE.md) | What the GV100 does with this workload: architecture, roofline at 877/1053 MHz, per-section optimisation guide with estimates, how to measure on V100 |
+| [docs/2026-12-19-attention-v100.md](docs/2026-12-19-attention-v100.md) | Decode attention on V100 (Dec 19): kernels, data traffic, roofline and three test proposals |
 | [docs/BUGS.md](docs/BUGS.md) | Correctness bugs found on the way (including ones that affect upstream) |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Targets for production traffic and the plan to reach them |
 | [docs/HISTORY.md](docs/HISTORY.md) | Optimisation history, what worked and what didn't |
