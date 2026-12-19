@@ -225,6 +225,23 @@ same size as between two restarts of the unchanged engine, which was the accepta
 check later saw the draft acceptance fall from 74.5 to 63.0 % in the run with sparse v2 on; that is open and is
 re-measured with fixed seeds in the next window (docs/WINDOW.md).
 
+Two decode switches from 20 Dec 2026, both off by default, both meant to give the same bits (not measured yet; the
+test plan is in the project's measurement requests, `decode-01`):
+
+- `TLLX_LIVE_shared_side=1|2` (live-tune file): a decode layer's shared expert (w1 / w3, swiglu, w2) runs on its own
+  low-priority stream per GPU beside the routing and the routed experts, joined into the layer's stream before the first
+  kernel that adds its output (`moe_down`, `win_experts`' combine, or the end of a split window's post, whose combine is
+  a later launch). `1` starts it where it ran before (after the routing's publish), `2` right after the FFN's norm
+  (beside the router's GEMV too). The stream and its own GEMV scratch (~6 MB a GPU) are made the first time the switch
+  is on. The same kernels on the same inputs into the same buffers; a graph fill journals the launches and leaves the
+  fork / join to the captured graph; the decode graphs re-capture on the live-tune generation.
+- `DS4_LANE_RESP_DMA=1` (start): in a split window (`run_lane_pipe`), right after the lead's post of a half, a copy
+  stream waits for the post's end and the CPU lane's answer, then copies the answer's rows and flags from the
+  host-mapped mailbox into GPU memory while the other half computes; that half's combine waits for the copy and reads
+  it there instead of over PCIe. The same floats in the same order. Eager split windows only (a whole-window capture or
+  fill keeps the mapped reads), and only answers of the plain kind (no helper, no lane picks, no late part). ~0.6 MB a
+  GPU.
+
 ## The source in this repository vs. the running binary
 
 `engine/` on `main` is the production line (`cl3`) merged with the experiment branches, so it contains everything the running binary
