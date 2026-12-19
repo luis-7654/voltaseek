@@ -229,6 +229,8 @@ each side, so a pair's shape seldom repeats; every miss captures (host_timing `p
 | `DS4_MULTI_PIPE` | 1 | a step of 3+ conversations is cut at the most even conversation boundary (`cut_multi`); a half that holds several conversations rotates q by each row's position and runs attention a conversation at a time, each with its own snapshot (as the unsplit multi step does); these windows always run eager | must match the unsplit path; **check with `--multi-check` at `--parallel 3/4` before timing** |
 
 Counters: one line per request, `ds4: multi rid=… graph_skips=… graph_captures=… pipe3=…`, next to the `split` line.
+`TLLX_LIVE_gpu_trace=N` also traces every N-th step of two conversations through the pipeline; its line reads
+`mode=pair-eager` (or `pair-replay`, `pair-capture`, `pair-pipefill`) with `rows=<first>+<second conversation>`.
 
 **Measured Dec 19** ([data](data/2026-12-19-multi/README.md), two concurrent agent loops, ABAB in one process):
 `multi_graphs=0` cuts the paired round from 109 to 92 ms pooled (−16 %) and raises decode over the run by 16 %;

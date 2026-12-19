@@ -110,6 +110,7 @@ struct Trace {
     unsigned every = 0, step = 0;
     bool active = false;
     const char* mode = "eager";
+    bool pair = false;   // (a multi step of two conversations, pipelined at their boundary: mode=pair-<mode>)
 
     void configure(unsigned n) {
         if (n != every) step = 0;
@@ -118,6 +119,7 @@ struct Trace {
     template<class Devices>
     void start(Devices& devs, int layers) {
         mode = "eager";
+        pair = false;
         int old;
         if (cudaGetDevice(&old) != cudaSuccess) return;
         active = rank[0].allocate(devs[0].id, layers) && rank[1].allocate(devs[1].id, layers);
@@ -137,7 +139,7 @@ struct Trace {
         char buf[256];
         std::snprintf(buf, sizeof buf, "ds4: gpu_trace step=%u n=%u rows=%d+%d layers=%d mode=%s head_rank=%d "
                       "sync_ms=%.4f align_us=%.2f peer_overlap_ms=%.4f", step, every, cut, rows-cut, layers,
-                      mode, head, hi-lo, 1000*(rank[0].uncertainty+rank[1].uncertainty), peer_overlap(t[0], t[1]));
+                      (pair ? std::string("pair-") + mode : std::string(mode)).c_str(), head, hi-lo, 1000*(rank[0].uncertainty+rank[1].uncertainty), peer_overlap(t[0], t[1]));
         std::string line(buf);
         for (int k = 0; k < Count; ++k) {
             double ms = t[head].sync[k];
