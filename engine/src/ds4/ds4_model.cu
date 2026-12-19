@@ -965,7 +965,40 @@ struct Chunk {
         // rpad: where the ring's head was when this item wrapped to 0 (its claim also covers [rpad, end)), else -1
         size_t roff = 0, rlen = 0;
         int64_t rpad = -1;
+        int pfs = -1;   // (DS4_PF_CACHE: its blob already in the cache's slot pfs - copied from there, VRAM to VRAM)
     };
+    // (DS4_PF_CACHE, needs the byte ring's tail: DS4_W4_RING_VAR=1 DS4_W4_TAIL_RING=1) the end of the run's ring
+    // region kept as a cache of a flow slice's likely streamed experts: while the device runs the slice before it and
+    // the slice's own attention - its copy engine idle once that slice's own items are all out - the readers copy them
+    // into a pinned staging of their own and the copy stream lands them in cache slots, exactly as flow_copy lands an
+    // item in the ring.  When the slice routes, an item whose expert landed there is copied VRAM to VRAM into its ring
+    // region instead of being read and copied over PCIe: the same items, the same ring regions, the same batches and
+    // bytes - the sums bit for bit as without it.  An expert the routing did not pick, or picked thin (the CPU lane's),
+    // is a read for nothing; one not landed in time is read as ever
+    struct PfSlot {
+        int il = -1, e = -1, mi = 0;
+        int state = 0;        // 0 free, 1 queued, 2 being read into staging, 3 landed (its copy queued), 4 an item's
+        bool stale = false;   // (being read when its slice routed: freed once the read is done, never copied)
+    };
+    static constexpr int kPfStage = 2;
+    bool pf = false;
+    uint8_t* pf_base = nullptr;
+    size_t pf_stride = 0;
+    int pf_n = 0, pf_il = -1;
+    std::vector<PfSlot> pf_slot;
+    std::vector<int> pf_of;          // expert -> its slot for the slice planned (pf_il), -1 none
+    std::deque<int> pf_q;            // slots queued for a read, likeliest first
+    uint8_t* pf_stage = nullptr;     // kPfStage pinned slots of stage_stride (made at the first use)
+    int pf_sslot[kPfStage] = {-1, -1};
+    bool pf_sdma[kPfStage] = {false, false};
+    std::atomic<int> pf_left[kPfStage] = {};
+    std::atomic<bool> pf_bad[kPfStage] = {};
+    cudaEvent_t pf_sev[kPfStage] = {nullptr, nullptr};
+    uint64_t pf_issued = 0, pf_landed = 0, pf_hit = 0, pf_late = 0, pf_unused = 0;
+    // (DS4_PF_RECENT) each layer's picks a row by expert over the device's last flow slices (an average that halves
+    // the older ones each slice), and whether the layer has one yet - kept across runs: an agent's turns route alike
+    std::vector<float> pf_hist;
+    std::vector<char> pf_hist_on;
     // (w4pre) the byte ring (DS4_W4_RING_VAR, per run): every item takes align256(its part's bytes) of [rr_base,
     // rr_base + rr_bytes) at push, in order, wrapping to 0 - so a layer whose parts are smaller than the device's widest
     // (an uneven split's 3/9 member on layers 0-19) holds more of them.  The ring's events are per item, item i at
@@ -2548,6 +2581,11 @@ struct Model::Impl {
         double item_us = 60.0;      // DS4_W4_ITEM_US: a streamed item's fixed cost (its read, DMA and launch)
         int split_rows = 48;        // DS4_W4_SPLIT_ROWS: mode 2 moves experts of at most this many rows to the lane
         double link_gbs[8] = {};    // DS4_W4_LINK_GBS (a,b,...; GB/s a device), else each device's measured link
+        double pf_mb = 0;           // DS4_PF_CACHE: MB of the byte ring's tail kept as the read-ahead cache (0: off)
+        int pf_max = 0;             // DS4_PF_MAX: at most this many experts read ahead a slice (0: what the cache holds)
+        double pf_min_rows = 0;     // DS4_PF_MIN_ROWS: expected rows an expert needs (0: 3 x DS4_FLOW_CPU_MAX_TOKS)
+        int pf_min_t = 512;         // DS4_PF_MIN_T: slices of fewer rows read nothing ahead
+        double pf_recent = 0;       // DS4_PF_RECENT: weight of the last slices' own routing in the guess (0: profile)
     } w4;
     // (w4pre) a switch's value: the live-tune file's line (Model::live_knob's map), else the environment, else def
     double w4_knob(const char* name, double def) const {
@@ -2594,6 +2632,11 @@ struct Model::Impl {
         w.row_us = std::max(0.0, w4_knob("DS4_W4_CPU_ROW_US", 35.0));
         w.item_us = std::max(0.0, w4_knob("DS4_W4_ITEM_US", 60.0));
         w.split_rows = std::max(1, (int) w4_knob("DS4_W4_SPLIT_ROWS", 48));
+        w.pf_mb = std::max(0.0, w4_knob("DS4_PF_CACHE", 0));
+        w.pf_max = std::max(0, (int) w4_knob("DS4_PF_MAX", 0));
+        w.pf_min_rows = std::max(0.0, w4_knob("DS4_PF_MIN_ROWS", 0));
+        w.pf_min_t = std::max(1, (int) w4_knob("DS4_PF_MIN_T", 512));
+        w.pf_recent = std::max(0.0, std::min(1.0, w4_knob("DS4_PF_RECENT", 0)));
         const std::string ls = w4_str("DS4_W4_LINK_GBS");
         for (size_t di = 0; di < 8; ++di) w.link_gbs[di] = di < link_meas.size() ? link_meas[di] / 1e9 : 0.0;
         {
@@ -2616,6 +2659,11 @@ struct Model::Impl {
                          (int) w.rv, (int) w.tail, w.tail_mb, (int) w.tp_prefetch, w.spec_max, (int) w.lane_side,
                          (int) w.bounds_ev, (int) w.sum_rows, w.lane_mi, w.split, (int) w.split_ccl, w.cpu_gbs, w.row_us,
                          w.item_us, w.split_rows, w.link_gbs[0], w.link_gbs[1]);
+        if ((!w4_said || w4_gen != live_tune_gen) && w.pf_mb > 0)
+            std::fprintf(stderr, "ds4 pf: DS4_PF_CACHE=%g MB max=%d min_rows=%g (0: 3 x DS4_FLOW_CPU_MAX_TOKS) min_t=%d "
+                                 "recent=%g%s\n",
+                         w.pf_mb, w.pf_max, w.pf_min_rows, w.pf_min_t, w.pf_recent,
+                         w.rv && w.tail ? "" : " - off: it needs DS4_W4_RING_VAR=1 and DS4_W4_TAIL_RING=1");
         w4_said = true;
         w4_gen = live_tune_gen;
         w4 = w;
@@ -3862,9 +3910,16 @@ struct Model::Impl {
     // ... and a run of chunks' (prof_chunk): a layer's start, after its attention, after the routing and the shared
     // expert, after its experts (the streamed ones' waits for their reads in it); printed after the run
     bool prof_chunk = false;
-    double cprof_ms[8] = {};   // (4, 5: the attention's projections, its compression and indexer; 6, 7: its q, its
+    bool pp_prof = false;   // (DS4_PP_PROF: prof_chunk for this run without DS4_PROF)
+    // (DS4_PP_PROF, a live switch: the same marks for prompt runs alone, without DS4_PROF's decode tax; three more
+    //  stages there - 8: a flow slice's experts (the streamed ones' waits in it), 9: a CPU-lane slice's experts
+    //  (DS4_CHUNK_CPU_MAX: the lane's wait in it), 10: the GPU idle while the host waits for the routing and queues
+    //  the experts - so 3 is then the post alone: the CPU lane's sum, the all-reduce and the residual)
+    double cprof_ms[12] = {};   // (4, 5: the attention's projections, its compression and indexer; 6, 7: its q, its
                                // sparse attention - 1 then its output's projections)
-    double hprof_ms[8] = {}, hprof_last = 0;   // (the host's time between the same marks: one GPU)
+    double hprof_ms[12] = {}, hprof_last = 0;   // (the host's time between the same marks: one GPU)
+    double cprof_dev_ms[2][12] = {};            // (DS4_PP_PROF: CUDA0's and CUDA1's apart)
+    int cprof_layers[2][3] = {};                // (DS4_PP_PROF: a device's flow / CPU-lane / other slices)
     // (a decode window is every T now - the verify windows too: under DSpark the T==1-only gate profiled
     //  the drafter's rare resting steps alone, and its between-layers sums ran to the whole request's wall clock; the
     //  rows a window the counter, the six segments read per window and per row)
@@ -3995,8 +4050,11 @@ struct Model::Impl {
         if (sample_ok) {
             if (any) {
                 double* total = chunk_sample ? cprof_ms : st.prof_ms;
-                const int stages = chunk_sample ? 8 : 12;   // (12: 0-5 the six, 8-10 the attention's detail)
+                const int stages = 12;   // (decode: 0-5 the six, 8-10 the attention's detail; prompt: DS4_PP_PROF's 8-10)
                 for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
+                if (chunk_sample)
+                    for (int dv = 0; dv < 2; ++dv)
+                        for (int i = 0; i < 12; ++i) cprof_dev_ms[dv][i] += dev_ms[dv][i];
                 if (!chunk_sample) {
                     for (int dv = 0; dv < 2; ++dv)
                         for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
@@ -5439,8 +5497,8 @@ struct Model::Impl {
         }
         if (const char* v = ds4_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
         devs.resize(ids.size());
+        prof_pool.resize((size_t) ndev);   // (DS4_PP_PROF, live: the prompt runs' marks need it without DS4_PROF too)
         if (prof_on) {
-            prof_pool.resize((size_t) ndev);
             // the tax of a mark a stage a layer a window a GPU: the records are stream ops the launch queue carries
             // beside the kernels, and a record a stage stops the queue folding - measured on a TP pair (v1.1.93,
             // dualcard L40S, L0 vs L0N): C8 128.6 vs 169.5 tok/s (-24%), one stream 73.3 vs 93.0 (-21%)
@@ -8753,6 +8811,22 @@ struct Model::Impl {
             it.roff = c.rr_head;
             c.rr_head += sz;
         }
+        if (c.pf && c.pf_il == l.il && (size_t) e < c.pf_of.size() && c.pf_of[(size_t) e] >= 0) {   // (DS4_PF_CACHE)
+            const int q = c.pf_of[(size_t) e];
+            Chunk::PfSlot& ps = c.pf_slot[(size_t) q];
+            c.pf_of[(size_t) e] = -1;
+            if (ps.state == 3 && ps.il == l.il && ps.e == e && ps.mi == mi) {
+                ps.state = 4;   // (the item's until its copy out is queued)
+                it.pfs = q;
+                it.left.store(0, std::memory_order_relaxed);
+                ++c.pf_hit;
+                ++c.it_ram;
+                return;
+            }
+            ++c.pf_late;   // (not landed yet: read as ever; its own read finishes for nothing)
+            if (ps.state == 1) ps.state = 0;
+            else if (ps.state == 2) ps.stale = true;
+        }
         const bool in_ram = !l.ram.empty() && l.ram[(size_t) e] >= 0;
         if (in_ram && ram_pinned) {   // (DMA'd from where it lies)
             const uint8_t* p = ram_slots[(size_t) l.ram[(size_t) e]];
@@ -9009,6 +9083,21 @@ struct Model::Impl {
             if (b[(size_t) v + 1] == b[(size_t) v]) ++c.it_spec_unused;
         }
         const bool fcl = flow_cpu_layer(c, l, T);
+        if (c.pf && w4.pf_recent > 0 && T >= w4.pf_min_t) {   // (DS4_PF_RECENT: this slice's picks a row, by expert)
+            const size_t ne = (size_t) g.n_exp, ho = (size_t) il * ne;
+            if (c.pf_hist.size() < (size_t) g.nl * ne) {
+                c.pf_hist.assign((size_t) g.nl * ne, 0.0f);
+                c.pf_hist_on.assign((size_t) g.nl, 0);
+            }
+            const bool had = c.pf_hist_on[(size_t) il] != 0;
+            for (int e : l.host_list) {
+                const int v = vs[e];
+                const float r = (float) (b[(size_t) v + 1] - b[(size_t) v]) / (float) T;
+                float& h = c.pf_hist[ho + (size_t) e];
+                h = had ? 0.5f * h + 0.5f * r : r;
+            }
+            c.pf_hist_on[(size_t) il] = 1;
+        }
         std::vector<uint8_t> cpu;   // (w4pre: the lane's set, DS4_W4_SPLIT's or the thin ones)
         if (fcl && w4.split > 0) w4_cpu_set(c, l, mi, b, cpu);
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
@@ -9332,8 +9421,16 @@ struct Model::Impl {
                 ++c.chk_n;
             }
             // (staging holds the member's gate / up rows only - a read's and, since #377, a copy's)
-            if (it.cps >= 0 ? !flow_copy_parts(l, it.cps, rdst, c.cs)
-                            : !flow_copy(l, it.mi, it.src, false, rdst, c.down, c.cs, it.dpart)) {
+            if (it.pfs >= 0) {   // (DS4_PF_CACHE: landed in the cache - the same bytes, VRAM to VRAM)
+                if (cudaMemcpyAsync(rdst, c.pf_base + (size_t) it.pfs * c.pf_stride, unit(member(l, it.mi)),
+                                    cudaMemcpyDeviceToDevice, c.cs) != cudaSuccess) {
+                    err = std::string("the read-ahead cache's copy: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                c.pf_slot[(size_t) it.pfs].state = 0;   // (free: a later read into it is queued after this copy)
+                it.pfs = -1;
+            } else if (it.cps >= 0 ? !flow_copy_parts(l, it.cps, rdst, c.cs)
+                                   : !flow_copy(l, it.mi, it.src, false, rdst, c.down, c.cs, it.dpart)) {
                 const cudaError_t e = cudaGetLastError();   // (none: the uneven split's member without its down scratch)
                 err = "the flow's copy of layer " + std::to_string(it.il) + " expert " + std::to_string(it.e) + ": " +
                       (e != cudaSuccess ? cudaGetErrorString(e) : "no down scratch for the uneven split's member");
@@ -9343,6 +9440,196 @@ struct Model::Impl {
             if (it.stage >= 0) CK(cudaEventRecord(c.stage_ev[(size_t) it.stage], c.cs));
             c.stream_bytes += (double) unit(member(l, it.mi));
             ++c.n_dma;
+        }
+        if (c.pf && !pf_pump(c, err)) return false;
+        return true;
+    }
+    // (DS4_PF_CACHE) the cache's state at a run's start: its reads of the run before done (their staging is read
+    // again), every slot free
+    bool pf_reset(Chunk& c, std::string& err) {
+        for (int s = 0; s < Chunk::kPfStage; ++s) {
+            if (c.pf_sslot[s] >= 0 && !c.pf_sdma[s])
+                while (c.pf_left[s].load(std::memory_order_acquire) != 0) c.io->wait_any(50);
+            if (c.pf_sdma[s] && c.pf_sev[s] != nullptr) CK(cudaEventSynchronize(c.pf_sev[s]));
+            c.pf_sslot[s] = -1;
+            c.pf_sdma[s] = false;
+        }
+        c.pf_il = -1;
+        c.pf_q.clear();
+        c.pf_issued = c.pf_landed = c.pf_hit = c.pf_late = c.pf_unused = 0;
+        if (!c.pf) return true;
+        c.pf_slot.assign((size_t) c.pf_n, Chunk::PfSlot{});
+        int ne = 0;
+        for (const Layer& l : L) ne = std::max(ne, l.n_exp);
+        c.pf_of.assign((size_t) ne, -1);
+        if (c.pf_stage == nullptr) {
+            if (!halloc(c.pf_stage, (size_t) Chunk::kPfStage * c.stage_stride, err)) return false;
+            for (int s = 0; s < Chunk::kPfStage; ++s)
+                CK(cudaEventCreateWithFlags(&c.pf_sev[s], cudaEventDisableTiming));
+        }
+        return true;
+    }
+    // (DS4_PF_CACHE) the likely streamed experts of the device's next flow slice (chunk k, layer il, T rows), queued
+    // for the cache: those the profile expects on at least DS4_PF_MIN_ROWS of its rows (the routing's picks a row, by
+    // the slice's top-k), most rows first, at most DS4_PF_MAX and what the cache's free slots hold.  Only where the
+    // prompt path copies them out of RAM through staging (copy_mode, not pinned in place).  The slice before's slots
+    // no item took are free again; its reads still running finish for nothing
+    void pf_plan(Chunk& c, int k, int il, int T) {
+        (void) k;
+        for (int q = 0; q < c.pf_n; ++q) {
+            Chunk::PfSlot& ps = c.pf_slot[(size_t) q];
+            if (ps.state == 3 || ps.state == 1) {
+                if (ps.state == 3) ++c.pf_unused;
+                ps.state = 0;
+            } else if (ps.state == 2) {
+                ps.stale = true;
+            }
+        }
+        c.pf_q.clear();
+        std::fill(c.pf_of.begin(), c.pf_of.end(), -1);
+        c.pf_il = il;
+        if (il < 0) return;   // (no slice after this one)
+        Layer& L0 = L[(size_t) il];
+        if (T < w4.pf_min_t || !copy_mode || cp_dma || L0.host_list.empty() || L0.ram.empty()) return;
+        const int mi = flow_mi(c, L0);
+        const int* vs = member(L0, mi).vs_pin;
+        const uint32_t* pr = (o.expert_cache ? prof : prof_load).data() + (size_t) il * g.n_exp;
+        double sum = 0;
+        for (int e = 0; e < L0.n_exp; ++e) sum += pr[e];
+        if (!(sum > 0)) return;
+        const bool reduced = pp_run.prompt_topk > 0 && pp_run.prompt_topk < L0.k_exp && !L0.mtp &&
+                             il >= pp_run.prompt_topk_from && il <= pp_run.prompt_topk_to;
+        const double picks = (double) (reduced ? pp_run.prompt_topk : L0.k_exp) * T;
+        const double min_rows = w4.pf_min_rows > 0 ? w4.pf_min_rows : 3.0 * std::max(1, pp_run.flow_cpu_max_toks);
+        // (DS4_PF_RECENT: the last slices' own picks a row, where the layer has them, blended in)
+        const size_t ho = (size_t) il * (size_t) g.n_exp;
+        const bool recent = w4.pf_recent > 0 && ho + (size_t) L0.n_exp <= c.pf_hist.size() &&
+                            (size_t) il < c.pf_hist_on.size() && c.pf_hist_on[(size_t) il];
+        std::vector<std::pair<double, int>> cand;
+        for (int e : L0.host_list) {
+            if (vs[e] < L0.pv_n || L0.ram[(size_t) e] < 0) continue;   // (in VRAM, or not a RAM copy)
+            double rows = picks * pr[e] / sum;
+            if (recent) rows = (1.0 - w4.pf_recent) * rows + w4.pf_recent * (double) T * c.pf_hist[ho + (size_t) e];
+            if (rows >= min_rows) cand.push_back({rows, e});
+        }
+        std::stable_sort(cand.begin(), cand.end(),
+                         [](const std::pair<double, int>& a, const std::pair<double, int>& b) { return a.first > b.first; });
+        size_t cap = w4.pf_max > 0 ? (size_t) w4.pf_max : cand.size();
+        size_t j = 0;
+        for (int q = 0; q < c.pf_n && j < cand.size() && j < cap; ++q) {
+            Chunk::PfSlot& ps = c.pf_slot[(size_t) q];
+            if (ps.state != 0) continue;
+            ps.il = il;
+            ps.e = cand[j].second;
+            ps.mi = mi;
+            ps.state = 1;
+            ps.stale = false;
+            c.pf_of[(size_t) ps.e] = q;
+            c.pf_q.push_back(q);
+            ++j;
+        }
+    }
+    // (DS4_PF_CACHE) the cache's reads and copies, from flow_pump: a staging slot read is copied into its cache slot
+    // once the device's own items are all out on the copy stream (the link is the slice's own first); a free staging
+    // slot takes the next queued expert once the device's own items are all read
+    bool pf_pump(Chunk& c, std::string& err) {
+        const size_t end = c.base + c.items.size();
+        for (int s = 0; s < Chunk::kPfStage; ++s) {
+            const int q = c.pf_sslot[s];
+            if (q < 0) continue;
+            Chunk::PfSlot& ps = c.pf_slot[(size_t) q];
+            if (c.pf_sdma[s]) {   // (its copy out of staging done: the staging slot free)
+                const cudaError_t e = cudaEventQuery(c.pf_sev[s]);
+                if (e == cudaErrorNotReady) continue;
+                CK(e);
+                c.pf_sdma[s] = false;
+                c.pf_sslot[s] = -1;
+                continue;
+            }
+            if (c.pf_left[s].load(std::memory_order_acquire) != 0) continue;
+            if (ps.stale || c.pf_bad[s].load(std::memory_order_acquire) || ps.state != 2) {
+                if (ps.state == 2) ps.state = 0;
+                ps.stale = false;
+                c.pf_sslot[s] = -1;
+                continue;
+            }
+            if (c.n_dma < end) continue;   // (the device's own items first)
+            const Layer& l = L[(size_t) ps.il];
+            const uint8_t* src[3];
+            const uint8_t* sb = c.pf_stage + (size_t) s * c.stage_stride;
+            for (int r = 0; r < 3; ++r) {
+                src[r] = sb;
+                sb += flow_region(r);
+            }
+            const bool dpart = down_part && l.nm > 1 && down_part_copy_env() && down_part_copy_ok(l, ps.mi);
+            if (!flow_copy(l, ps.mi, src, false, c.pf_base + (size_t) q * c.pf_stride, c.down, c.cs, dpart)) {
+                const cudaError_t e = cudaGetLastError();
+                err = std::string("the read-ahead cache's copy in: ") + (e != cudaSuccess ? cudaGetErrorString(e) : "failed");
+                return false;
+            }
+            CK(cudaEventRecord(c.pf_sev[s], c.cs));
+            kick(c.cs);
+            c.pf_sdma[s] = true;
+            ps.state = 3;
+            ++c.pf_landed;
+        }
+        if (c.n_read < end) return true;   // (the device's own reads first)
+        IoQueue::Job jobs[3 * kMaxNH];
+        for (int s = 0; s < Chunk::kPfStage && !c.pf_q.empty(); ++s) {
+            if (c.pf_sslot[s] >= 0) continue;
+            int q = -1;
+            while (!c.pf_q.empty() && q < 0) {
+                const int x = c.pf_q.front();
+                c.pf_q.pop_front();
+                if (c.pf_slot[(size_t) x].state == 1) q = x;
+            }
+            if (q < 0) break;
+            Chunk::PfSlot& ps = c.pf_slot[(size_t) q];
+            const Layer& l = L[(size_t) ps.il];
+            const int cs = l.ram[(size_t) ps.e];
+            uint8_t* sb = c.pf_stage + (size_t) s * c.stage_stride;
+            const bool dpart = down_part && l.nm > 1 && down_part_copy_env() && down_part_copy_ok(l, ps.mi);
+            int nj = 0;
+            for (int r = 0; r < 3; ++r) {   // (flow_pump's copy of a RAM item, into the cache's staging)
+                const size_t rb = mx_row_b(l, r);
+                const int per = mx_n(r) / NH;
+                const int lo0 = (int) (mx_read_off(l, ps.mi, r) / rb);
+                const int hi0 = lo0 + (int) (mx_read_len(l, ps.mi, r) / rb);
+                const bool cut = r == 2 && dpart;
+                size_t cpitch = 0, coff = 0, clen = 0;
+                if (cut) down_cut(l, ps.mi, cpitch, coff, clen);
+                for (int X = 0; X < NH; ++X) {
+                    const int lo = std::max(X * per, lo0), hi = std::min((X + 1) * per, hi0);
+                    if (lo >= hi) continue;
+                    IoQueue::Job& j = jobs[nj++];
+                    j = IoQueue::Job{};
+                    j.len = (size_t) (hi - lo) * rb;
+                    j.dst = sb + (size_t) (lo - lo0) * rb;
+                    j.left = &c.pf_left[s];
+                    j.bad = &c.pf_bad[s];
+                    j.mem = ram_part[(size_t) cs][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r] +
+                            (size_t) (lo - X * per) * rb;
+                    if (cut) {
+                        j.cpitch = cpitch;
+                        j.coff = coff;
+                        j.clen = clen;
+                        j.crows = (size_t) (hi - lo);
+                        j.len = j.crows * clen;
+                        j.dst = sb + (size_t) (lo - lo0) * clen;
+                    }
+                }
+                sb += flow_region(r);
+            }
+            if (nj == 0) {
+                ps.state = 0;
+                continue;
+            }
+            c.pf_bad[s].store(false, std::memory_order_relaxed);
+            c.pf_left[s].store(nj, std::memory_order_relaxed);
+            c.pf_sslot[s] = q;
+            ps.state = 2;
+            c.io->push(jobs, nj);
+            ++c.pf_issued;
         }
         return true;
     }
@@ -9367,7 +9654,12 @@ struct Model::Impl {
         flow_rest(c, k, L0.il, b, T);
         const size_t lb = c.spec_begin, le = c.base + c.items.size(), n_lay = le - lb;
         int k2 = 0, il2 = 0;
-        if (flow_next(c, k, L0.il, k2, il2)) flow_spec(c, k2, il2, fl_rows(c, k2, il2));
+        if (flow_next(c, k, L0.il, k2, il2)) {
+            flow_spec(c, k2, il2, fl_rows(c, k2, il2));
+            if (c.pf) pf_plan(c, k2, il2, fl_rows(c, k2, il2));   // (DS4_PF_CACHE)
+        } else if (c.pf) {
+            pf_plan(c, k, -1, 0);   // (no slice after this one: nothing more to read ahead)
+        }
         const size_t R = (size_t) c.ring_n;
         // (w4pre, the byte ring: the layer's own parts packed side by side, s_l apart; the batches as before)
         const size_t s_l = c.rv ? align256(unit(vx)) : c.ring_stride;
@@ -24685,7 +24977,9 @@ struct Model::Impl {
             std::fflush(dump_r);
         }
         if (!chunk_profile(c, L0, l, mi, T, k_eff, b, wp.k + 1 == (int) c.fl_T.size(), err)) return false;
+        if (pp_prof) prof_mark(d, 10, true);   // (DS4_PP_PROF: the GPU idle since the shared expert, the host's turn)
         if (c.flow) {
+            if (pp_prof && d.id >= 0 && d.id < 2) ++cprof_layers[d.id][ccl ? 1 : 0];
             if (ccl) {   // (DS4_CHUNK_CPU_MAX: no stream for this slice - the VRAM experts here, the rest on the CPU lane)
                 if (!chunk_cpu_run(d, c, L0, mi, T, b, xsum, err, k_eff)) return false;
             } else if (fcl) {   // (DS4_FLOW_CPU_MAX_TOKS: the stream but the thin experts, those on the CPU lane meanwhile)
@@ -24699,6 +24993,7 @@ struct Model::Impl {
                 CK(cudaStreamWaitEvent(s, c.lane_ev, 0));
                 c.lane_pending = false;
             }
+            if (pp_prof) prof_mark(d, ccl ? 9 : 8, true);   // (DS4_PP_PROF: the slice's experts, then post's own time)
             return post();
         }
         // the streamed experts as their batches arrive (each batch's slots freed for the copies at once), the VRAM ones
@@ -25365,6 +25660,27 @@ struct Model::Impl {
                     }
                 }
             }
+            c.pf = false;
+            c.pf_n = 0;
+            if (tail && w4.pf_mb > 0) {   // (DS4_PF_CACHE: the tail's end, whole slots of the device's widest part)
+                size_t us = 0;
+                for (const Layer& l : L)
+                    if (!l.mtp)
+                        for (int m = 0; m < l.nm; ++m)
+                            if (member(l, m).dev == (int) di) us = std::max(us, align256(unit(member(l, m))));
+                const size_t want = (size_t) (w4.pf_mb * 1048576.0);
+                const size_t keep = std::max<size_t>(c.ring_base_bytes(), c.rr_bytes / 2);   // (the ring keeps half)
+                const size_t room = c.rr_bytes > keep ? c.rr_bytes - keep : 0;
+                const size_t n = us > 0 ? std::min(want, room) / us : 0;
+                if (n >= 4) {
+                    c.pf_stride = us;
+                    c.pf_n = (int) n;
+                    c.rr_bytes -= n * us;
+                    c.rr_bytes &= ~(size_t) 255;
+                    c.pf_base = c.rr_base + c.rr_bytes;
+                    c.pf = true;
+                }
+            }
             if (!tail && c.lay_rows != 0) {   // (back to the load's layout)
                 lay_chunk(c, chunk, c.own, 3);
                 c.lay_rows = 0;
@@ -25378,9 +25694,16 @@ struct Model::Impl {
                              devs[di].id, c.rr_bytes / 1048576.0, tail ? "the own room's tail past the run's rows" : "the base ring",
                              c.ring_base_bytes() / 1048576.0, tail ? ", DS4_W4_TAIL_RING" : "");
             }
+            if (c.pf && !pf_said[di % 8]) {
+                pf_said[di % 8] = true;
+                std::fprintf(stderr, "ds4 pf: CUDA%d read-ahead cache: %d slots of %.1f MB (%.0f MB) at the end of the byte "
+                                     "ring (DS4_PF_CACHE)\n",
+                             devs[di].id, c.pf_n, c.pf_stride / 1048576.0, c.pf_n * (double) c.pf_stride / 1048576.0);
+            }
         }
     }
     bool w4_ring_said[8] = {};
+    bool pf_said[8] = {};
     // (w4pre) the device's side of w4_ring_plan, at its run's start with its streams idle: the room cleared after a
     // new layout, the byte ring's state and its events (more than the ring's live items can be)
     bool w4_ring_start(Dev& d, Chunk& c, std::string& err) {
@@ -25396,6 +25719,7 @@ struct Model::Impl {
         c.rr_tail = 0;
         c.rb_layer = SIZE_MAX;
         c.rb_next = 0;
+        if (!pf_reset(c, err)) return false;
         if (!c.rv) return true;
         size_t us = 0;
         for (const Layer& l : L)
@@ -27629,7 +27953,10 @@ struct Model::Impl {
             chunk_rec.reset(new std::atomic<int>[chunk_done.size()]);
             for (size_t i = 0; i < chunk_done.size(); ++i) chunk_rec[i].store(0);
         }
-        prof_chunk = prof_on;
+        // (DS4_PP_PROF, live: this run's prompt marks without DS4_PROF - a prompt's layers are few and long, so the
+        //  marks' records cost next to nothing there; the decode windows stay unmarked)
+        pp_prof = !prof_on && w4_knob("DS4_PP_PROF", 0) != 0;
+        prof_chunk = prof_on || pp_prof;
         prof_clear(true);   // (a prompt run that failed midway leaves its marks)
         hprof_last = 0;
         const bool lm = lm_begin(run);
@@ -27934,8 +28261,24 @@ struct Model::Impl {
                          "experts %.0f ms, between layers %.0f ms\n",
                          hprof_ms[4] + hprof_ms[5] + hprof_ms[6] + hprof_ms[7] + hprof_ms[1], hprof_ms[2],
                          hprof_ms[3], hprof_ms[0]);
+            if (pp_prof)   // (DS4_PP_PROF: each device's own GPU time by stage, the experts split by the slice's kind)
+                for (int dv = 0; dv < 2 && dv < (int) devs.size(); ++dv) {
+                    const double* x = cprof_dev_ms[dv];
+                    std::fprintf(stderr,
+                                 "ds4 pp_prof CUDA%d, %d tokens, %.0f ms wall: attention %.0f ms (Engram + mixing + "
+                                 "projections %.0f, compression + indexer %.0f, q %.0f, sparse %.0f, output %.0f), routing "
+                                 "+ shared expert %.0f ms, idle for the host's routing turn %.0f ms, experts of %d flow "
+                                 "slices %.0f ms (with the stream's waits), experts of %d CPU-lane slices %.0f ms (with "
+                                 "the lane's wait), post (lane sum, all-reduce, residual) %.0f ms, between layers %.0f ms\n",
+                                 devs[(size_t) dv].id, n, now_ms() - tl, x[4] + x[5] + x[6] + x[7] + x[1], x[4], x[5], x[6],
+                                 x[7], x[1], x[2], x[10], cprof_layers[dv][0], x[8], cprof_layers[dv][1], x[9], x[3], x[0]);
+                }
             for (double& v : cprof_ms) v = 0;
             for (double& v : hprof_ms) v = 0;
+            for (auto& r : cprof_dev_ms)
+                for (double& v : r) v = 0;
+            for (auto& r : cprof_layers)
+                for (int& v : r) v = 0;
             prof_chunk = false;
         }
         if (o.verbose || std::getenv("DS4_FLOW_STATS") != nullptr) {
@@ -27963,6 +28306,17 @@ struct Model::Impl {
                              (unsigned long long) c.it_file, fb, fb / std::max(1e-3, ms / 1000.0), db, bb,
                              (unsigned long long) c.it_ram, rb, hps, lcs, (unsigned long long) c.it_spec,
                              (unsigned long long) c.it_spec_unused, c.wait_ms);
+                if (c.pf)
+                    std::fprintf(stderr, "ds4 prompt stream, CUDA%d: read-ahead cache (DS4_PF_CACHE): %llu experts read "
+                                         "ahead, %llu landed, %llu of them used, %llu picked before they landed, %llu "
+                                         "landed unused\n",
+                                 devs[di].id, (unsigned long long) c.pf_issued, (unsigned long long) c.pf_landed,
+                                 (unsigned long long) c.pf_hit, (unsigned long long) c.pf_late,
+                                 (unsigned long long) (c.pf_unused + [&] {
+                                     uint64_t n = 0;
+                                     for (const auto& ps : c.pf_slot) n += ps.state == 3;
+                                     return n;
+                                 }()));
                 if (c.cc_layers > 0)
                     std::fprintf(stderr, "ds4 prompt stream, CUDA%d: %llu slices' streamed experts on the CPU lane "
                                          "instead (DS4_CHUNK_CPU_MAX %d, DS4_FLOW_CPU_MAX_TOKS %d): %llu picks in %.0f ms\n",
