@@ -58,11 +58,10 @@ class CMakeReading(unittest.TestCase):
 class RealTree(unittest.TestCase):
     def test_every_engine_is_found_with_its_main(self):
         b = built()
-        for e, main in {"maya": "src/program/generate.cpp", "maya-ds4": "src/ds4/ds4_main.cpp",
-                        "maya-mm3": "src/mm3/mm3_main.cpp", "maya-hy4": "src/hy4/hy4_main.cpp",
-                        "maya-ik2": "src/ik2/ik2_main.cu"}.items():
-            self.assertIn(main, b[e], e)
-            self.assertGreater(len(b[e]), 20, e)
+        self.assertIn("src/ds4/ds4_main.cpp", b["maya-ds4"])
+        self.assertGreater(len(b["maya-ds4"]), 20)
+        for retired in ("maya", "maya-mm3", "maya-hy4", "maya-ik2"):
+            self.assertFalse(b[retired], retired)
 
     def test_own_folder_means_own_model(self):
         b = built()
@@ -77,9 +76,10 @@ class RealTree(unittest.TestCase):
 
     def test_a_file_another_engine_is_built_from_touches_it_too(self):
         b = built()
-        self.assertEqual(set(C.classify("src/hy4/hy4_lane.cpp", b)[0]), {"Hy4", "Inkling"})    # maya-ik2's CPU lane
-        self.assertLessEqual({"DeepSeek", "MiniMax", "Hy4"}, set(C.classify("src/ds4/ds4_os.hpp", b)[0]))
-        self.assertLessEqual({"DeepSeek", "Hy4", "Inkling"}, set(C.classify("src/ds4/ds4_iq_cpu.cpp", b)[0]))
+        for path in ("src/ds4/ds4_os.hpp", "src/ds4/ds4_iq_cpu.cpp", "src/spec/controller.cpp"):
+            self.assertIn(path, b["maya-ds4"])
+            self.assertIn("DeepSeek", C.classify(path, b)[0])
+        self.assertNotIn("src/hy4/hy4_lane.cpp", b["maya-ds4"])
 
     def test_shared_python_and_build_files_touch_all(self):
         b = built()
