@@ -696,6 +696,25 @@ IQ2_XXS 40 %, IQ1_S 36 %, IQ2_XS 14 % and IQ2_S 8 %. The 2 GB recode cache serve
 0.00 ms per step in the model; 0.66 GB of it is slower than the raw rows. A bandwidth model predicts 20 ms per step
 against about 41 ms measured: at one token per call the lane is compute-bound.
 
+### Ein Token auf Broadwell (19.12.2026)
+
+Beide AVX2-Schalter sind standardmäßig aus. `MAYA_DS4_…` hat Vorrang vor `DS4_…`. Eine 1 schaltet den jeweiligen Pfad ein.
+
+* `MAYA_DS4_IQ1_ONE` / `DS4_IQ1_ONE` nutzt im IQ1_S-Prefetch-Pfad (`IQ1_PF=1`) bei genau einem Token und Breite 5120 den vorhandenen Kern mit gepackten Q8-Aktivierungen. Die Zeilen eines Jobs teilen sich das gepackte Q8 und die Paarsummen. Der allgemeine Schalter `IQ1_FAST` bleibt aus.
+* `MAYA_DS4_IQ2_ONE` / `DS4_IQ2_ONE` greift nur bei einem Token für IQ2_XXS Down, wenn die bisherige Auswahl `IQ2_FAST` ergibt. Der Kern liest Q8 direkt, hält die Skalen in Registern, lädt zwei Zeilen voraus und addiert gerade und ungerade 32er-Gruppen getrennt als Integer. Die Reihenfolge der Gleitkommaoperationen bleibt erhalten. `IQ2_FAST2` und die Formatauswahl haben weiter Vorrang.
+
+Für einen Vergleich im selben Prozess unterstützen neue Builds `TLLX_LIVE_iq1_one` und `TLLX_LIVE_iq2_one` in der bestehenden Live-Tune-Datei. Nach dem Wechsel das Abfrageintervall von zwei Sekunden abwarten. Entfernen der Zeile stellt den Umgebungswert wieder her.
+
+[Messdaten und Anleitung](data/lane-one-2026-12-19/README.md) · [Replay-Skript](data/lane-one-2026-12-19/replay.sh). Der Kontrollarm verwendet `iq1s_rows=0`, `MAYA_IQ1S_MULTI=1`, `MAYA_DS4_IQ1_PF=1`, `MAYA_DS4_IQ2_FAST=1` und `MAYA_DS4_IQ2_SELECTIVE=1`. Drei Threads, ein NUMA-Teil, neun Schritte pro Segment, drei Runden ABBA/BAAB nach mindestens vier Sekunden Aufwärmen. Zeiten je Schritt sind Mediane. Die letzte Spalte zeigt Median und Spannweite der zwölf paarweisen Änderungen.
+
+| B | A (ms) | B (ms) | Änderung B/A |
+|---|---:|---:|---:|
+| [IQ1_ONE](data/lane-one-2026-12-19/iq1.log) | 159,46 | 158,32 | -0,42 % (-3,49 bis +9,04 %) |
+| [IQ2_ONE](data/lane-one-2026-12-19/iq2.log) | 164,59 | 164,02 | +0,03 % (-3,69 bis +2,67 %) |
+| [Beide](data/lane-one-2026-12-19/both.log) | 170,79 | 170,40 | -0,25 % (-5,22 bis +2,23 %) |
+
+Alle 72 Segmente ergaben denselben Ausgabe-Hash `e22d4857b8a59c07`. Für das Formatpaar IQ1_S/IQ2_XXS sank im kombinierten Lauf der Median für Gate/Up von 2,458 auf 2,404 ms und für Down von 1,489 auf 1,438 ms. In der gesamten Lane gewann B in jedem Versuch nur sechs von zwölf Paaren. Damit bleibt der Nutzen unter Last offen. Die Produktionswerte bleiben unverändert.
+
 ### DeepSeek answer boundaries (#1392)
 
 Set `MAYA_DS4_RECLOSE_STRICT=1` (fallback `DS4_RECLOSE_STRICT=1`) for
@@ -943,3 +962,225 @@ mit 1770 Event-Slots, je 10 µs für Aufzeichnung und Auslesen zusammen
 und weiteren 5 ms pro Probe ergibt 22,7 ms bzw. 0,42 %. Diese Annahmen
 sind ungemessen. Zusätzliche Verdrängungen und Captures im Graph-Cache
 können den Ansatz übersteigen. Bei mehr als 3 % seltener messen.
+
+### Attention-Unterabschnitte
+
+Bei aktivem `TLLX_LIVE_gpu_trace` zerlegt derselbe Trace den Abschnitt `attn`
+ohne eigenen Schalter weiter. `layer()`, `attn_core()` und `attn_sel()` setzen
+je Halbblock elf weitere Marken auf den Hauptstream, beim Capture als
+explizite Event-Knoten wie ArBegin bis Experts. Fill reiht keine ein. Eine
+Marke, deren Teil die Schicht überspringt, folgt direkt der nächsten und
+zählt null. Ohne Trace gibt es weder Events noch Knoten noch andere
+Graph-Schlüssel.
+
+Die Zeile `ds4: gpu_trace` bekommt am Ende neue Felder. Ihre Spalten sind
+dieselben wie bei `attn` (Sync-ms Head-Rank, Prozent des Syncs, volle
+Stream-Zeit Rank 0, Rank 1, µs je Halbblock auf dem Head-Rank), aber durch
+**Doppelpunkte** getrennt. Auswertungen, die alle Schrägstrich-Felder zu
+`sync_ms` summieren, bleiben damit richtig. Die neun `attn_*`-Felder ergeben
+zusammen exakt `attn`.
+
+| Feld | Intervall im Code | Kernel |
+|---|---|---|
+| attn_engram | Post bis nach `engram_gate` | Hostkopien, `engram_dequant`, Q6_K 6144→25600, `engram_gate` (nur Schichten mit Engram) |
+| attn_hc | bis nach `hc_pre_norm` | HC-Eingang und Norm auf dem Hauptstream. Mix und Split laufen mit `hc_side` auf `st2` und erscheinen nur, wenn `attn_rest` auf sie wartet |
+| attn_proj | bis nach Q-B und Q-RoPE | `attn_in_jobs` (Q-A+KV als Q6_K, in Schichten mit Kompressor dazu dessen BF16-KV und -Gate), Q-Norm/INT8 (`finish`), Q-B (Q6_K), Q-RoPE (`finish`) |
+| attn_win | Ring bis Index-Keys, dazu Schreiben der komprimierten KV | `ring_to_ext`, KV-`finish`, `ext_to_ring` bzw. `kv_rows`; Kompressorzustand (`copy_regions`, `compress` bzw. `finish`); Index-Key-Projektion und `finish`, `replicate`; nach Top-k das KV-`finish` mit FP4 und `replicate` |
+| attn_idx | Index-Query und Scores | `i_wq_b` (BF16), `finish` (RoPE, FP4p), `gemv_f16_rows`, `index_score` |
+| attn_topk | Kandidaten und Auswahl | `block_max`/`cand_blocks`, `topk` bzw. `topk_seg`/`topk_merge` |
+| attn_sparse | Sparse-Kern | `unpack_sel` + `sparse_attn` bzw. `sparse_attn_packed` |
+| attn_out | inverse RoPE bis ArBegin | `finish` (inverse RoPE, FP8), O-A (8 Q6_K-Jobs), O-B (Q6_K) |
+| attn_rest | ArEnd bis Route | Warten auf den HC-Nebenstrom, Ablation, `hc_post` |
+
+Danach folgen vier Q6_K-Details, die bereits in `attn_proj` bzw. `attn_out`
+enthalten sind und nicht addiert werden: `proj_qakv` (`q8_quant` plus Q-A+KV, ggf. Kompressorprojektionen),
+`proj_qb` (Q-Norm, Q-B, Q-RoPE), `out_oa` (O-A), `out_ob` (O-B). Mit
+`DS4_FIN_FOLD` und `DS4_KV_ONE` wandert die Q-RoPE nach `attn_win`, mit
+`DS4_FIN_FOLD` die inverse RoPE in `attn_sparse`. In Produktion sind beide aus.
+Sind Teilmarken auf einem Rank ungeordnet oder nicht lesbar, entfallen nur
+die neuen Felder und die Zeile endet auf `attn_split=discarded`. Die
+Basisfelder bleiben gültig.
+
+```bash
+python3 engine/tools/ds4/gpu_trace_attn.py engine.log           # je Modus
+python3 engine/tools/ds4/gpu_trace_attn.py engine.log --rows    # je Modus und Zeilen
+python3 engine/tools/ds4/gpu_trace_attn.py engine.log --json
+```
+
+Das Skript prüft je Zeile, dass die Basisfelder `sync_ms` und die Teile
+`attn` ergeben. Nur `replay` beschreibt den warmen Graph-Pfad.
+
+**Aufschlag, Schätzung, ungemessen.** Je Rank kommen 11×80 = 880 Event-Slots
+hinzu, zusammen 3530 statt 1770. Mit denselben Annahmen wie oben (10 µs je
+Slot für Aufzeichnung und Auslesen, 5 ms je Probe) sind das 40,3 ms je
+64 Schritte bzw. 0,75 % bei 84 ms je Schritt, unter der 3-%-Grenze. Die
+Knoten liegen im Graphen auf dem kritischen Pfad. Bei angenommenen 0,5–2 µs
+GPU-Zeit je Knoten verlängern sie den gemessenen Schritt um 0,4–1,8 ms.
+Diese Zeit steckt in den Teilen selbst. Daher im Messfenster `attn` und
+`sync_ms` mit dem Trace ohne Unterteilung vergleichen (19.12.2026:
+`attn` 25,73 ms, Replay) und Teile unter etwa 0,1 ms nur als Größenordnung
+lesen.
+
+## Q6_K auf Volta messen
+
+Der Versuch ist standardmäßig aus. `MAYA_DS4_Q6K_FAST=1` hat Vorrang vor
+`DS4_Q6K_FAST=1`. Im laufenden Prozess setzt eine Zeile
+`TLLX_LIVE_q6k_fast=1` in der Datei aus `DS4_LIVE_TUNE` den Versuch für
+beide Ranks. `=0` schaltet zurück. Nach Entfernen der Zeile und erneutem
+Einlesen gilt der Startwert. Der Reload ändert die Graph-Generation.
+Vor Messungen die neuen Graphen aufwärmen.
+
+Der Warp bearbeitet eine Ausgabezeile. Er lädt bis zu vier 210-Byte-Blöcke
+gemeinsam über ausgerichtete 16-Byte-Zugriffe in Shared Memory und den
+Rest in 16-Bit-Schritten. Das GGUF-Layout bleibt unverändert. Die Lanes
+verarbeiten dieselben 32er-Gruppen mit demselben DP4A- und FP32-Code.
+Für andere K, unpassende Ausrichtung, gemischte Spaltenzahlen oder mehr
+als acht Spalten bleibt der bisherige Pfad aktiv. Der Versuch kostet
+6912 Byte Shared Memory pro Block. Zusätzliche Synchronisation und
+Bankkonflikte können den Vorteil der gebündelten Lesezugriffe aufheben.
+
+Im Verzeichnis `engine` mit einem für CUDA und sm_70 konfigurierten Build:
+
+```sh
+c++ -std=c++20 -O2 -ffp-contract=off tests/ds4_q6_cpu.cpp -o build/q6_cpu
+build/q6_cpu
+cmake --build build --target ds4_gguf_test -j3
+# Ausschließlich im freigegebenen Fenster auf einer freien GPU
+tests/ds4_q6_window.sh 0 build/ds4_gguf_test > q6.csv
+```
+
+Der CPU-Test prüft den Byte-Transfer und einen analytischen Skalarfall.
+Der CUDA-Test verwendet synthetische Gewichte und alle B von 1 bis 8.
+Er vergleicht pro Spalte neun Zeilen je Job mit der CPU und sämtliche
+Ausgaben aller GPU-Varianten bitweise. Ein Fehler oder unerwarteter
+Fallback bricht den Lauf ab. Nur bei Exitcode 0 auswerten.
+
+| Aufruf pro Rank | K | Ausgabezeilen | Häufigkeit pro vollem Split-Schritt |
+|---|---:|---:|---:|
+| qa_kv | 5120 | 1280 + 512 mit gemeinsamer Eingabe | 80 |
+| qb | 1280 | 16384 | 80 |
+| oa | 4096 | 4 × 1024 mit getrennten Eingaben | 80 |
+| ob | 4096 | 5120 | 80 |
+| engram | 6144 | 25600 | 4 |
+
+Die CSV enthält den Median aus sieben CUDA-Event-Intervallen mit je
+50 Aufrufen nach zehn Aufwärmrunden. `mv_nc` und `warp` messen nur den
+GEMV, `full_base` und `full_warp` zusätzlich die Rundung in `gguf::mv`.
+GB/s zählt jeweils nur die Gewichtsbytes einmal pro Aufruf. `q8` misst
+`q8_quant_jobs_kernel` separat mit 164 Byte pro 32 Eingabewerte.
+Das sind logische Bytes. Kleine Matrizen können im L2 liegen.
+Für einen Schritt mit B₁ und B₂ je Form die beiden Zeiten addieren und
+mit der halben Häufigkeit multiplizieren. Vor Übernahme zusätzlich
+warme A/B/B/A-Replays und Greedy-Parität für Solo und Paar prüfen.
+
+## FP4p-Indexer auf Volta mit 128 Keys pro Block
+
+In der von DS4_LIVE_TUNE bezeichneten Datei aktiviert eine eigene Zeile
+`TLLX_LIVE_index_tile128=1` die Variante beim nächsten Request. 0 oder Entfernen
+der Zeile deaktiviert sie. Standard aus. Die Live-Generation trennt die Graphen.
+Der Test betrifft CUDA-Decode mit 32 Köpfen zu 128 Werten und bis zu acht Zeilen
+pro Aufruf, einschließlich der Kandidaten aus Schicht 20. Der bestehende
+Tensor-Core-Pfad hat Vorrang. Prefill und Mehrfachsessions bleiben unverändert.
+
+[1CatRT Mode A](https://github.com/1CatAI/1CatRT/blob/1232761c4a84a85207a166845e8cbd6ed491e360/csrc/sm70/kernels/attention/mla_indexer_v4.cu)
+liefert das Vorbild für die Kachelung. Je 16 Lanes laden 64 zusammenhängende
+Codebytes und vier Skalenbytes. 17 Wörter pro Zeile verteilen die späteren
+Zugriffe auf 32 Shared-Memory-Bänke. FP32-Reihenfolge und Score-Layout bleiben
+erhalten. Zusätzliche Barriere, doppelte Query-Loads und 25.728 Byte Shared
+Memory pro Block können den Vorteil aufheben. Noch keine GPU-Messung.
+
+- CPU mit `python3 engine/tests/index_tile128.py` und g++ mit C++20. Simuliert
+  beide Kerneltexte mit synchronen Phasen und prüft jedes Score-Bit und Padding.
+  GPU-Codegenerierung und Scheduling bleiben offen.
+- Auf einer freien V100 mit aktiviertem Test-Build `cmake --build build --target ds4_index_score_tc`
+  und `build/ds4_index_score_tc`. Der zusätzliche Bytevergleich läuft auf sm_70
+  vor dem bisherigen TC-Benchmark. Dessen Zeiten messen weiter den TC-Vergleich.
+- Im freigegebenen Fenster zuerst Token- und Pair/Solo-Parität prüfen. Dann
+  A/B/A/B im selben Prozess bei identischen Prompts, Seed, Temperatur 0 und
+  konstantem Draft. Mit GPU-Trace aus PR #20 in jeder Phase denselben
+  Abtastabstand verwenden. Nur warme 3+2-Replays, mindestens 20 je Phase und
+  Kontext (20k und 45k). Beide Paare müssen je Kontext den Median der
+  Attention im Sync um mindestens 0,25 ms verbessern, bei höchstens 1 %
+  Verschlechterung von Sync und Decode-Zeit je Token. Abweichungen bei
+  Ausgaben, fehlende Stichproben oder Fehler schließen eine Freigabe aus.
+
+### Kleine IQ-Gruppen im Split-Decode auf sm_70
+
+Im bestehenden `DS4_LIVE_TUNE`-File schaltet `TLLX_LIVE_moe_skinny=1` ab
+Request-Beginn um. Standard aus. Bei erfolgreichem Neuladen deaktivieren
+`0` oder Entfernen der Zeile den Pfad. Die Datei selbst muss lesbar bleiben.
+Die Generation im Graph-Schlüssel ändert sich bei jedem Reload.
+
+Nur Split-Hälften mit 2–4 Zeilen, D=5120, lokalem FFN 768 oder 1536,
+sechs Picks, zwei Low-Bit-Rollen und Q8_K. Gate/Up und Down verwenden
+die vorhandene NE=1-Schleife anstelle von NE=4. Doppelte Experten
+durchlaufen mehrere Iterationen. Das spart Akkumulatoren bei einzelnen
+Treffern, kostet bei Wiederholungen zusätzliche Gewichtslesevorgänge.
+Die Zwischenquantisierung startet 6 statt 8 Blockzeilen pro Token und
+behält den Achterstride. Die übrigen Grids und die Reihenfolge der
+Summen je Pick bleiben erhalten. Die Idee aus [1CatRT #1754](https://github.com/1CatAI/1CatRT/pull/1754)
+betrifft dort eine Schranke über alle Experten. Hier ist die Obergrenze
+für die IQ-Gruppen bereits die Zahl der Picks. Herkunft siehe [NOTICE](../NOTICE).
+
+Vor einer Übernahme den CPU-Adressentest aus CI sowie auf einer isolierten
+V100 mit Tests im CUDA-Build `MAYA_IQ_DN_PAIR=1 MAYA_IQ_GU_PAIR_EX=1 DS4_IQ_Q8K=1 ds4_gguf_test --moe-skinny`
+ausführen. Der CUDA-Test vergleicht Zwischenwerte, Picks und Ausgabe bitweise.
+Der CPU-Test allein belegt keine CUDA-Parität.
+
+Für ein freigegebenes Fenster mit [GPU-Trace #20](https://github.com/luis-7654/voltaseek/pull/20)
+A/B/A/B im selben Prozess mit Trace-Intervall 8, identischen Aufgaben,
+Seeds und Kontexten. Nach jedem Wechsel Warmlauf verwerfen. Pro Block
+mindestens 20 Replays mit 3+2 Zeilen, je Abschnitt erste Spalte in ms.
+In beiden Paaren mindestens 5 % weniger Median für `experts`, mindestens
+1 % weniger Median für `sync_ms`, kein Rückgang der Decode-Tokens/s.
+Bei fremder Last, fehlenden Replays, Fehlern oder abweichenden Tokens
+verwerfen. Pair/Solo separat prüfen. Anschließend Ausgangsdatei wiederherstellen.
+Kein gemessener Gewinn für diesen Schalter.
+
+## Night8 auf sm_70 · noch ohne GPU-Messung
+
+Die Versuche übernehmen Ideen aus dem eigenen Strata-Night8-Lauf für Qwen4-35B-A3B
+vom 7./8. Dezember 2026. Dort nutzten `iq_kernels.cu` schmale Warps,
+`q8_sm60.cuh::kernel_sm70_v4_2r` geteilte 16-Byte-Loads und `fused_gr.cu` fusionierte
+Q8-DP4A-Operationen. Die Verbesserung des damaligen Verify-Fensters von 15,5 auf
+12,1 ms umfasst mehrere Änderungen und ist keine DeepSeek-Prognose.
+
+Jede Zeile in der von `DS4_LIVE_TUNE` bezeichneten Datei ist einzeln optional.
+Nur der Wert 1 aktiviert den Versuch. Eine erfolgreiche Neuladung mit 0 oder ohne
+die Zeile setzt ihn zurück. Die Datei selbst muss lesbar bleiben. Der Wechsel der
+Graph-Generation erfolgt wie bei den übrigen Live-Schaltern.
+
+| Zeile | Wirkung im Split-Decode mit 2 bis 8 Zeilen |
+| --- | --- |
+| `TLLX_LIVE_n8_pair=1` | IQ1_S bei D=5120 und FF=768/1536/2304. Gate/Up mit 16 Lanes, Down mit 8. Gerade und ungerade Durchläufe bilden getrennt die beiden alten Lane-Summen. Die erste XOR-Stufe wird zur lokalen Addition. |
+| `TLLX_LIVE_n8_sign=1` | Gleiche Formen. IQ2_XXS und IQ2_XS berechnen die Parität einmal je Vorzeichenindex und Block. 128 Maskenpaare in 1 KiB Shared Memory, bei IQ2_S 256 Paare in 2 KiB. Der vorhandene Block-Sync genügt. Die IQ2-PAIR-Auswahl bleibt erhalten. |
+| `TLLX_LIVE_n8_hc=1` | Vier HC-Ströme. Vorhandenes hc_mix_split auch auf dem Nebenstream, sofern HC_FUSE aus ist. Ist HC_MIX_SPLIT dort schon aktiv, entfällt der Vergleich. Der letzte Block berechnet Split einschließlich aller Sinkhorn-Schritte. |
+
+Die Q8_K-Aktivierungen werden schon als zwei int4 geladen. Die GGUF-Blöcke
+mit 50/66/74/82 Bytes erlauben keine durchgängig ausgerichteten int4-Gewichtsloads.
+Die HC-Gewichte sind FP32. Eine Q8-Rundung würde den Vergleich verändern.
+Pre-Norm verarbeitet das vorherige Pre parallel, Post braucht die TP-Summe.
+Beide bleiben getrennt. Risiken sind zusätzlicher Registerbedarf, Konflikte
+der Shared-Memory-Bänke und ein vollständig verdeckter HC-Start.
+
+### Abnahme
+
+1. Im Engine-Verzeichnis `g++ -std=c++17 -O2 tests/ds4_n8_cpu.cpp -o /tmp/n8-cpu && /tmp/n8-cpu`.
+   Der Test prüft die Byte-Masken und simuliert die FP32-Reduktion.
+2. Im freigegebenen GPU-Fenster `ds4_gguf_test --n8` mit der vorgesehenen
+   PAIR-Konfiguration ausführen. Für vier Formate, drei FF-Breiten und T=2…8
+   H, Down-Teilergebnisse und Ausgabe bitweise vergleichen. Der HC-Test nutzt
+   D=5120 mit wiederverwendeten Zählern. Bei einer Abweichung abbrechen.
+3. Je Schalter getrennt A/B/A/B mit derselben Binary, anderen Kandidaten aus,
+   identischen festen Replays für Thinking und Other, gleicher Kontextlänge und
+   gleichem Draft-Plan. Pro Arm zwei Aufwärmläufe nach Graphwechsel verwerfen,
+   dann sechs warme Replays je Klasse mit `TLLX_LIVE_gpu_trace=64`. Pro Rang
+   die synchronen Zeiten für experts bzw. attention und route sowie die gesamte
+   Schrittzeit vergleichen. Den Durchsatz separat ohne Trace messen.
+4. Vorabregel für eine Empfehlung. Greedy-Token und Needle-Antworten müssen
+   identisch bleiben, auch im Paar-gegen-Solo-Test. Bei Differenzen mit festen
+   Präfixen KL und erste abweichende Logits untersuchen, Kandidat bleibt aus.
+   In beiden Paaren und Klassen muss die mediane Schrittzeit sinken und der
+   Durchsatz steigen, im Mittel mindestens 2 % mehr Token/s. Bei mehr als 2 %
+   A/A-Streuung wiederholen. Keine Übernahme allein aufgrund einer kürzeren
+   Teilzeit. Am Ende Ausgangsdatei wiederherstellen und Graphen aufwärmen.

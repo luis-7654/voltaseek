@@ -61,6 +61,20 @@ bool check_kernels(const Format& fmt, int n, const uint8_t* w, size_t rb, int ro
     static const RowsFn fns[2] = {iv::fast_down, iv::fast_down2};
     static const char* names[2] = {"fast", "fast2"};
     constexpr int ranges[][2] = {{3, 18}, {0, 19}, {18, 19}, {0, 1}, {7, 8}, {0, 16}, {1, 19}};
+    if (fmt.type == GGML_TYPE_IQ2_XXS) {
+        for (int t = 0; t < 16; ++t)
+            for (const auto& rg : ranges) {
+                std::vector<float> base(rows, -7.f), got(rows, -7.f);
+                float* a = base.data();
+                float* b = got.data();
+                iv::fast_down(fmt.type, w, rb, n, act + t, 1, &a, rg[0], rg[1]);
+                iv::xxs_one(w, rb, n, act + t, &b, rg[0], rg[1]);
+                if (std::memcmp(a, b, rows * sizeof(float))) {
+                    std::fprintf(stderr, "IQ2_ONE differs from IQ2_FAST width %d t %d\n", n, t);
+                    return false;
+                }
+            }
+    }
     for (int k = 0; k < 2; ++k)
         for (int nt = 1; nt <= 16; ++nt)
             for (const auto& rg : ranges) {

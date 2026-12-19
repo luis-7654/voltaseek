@@ -1,5 +1,6 @@
 // src/ds4/ds4_gguf.cu - a GGUF's BF16 matrices and MXFP4 experts on the device (see ds4_gguf.cuh).
 #include "ds4_gguf.cuh"
+#include "ds4_moe_skinny.hpp"
 #include "ds4_pdl.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 
@@ -472,13 +473,15 @@ __device__ __forceinline__ int q8k_nearest(float fval) {   // ggml's nearest_int
     memcpy(&i, &val, 4);
     return (i & 0x007fffff) - 0x00400000;
 }
+template <bool Compact>
 __global__ void __launch_bounds__(256) q8k_quant_kernel(const float* __restrict__ x, size_t ldx, int k,
                                                         int8_t* __restrict__ q, float* __restrict__ d) {
     pdl_wait();
     pdl_trigger();
     __shared__ float s_am[8];
     __shared__ int s_at[8];
-    const int r = blockIdx.y, j = (int) threadIdx.x, lane = j & 31, w = j >> 5;
+    const int r = Compact ? moe_skinny::slot(blockIdx.y) : (int) blockIdx.y;
+    const int j = (int) threadIdx.x, lane = j & 31, w = j >> 5;
     const size_t at = (size_t) blockIdx.x * 256 + (size_t) j;
     const float v = x[(size_t) r * ldx + at];
     float am = fabsf(v);
@@ -509,7 +512,7 @@ __global__ void __launch_bounds__(256) q8k_quant_kernel(const float* __restrict_
     if (lane == 0) d[(size_t) r * (k / 32) + at / 32] = dv;
 }
 void q8k_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
-    pdl_launch(q8k_quant_kernel, dim3((unsigned) (k / 256), (unsigned) rows), 256, 0, s, x, ldx, k, q, d);
+    pdl_launch(q8k_quant_kernel<false>, dim3((unsigned) (k / 256), (unsigned) rows), 256, 0, s, x, ldx, k, q, d);
 }
 // the low-bit experts' activations: Q8_K's rounding (the CPU lane's; DS4_IQ_Q8K=0: q8_1's, per 32)
 bool iq_q8k() {
@@ -1592,6 +1595,17 @@ bool q8_share() {   // jobs on one input share its rounding (DS4_Q8_SHARE=0: eac
     }();
     return on;
 }
+#ifdef DS4_Q6_BENCH
+void q6_bench_quant(const iq::MvJob* jobs, const x3::MvJob* input, int n, cudaStream_t s) {
+    Q8Jobs batch{};
+    for (int i = 0; i < n; ++i) {
+        const auto& b = jobs[i];
+        batch.j[i] = {input[i].xf, size_t(b.k), const_cast<int8_t*>(b.xq), const_cast<float*>(b.xd), b.k, b.ncol};
+    }
+    q8_quant_jobs(batch, n, s);
+}
+#endif
+
 void q8_mode(int m) { g_q8_mode.store(m, std::memory_order_relaxed); }
 
 // DS4_Q8_CHECK=1 (at load, before any request): eight jobs - k 5120 / 2304 / 256 / 32, rows 1 / 4 / 16, strided rows,
@@ -2206,7 +2220,7 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     check("moe_down");
 }
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skinny) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the wait / the answer's ring slot, both inside a)
     if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {
@@ -2235,6 +2249,8 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
         if ((!mx_gu && !iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts", true)) ||
             (!mx_d && !iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts", false)))
             return false;
+        ia.n8_pair = a.n8_pair;
+        ia.n8_sign = a.n8_sign;
         ia.grp_ptr = a.grp_ptr;
         ia.grp_start = a.grp_start;
         ia.grp_ent = a.grp_ent;
@@ -2247,12 +2263,20 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
         ia.hd = sc->hd;
     }
     (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+    // NE begrenzt nur die Einträge je Durchlauf. Beide IQ-Kernel iterieren
+    // bis grp_start[g+1], auch wenn mehrere Zeilen denselben Experten wählen.
+    const bool compact = moe_skinny::use(skinny, a.T, a.k, a.n_embd, a.n_ff) && !mx_gu && !mx_d && iq_q8k();
+    const int entries = compact ? 1 : a.T;
     if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
-    else iq::gate_up(ia, groups, a.T, s);
+    else iq::gate_up(ia, groups, entries, s);
     // (rows of picks not on the device: unused)
-    (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+    if (compact)
+        pdl_launch(q8k_quant_kernel<true>, dim3((unsigned) (a.n_ff / 256), (unsigned) (a.T * 6)), 256, 0, s,
+                   a.h, (size_t) a.n_ff, a.n_ff, sc->hq, sc->hd);
+    else
+        (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
     if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
-    else iq::down(ia, groups, a.T, s);
+    else iq::down(ia, groups, entries, s);
     if (a.do_combine) win_combine(a, s);
     check("win_experts");
     return true;

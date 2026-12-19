@@ -2114,6 +2114,7 @@ struct Model::Impl {
     // and the MoE, off their path - there it saves the host an enqueue and the side stream a gap; 0 (unset): the two
     // launches everywhere, as before - opt-in until measured (and built) on the cards it is for.  DS4_HC_FUSE's split
     // (with the pre norm) keeps its own launch
+    bool n8_hc = false, n8_pair = false, n8_sign = false;
     int hc_ms = 0;
     // DS4_HEAD_COLS=<1..16>: a GGUF head's activations a pass (head_share; 8 by default, 4 before)
     int head_cols_gguf = 8;
@@ -2379,6 +2380,8 @@ struct Model::Impl {
     std::atomic<bool> chain_said{false};   // (DS4_DSPARK_CHAIN's first chained round)
     std::atomic<bool> chain2_said{false};  // (DS4_DSPARK_CHAIN=2's)
     ds4_trace::Trace gpu_trace;
+    bool index_tile128 = false;
+    bool moe_skinny = false;
     uint32_t live_tune_gen = 0;
     // (DS4_LIVE_TUNE's other DS4_ / MAYA_ keys, as written: the serve loop's own knobs read them - Model::live_knob)
     mutable std::mutex live_extra_mu;
@@ -2413,15 +2416,22 @@ struct Model::Impl {
         if (f == nullptr) return;
         live_tune_mtime = mt;
         live_tune_size = sz;
+        bool hc_new = false, pair_new = false, sign_new = false;
+        auto enabled_n8 = [](const char* v) {
+            return v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
+        };
         std::unordered_map<std::string, std::string> extra;
         int yoco_min_new = -1;
         unsigned trace_every = 0;
+        bool tile_new = false;
+        bool skinny_new = false;
         int iq_new = 0;
         double settle_new = -1.0;
         int late_part_new = -1;
         int fuse_new[4] = {-1, -1, -1, -1};   // (kv_one, fin_fold, ar_post, late_post_on)
         int keep_lend_new = -1;
         char line[256];
+        int q6k_new = -1;
         bool ss_seen = false;   // (DS4_SESSION_SWAP's keys: their own line below, the line before kept as it was)
         while (std::fgets(line, sizeof line, f)) {
             char* eq = std::strchr(line, '=');
@@ -2429,7 +2439,8 @@ struct Model::Impl {
             *eq = '\0';
             const char* k = line;
             const char* v = eq + 1;
-            if (std::strcmp(k, "DS4_ROUTE_PRIOR") == 0) route_prior = std::max(0.0f, (float) std::atof(v));
+            if (std::strcmp(k, "TLLX_LIVE_q6k_fast") == 0) q6k_new = v[0] == '1';
+            else if (std::strcmp(k, "DS4_ROUTE_PRIOR") == 0) route_prior = std::max(0.0f, (float) std::atof(v));
             else if (std::strcmp(k, "MAYA_DS4_RAM_SKIP_W") == 0) ram_skip_w = std::max(0.0f, (float) std::atof(v));
             else if (std::strcmp(k, "MAYA_DS4_SKIP_KEEP_MIN") == 0) skip_keep_min = std::max(0, std::atoi(v));
             else if (std::strcmp(k, "MAYA_DS4_SKIP_TOPP") == 0) skip_topp = std::max(0.0f, std::min(1.0f, (float) std::atof(v)));
@@ -2489,6 +2500,9 @@ struct Model::Impl {
                 xw_chunks = std::atoi(v);
             else if (std::strcmp(k, "DS4_XW_SUB") == 0 || std::strcmp(k, "MAYA_DS4_XW_SUB") == 0)
                 xw_sub = std::atoi(v);
+            else if (std::strcmp(k, "TLLX_LIVE_n8_hc") == 0) hc_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_n8_pair") == 0) pair_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_n8_sign") == 0) sign_new = enabled_n8(v);
             else if (std::strcmp(k, "DS4_XW_CHECK") == 0 || std::strcmp(k, "MAYA_DS4_XW_CHECK") == 0)
                 xw_check = std::atoi(v);
             else if (std::strcmp(k, "DS4_XW_MIN_GAIN") == 0 || std::strcmp(k, "MAYA_DS4_XW_MIN_GAIN") == 0)
@@ -2522,6 +2536,10 @@ struct Model::Impl {
             else if (std::strcmp(k, "DS4_MOE_LATE_PART") == 0 || std::strcmp(k, "MAYA_DS4_MOE_LATE_PART") == 0)
                 late_part_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_gpu_trace") == 0) trace_every = ds4_trace::interval(v);
+            else if (std::strcmp(k, "TLLX_LIVE_index_tile128") == 0)
+                tile_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
+            else if (std::strcmp(k, "TLLX_LIVE_moe_skinny") == 0)
+                skinny_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
             else if (std::strcmp(k, "DS4_IQ_STATS_EVERY") == 0) {
                 const long rate = std::strtol(v, nullptr, 10);
                 iq_new = rate >= 16 && rate <= 65536 ? (int) rate : 0;
@@ -2569,10 +2587,14 @@ struct Model::Impl {
         }
         gpu_trace.configure(trace_every);
         yoco_min_live.store(yoco_min_new);
+        if (moe_skinny != skinny_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_moe_skinny=%d\n", int(skinny_new));
+        moe_skinny = skinny_new;   // live_tune_gen trennt die Split-Graphs
         iq_every.store(iq_new, std::memory_order_relaxed);
         settle_ms_live.store(settle_new);
         late_part_live.store(late_part_new);
         keep_lend_live.store(keep_lend_new);
+        gg::iq::q6k_set(q6k_new);
         {
             bool* fz[4] = {&kv_one, &fin_fold, &ar_post, &late_post_on};
             for (int i = 0; i < 4; ++i) {
@@ -2588,6 +2610,10 @@ struct Model::Impl {
         if (!std::isfinite(prompt_light_w)) prompt_light_w = 0.0f;
         std::fclose(f);
         set_resident_skip(res_skip_w_live, res_topk_live);
+        index_tile128 = tile_new;  // generation is part of both graph keys
+        n8_hc = hc_new;
+        n8_pair = pair_new;
+        n8_sign = sign_new;
         ++live_tune_gen;
         std::fprintf(stderr, "ds4: live_tune #%u: prior=%g ram_skip=%g keep_min=%d topp=%g from=%d to=%d res_k=%d res_w=%g fly=%d conf=%g"
                              " p_prior=%g p_light=%g p_keep=%d cc_max=%d fc_toks=%d fc_rows=%d p_sing=%d p_sw=%g"
@@ -6792,7 +6818,6 @@ struct Model::Impl {
         late_check(true);   // (#1026: what the start took after the experts' plan, against the reserve)
         return true;
     }
-
 
     // the caches' row bytes, packed as DeepSeek keeps them (ds4_kernels.cuh): the window ring's (FP8), the compressed
     // KV's (FP4 + E4M3 scales), the index keys' (FP4 + power-of-two scales)
@@ -22617,7 +22642,6 @@ struct Model::Impl {
         return ok;
     }
 
-
     // DS4_AR2=1 / 2 (0 / unset: off): a group of two's chunk all-reduces - the attention output's and the MoE's - in
     // ar2_kernel: the put and the sums pipelined in pieces, the other member's rows read 16 bytes a lane.  1:
     // ar_sum_kernel's sums bit for bit; 2: FP16 on the wire (both partials rounded, summed in F32 in member order).
@@ -28924,6 +28948,14 @@ struct Model::Impl {
     // attn_core's compressed part for T queries from position p0 of one conversation (A), rows r0 .. of the window's
     // buffers: the compressor, the indexer and its top k, the new compressed rows - each query's selected count to
     // nsel[t] and the compressed KV it selects from to ckv (a layer without them: neither touched)
+    // GPU trace: a split half's attention sub-marks up to `upto` on its stream (ds4_step_trace.hpp SubMark). Only
+    // with the trace on: no events, no graph nodes otherwise; a fill keeps the nodes its capture recorded.
+    bool trace_sub(const Layer& l, const ds4_lane_pipe::Half* half, int upto, cudaStream_t s, bool begin = false) {
+        if (!half || !gpu_trace.active || graphs::t_mode == graphs::Mode::kFill) return true;
+        auto& tr = gpu_trace.rank[l.dev];
+        if (begin) tr.sub_next = 0;
+        return tr.sub_marks(l.il, half->row != 0, upto, s, graphs::t_mode == graphs::Mode::kCapture);
+    }
     bool attn_sel(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
                   std::string& err, int snap, int* nsel, const void*& ckv, cudaStream_t s_ = nullptr,
                   cudaEvent_t qev = nullptr, bool skip_indexer = false,
@@ -29038,6 +29070,7 @@ struct Model::Impl {
                                               (size_t) ng * ik_rb(), l.dev, s, err))
                         return false;
                 }
+                if (!trace_sub(l, half, ds4_trace::SubWin, s)) return false;   // (ring, compressor, index keys)
                 if (clen_max > 0 && !skip_indexer) {   // (skip: the multi window's runs one chain, attn_indexer_multi)
                     // (MAYA_DS4_ATTN_OL: i_wq_b reads q's norm, which the q side still writes on st)
                     if (qev != nullptr) CK(cudaStreamWaitEvent(s, qev, 0));
@@ -29066,9 +29099,10 @@ struct Model::Impl {
                             nmax = std::max(nmax, wp.cand[l.il][original + t] * g.cand_blk);
                         }
                         index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, cand_r,
-                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
+                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s, kKvFp4p, true, index_tile128);
                         if (index_check)
                             index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, nmax, cand_r, g.cand_blk, cl, ss, s);
+                        if (!trace_sub(l, half, ds4_trace::SubIdx, s)) return false;   // (index query and scores)
                         Rows tr{};
                         for (int t = 0; t < T; ++t) {
                             tr.n[t] = wp.cand[l.il][original + t] * g.cand_blk;
@@ -29078,9 +29112,10 @@ struct Model::Impl {
                              &d.tks);
                     } else {
                         index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
-                                    lim, d.scores, ss, s);
+                                    lim, d.scores, ss, s, kKvFp4p, true, index_tile128);
                         if (index_check)
                             index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, clen_max, nullptr, 1, lim, ss, s);
+                        if (!trace_sub(l, half, ds4_trace::SubIdx, s)) return false;   // (index query and scores)
                         if (l.cand_src) {
                             Rows cr{};
                             for (int t = 0; t < T; ++t) {
@@ -29110,6 +29145,7 @@ struct Model::Impl {
                         }
                     }
                 }
+                if (!trace_sub(l, half, ds4_trace::SubTopk, s)) return false;   // (candidate blocks and top-k)
             }
             if (l.kv_src && ng > 0) {
                 Finish fc;
@@ -29140,6 +29176,7 @@ struct Model::Impl {
                     xfer_put(x, sr.x_flag, wp.win, d.xcnt, s);
                 }
             }
+            if (!trace_sub(l, half, ds4_trace::SubKv, s)) return false;   // (the compressed KV rows' write)
             for (int t = 0; t < T; ++t) nsel[t] = lim.n[t] > 0 ? wp.topk[l.il][original + t] : 0;
             ckv = (*A.ckv)[(size_t) l.dev];
         }
@@ -29267,6 +29304,7 @@ struct Model::Impl {
         const void* ckv = nullptr;
         int ckv_fmt = kKvFp4;
         if (!attn_sel(l, mi, d, p0, T, r0, wp, A, err, snap, ar.nsel, ckv, nullptr, nullptr, false, half)) return false;
+        if (!trace_sub(l, half, ds4_trace::SubKv, s)) return false;   // (no compressor / indexer: the ring alone)
         if (l.mtp) {   // the block's rows (BF16), after the ring's in ext, as every query's selection
             ckv = d.ext + (size_t) g.win * HD;
             ckv_fmt = kKvBf16;
@@ -29283,9 +29321,10 @@ struct Model::Impl {
             bool fd = false;   // (DS4_FIN_FOLD: the few-queries kernel finished the output itself)
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr, fin_fold ? &fo : nullptr, &fd);
+            if (!trace_sub(l, half, ds4_trace::SubSparse, s)) return false;
             if (!fd) finish(o_r, T * NHL, HD, HD, fo, s);
         }
-        return true;
+        return trace_sub(l, half, ds4_trace::SubRope, s);   // (the output's inverse rotation)
     }
     // (DS4_MULTI_ATTN) a multi step's attention for its T rows, each run of them (a conversation's: mp) what attn_core
     // makes of it, in one launch a step where the rows read only their own state: the runs' window buffers side by side
@@ -29592,7 +29631,8 @@ struct Model::Impl {
         const bool dry = half && graphs::t_mode == graphs::Mode::kFill;
         const bool hs = hc_side() && !fuse;   // (the mixes on st2)
         cudaStream_t hcs = hs ? d.st2 : s;
-        const bool ms = !fuse && hc_mix_split_on(hs, T);   // (DS4_HC_MIX_SPLIT: hc_mix + hc_split in one launch)
+        const bool n8_mix = n8_hc && half && g.hc == 4 && T >= 2 && T <= 8 && T <= kWin;
+        const bool ms = !fuse && (n8_mix || hc_mix_split_on(hs, T));   // (DS4_HC_MIX_SPLIT: hc_mix + hc_split in one launch)
         unsigned* hcc = d.hc_cnt + (hs ? kWin : 0);         // (its counters: the stream's own)
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ag = groups[(size_t) L0.grp].ar;
@@ -29611,6 +29651,7 @@ struct Model::Impl {
                         T <= kWin && d.st2 != nullptr;   // (DS4_HELPER's work is its own GPU's stream and host
                                                           // queues, beside these streams: it may run beside this)
         prof_mark(d, 0);
+        if (!trace_sub(l, half, -1, s, true)) return false;   // (GPU trace: this half's attention parts from here)
         // Engram
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
@@ -29628,6 +29669,7 @@ struct Model::Impl {
             if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
             engram_gate(d.h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
         }
+        if (!trace_sub(l, half, ds4_trace::SubEngram, s)) return false;
         // attention
         // (hc_side: hc_mix + hc_split on st2 beside the attention - the pre norm takes the lagged pre, a_post / a_comb /
         // a_pre are read from the attention's hc_post on, where st waits for them)
@@ -29668,11 +29710,13 @@ struct Model::Impl {
             hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
         }
         prof_mark(d, 8);   // (DS4_PROF: the hc entry / engram before the attention's inputs)
+        if (!trace_sub(l, half, ds4_trace::SubHc, s)) return false;
         {
             x3::MvJob j[4];
             const int nj = attn_in_jobs(l, d.x, d.qr, d.kvr, d.ckr, d.cgr, T, j);
             if (!mv_n(d, j, nj, err, fuse && hc_q8 ? &xq8 : nullptr)) return false;
         }
+        if (!trace_sub(l, half, ds4_trace::SubQa, s)) return false;   // (q_a + kv: one Q6_K call)
         if (ol) CK(cudaEventRecord(d.ol_go, s));   // (MAYA_DS4_ATTN_OL: the attention's inputs done, st2 may start)
         Finish fq;
         fq.w = l.q_norm;
@@ -29720,6 +29764,7 @@ struct Model::Impl {
                 }
         }
         prof_mark(d, 9);   // (DS4_PROF: the attention's input GEMVs, q's norm, wq_b and its rotation)
+        if (!trace_sub(l, half, ds4_trace::SubProj, s)) return false;
         if (half) {
             const AttnSeq state = wp.nrow ? attn_seq(L0, mi, wp.rseq[half->row]) : attn_bound(l);
             if (!attn_core(l, mi, d, p0, T, 0, wp, state, err, half->snapshot, half)) return false;
@@ -29754,8 +29799,10 @@ struct Model::Impl {
             for (int gi = 0; gi < OG; ++gi)
                 j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
             if (!mv_n(d, j, OG, err)) return false;
+            if (!trace_sub(l, half, ds4_trace::SubOa, s)) return false;
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
         } else if (!dry) CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
+        if (!trace_sub(l, half, ds4_trace::SubOa, s)) return false;   // (every sub-mark once before ArBegin)
         auto trace_post = [&](ds4_trace::Mark mark) {
             if (!half || dry || !gpu_trace.active) return true;
             auto& tr = gpu_trace.rank[l.dev];
@@ -29981,6 +30028,10 @@ struct Model::Impl {
                     gf::moe_win_group(mw, s);
                 }
                 x3::WinArgs wa;
+                if (pending && T >= 2 && T <= 8 && D == 5120 && (FF == 768 || FF == 1536 || FF == 2304)) {
+                    wa.n8_pair = n8_pair;
+                    wa.n8_sign = n8_sign;
+                }
                 wa.grp_ptr = d.grp_ptr;
                 wa.grp_start = d.grp_start;
                 wa.grp_ent = d.grp_ent;
@@ -30038,7 +30089,8 @@ struct Model::Impl {
                     wa.do_combine = false;
                     *pending = wa;
                 }
-                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
+                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, pending && moe_skinny)
+                                               : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
                 }
