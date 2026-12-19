@@ -1045,6 +1045,18 @@ struct Chunk {
     cudaStream_t lane_s = nullptr;
     cudaEvent_t lane_ev = nullptr, lane_go = nullptr, bounds_ev = nullptr;
     bool lane_pending = false;               // a lane copy queued this layer: the stream waits for it before reuse
+    // (DS4_W4_LANE_EARLY) a CPU-lane slice's lane (chunk_cpu_layer's) on a thread of its own from the moment its inputs
+    // are queued back (layer_chunk), joined where chunk_cpu_run computed it before: its outcome
+    struct EarlyLane {
+        std::thread th;
+        std::atomic<bool> done{false};
+        bool on = false, ok = false, sr = false;
+        uint64_t picks = 0;
+        double ms = 0;
+        std::string err;
+        std::vector<int> rows;
+    };
+    std::unique_ptr<EarlyLane> early;
     // (DS4_W4_SUM_ROWS) the CPU lane's sum sent up only for its rows with picks: their row ids (host, device)
     int* sum_idx_pin = nullptr;
     int* sum_idx_dev = nullptr;
@@ -1080,6 +1092,8 @@ struct Chunk {
     int cc_cap = 0;
     uint64_t cc_layers = 0, cc_picks = 0;
     double cc_ms = 0;
+    uint64_t cc_early = 0;                   // (DS4_W4_LANE_EARLY) slices whose lane started early
+    double cc_wait_ms = 0;                   // (chunk_cpu_layer's slices) the host's time in chunk_cpu_run's lane
     uint64_t it_file = 0, it_ram = 0, it_spec = 0, it_spec_unused = 0;
     uint64_t io_d0 = 0, io_b0 = 0;           // io's unbuffered / buffered bytes when the run started
     uint64_t it_helper = 0, io_h0 = 0;       // (DS4_FLOW_HELPER) items out of the helper's pool; io's bytes of
@@ -2613,6 +2627,7 @@ struct Model::Impl {
         bool lane_side = false;     // DS4_W4_LANE_SIDE: the CPU lane's inputs read back on a side stream
         bool bounds_ev = false;     // DS4_W4_BOUNDS_EV: the host waits for the bounds alone, not the shared expert
         bool sum_rows = false;      // DS4_W4_SUM_ROWS: the CPU lane's sum sent up for its rows with picks only
+        bool lane_early = false;    // DS4_W4_LANE_EARLY: a CPU-lane slice's lane starts as its inputs are queued back
         int lane_mi = 0;            // DS4_W4_LANE_MEMBER: the group member whose host thread runs the CPU lane
         int split = 0;              // DS4_W4_SPLIT: 0 off, 1 thin experts to the links by cost, 2 both directions
         bool split_ccl = false;     // DS4_W4_SPLIT_CCL: DS4_CHUNK_CPU_MAX's slices hybrid too (the split decides)
@@ -2665,6 +2680,7 @@ struct Model::Impl {
         w.lane_side = w4_knob("DS4_W4_LANE_SIDE", 0) != 0;
         w.bounds_ev = w4_knob("DS4_W4_BOUNDS_EV", 0) != 0;
         w.sum_rows = w4_knob("DS4_W4_SUM_ROWS", 0) != 0;
+        w.lane_early = w4_knob("DS4_W4_LANE_EARLY", 0) != 0;
         w.lane_mi = std::max(0, std::min(7, (int) w4_knob("DS4_W4_LANE_MEMBER", 0)));
         if (xw_chunks > 0) w.lane_mi = 0;   // (XW's lane inputs come from the first member's windows)
         w.split = std::max(0, std::min(2, (int) w4_knob("DS4_W4_SPLIT", 0)));
@@ -2697,10 +2713,10 @@ struct Model::Impl {
         if (!w4_said || w4_gen != live_tune_gen)
             std::fprintf(stderr, "ds4 w4: ring_var=%d tail=%d (%g MB) tp_prefetch=%d spec_max=%d lane_side=%d bounds_ev=%d "
                                  "sum_rows=%d lane_member=%d split=%d split_ccl=%d cpu=%g GB/s row=%g us item=%g us "
-                                 "split_rows=%d links=%g,%g GB/s\n",
+                                 "split_rows=%d links=%g,%g GB/s lane_early=%d\n",
                          (int) w.rv, (int) w.tail, w.tail_mb, (int) w.tp_prefetch, w.spec_max, (int) w.lane_side,
                          (int) w.bounds_ev, (int) w.sum_rows, w.lane_mi, w.split, (int) w.split_ccl, w.cpu_gbs, w.row_us,
-                         w.item_us, w.split_rows, w.link_gbs[0], w.link_gbs[1]);
+                         w.item_us, w.split_rows, w.link_gbs[0], w.link_gbs[1], (int) w.lane_early);
         if ((!w4_said || w4_gen != live_tune_gen) && w.pf_mb > 0)
             std::fprintf(stderr, "ds4 pf: DS4_PF_CACHE=%g MB max=%d min_rows=%g (0: 3 x DS4_FLOW_CPU_MAX_TOKS) min_t=%d "
                                  "recent=%g%s\n",
@@ -2717,6 +2733,7 @@ struct Model::Impl {
     bool cc_run_said = false;
     std::atomic<bool> cc_said{false};
     std::atomic<bool> fc_said{false};   // (DS4_FLOW_CPU_MAX_TOKS' first hybrid layer)
+    std::atomic<bool> le_said{false};   // (DS4_W4_LANE_EARLY's first early lane)
     std::atomic<bool> ps_said{false}, pt_said{false};   // (DS4_PROMPT_SINGLETON_TOKS' / DS4_PROMPT_TOPK's first use)
     std::atomic<bool> chain_said{false};   // (DS4_DSPARK_CHAIN's first chained round)
     std::atomic<bool> chain2_said{false};  // (DS4_DSPARK_CHAIN=2's)
@@ -10263,6 +10280,62 @@ struct Model::Impl {
     // experts launched first, then (the first member alone - it adds the whole experts' sums, the others none, and
     // the group's all-reduce adds the members) the streamed ones on the CPU lane meanwhile, their sum sent up and
     // added into acc (acc64 with DS4_LANE_PARITY's exact sum: moe_x_finish adds it after)
+    // (w4pre) the streamed experts by member mi's own slots - a mask, not L0's slots, which are member 0's (empty for
+    // member 0: L0's own)
+    std::vector<uint8_t> lane_own(const Layer& L0, int mi) const {
+        std::vector<uint8_t> own;
+        if (mi != 0) {
+            own.assign((size_t) L0.n_exp, 0);
+            const Layer& x = member(L0, mi);
+            for (int e = 0; e < L0.n_exp; ++e) own[(size_t) e] = x.vs_pin[e] >= L0.pv_n ? 1 : 0;
+        }
+        return own;
+    }
+    // (w4pre, DS4_W4_LANE_EARLY) chunk_cpu_run's lane (chunk_cpu_moe on the inputs read back into c.cc_*, member mi's
+    // own experts, k_pick picks a row, the rows' form sr) on a thread of its own, from now: it waits for lane_ev, then
+    // computes without pumping the stream (that thread's: layer_chunk's, and chunk_cpu_run's while it waits).  No
+    // thread to be had, or no room: chunk_cpu_run computes it as before
+    void lane_early_start(Chunk& c, Layer& L0, int mi, int T, int k_pick, bool sr) {
+        if (T > c.cc_cap || c.cc_out == nullptr || c.cc_x == nullptr) return;
+        if (c.early == nullptr) c.early = std::make_unique<Chunk::EarlyLane>();
+        Chunk::EarlyLane& e = *c.early;
+        if (e.th.joinable()) e.th.join();
+        e.on = false;
+        e.ok = false;
+        e.sr = sr;
+        e.picks = 0;
+        e.ms = 0;
+        e.err.clear();
+        e.rows.clear();
+        e.done.store(false, std::memory_order_relaxed);
+        std::vector<uint8_t> own = lane_own(L0, mi);
+        const int dev_id = devs[(size_t) c.dev].id;
+        try {
+            e.th = std::thread([this, &c, &L0, T, k_pick, sr, dev_id, own = std::move(own)]() {
+                Chunk::EarlyLane& x = *c.early;
+                const double t0 = now_ms();
+                try {
+                    cudaSetDevice(dev_id);
+                    if (cudaEventSynchronize(c.lane_ev) != cudaSuccess)
+                        throw std::runtime_error("the CPU lane's inputs did not land");
+                    x.ok = chunk_cpu_moe(c, L0, T, c.cc_x, c.cc_ridx, c.cc_rw, c.cc_out, x.picks, x.err,
+                                         own.empty() ? nullptr : own.data(), k_pick, false, sr ? &x.rows : nullptr);
+                } catch (const std::exception& ex) {
+                    x.ok = false;
+                    x.err = std::string("DS4_W4_LANE_EARLY: the prompt path's CPU-lane slice: ") + ex.what();
+                }
+                x.ms = now_ms() - t0;
+                x.done.store(true, std::memory_order_release);
+            });
+            e.on = true;
+        } catch (const std::system_error&) {
+            e.on = false;   // (chunk_cpu_run: as before)
+            return;
+        }
+        if (!le_said.exchange(true))
+            std::fprintf(stderr, "ds4: prompt chunks: DS4_W4_LANE_EARLY: a CPU-lane slice's lane starts as its inputs are "
+                                 "queued back (first: layer %d, %d rows)\n", L0.il, T);
+    }
     bool chunk_cpu_run(Dev& d, Chunk& c, Layer& L0, int mi, int T, const std::vector<int>& b, bool xsum,
                        std::string& err, int k_pick = 0) {
         cudaStream_t s = d.st;
@@ -10281,20 +10354,43 @@ struct Model::Impl {
                          pp_run.chunk_cpu_max, L0.il, T);
         const double t0 = now_ms();
         uint64_t picks = 0;
-        if (c.lane_pending) CK(cudaEventSynchronize(c.lane_ev));   // (w4pre, DS4_W4_LANE_SIDE: the inputs landed)
-        // (w4pre: the streamed experts by this member's own slots - a mask, not L0's slots, which are member 0's)
-        std::vector<uint8_t> own;
-        if (mi != 0) {
-            own.assign((size_t) L0.n_exp, 0);
-            const Layer& x = member(L0, mi);
-            for (int e = 0; e < L0.n_exp; ++e) own[(size_t) e] = x.vs_pin[e] >= L0.pv_n ? 1 : 0;
-        }
         std::vector<int> rows;
         const bool sr = w4.sum_rows && !xsum;
-        if (!chunk_cpu_moe(c, L0, T, c.cc_x, c.cc_ridx, c.cc_rw, c.cc_out, picks, err, own.empty() ? nullptr : own.data(),
-                           k_pick, true, sr ? &rows : nullptr))
+        Chunk::EarlyLane* el = c.early != nullptr && c.early->on ? c.early.get() : nullptr;
+        if (el != nullptr && el->sr != sr) {   // (never: the same terms decided both)
+            if (el->th.joinable()) el->th.join();
+            el->on = false;
+            err = "DS4_W4_LANE_EARLY: the early lane's row form differs from the slice's (layer " + std::to_string(L0.il) +
+                  ")";
             return false;
-        c.cc_ms += now_ms() - t0;
+        }
+        if (el != nullptr) {   // (w4pre, DS4_W4_LANE_EARLY: its thread's outcome; the stream's copies pumped meanwhile)
+            while (!el->done.load(std::memory_order_acquire)) {
+                if (!flow_pump(c, err)) return false;   // (layer_chunk's EarlyJoin joins the thread)
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            el->th.join();
+            el->on = false;
+            if (!el->ok) {
+                err = el->err.empty() ? "DS4_W4_LANE_EARLY: the CPU lane failed (layer " + std::to_string(L0.il) + ")"
+                                      : el->err;
+                return false;
+            }
+            picks = el->picks;
+            rows.swap(el->rows);
+            c.cc_ms += el->ms;
+            ++c.cc_early;
+            c.cc_wait_ms += now_ms() - t0;
+        } else {
+            if (c.lane_pending) CK(cudaEventSynchronize(c.lane_ev));   // (w4pre, DS4_W4_LANE_SIDE: the inputs landed)
+            // (w4pre: the streamed experts by this member's own slots - a mask, not L0's slots, which are member 0's)
+            const std::vector<uint8_t> own = lane_own(L0, mi);
+            if (!chunk_cpu_moe(c, L0, T, c.cc_x, c.cc_ridx, c.cc_rw, c.cc_out, picks, err,
+                               own.empty() ? nullptr : own.data(), k_pick, true, sr ? &rows : nullptr))
+                return false;
+            c.cc_ms += now_ms() - t0;
+            c.cc_wait_ms += now_ms() - t0;
+        }
         ++c.cc_layers;
         c.cc_picks += picks;
         st.cpu_experts += (int64_t) picks;
@@ -25133,6 +25229,19 @@ struct Model::Impl {
                 c.lane_pending = true;
             }
         }
+        // (w4pre, DS4_W4_LANE_EARLY: a CPU-lane slice's lane on a thread of its own from here - its inputs' copies
+        //  queued, lane_ev after them - while this thread queues the shared expert, waits for the bounds and launches
+        //  the VRAM experts; chunk_cpu_run joins it where it ran the lane before.  The same call on the same inputs:
+        //  the same sums)
+        if (ccl && mi == lmi && c.lane_pending && w4.lane_early && !xw_phase && dump_r == nullptr)
+            lane_early_start(c, L0, mi, T, k_eff, w4.sum_rows && !(c.acc64 != nullptr && chunk_par()));
+        struct EarlyJoin {   // (every way out of this layer: an early lane's thread joined before its state goes)
+            Chunk& c;
+            ~EarlyJoin() {
+                if (c.early != nullptr && c.early->th.joinable()) c.early->th.join();
+                if (c.early != nullptr) c.early->on = false;
+            }
+        } early_join{c};
         if (hpp) {
             CK(cudaMemcpyAsync(hp.h_x, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, s));
             CK(cudaMemcpyAsync(hp.h_ridx, c.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
@@ -26065,6 +26174,8 @@ struct Model::Impl {
             c.wait_ms = 0;
             c.cc_layers = c.cc_picks = 0;
             c.cc_ms = 0;
+            c.cc_early = 0;
+            c.cc_wait_ms = 0;
             c.it_file = c.it_ram = c.it_spec = c.it_spec_unused = c.it_lc = c.it_helper = c.chk_n = 0;
             c.lc_il = -1;
             c.lc_used = 0;
@@ -28584,6 +28695,10 @@ struct Model::Impl {
                                          "instead (DS4_CHUNK_CPU_MAX %d, DS4_FLOW_CPU_MAX_TOKS %d): %llu picks in %.0f ms\n",
                                  devs[di].id, (unsigned long long) c.cc_layers, pp_run.chunk_cpu_max,
                                  pp_run.flow_cpu_max_toks, (unsigned long long) c.cc_picks, c.cc_ms);
+                if (c.cc_early > 0)
+                    std::fprintf(stderr, "ds4 prompt stream, CUDA%d: DS4_W4_LANE_EARLY: %llu CPU-lane slices started "
+                                         "early, the host waited %.0f ms for their lanes in chunk_cpu_run\n",
+                                 devs[di].id, (unsigned long long) c.cc_early, c.cc_wait_ms);
             }
         }
         if (flow_check_now)   // (DS4_FLOW_HELPER_CHECK: each member's line, the run's every pool item compared)

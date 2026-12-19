@@ -80,6 +80,16 @@ reports (1Cat/vLLM, SGLang, TRT-LLM/KTransformers) named this the first lever; e
 `forward_chunks` looks every 50 ms whether the devices are done, so a prompt run waits 25 ms on average after its
 last layer. 2-5 ms costs a few wake-ups a run. Default unchanged.
 
+## `DS4_W4_LANE_EARLY=1` (live, bit-identical)
+
+The YOCO tail (layers 20-39, the last 128 rows) gives every streamed expert of a slice to the CPU lane
+(`DS4_CHUNK_CPU_MAX`, `chunk_cpu_run`). Before, the lane's host thread started it only after it had queued the
+shared expert, waited for the bounds and launched the VRAM experts. With the switch, the lane starts on a thread of
+its own as soon as its inputs' copies back are queued (it waits for `lane_ev` itself, so it needs
+`DS4_W4_LANE_SIDE=1` or `DS4_W4_BOUNDS_EV=1`), and `chunk_cpu_run` joins it where it computed the lane before,
+pumping the stream while it waits. The same call on the same inputs: the same sums. `DS4_FLOW_STATS` adds a line per
+device: the slices that started early and how long the host still waited for their lanes in `chunk_cpu_run`.
+
 ## Review
 
 An Astra review (19 Dec 2026) of both switches before their first GPU run found three issues, fixed before the
