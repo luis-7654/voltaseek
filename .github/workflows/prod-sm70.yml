@@ -34,12 +34,20 @@ jobs:
           cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 \
             -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13 -DCMAKE_CXX_COMPILER=/usr/bin/g++-13 \
             -DCMAKE_C_FLAGS="-march=broadwell -mtune=broadwell" -DCMAKE_CXX_FLAGS="-march=broadwell -mtune=broadwell" \
-            -DMAYA_GGML_DIR=/tmp/llama.cpp -DMAYA_BUILD_TESTS=OFF -DMAYA_ENABLE_CUDA=ON \
+            -DMAYA_GGML_DIR=/tmp/llama.cpp -DMAYA_BUILD_TESTS=OFF -DMAYA_ENABLE_CUDA=ON -DMAYA_PORTABLE=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
       - name: Build maya-ds4
         env:
           CCACHE_DIR: /root/.cache/ccache
         run: cmake --build build --target maya-ds4 -j 4
+      - name: No AVX-512 outside Maya's run-time-dispatched kernels
+        run: |
+          # ggml-cpu would be built for the runner's own CPU without MAYA_PORTABLE (AVX-512 on GitHub's hosts):
+          # the binary then dies silently at load on the Broadwell box (19 Dec 2026). Maya's own AVX-512 kernels
+          # are chosen at run time and may stay.
+          n=$(objdump -d --no-show-raw-insn build/maya-ds4 | awk '/^[0-9a-f]+ </{fn=$2} /zmm/ && fn !~ /maya/{c++} END{print c+0}')
+          echo "zmm instructions outside maya kernels: $n"
+          test "$n" -eq 0
       - name: Checksum
         run: |
           cd build && sha256sum maya-ds4 | tee maya-ds4.sha256

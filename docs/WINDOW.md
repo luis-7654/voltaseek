@@ -65,6 +65,17 @@ A restart inside a window (a new image or a start-up flag such as `--parallel`) 
 `back`; it costs ~3–15 min of warm-up and is the exception. `example-window.sh` is window 2b of 19 Dec 2026 as a
 complete example.
 
+## Build id and the prompt cache
+
+`maya-ds4` writes its build id into the identity of the prompt cache on disk (saved conversations, prefix tiers).
+A binary with another id treats every saved conversation as foreign, so users lose their caches. `engine/BUILD_ID`
+therefore holds the id of the numerics in production (`ee53614-sf3`), and a `main` build that only adds default-off
+switches keeps it. Change it only together with a default that changes the numbers (and say so in the PR).
+
+The production binary is built with `-DMAYA_PORTABLE=ON`: without it ggml-cpu is compiled for the GitHub runner's own
+CPU (AVX-512), and the binary dies silently at load on the Broadwell box (found on 19 Dec 2026). The workflow fails
+when it finds AVX-512 instructions outside Maya's run-time-dispatched kernels.
+
 ## Rolling out a new `main`
 
 1. PR to `main`, CI green (`build` and `prod-sm70`).
