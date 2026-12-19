@@ -2627,6 +2627,7 @@ struct Model::Impl {
         int pf_min_t = 512;         // DS4_PF_MIN_T: slices of fewer rows read nothing ahead
         double pf_recent = 0;       // DS4_PF_RECENT: weight of the last slices' own routing in the guess (0: profile)
         double va_mb = 0;           // DS4_VA_MB: MB of the byte ring's tail kept for VRAM experts computed ahead (0: off)
+        bool ar_slab = false;       // DS4_AR_SLAB2: two members' attention sums slab by slab on ar_s (as three or more)
     } w4;
     // (w4pre) a switch's value: the live-tune file's line (Model::live_knob's map), else the environment, else def
     double w4_knob(const char* name, double def) const {
@@ -2679,6 +2680,7 @@ struct Model::Impl {
         w.pf_min_t = std::max(1, (int) w4_knob("DS4_PF_MIN_T", 512));
         w.pf_recent = std::max(0.0, std::min(1.0, w4_knob("DS4_PF_RECENT", 0)));
         w.va_mb = std::max(0.0, w4_knob("DS4_VA_MB", 0));
+        w.ar_slab = w4_knob("DS4_AR_SLAB2", 0) != 0;
         const std::string ls = w4_str("DS4_W4_LINK_GBS");
         for (size_t di = 0; di < 8; ++di) w.link_gbs[di] = di < link_meas.size() ? link_meas[di] / 1e9 : 0.0;
         {
@@ -2701,6 +2703,9 @@ struct Model::Impl {
                          (int) w.rv, (int) w.tail, w.tail_mb, (int) w.tp_prefetch, w.spec_max, (int) w.lane_side,
                          (int) w.bounds_ev, (int) w.sum_rows, w.lane_mi, w.split, (int) w.split_ccl, w.cpu_gbs, w.row_us,
                          w.item_us, w.split_rows, w.link_gbs[0], w.link_gbs[1]);
+        if ((!w4_said || w4_gen != live_tune_gen) && w.ar_slab)
+            std::fprintf(stderr, "ds4 w4: DS4_AR_SLAB2=1 - two members' attention all-reduce slab by slab beside the next "
+                                 "slab's compute (exact: the same element-wise sums)\n");
         if ((!w4_said || w4_gen != live_tune_gen) && w.pf_mb > 0)
             std::fprintf(stderr, "ds4 pf: DS4_PF_CACHE=%g MB max=%d min_rows=%g (0: 3 x DS4_FLOW_CPU_MAX_TOKS) min_t=%d "
                                  "recent=%g%s\n",
@@ -4024,6 +4029,9 @@ struct Model::Impl {
     double hprof_ms[12] = {}, hprof_last = 0;   // (the host's time between the same marks: one GPU)
     double cprof_dev_ms[2][12] = {};            // (DS4_PP_PROF: CUDA0's and CUDA1's apart)
     int cprof_layers[2][3] = {};                // (DS4_PP_PROF: a device's flow / CPU-lane / other slices)
+    // (DS4_PP_PROF: each device's host thread in the routing turn - the wait for the bounds, the stream's pumping
+    //  inside it, its longest single pump, and from the bounds to the experts' first launch)
+    double pp_host_ms[2][4] = {};
     // (a decode window is every T now - the verify windows too: under DSpark the T==1-only gate profiled
     //  the drafter's rare resting steps alone, and its between-layers sums ran to the whole request's wall clock; the
     //  rows a window the counter, the six segments read per window and per row)
@@ -24936,7 +24944,9 @@ struct Model::Impl {
             const char* e = std::getenv("DS4_AR_OVERLAP");
             return e == nullptr || std::atoi(e) != 0;
         }();
-        const bool slab_ar = overlap && nm > 2 && c.ar_s != nullptr;
+        // (DS4_AR_SLAB2, live: two members as well - ar2_kernel sums element by element, so a slab's sum is the whole
+        //  sum's rows; both members run the same slabs, so their sequence numbers stay in step)
+        const bool slab_ar = overlap && (nm > 2 || (nm == 2 && w4.ar_slab)) && c.ar_s != nullptr;
         // Both layouts place the FFN buffers sg..h16 consecutively before y.
         // Leave y for DMA. A short borrowed chunk may only fit some matrices.
         uint16_t *qb = nullptr, *ob = nullptr, *oa[16] = {};
@@ -25021,7 +25031,7 @@ struct Model::Impl {
             chunk_allreduce(d, c, ab, mi, T * D, s);
         ablate(d, c.acc, T, wp, s);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
-        prof_mark(d, 1, true);
+        prof_mark(d, pp_prof ? 11 : 1, true);   // (DS4_PP_PROF: the attention's all-reduce and HC apart)
         kick(s);   // (the attention submitted while the host queues the routing)
         // the MoE
         if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err)) return false;
@@ -25169,10 +25179,18 @@ struct Model::Impl {
         //  CPU lane's inputs and the shared expert - so the stream's next work and the lane start while the shared
         //  expert still runs; everything after is queued behind it on the stream as before)
         const bool bev = w4.bounds_ev && c.flow && !hpp && !rhp && dump_r == nullptr && c.bounds_ev != nullptr;
+        const int ppd = pp_prof && d.id >= 0 && d.id < 2 ? d.id : -1;
+        const double pp_t0 = ppd >= 0 ? now_ms() : 0.0;
         if (bev) {
             if (c.flow && pump_wait)
                 while (cudaEventQuery(c.bounds_ev) == cudaErrorNotReady) {
+                    const double t1 = ppd >= 0 ? now_ms() : 0.0;
                     if (!flow_pump(c, err)) return false;
+                    if (ppd >= 0) {
+                        const double dt = now_ms() - t1;
+                        pp_host_ms[ppd][1] += dt;
+                        pp_host_ms[ppd][2] = std::max(pp_host_ms[ppd][2], dt);
+                    }
                     std::this_thread::yield();
                 }
             CK(cudaEventSynchronize(c.bounds_ev));
@@ -25212,8 +25230,13 @@ struct Model::Impl {
             std::fwrite(gb.data(), 4, gb.size(), dump_r);
             std::fflush(dump_r);
         }
+        const double pp_t1 = ppd >= 0 ? now_ms() : 0.0;
         if (!chunk_profile(c, L0, l, mi, T, k_eff, b, wp.k + 1 == (int) c.fl_T.size(), err)) return false;
         if (pp_prof) prof_mark(d, 10, true);   // (DS4_PP_PROF: the GPU idle since the shared expert, the host's turn)
+        if (ppd >= 0) {
+            pp_host_ms[ppd][0] += pp_t1 - pp_t0;
+            pp_host_ms[ppd][3] += now_ms() - pp_t1;
+        }
         if (c.flow) {
             if (pp_prof && d.id >= 0 && d.id < 2) ++cprof_layers[d.id][ccl ? 1 : 0];
             if (ccl) {   // (DS4_CHUNK_CPU_MAX: no stream for this slice - the VRAM experts here, the rest on the CPU lane)
@@ -28528,8 +28551,16 @@ struct Model::Impl {
                                  "+ shared expert %.0f ms, idle for the host's routing turn %.0f ms, experts of %d flow "
                                  "slices %.0f ms (with the stream's waits), experts of %d CPU-lane slices %.0f ms (with "
                                  "the lane's wait), post (lane sum, all-reduce, residual) %.0f ms, between layers %.0f ms\n",
-                                 devs[(size_t) dv].id, n, now_ms() - tl, x[4] + x[5] + x[6] + x[7] + x[1], x[4], x[5], x[6],
-                                 x[7], x[1], x[2], x[10], cprof_layers[dv][0], x[8], cprof_layers[dv][1], x[9], x[3], x[0]);
+                                 devs[(size_t) dv].id, n, now_ms() - tl, x[4] + x[5] + x[6] + x[7] + x[1] + x[11], x[4],
+                                 x[5], x[6], x[7], x[1], x[2], x[10], cprof_layers[dv][0], x[8], cprof_layers[dv][1], x[9],
+                                 x[3], x[0]);
+                    const double* h = pp_host_ms[dv];
+                    std::fprintf(stderr,
+                                 "ds4 pp_prof CUDA%d: the attention's all-reduce + HC %.0f ms (in its total above); host "
+                                 "thread: waited for the routing bounds %.0f ms (pumping the stream inside it %.0f ms, the "
+                                 "longest pump %.1f ms), from the bounds to the experts' launch %.0f ms%s\n",
+                                 devs[(size_t) dv].id, x[11], h[0], h[1], h[2], h[3],
+                                 w4.ar_slab ? " (DS4_AR_SLAB2: sums slab by slab)" : "");
                 }
             for (double& v : cprof_ms) v = 0;
             for (double& v : hprof_ms) v = 0;
@@ -28537,6 +28568,8 @@ struct Model::Impl {
                 for (double& v : r) v = 0;
             for (auto& r : cprof_layers)
                 for (int& v : r) v = 0;
+            for (auto& r : pp_host_ms)
+                for (double& v : r) v = 0;
             prof_chunk = false;
         }
         if (o.verbose || std::getenv("DS4_FLOW_STATS") != nullptr) {

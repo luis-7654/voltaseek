@@ -95,3 +95,26 @@ before them).
 2. ABAB on the agent suite with `DS4_PP_PROF=1` in every arm: A = ring/tail alone, B = A + `DS4_VA_MB=256`,
    then B + `DS4_PF_CACHE=512 DS4_PF_RECENT=0.7`. Watch the read-ahead line (used vs read ahead), the rows computed
    ahead and the hosts' waits. `DS4_RUN_POLL_MS=2` in every arm, or as its own pair.
+
+## Window 14 (20 Dec 2026): results
+
+Agent suite, 11 reads of 1,500 tokens or more (28,474 tokens), two ABAB pairs each, all arms bit-identical (664/664):
+`DS4_VA_MB=256` 744 → 770 and 752 → 768 tok/s; `+ DS4_PF_CACHE=512 DS4_PF_RECENT=0.7` 763 → 771 and 768 → 780
+tok/s. The cache cut the GPUs' waits for the stream by 25-30 %, but GPU1 then waited longer in the all-reduce for
+GPU0: GPU0 is the critical path. Its profile at 2,663 tokens: attention 982 ms (output projections and all-reduce
+426), routing 118, idle in the host's routing turn 162, flow experts 1,158, YOCO CPU lane 413, post 354 ms.
+
+## `DS4_AR_SLAB2` (live, default off)
+
+The attention computes in slabs of `c.A` rows. With three members or more, each slab's all-reduce already runs on
+its own stream (`ar_s`) while the next slab computes; two members summed the whole chunk on the main stream after
+the last slab. `DS4_AR_SLAB2=1` takes the slab path for two members too. `ar2_kernel` adds rank 0 and rank 1 element
+by element (`__fadd_rn`), so a slab's sum is the same rows of the whole sum: bit-identical. Both members run the same
+slabs, so the sums' sequence numbers stay in step. The switch is read once a run (`w4_read`), like every w4 switch,
+so a live change cannot split the members. Estimate (Astra, 20 Dec): 60-130 ms a 2,663-token read; risk: the
+summing kernel's blocks share the SMs with the next slab's GEMMs.
+
+`DS4_PP_PROF` now reports the attention's all-reduce and HC apart (in the attention total) and each device's host
+thread in the routing turn: the wait for the bounds, the stream pumping inside it, the longest single pump, and the
+time from the bounds to the experts' launch. This tells whether GPU0's idle comes from a long pump or from the CPU
+lane's 53 MB input copy on the x8 link.
