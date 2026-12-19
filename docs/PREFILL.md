@@ -118,3 +118,13 @@ summing kernel's blocks share the SMs with the next slab's GEMMs.
 thread in the routing turn: the wait for the bounds, the stream pumping inside it, the longest single pump, and the
 time from the bounds to the experts' launch. This tells whether GPU0's idle comes from a long pump or from the CPU
 lane's 53 MB input copy on the x8 link.
+
+## `DS4_W4_SUM_ROWS` now bit-identical
+
+On every hybrid layer (`DS4_FLOW_CPU_MAX_TOKS`, layers 0-19 in production) the lane's member copies the lane's sums
+for all T rows to the device (T x 5,120 floats, 54 MB at 2,663 rows, on GPU0's x8 link and on the main stream) and
+adds them, although only the rows with a thin expert's pick (about a fifth) have a sum. `DS4_W4_SUM_ROWS=1` already
+copied only those rows, but a row without picks then kept a -0.0f where the whole copy's +0.0f made it +0.0f. It now
+marks the rows with sums on the device and adds `0.0f` (a kernel argument, so it cannot be folded) to every other
+row: the same adds as the whole copy, bit for bit, without the zero rows over the link. The lane also skips its
+T x 5,120 memset. Estimate (Astra, 19 Dec): 0.10-0.16 s a read.

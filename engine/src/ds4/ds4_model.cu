@@ -1049,6 +1049,7 @@ struct Chunk {
     int* sum_idx_pin = nullptr;
     int* sum_idx_dev = nullptr;
     int sum_idx_cap = 0;
+    unsigned char* sum_has_dev = nullptr;   // (DS4_W4_SUM_ROWS: [sum_idx_cap] a row has a lane sum - the rest get +0.0f)
     cudaEvent_t sum_ev = nullptr;
     bool flow = false;
     uint8_t* down = nullptr;                 // (DS4_FLOW_TP, an uneven group's member: one expert's whole down, DMA'd in
@@ -1380,6 +1381,19 @@ namespace {
 struct BcPack64 {
     int v[64];
 };
+// (DS4_W4_SUM_ROWS) the rows idx names marked in has
+__global__ void w4_mark_rows(unsigned char* __restrict__ has, const int* __restrict__ idx, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) has[idx[i]] = 1;
+}
+// (DS4_W4_SUM_ROWS) the rows without a lane sum: acc + zero (zero = 0.0f, an argument the compiler cannot fold) -
+// exactly what the whole copy's zero rows made of them (a -0.0f becomes +0.0f, every other value stays)
+__global__ void w4_zero_add_rows(float* __restrict__ acc, const unsigned char* __restrict__ has, int dim, float zero) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (e >= dim || has[r]) return;
+    float* a = acc + (size_t) r * dim + e;
+    *a = *a + zero;
+}
 // (w4pre, DS4_W4_SUM_ROWS) acc[idx[r]] += y[r] for the rows of y: one block row a row, one thread a value
 __global__ void w4_add_rows_idx(float* __restrict__ acc, const float* __restrict__ y, const int* __restrict__ idx, int dim) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
@@ -10307,7 +10321,7 @@ struct Model::Impl {
         c.cc_picks += picks;
         st.cpu_experts += (int64_t) picks;
         if (picks == 0) return true;
-        if (sr) return w4_sum_rows(d, c, rows, err);   // (w4pre, DS4_W4_SUM_ROWS: the rows with picks alone)
+        if (sr) return w4_sum_rows(d, c, rows, T, err);   // (w4pre, DS4_W4_SUM_ROWS: the rows with picks alone)
         // (c.y: the VRAM sets' scratch before it on the stream, the all-reduce's after)
         for (int r = 0; r < T; r += c.C) {
             const size_t off = (size_t) r * g.dim, n = (size_t) std::min(T - r, c.C) * g.dim;
@@ -10347,8 +10361,9 @@ struct Model::Impl {
     }
     // (w4pre, DS4_W4_SUM_ROWS) the CPU lane's sums of its rows with picks (cc_out, side by side in rows' order) added
     // into acc at their rows: one copy of them and of their row ids, one scatter-add - each row's adds the ones the
-    // whole copy made (a row without picks added 0.0f there: unchanged, but a -0.0f in acc stayed -0.0f here)
-    bool w4_sum_rows(Dev& d, Chunk& c, const std::vector<int>& rows, std::string& err) {
+    // whole copy made; the rows without picks get + 0.0f on the device, as the whole copy's zero rows gave them (a
+    // -0.0f in acc becomes +0.0f there too): bit-identical to the whole copy, without its T x dim floats over the link
+    bool w4_sum_rows(Dev& d, Chunk& c, const std::vector<int>& rows, int T, std::string& err) {
         cudaStream_t s = d.st;
         const int D = g.dim, n = (int) rows.size();
         if (n == 0) return true;
@@ -10357,16 +10372,21 @@ struct Model::Impl {
                 CK(cudaStreamSynchronize(s));
                 cudaFreeHost(c.sum_idx_pin);
                 cudaFree(c.sum_idx_dev);
+                if (c.sum_has_dev != nullptr) cudaFree(c.sum_has_dev);
                 c.sum_idx_pin = nullptr;
                 c.sum_idx_dev = nullptr;
+                c.sum_has_dev = nullptr;
             }
-            const int cap = std::max(n, std::max(c.cc_cap, 4096));
+            const int cap = std::max(std::max(n, T), std::max(c.cc_cap, 4096));
             if (cudaMallocHost((void**) &c.sum_idx_pin, (size_t) cap * 4) != cudaSuccess ||
-                cudaMalloc((void**) &c.sum_idx_dev, (size_t) cap * 4) != cudaSuccess) {
+                cudaMalloc((void**) &c.sum_idx_dev, (size_t) cap * 4) != cudaSuccess ||
+                cudaMalloc((void**) &c.sum_has_dev, (size_t) cap) != cudaSuccess) {
                 cudaGetLastError();
                 if (c.sum_idx_pin != nullptr) cudaFreeHost(c.sum_idx_pin);
+                if (c.sum_idx_dev != nullptr) cudaFree(c.sum_idx_dev);
                 c.sum_idx_pin = nullptr;
                 c.sum_idx_dev = nullptr;
+                c.sum_has_dev = nullptr;
                 c.sum_idx_cap = 0;
                 err = "DS4_W4_SUM_ROWS: no room for the CPU lane's row ids";
                 return false;
@@ -10379,6 +10399,15 @@ struct Model::Impl {
         std::memcpy(c.sum_idx_pin, rows.data(), (size_t) n * 4);
         CK(cudaMemcpyAsync(c.sum_idx_dev, c.sum_idx_pin, (size_t) n * 4, cudaMemcpyHostToDevice, s));
         CK(cudaEventRecord(c.sum_ev, s));
+        if (T > c.sum_idx_cap) {
+            err = "DS4_W4_SUM_ROWS: " + std::to_string(T) + " rows past the row flags' room";
+            return false;
+        }
+        CK(cudaMemsetAsync(c.sum_has_dev, 0, (size_t) T, s));
+        w4_mark_rows<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(c.sum_has_dev, c.sum_idx_dev, n);
+        CK(cudaGetLastError());
+        w4_zero_add_rows<<<dim3((unsigned) ((D + 255) / 256), (unsigned) T), 256, 0, s>>>(c.acc, c.sum_has_dev, D, 0.0f);
+        CK(cudaGetLastError());
         const int strip = std::max(1, c.C);
         for (int r0 = 0; r0 < n; r0 += strip) {
             const int nr = std::min(strip, n - r0);
@@ -10467,7 +10496,7 @@ struct Model::Impl {
         c.cc_picks += ln.picks;
         st.cpu_experts += (int64_t) ln.picks;
         if (ln.picks == 0) return true;
-        if (sr) return w4_sum_rows(d, c, rows, err);   // (w4pre, DS4_W4_SUM_ROWS: the rows with picks alone)
+        if (sr) return w4_sum_rows(d, c, rows, T, err);   // (w4pre, DS4_W4_SUM_ROWS: the rows with picks alone)
         // (c.y: flow_layer's sets' scratch before it on the stream, the all-reduce's after; in strips of c.C rows)
         cudaStream_t s = d.st;
         const int D = g.dim, strip = std::max(1, c.C);
