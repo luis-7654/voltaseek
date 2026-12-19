@@ -6,28 +6,35 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 
 ## Targets
 
-| Metric | Dec 17 baseline | Target | Measured with |
-|---|---|---|---|
-| Decode, one user | 42–45 tok/s | **75–90**, stretch 100 ([CEILING.md](CEILING.md)) | engine tok/s, per-step anatomy |
-| Decode, two users | ~55 total (~27 each) | **≥ 45 each** | multi-agent load generator, 2 clients |
-| Prefill, agent turn on cache hit (~2.6K new) | ~720 tok/s | **≥ 1,000 tok/s** lossless, stretch 1,200 | agent bench |
-| TTFT, agent turn (warm) | 3.5 s median | **≤ 2.5 s**, stretch 2 s | agent bench |
-| TTFT, short turn (≤ 200 new tokens) | 0.8–1.5 s | **< 0.5 s** | small-turn bench |
-| Fixed overhead per turn (server + engine) | ~1.6 s | **< 0.4 s** | TTFT at zero new tokens |
-| Long read (~180K) | ~1,000 tok/s | **≥ 1,500 tok/s** | engine read time |
-| Cold read, 20K | ~690 tok/s | **≥ 1,200 tok/s** | engine read time |
-| Unexpected full re-reads | several per day | **0** | reuse-check event log |
-| Pause of user B while user A's prompt is read | up to ~7 s | **≤ 2 s** | gaps between stream events |
-| Context per slot | 262K, 2 slots | **4 slots × 350K** | engine start |
-| Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
-| Correctness | — | pair = solo bit-exact, needle test passes | pair check, `--opt15-check`, needle |
+| Metric | Dec 17 baseline | Dec 19 (warm, production) | Target | Measured with |
+|---|---|---|---|---|
+| Decode, one user | 42–45 tok/s | 43.5 thinking / 60.0 code / 105 edits tok/s | **75–90**, stretch 100 ([CEILING.md](CEILING.md)) | engine tok/s, per-step anatomy |
+| Decode, two users | ~55 total (~27 each) | not re-measured | **≥ 45 each** | multi-agent load generator, 2 clients |
+| Prefill, agent turn on cache hit (~2.6K new) | ~720 tok/s | ~860 tok/s (gate) | **≥ 1,000 tok/s** lossless, stretch 1,200 | agent bench |
+| TTFT, agent turn (warm) | 3.5 s median | not re-measured | **≤ 2.5 s**, stretch 2 s | agent bench |
+| TTFT, short turn (≤ 200 new tokens) | 0.8–1.5 s | read 0.33 / 0.63 / 0.96 s at ~15 / 50 / 110 new tokens | **< 0.5 s** | small-turn bench |
+| Fixed overhead per turn (server + engine) | ~1.6 s | not re-measured | **< 0.4 s** | TTFT at zero new tokens |
+| Long read (~180K) | ~1,000 tok/s | not re-measured | **≥ 1,500 tok/s** | engine read time |
+| Cold read, 20K | ~690 tok/s | not re-measured | **≥ 1,200 tok/s** | engine read time |
+| Unexpected full re-reads | several per day | not re-measured | **0** | reuse-check event log |
+| Pause of user B while user A's prompt is read | up to ~7 s | not re-measured | **≤ 2 s** | gaps between stream events |
+| Context per slot | 262K, 2 slots | 262K, 2 slots | **4 slots × 350K** | engine start |
+| Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | ~10 GB available | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
+| Correctness | — | — | pair = solo bit-exact, needle test passes | pair check, `--opt15-check`, needle |
 
-## Status (Dec 18, 2026)
+## Status (Dec 19, 2026)
 
-Fixed placement, selective IQ2, IQ1x, XS2, pipeline, FLy 1 and eight graph
-buckets are live. [20 warm blocks and 12 traces](results/2026-12-18/README.md)
-show no consistent solo win from the new adaptive flags. Keep them off.
-Investigate restore and migration separately before changing placement.
+Production runs `pr14live-57e4305`: fixed placement, selective IQ2, IQ1x, XS2, pipeline, FLy 1, eight graph buckets,
+persistent shared starts with learned reminders (PR #15) and `MAYA_DS4_IQ1_PF=1` (PR #16). The current numbers are in
+the [README table](../README.md#current-speed-vs-goal). Decode for one user has barely moved since the Dec 17 baseline.
+The big steps below (shorter lane, leaner GPU path, better drafting) are still open.
+
+**How we measure (since Dec 19).** Every restart places the CPU lane's memory differently. The same build, warmed up,
+moved round time by +13 % and lane time by +11 % between two restarts. Right after a restart the engine is cold (second
+run +92 % prefill). Greedy runs with fixed seeds still differ in length, so tok/s gates fail even A against A. A
+switch is therefore measured in one process, ABAB, on CPU-lane ms (±1.5 % A/A), with live switches
+(`TLLX_LIVE_<kernel>` and the live-tune file). Restart-only settings need several restarts per arm.
+[Details and data](BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026).
 
 ## Open tasks
 
@@ -37,6 +44,9 @@ Investigate restore and migration separately before changing placement.
 | Split the first differing restore state from placement effects | [B8 and B9](BUGS.md#greedy-divergence) | GPU box |
 | Repeat warm paired eager vs replay vs selective admission with identical cache hits | [Dec 18 CSVs](results/2026-12-18/README.md) | GPU box |
 | Complete live tuning coverage and distinguish reload-only options | [#5](https://github.com/luis-7654/voltaseek/issues/5) | CPU tests and GPU validation |
+| Decode round anatomy: what sets the 90 ms round (GPU part, lane, syncs, drafts), the 2–3 largest levers | Phase 4, in progress (Dec 19) | analysis on production logs |
+| Faster one-token rows for IQ2_XXS and IQ1_S (76 % of the lane's bytes), bit-exact, behind switches | Phase 2, in progress (Dec 19) | CPU only, timed on Broadwell |
+| Decision: `DS4_PROMPT_ROUTE_PRIOR=0.5` for small prompt reads (lossy, +18 % prefill on Dec 17) | Phase 1, needs the owner | live tune, ABAB with quality check |
 
 Start from main and follow [the contribution guide](../CONTRIBUTING.md).
 The projections below retain the original Dec 17 baseline.
@@ -57,12 +67,12 @@ Estimates from live counters, not measurements; derivation in [CEILING.md](CEILI
 
 ### Phase 0: bugs out
 - [x] B1–B3 and B4 live since Dec 17, 19:13 UTC (image `opt14q`: #1743 indexer fix, TP prefill CPU mask, loop guard for DeepSeek content blocks; `MAYA_DS4_RESTORE_TAIL=16`, `MAYA_DS4_RESTORE_SHARED_ONLY=1`)
-- [ ] Server-level determinism: identical requests can differ in production (seen Dec 17 on `opt14q`), find the cause (DraftCost timing, concurrency); `pair_check.py` fixed for streaming and cache warm-up
+- [ ] Server-level determinism: identical requests can differ in production (seen Dec 17 on `opt14q`; on Dec 19 greedy runs with fixed seeds still differed in length), find the cause (DraftCost timing, concurrency); `pair_check.py` fixed for streaming and cache warm-up
 - [ ] B7: stop client system-prompt churn, verify in the reuse log
 
 ### Phase 1: measure opt15 and live switches
 Some knobs had an initial Dec 18 screen. Repeat the comparisons below with matched traces (guide: [`OPT15.md`](../OPT15.md), merged in #9). Overnight A/B with `ab.sh` (control, candidate twice, control):
-- [ ] Repeat with matched traces after initial screening of Q4X. Include `DS4_POOL_FETCH` (#1), `DS4_IQ1_FAST` (#4), `DS4_Q4X_FAST` (#3)
+- [ ] Repeat with matched traces after initial screening of Q4X. Include `DS4_POOL_FETCH` (#1), `DS4_IQ1_FAST` (#4), `DS4_Q4X_FAST` (#3). Dec 19: `MAYA_DS4_Q4X_MODE=iq1x` no clear effect, `DS4_IQ2_FAST` no effect in ABAB
 - [ ] #1 YOCO mask (B5), #2 causal DraftCost (B6), #3 shared TP prefetch (recovers the overlap B2's fix cost)
 - [ ] #4 indexer weights once per chunk, #5 IQ experts by group size, #6 attention FP16 once per layer, #9 top-k filter
 - [ ] #7 heat only from cold prompts, #8 time-budgeted prompt pieces, #10 paired verification, #11 batch-invariance test
@@ -73,7 +83,9 @@ Some knobs had an initial Dec 18 screen. Repeat the comparisons below with match
 ### Phase 2: a shorter CPU lane (~43 → ~53 tok/s)
 In the Dec 17 baseline GPU0 waited ~27 of ~62 ms per step for the CPU lane. The lane is bound by unpacking 1–2-bit IQ weights, not by DDR4. Every millisecond off the lane comes off the step almost one to one.
 - [x] Per-format kernel timings on the real box (Dec 17): `iq1x` only 14–21 % faster than `iq1_s`; `q4x`/`q4x16` are not faster than IQ2 with the old kernels, 8–25 % faster with `DS4_Q4X_FAST`. Recode cache cut 7 → 2 GB (RAM pressure), live
-- [ ] Lane census on real traffic (#6, merged; needs a census run on production traffic): which formats, experts and heat the lane actually computes, as the basis for placement and recoding
+- [x] Lane census (#6), Dec 19 on the production box with benchmark traffic: 113 expert calls a step, 1.18 tokens a call; bytes IQ2_XXS 40 %, IQ1_S 36 %, IQ2_XS 14 %, IQ2_S 8 %; the lane is compute-bound (~41 ms measured vs ~20 ms bandwidth model); the 2 GB recode cache saves ~0 ms a step (decision: turn it off and free the RAM?)
+- [x] `iq1_pf` (#14) live since Dec 19 (−4.1 % lane, five ABAB pairs). Rejected on the box: IQ1_S rows + `IQ1_FAST` (+8.9 % lane), lane on physical cores only (+6.4 %), `iq2_fast2` (0 / +5.4 %)
+- [ ] Faster one-token rows for IQ2_XXS and IQ1_S (in progress)
 - [x] [IQ1 LUT and selective IQ2](CPU-WORK.md) implemented and tested (#10 and #11). Keep iq1x, enable IQ2 only for measured wins.
 - [ ] NUMA-local workers, each socket reads only its own row half; each socket feeds "its" GPU (socket 0 → GPU0 over x8, socket 1 → GPU1 over x16), matching the TP split (#7, draft)
 - [ ] Fewer CPU experts for the same VRAM: placement by real load, recode/LUT by time saved per byte
@@ -88,15 +100,16 @@ The one remaining way to hide the lane. Split each decode step into two halves (
 - [ ] Measure with the production setting `MAYA_DS4_FLY_WINDOW=1` (the Dec 17 runs used 0) and the real cross-half sharing (`DS4_LANE_PIPE=stats`)
 
 ### Phase 4: GPU side and drafting (~69 → 87–100 tok/s)
+- [ ] Decode round anatomy on production (Dec 19: 90 ms a round, lane 38 ms; the rest unexplained), in progress
 - [ ] GPU work per step ~28 → ~20 ms: fewer syncs, fusions (all-reduce + residual + RMSNorm + Q8), CUDA graphs over more of the step
 - [ ] Balance TP in decode as well (GPU1 waits at the all-reduce today)
 - [ ] More tokens per step: 2-branch tree verify, stronger drafter, cost pruning. Every +0.3 tokens per step ≈ +10 %
 
 ### Phase 5: prefill and TTFT
-- [ ] Fixed per-turn overhead ~1.6 s → < 0.4 s: rendering, tokenising, restore, piece start
+- [ ] Fixed per-turn overhead ~1.6 s → < 0.4 s: rendering, tokenising, restore, piece start. Dec 19: a small read's time is mostly the RAM read of every CPU expert its tokens pick (~110 new tokens touch ~194 of a layer's RAM experts, ~72 GB at ~75–100 GB/s, the box's stream limit); the truly fixed part is ~44 ms. Huge pages do not change the bandwidth. Left: fewer bytes (lossy routing prior / top-k)
 - [ ] Per-GPU, per-layer prefill profile with real DMA byte counts (#7 adds a byte trace), then targeted kernel and balance work
 - [ ] Resume point on cancel: keep what was already read when a request is cancelled mid-prompt (#7, draft)
-- [ ] Shared prefixes across sessions (same agent system prompt computed once), warm harness prefix across restarts
+- [x] Shared prefixes across sessions (same agent system prompt computed once), warm harness prefix across restarts: persistent shared starts with learned reminders, live since Dec 18 (#15)
 - [ ] Adaptive CPU/GPU split in prefill (`k_eff`, cost-based cut)
 
 ### Phase 6: more users, more context
