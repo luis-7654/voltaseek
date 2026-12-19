@@ -1010,6 +1010,7 @@ struct Chunk {
     float* va_base = nullptr;
     size_t va_bytes = 0, va_off = 0;
     bool va_on = false;                 // (this run: the stash laid out)
+    size_t rr_spec = 0;                 // (the byte ring's bytes before DS4_VA_MB / DS4_PF_CACHE took theirs: spec_room's)
     std::vector<VaRec>* va_rec = nullptr;   // (run_set: record its pieces here, no adds)
     uint64_t va_shares = 0, va_rows = 0;
     // (w4pre) the byte ring (DS4_W4_RING_VAR, per run): every item takes align256(its part's bytes) of [rr_base,
@@ -4216,9 +4217,10 @@ struct Model::Impl {
         for (std::thread& t : cache_ths)
             if (t.joinable()) t.join();
         if (ram_th.joinable()) ram_th.join();
-        if (store)   // (the RAM store goes after this body: a run's copies still queued out of its slots end first)
-            for (auto& c : chunks)
-                if (c) c->io.reset();
+        // (the RAM store goes after this body: a run's copies still queued out of its slots end first; and the readers
+        //  stop before the copies they read and the staging they write are freed - DS4_PF_CACHE's reads among them)
+        for (auto& c : chunks)
+            if (c) c->io.reset();
         for (size_t i = 0; i < ram_chunks.size(); ++i) {
             if (i < zc_chunk.size() && zc_chunk[i]) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
@@ -9101,7 +9103,8 @@ struct Model::Impl {
     int spec_room(const Chunk& c, const Layer& l) const {
         if (!c.rv) return c.S + c.ring_n;
         const size_t u = align256(unit(member(l, flow_mi(c, l))));
-        return c.S + (int) std::min<size_t>(1u << 20, u > 0 ? c.rr_bytes / u : 0);
+        const size_t rb = c.rr_spec > c.rr_bytes ? c.rr_spec : c.rr_bytes;
+        return c.S + (int) std::min<size_t>(1u << 20, u > 0 ? rb / u : 0);
     }
     void flow_rest(Chunk& c, int k, int il, const std::vector<int>& b, int T) {
         const Layer& l = L[(size_t) il];
@@ -9493,12 +9496,43 @@ struct Model::Impl {
         int ne = 0;
         for (const Layer& l : L) ne = std::max(ne, l.n_exp);
         c.pf_of.assign((size_t) ne, -1);
-        if (c.pf_stage == nullptr) {
-            if (!halloc(c.pf_stage, (size_t) Chunk::kPfStage * c.stage_stride, err)) return false;
-            for (int s = 0; s < Chunk::kPfStage; ++s)
-                CK(cudaEventCreateWithFlags(&c.pf_sev[s], cudaEventDisableTiming));
+        if (c.pf_stage == nullptr || c.pf_sev[0] == nullptr || c.pf_sev[1] == nullptr) {   // (pf_alloc made them)
+            err = "DS4_PF_CACHE: the read-ahead's staging is missing on CUDA" + std::to_string(devs[(size_t) c.dev].id);
+            return false;
         }
         return true;
+    }
+    // (DS4_PF_CACHE) the cache's pinned staging and its events, made once - on the main thread (w4_ring_plan, before
+    // the devices start: halloc's bookkeeping is the process's); false: the cache stays off this run
+    bool pf_alloc(Chunk& c, int dev_id) {
+        if (c.pf_stage != nullptr && c.pf_sev[0] != nullptr && c.pf_sev[1] != nullptr) return true;
+        int cur = 0;
+        cudaGetDevice(&cur);
+        std::string err;
+        bool ok = c.pf_stage != nullptr || halloc(c.pf_stage, (size_t) Chunk::kPfStage * c.stage_stride, err);
+        if (ok && cudaSetDevice(dev_id) == cudaSuccess) {
+            for (int s = 0; s < Chunk::kPfStage && ok; ++s)
+                if (c.pf_sev[s] == nullptr && cudaEventCreateWithFlags(&c.pf_sev[s], cudaEventDisableTiming) != cudaSuccess) {
+                    c.pf_sev[s] = nullptr;
+                    ok = false;
+                }
+        } else {
+            ok = false;
+        }
+        if (!ok) {
+            cudaGetLastError();
+            std::fprintf(stderr, "ds4 pf: CUDA%d: the read-ahead's staging could not be made (%s) - DS4_PF_CACHE off\n",
+                         dev_id, err.empty() ? "an event" : err.c_str());
+        }
+        cudaSetDevice(cur);
+        return ok;
+    }
+    // (DS4_PF_CACHE) the cache's reads still running: done before the run ends (their sources and staging outlive them)
+    void pf_drain(Chunk& c) {
+        if (c.io == nullptr) return;
+        for (int s = 0; s < Chunk::kPfStage; ++s)
+            while (c.pf_sslot[s] >= 0 && !c.pf_sdma[s] && c.pf_left[s].load(std::memory_order_acquire) != 0)
+                c.io->wait_any(50);
     }
     // (DS4_PF_CACHE) the likely streamed experts of the device's next flow slice (chunk k, layer il, T rows), queued
     // for the cache: those the profile expects on at least DS4_PF_MIN_ROWS of its rows (the routing's picks a row, by
@@ -9690,6 +9724,7 @@ struct Model::Impl {
             if (c.pf) pf_plan(c, k2, il2, fl_rows(c, k2, il2));   // (DS4_PF_CACHE)
         } else if (c.pf) {
             pf_plan(c, k, -1, 0);   // (no slice after this one: nothing more to read ahead)
+            pf_drain(c);            // (its reads still running end here, within the run)
         }
         const size_t R = (size_t) c.ring_n;
         // (w4pre, the byte ring: the layer's own parts packed side by side, s_l apart; the batches as before)
@@ -25770,6 +25805,7 @@ struct Model::Impl {
             c.pf_n = 0;
             c.va_on = false;
             c.va_bytes = 0;
+            c.rr_spec = c.rr_bytes;   // (flow_spec's room as without the carve-outs: the same likely ones, the same sums)
             if (tail && w4.va_mb > 0) {   // (DS4_VA_MB: the tail's end, at most a quarter of it)
                 const size_t want = ((size_t) (w4.va_mb * 1048576.0)) & ~(size_t) 255;
                 const size_t keep = std::max<size_t>(c.ring_base_bytes(), (c.rr_bytes / 4) * 3);
@@ -25797,7 +25833,7 @@ struct Model::Impl {
                 const size_t keep = std::max<size_t>(c.ring_base_bytes(), c.rr_bytes / 2);   // (the ring keeps half)
                 const size_t room = c.rr_bytes > keep ? c.rr_bytes - keep : 0;
                 const size_t n = us > 0 ? std::min(want, room) / us : 0;
-                if (n >= 4) {
+                if (n >= 4 && pf_alloc(c, devs[di].id)) {
                     c.pf_stride = us;
                     c.pf_n = (int) n;
                     c.rr_bytes -= n * us;
