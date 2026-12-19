@@ -3648,7 +3648,14 @@ void test_mx_lane(cudaStream_t s) {
     cudaFree(dx), cudaFree(dpw), cudaFree(dpp), cudaFree(dh), cudaFree(dout), cudaFree(E.dev);
 }
 
+#ifdef DS4_Q6_BENCH
+#include "ds4_q6_bench.cuh"
+#endif
+
 int main(int argc, char** argv) {
+#ifdef DS4_Q6_BENCH
+    if (argc == 2 && !std::strcmp(argv[1], "--q6-warp")) return q6_bench();
+#endif
     cudaStream_t s;
     CU(cudaStreamCreate(&s));
     if (!gg::prepare(s)) return 1;

@@ -165,6 +165,8 @@ void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h
 bool light_gate_up(const SetArgs& a, cudaStream_t s);
 bool light_down(const SetArgs& a, cudaStream_t s);
 
+void q6k_set(int value);  // -1 übernimmt die Startoption
+
 /// GEMV jobs on such matrices (an expert's views on the host-routed path): y[c][r] = alpha (row r . x_c) + bias[r] for
 /// ncol activations, x as int8 rows (xq + c k, scales xd + c k / 32).
 struct MvJob {

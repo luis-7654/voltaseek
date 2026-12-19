@@ -2419,6 +2419,7 @@ struct Model::Impl {
         int fuse_new[4] = {-1, -1, -1, -1};   // (kv_one, fin_fold, ar_post, late_post_on)
         int keep_lend_new = -1;
         char line[256];
+        int q6k_new = -1;
         bool ss_seen = false;   // (DS4_SESSION_SWAP's keys: their own line below, the line before kept as it was)
         while (std::fgets(line, sizeof line, f)) {
             char* eq = std::strchr(line, '=');
@@ -2426,7 +2427,8 @@ struct Model::Impl {
             *eq = '\0';
             const char* k = line;
             const char* v = eq + 1;
-            if (std::strcmp(k, "DS4_ROUTE_PRIOR") == 0) route_prior = std::max(0.0f, (float) std::atof(v));
+            if (std::strcmp(k, "TLLX_LIVE_q6k_fast") == 0) q6k_new = v[0] == '1';
+            else if (std::strcmp(k, "DS4_ROUTE_PRIOR") == 0) route_prior = std::max(0.0f, (float) std::atof(v));
             else if (std::strcmp(k, "MAYA_DS4_RAM_SKIP_W") == 0) ram_skip_w = std::max(0.0f, (float) std::atof(v));
             else if (std::strcmp(k, "MAYA_DS4_SKIP_KEEP_MIN") == 0) skip_keep_min = std::max(0, std::atoi(v));
             else if (std::strcmp(k, "MAYA_DS4_SKIP_TOPP") == 0) skip_topp = std::max(0.0f, std::min(1.0f, (float) std::atof(v)));
@@ -2568,6 +2570,7 @@ struct Model::Impl {
         settle_ms_live.store(settle_new);
         late_part_live.store(late_part_new);
         keep_lend_live.store(keep_lend_new);
+        gg::iq::q6k_set(q6k_new);
         {
             bool* fz[4] = {&kv_one, &fin_fold, &ar_post, &late_post_on};
             for (int i = 0; i < 4; ++i) {
