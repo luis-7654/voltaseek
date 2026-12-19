@@ -99,6 +99,48 @@ bool iq_cpu_live_set(const char* name, int value) {
 }
 int iq_cpu_live_count() { return (int) (sizeof kLive / sizeof kLive[0]); }
 const char* iq_cpu_live_name(int i) { return i >= 0 && i < iq_cpu_live_count() ? kLive[i].name : nullptr; }
+// TLLX: in-process A/B of the PR-14 kernels without a restart - lines TLLX_LIVE_<name>=0|1 in the DS4_LIVE_TUNE file
+// (iq1_fast, iq1_pf, iq1x_pf, iq1_fast8, iq2_fast2) override that switch; a line removed restores the environment's
+// value.  Read at most every 2 s, by one caller at a time; no line: nothing changes.
+namespace {
+std::atomic<long long> g_live_next_ns{0};
+std::atomic<bool> g_live_busy{false};
+std::atomic<unsigned> g_live_set_mask{0};
+constexpr const char* kTllxLive[] = {"iq1_fast", "iq1_pf", "iq1x_pf", "iq1_fast8", "iq2_fast2"};
+void tllx_live_poll() {
+    const long long now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now < g_live_next_ns.load(std::memory_order_relaxed)) return;
+    bool idle = false;
+    if (!g_live_busy.compare_exchange_strong(idle, true, std::memory_order_acq_rel)) return;
+    g_live_next_ns.store(now + 2000000000LL, std::memory_order_relaxed);
+    const char* path = std::getenv("DS4_LIVE_TUNE");
+    if (path == nullptr) path = std::getenv("MAYA_DS4_LIVE_TUNE");
+    unsigned seen = 0;
+    int val[5] = {-1, -1, -1, -1, -1};
+    if (path != nullptr) {
+        if (FILE* f = std::fopen(path, "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof line, f)) {
+                if (std::strncmp(line, "TLLX_LIVE_", 10) != 0) continue;
+                for (int i = 0; i < 5; ++i) {
+                    const size_t n = std::strlen(kTllxLive[i]);
+                    if (std::strncmp(line + 10, kTllxLive[i], n) == 0 && line[10 + n] == '=') {
+                        val[i] = line[11 + n] == '1' ? 1 : 0;
+                        seen |= 1u << i;
+                    }
+                }
+            }
+            std::fclose(f);
+        }
+    }
+    const unsigned before = g_live_set_mask.load(std::memory_order_relaxed);
+    for (int i = 0; i < 5; ++i)
+        if ((seen | before) & (1u << i)) iq_cpu_live_set(kTllxLive[i], (seen & (1u << i)) ? val[i] : -1);
+    g_live_set_mask.store(seen, std::memory_order_relaxed);
+    g_live_busy.store(false, std::memory_order_release);
+}
+}  // namespace
 bool iq_cpu_iq1_lut_enabled() {
     static const bool env = iq_switch("MAYA_DS4_IQ1_LUT", "DS4_IQ1_LUT");
     const int live = live_iq1_lut.load(std::memory_order_relaxed);
@@ -108,6 +150,7 @@ void iq_cpu_iq1_variant_set(int v, int value) {
     if (v >= 0 && v < kIq1Variants) live_iq1_variant[v].store(value, std::memory_order_relaxed);
 }
 bool iq_cpu_iq1_variant(int v) {
+    tllx_live_poll();
     static const bool env[kIq1Variants] = {iq_switch("MAYA_DS4_IQ1_PF", "DS4_IQ1_PF"),
                                            iq_switch("MAYA_DS4_IQ1X_PF", "DS4_IQ1X_PF"),
                                            iq_switch("MAYA_DS4_IQ1_FAST8", "DS4_IQ1_FAST8")};
@@ -127,6 +170,7 @@ bool iq_cpu_iq2_selective() {
 }
 
 bool iq_cpu_iq2_fast2_enabled() {
+    tllx_live_poll();
     static const bool env = iq_switch("MAYA_DS4_IQ2_FAST2", "DS4_IQ2_FAST2");
     const int live = live_iq2_fast2.load(std::memory_order_relaxed);
     return live < 0 ? env : live != 0;
@@ -1468,6 +1512,7 @@ IQ_F16C void iq1x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
 // 5120-wide gate / up rows (they won consistently, the 2304-wide down rows did not); rows beyond one 20-block segment
 // and the iq1x recode (no gain measured) keep their kernels.
 bool iq1_fast_enabled() {
+    tllx_live_poll();
     static const bool enabled = [] {
         const char* v = std::getenv("MAYA_DS4_IQ1_FAST");
         if (!v) v = std::getenv("DS4_IQ1_FAST");
