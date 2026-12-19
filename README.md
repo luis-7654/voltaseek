@@ -20,6 +20,24 @@ Two Tesla V100 16 GB · two Xeon E5-2680 v4 (Broadwell) · 160 GB DDR4 · one HP
 
 The chart shows the Dec 17 baseline and goals. [Dec 18 measurements and CSVs](docs/results/2026-12-18/README.md) cover 20 warm blocks, 12 fixed-token traces and 24 greedy checks. At 8k the fixed XS2 controls reached **46.41 and 50.91 tok/s** solo. The combined policy reached **53.05 tok/s** across two warm requests versus **41.96** for the warm control, including prompt reads. Repeat this pair comparison before rollout.
 
+## Current speed vs. goal
+
+Updated with every production change. Engine-side medians from the warm agent benchmark (`agent_bench.py`, greedy,
+fixed seeds) on the production box. Single user unless stated.
+
+| | Now | Goal | Measured |
+|---|---|---|---|
+| Decode, thinking | **49.1 tok/s** | 75–90 tok/s | Dec 19, warm, before `iq1_pf` |
+| Decode, code answers | **63.8 tok/s** | 75–90 tok/s | Dec 19, warm, before `iq1_pf` |
+| Decode, edits (high draft acceptance) | **108 tok/s** | — | Dec 19, warm, before `iq1_pf` |
+| Decode step (round) / CPU lane | **82 ms / 39–43 ms** | — | Dec 19, warm, before `iq1_pf` |
+| Prefill | **~856 tok/s** | ≥ 1,000 tok/s | Dec 19, warm |
+| Decode, two users total | 69–76 tok/s | 2 × 45 tok/s | Dec 17 |
+
+**In production since Dec 19, 08:16 UTC:** `MAYA_DS4_IQ1_PF=1`. It cut CPU-lane time by 4.1 % (mean of five in-process
+ABAB pairs, [details](docs/BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026)). A warm re-measurement with
+it on is pending. Until then the table shows the numbers from before.
+
 **Contributor project** · [Broadwell CPU replay, kernels and NUMA placement](docs/CPU-WORK.md) · [#13](https://github.com/luis-7654/voltaseek/issues/13)
 
 The model is ~140 GB at ~1.7 bits/weight (unsloth `UD-IQ1_M`). Only 32 GB fit in VRAM, so most experts live in system RAM and are computed by a **CPU expert lane** on two 2016 Xeons, while the GPUs run attention, the shared expert and the hottest ~10 % of routed experts. Everything else in this repo is about making that split fast: kernels, placement, overlap, speculative decoding, caching for agent workloads, and correctness under two concurrent users.
@@ -76,7 +94,7 @@ Volta (sm_70) needs CUDA 12.x. CI builds `maya-ds4` for sm_70 on every push ([.g
 
 ## Status
 
-The Dec 18 deployment uses fixed placement, XS2, IQ1x, selective IQ2, the TP2 pipeline and eight shared CUDA graph buckets. Main includes additional default-off experiments. Session migration and restore consistency need [further investigation](docs/BUGS.md#greedy-divergence).
+Production (Dec 19) uses fixed placement, XS2, IQ1x, selective IQ2, the TP2 pipeline, eight shared CUDA graph buckets, persistent shared starts with learned reminders and `iq1_pf` for one-token IQ1_S rows. Main includes additional default-off experiments. Session migration and restore consistency need [further investigation](docs/BUGS.md#greedy-divergence).
 
 ## License
 
