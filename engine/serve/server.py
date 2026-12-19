@@ -1578,6 +1578,18 @@ class StrataEngine:
                 return
             print(reuse_check_text(turns["turns"], turns["n"], int(f["first_diff"]), rid, int(f.get("reused", "-1"))),
                   flush=True)
+            # MAYA_REUSE_DIFF_TEXT=1 (w5kv): where the first difference falls in a system turn (a harness's own text:
+            # its instructions, tools, effort line - never a user's or a tool's text) the prompt's text around it, so the
+            # change that made a long conversation read again shows (a fork's tool set, a date, a reordered section)
+            fd = int(f["first_diff"])
+            if reuse_diff_text_on() and "text" in turns and 0 < fd < turns["n"] and \
+                    int(f.get("reused", "0")) < fd and int(f.get("prompt", "0")) - int(f.get("reused", "0")) >= 4096:
+                k, role, into, _ = turn_at(turns["turns"], fd)
+                if role in ("system", "start"):
+                    s = turns["text"](fd - 24, fd + 40)
+                    pre = turns["text"](fd - 24, fd)
+                    print(f"[maya] reuse-check: rid {rid} the prompt around token {fd} (system turn #{k}, {into} in): "
+                          f"{pre[-120:]!r} | {s[len(pre):][:200]!r}", flush=True)
         except Exception as e:   # (a line this server does not know: said, never fatal)
             print(f"[maya] reuse-check: the engine's line was not read ({type(e).__name__})", flush=True)
 
@@ -3393,6 +3405,15 @@ def reuse_check_on() -> bool:
     return os.environ.get("MAYA_REUSE_CHECK", "") == "1"
 
 
+def reuse_diff_text_on() -> bool:
+    """MAYA_REUSE_DIFF_TEXT=1 (w5kv, with MAYA_REUSE_CHECK=1; the environment's value, else DS4_LIVE_TUNE's): the prompt's
+    text around a first difference that falls in a system turn, for a read of 4096 tokens or more (off by default)."""
+    if not reuse_check_on():
+        return False
+    from serve.frontend import _live_flag
+    return _live_flag("MAYA_REUSE_DIFF_TEXT")
+
+
 def deepseek_turns(ids, openers: dict, tool_head=(), think_end=None) -> list:
     """The turns of a DeepSeek prompt as the template rendered it -> [(start, role, think_end_at), ...] in order.  A
     turn opens with its role's special token (openers: id -> role; <｜System｜>, <｜User｜>, <｜Assistant｜>,
@@ -3829,7 +3850,11 @@ class Service:
             head = list(self.tok.encode("<tool_result>"))
             spec = self._ds_turn_spec = (openers, head[:-1] or head)   # (its last piece may join the result's text)
         openers, head = spec
-        return {"n": len(ids), "turns": deepseek_turns(ids, openers, head, self.think_end_id)}
+        out = {"n": len(ids), "turns": deepseek_turns(ids, openers, head, self.think_end_id)}
+        if reuse_diff_text_on():   # (w5kv: the text around a first difference in a system turn, decoded on demand)
+            tok = self.tok
+            out["text"] = lambda a, b: tok.decode(list(ids[max(0, a):max(0, b)]))
+        return out
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""

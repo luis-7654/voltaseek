@@ -233,7 +233,10 @@ contains plus:
 - **the `cl3` additions, default off unless the environment or live-tune file above turns them on**: runtime kernel plugins (`TLLX_LIVE_plugin`, `src/ds4/ds4_plugin*`,
   `tools/ds4/plugin/`), live prompt / GEMV knobs, the bit-exact Q6_K repack (`DS4_Q6K_REPACK`, `TLLX_LIVE_q6k_repack`),
   prefill switches (`DS4_W4_*`), the restore ladder (`DS4_LADDER`, `DS4_RESTORE_NEAR`) and the decode sparse attention
-  v2 (`TLLX_LIVE_sparse_v2`). The running binary `9b37ff05…` is built from exactly this `cl3` tree;
+  v2 (`TLLX_LIVE_sparse_v2`), and two server switches for the prompt cache (`MAYA_DS4_PREFIX_PIN_CACHE`: a busy
+  `fields.db` no longer changes a conversation's learned system-prompt layout; `MAYA_REUSE_DIFF_TEXT`: logs the
+  harness text around a first difference in a system turn, for reads of 4,096 tokens or more; both env or
+  live-tune file). The running binary `9b37ff05…` is built from exactly this `cl3` tree;
 - **features from `main` that production does not build, all default off**: the adaptive TP2 policies
   (`src/ds4/ds4_adaptive.hpp`: `DS4_LANE_SESSION`, `DS4_LANE_BALANCE`, `DS4_LANE_GRAPH_HOT`, `DS4_DRAFT_FEEDBACK`;
   only on the serving path and only with those switches), the recode plan (`MAYA_DS4_Q4X_PLAN=gain`,
