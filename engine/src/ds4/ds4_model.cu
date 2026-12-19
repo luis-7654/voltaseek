@@ -2114,6 +2114,7 @@ struct Model::Impl {
     // and the MoE, off their path - there it saves the host an enqueue and the side stream a gap; 0 (unset): the two
     // launches everywhere, as before - opt-in until measured (and built) on the cards it is for.  DS4_HC_FUSE's split
     // (with the pre norm) keeps its own launch
+    bool n8_hc = false, n8_pair = false, n8_sign = false;
     int hc_ms = 0;
     // DS4_HEAD_COLS=<1..16>: a GGUF head's activations a pass (head_share; 8 by default, 4 before)
     int head_cols_gguf = 8;
@@ -2415,6 +2416,10 @@ struct Model::Impl {
         if (f == nullptr) return;
         live_tune_mtime = mt;
         live_tune_size = sz;
+        bool hc_new = false, pair_new = false, sign_new = false;
+        auto enabled_n8 = [](const char* v) {
+            return v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
+        };
         std::unordered_map<std::string, std::string> extra;
         int yoco_min_new = -1;
         unsigned trace_every = 0;
@@ -2495,6 +2500,9 @@ struct Model::Impl {
                 xw_chunks = std::atoi(v);
             else if (std::strcmp(k, "DS4_XW_SUB") == 0 || std::strcmp(k, "MAYA_DS4_XW_SUB") == 0)
                 xw_sub = std::atoi(v);
+            else if (std::strcmp(k, "TLLX_LIVE_n8_hc") == 0) hc_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_n8_pair") == 0) pair_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_n8_sign") == 0) sign_new = enabled_n8(v);
             else if (std::strcmp(k, "DS4_XW_CHECK") == 0 || std::strcmp(k, "MAYA_DS4_XW_CHECK") == 0)
                 xw_check = std::atoi(v);
             else if (std::strcmp(k, "DS4_XW_MIN_GAIN") == 0 || std::strcmp(k, "MAYA_DS4_XW_MIN_GAIN") == 0)
@@ -2603,6 +2611,9 @@ struct Model::Impl {
         std::fclose(f);
         set_resident_skip(res_skip_w_live, res_topk_live);
         index_tile128 = tile_new;  // generation is part of both graph keys
+        n8_hc = hc_new;
+        n8_pair = pair_new;
+        n8_sign = sign_new;
         ++live_tune_gen;
         std::fprintf(stderr, "ds4: live_tune #%u: prior=%g ram_skip=%g keep_min=%d topp=%g from=%d to=%d res_k=%d res_w=%g fly=%d conf=%g"
                              " p_prior=%g p_light=%g p_keep=%d cc_max=%d fc_toks=%d fc_rows=%d p_sing=%d p_sw=%g"
@@ -29605,7 +29616,8 @@ struct Model::Impl {
         const bool dry = half && graphs::t_mode == graphs::Mode::kFill;
         const bool hs = hc_side() && !fuse;   // (the mixes on st2)
         cudaStream_t hcs = hs ? d.st2 : s;
-        const bool ms = !fuse && hc_mix_split_on(hs, T);   // (DS4_HC_MIX_SPLIT: hc_mix + hc_split in one launch)
+        const bool n8_mix = n8_hc && half && g.hc == 4 && T >= 2 && T <= 8 && T <= kWin;
+        const bool ms = !fuse && (n8_mix || hc_mix_split_on(hs, T));   // (DS4_HC_MIX_SPLIT: hc_mix + hc_split in one launch)
         unsigned* hcc = d.hc_cnt + (hs ? kWin : 0);         // (its counters: the stream's own)
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ag = groups[(size_t) L0.grp].ar;
@@ -29994,6 +30006,10 @@ struct Model::Impl {
                     gf::moe_win_group(mw, s);
                 }
                 x3::WinArgs wa;
+                if (pending && T >= 2 && T <= 8 && D == 5120 && (FF == 768 || FF == 1536 || FF == 2304)) {
+                    wa.n8_pair = n8_pair;
+                    wa.n8_sign = n8_sign;
+                }
                 wa.grp_ptr = d.grp_ptr;
                 wa.grp_start = d.grp_start;
                 wa.grp_ent = d.grp_ent;

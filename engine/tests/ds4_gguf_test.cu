@@ -1501,7 +1501,7 @@ const std::pair<int, int> kUDPairs[] = {
 // a low-bit layer's outputs on the token, window and light paths (on stream s, the current device; ex: the experts'
 // blobs there): 3 tokens' experts (one pick off the device: an empty group), their window, and two prompt sets - one of
 // experts of at most 4 rows, one of at most 12 (the light kernels' two forms) - all in one vector
-std::vector<float> iq_outputs(const QExperts& E, const uint8_t* ex, cudaStream_t s, int T = 3, bool skinny = false) {
+std::vector<float> iq_outputs(const QExperts& E, const uint8_t* ex, cudaStream_t s, int T = 3, bool skinny = false, int n8 = -1) {
     const int D = E.D, F = E.F, n_exp = E.n_exp, k = 6;
     const float lim = 10.0f;
     std::mt19937 r2(77);   // (the same inputs whichever run asks)
@@ -1581,6 +1581,8 @@ std::vector<float> iq_outputs(const QExperts& E, const uint8_t* ex, cudaStream_t
         w.n_embd = D;
         w.n_ff = F;
         w.limit = lim;
+        w.n8_pair = n8 == 1;
+        w.n8_sign = n8 == 2;
         if (!gg::win_experts(w, s, skinny)) ++g_fail;
         CU(cudaStreamSynchronize(s));
         const std::vector<float> wo = host(dwo, (size_t) T * D);
@@ -3092,8 +3094,7 @@ void test_q8_share(cudaStream_t s) {
 // warp form) and 2 (its lane-0 form), 1 / 3 / 16 tokens, 1 and 20 Sinkhorn rounds, random rows and edge rows (zeros,
 // huge and tiny values, mixes far past expf's range) - every mix, pre, post and comb slot (the unwritten ones too: both
 // sets filled alike) bit for bit, three launches in a row on the same counters, and the counters 0 at the end
-void test_hc_mix_split(cudaStream_t s) {
-    const int D = 4096;
+void test_hc_mix_split(cudaStream_t s, int D = 4096) {
     const float eps = 1e-6f, hc_eps = 1e-6f;
     for (int hc : {4, 2})
         for (int T : {1, 3, 16})
@@ -3783,6 +3784,25 @@ int main(int argc, char** argv) {
                 }
                 cudaFree(E.dev);
             }
+        return g_fail || gg::launch_errors() ? 1 : 0;
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--n8") == 0) {
+        gg::iq::set_persist(0);
+        for (int type : {gg::iq::kIQ1_S, gg::iq::kIQ2_XXS, gg::iq::kIQ2_XS, gg::iq::kIQ2_S})
+            for (int ff : {768, 1536, 2304}) {
+                QExperts e = make_q(5120, ff, 11, type, type);
+                for (int t = 2; t <= 8; ++t) {
+                    const auto a = iq_outputs(e, e.dev, s, t, false, 0);
+                    const auto b = iq_outputs(e, e.dev, s, t, false, type == gg::iq::kIQ1_S ? 1 : 2);
+                    if (!same_bits(a, b)) {
+                        std::printf("FAIL n8 %s F=%d T=%d\n", tn(type), ff, t);
+                        ++g_fail;
+                    }
+                }
+                cudaFree(e.dev);
+            }
+        test_hc_mix_split(s, 5120);
+        std::printf("n8 Fehler=%d\n", g_fail);
         return g_fail || gg::launch_errors() ? 1 : 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "--persist") == 0) {   // the persistent grids alone (and IQ1_M's decode)

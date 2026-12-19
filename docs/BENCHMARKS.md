@@ -1078,3 +1078,51 @@ In beiden Paaren mindestens 5 % weniger Median für `experts`, mindestens
 Bei fremder Last, fehlenden Replays, Fehlern oder abweichenden Tokens
 verwerfen. Pair/Solo separat prüfen. Anschließend Ausgangsdatei wiederherstellen.
 Kein gemessener Gewinn für diesen Schalter.
+
+## Night8 auf sm_70 · noch ohne GPU-Messung
+
+Die Versuche übernehmen Ideen aus dem eigenen Strata-Night8-Lauf für Qwen4-35B-A3B
+vom 7./8. Dezember 2026. Dort nutzten `iq_kernels.cu` schmale Warps,
+`q8_sm60.cuh::kernel_sm70_v4_2r` geteilte 16-Byte-Loads und `fused_gr.cu` fusionierte
+Q8-DP4A-Operationen. Die Verbesserung des damaligen Verify-Fensters von 15,5 auf
+12,1 ms umfasst mehrere Änderungen und ist keine DeepSeek-Prognose.
+
+Jede Zeile in der von `DS4_LIVE_TUNE` bezeichneten Datei ist einzeln optional.
+Nur der Wert 1 aktiviert den Versuch. Eine erfolgreiche Neuladung mit 0 oder ohne
+die Zeile setzt ihn zurück. Die Datei selbst muss lesbar bleiben. Der Wechsel der
+Graph-Generation erfolgt wie bei den übrigen Live-Schaltern.
+
+| Zeile | Wirkung im Split-Decode mit 2 bis 8 Zeilen |
+| --- | --- |
+| `TLLX_LIVE_n8_pair=1` | IQ1_S bei D=5120 und FF=768/1536/2304. Gate/Up mit 16 Lanes, Down mit 8. Gerade und ungerade Durchläufe bilden getrennt die beiden alten Lane-Summen. Die erste XOR-Stufe wird zur lokalen Addition. |
+| `TLLX_LIVE_n8_sign=1` | Gleiche Formen. IQ2_XXS und IQ2_XS berechnen die Parität einmal je Vorzeichenindex und Block. 128 Maskenpaare in 1 KiB Shared Memory, bei IQ2_S 256 Paare in 2 KiB. Der vorhandene Block-Sync genügt. Die IQ2-PAIR-Auswahl bleibt erhalten. |
+| `TLLX_LIVE_n8_hc=1` | Vier HC-Ströme. Vorhandenes hc_mix_split auch auf dem Nebenstream, sofern HC_FUSE aus ist. Ist HC_MIX_SPLIT dort schon aktiv, entfällt der Vergleich. Der letzte Block berechnet Split einschließlich aller Sinkhorn-Schritte. |
+
+Die Q8_K-Aktivierungen werden schon als zwei int4 geladen. Die GGUF-Blöcke
+mit 50/66/74/82 Bytes erlauben keine durchgängig ausgerichteten int4-Gewichtsloads.
+Die HC-Gewichte sind FP32. Eine Q8-Rundung würde den Vergleich verändern.
+Pre-Norm verarbeitet das vorherige Pre parallel, Post braucht die TP-Summe.
+Beide bleiben getrennt. Risiken sind zusätzlicher Registerbedarf, Konflikte
+der Shared-Memory-Bänke und ein vollständig verdeckter HC-Start.
+
+### Abnahme
+
+1. Im Engine-Verzeichnis `g++ -std=c++17 -O2 tests/ds4_n8_cpu.cpp -o /tmp/n8-cpu && /tmp/n8-cpu`.
+   Der Test prüft die Byte-Masken und simuliert die FP32-Reduktion.
+2. Im freigegebenen GPU-Fenster `ds4_gguf_test --n8` mit der vorgesehenen
+   PAIR-Konfiguration ausführen. Für vier Formate, drei FF-Breiten und T=2…8
+   H, Down-Teilergebnisse und Ausgabe bitweise vergleichen. Der HC-Test nutzt
+   D=5120 mit wiederverwendeten Zählern. Bei einer Abweichung abbrechen.
+3. Je Schalter getrennt A/B/A/B mit derselben Binary, anderen Kandidaten aus,
+   identischen festen Replays für Thinking und Other, gleicher Kontextlänge und
+   gleichem Draft-Plan. Pro Arm zwei Aufwärmläufe nach Graphwechsel verwerfen,
+   dann sechs warme Replays je Klasse mit `TLLX_LIVE_gpu_trace=64`. Pro Rang
+   die synchronen Zeiten für experts bzw. attention und route sowie die gesamte
+   Schrittzeit vergleichen. Den Durchsatz separat ohne Trace messen.
+4. Vorabregel für eine Empfehlung. Greedy-Token und Needle-Antworten müssen
+   identisch bleiben, auch im Paar-gegen-Solo-Test. Bei Differenzen mit festen
+   Präfixen KL und erste abweichende Logits untersuchen, Kandidat bleibt aus.
+   In beiden Paaren und Klassen muss die mediane Schrittzeit sinken und der
+   Durchsatz steigen, im Mittel mindestens 2 % mehr Token/s. Bei mehr als 2 %
+   A/A-Streuung wiederholen. Keine Übernahme allein aufgrund einer kürzeren
+   Teilzeit. Am Ende Ausgangsdatei wiederherstellen und Graphen aufwärmen.
