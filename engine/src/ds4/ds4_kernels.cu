@@ -5880,6 +5880,17 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
 #if !defined(MAYA_USE_HIP)
 // (w7sparse) DS4_SPARSE_V2_BLOCKS: the blocks sparse_v2_kernel aims at (splits = that / (heads / 16 x queries), at most
 // what the scratch holds); read once, default 240 (three a multiprocessor of a V100's 80)
+// DS4_SPARSE_V2_SPLITS=N (1..64, 0/unset: by T): a fixed split count, deterministic per token (see v2_splits)
+static int v2_fixed_splits() {
+    static const int n = [] {
+        const char* v = std::getenv("DS4_SPARSE_V2_SPLITS");
+        const int k = v != nullptr ? std::atoi(v) : 0;
+        const int r = k >= 1 && k <= kV2MaxSplits ? k : 0;
+        if (r) std::fprintf(stderr, "ds4: DS4_SPARSE_V2_SPLITS=%d: sparse attention v2 with a fixed split count\n", r);
+        return r;
+    }();
+    return n;
+}
 static int v2_blocks() {
     static const int b = [] {
         const char* v = std::getenv("DS4_SPARSE_V2_BLOCKS");
@@ -5929,7 +5940,14 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     if (v2 && a.gen == 0 && heads_per_block <= 0 && heads % kV2Heads == 0 && T >= 1 && T <= kWin && scr != nullptr &&
         scr->rows != nullptr) {
         const size_t floats = (size_t) scr->max_t * (size_t) scr->cap * 512 / 2;   // (its BF16 rows' bytes as floats)
-        const int S = v2_splits(T, heads, floats, v2_blocks());
+        const int fixed = v2_fixed_splits();
+        const int S = v2_splits(T, heads, floats, v2_blocks(), fixed);
+        if (fixed > 0 && S != fixed) {   // (the scratch too small for the fixed count at this T: say so once)
+            static std::atomic<int> told{0};
+            if (!told.exchange(1))
+                std::fprintf(stderr, "ds4: DS4_SPARSE_V2_SPLITS=%d does not fit the scratch at %d queries (%d splits): "
+                                     "such windows are not deterministic per token\n", fixed, T, S);
+        }
         if (S >= 1) {
             v2_prep(s);
             float* part = (float*) scr->rows;
