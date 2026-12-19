@@ -2258,9 +2258,10 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     return true;
 }
 
-void win_combine(const x3::WinArgs& a, cudaStream_t s) {
+void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* valid) {
     graphs::Dyn dyn;
     if (a.wait_ptr != nullptr) pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
+    if (ready && cudaEventRecord(ready, s) != cudaSuccess && valid) *valid = false;
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
     c.plan_w = a.plan_w;
