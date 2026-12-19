@@ -93,6 +93,7 @@ This projection is from Dec 17 and assumed the lane would be shortened first. Th
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the engine runs the model: TP2 across two V100s, CPU expert lane, VRAM expert cache, YOCO prefill, DSpark drafting, restore points, two-user scheduling |
 | [docs/HARDWARE.md](docs/HARDWARE.md) | The box: NUMA, PCIe topology, HBM overclock, memory layout |
 | [docs/CEILING.md](docs/CEILING.md) | What the hardware can do in theory and in practice |
+| [docs/V100-GUIDE.md](docs/V100-GUIDE.md) | What the GV100 does with this workload: architecture, roofline at 877/1053 MHz, per-section optimisation guide with estimates, how to measure on V100 |
 | [docs/BUGS.md](docs/BUGS.md) | Correctness bugs found on the way (including ones that affect upstream) |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Targets for production traffic and the plan to reach them |
 | [docs/HISTORY.md](docs/HISTORY.md) | Optimisation history, what worked and what didn't |
