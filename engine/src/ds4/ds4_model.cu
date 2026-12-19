@@ -2377,6 +2377,7 @@ struct Model::Impl {
     std::atomic<bool> ps_said{false}, pt_said{false};   // (DS4_PROMPT_SINGLETON_TOKS' / DS4_PROMPT_TOPK's first use)
     std::atomic<bool> chain_said{false};   // (DS4_DSPARK_CHAIN's first chained round)
     std::atomic<bool> chain2_said{false};  // (DS4_DSPARK_CHAIN=2's)
+    bool moe_skinny = false;
     uint32_t live_tune_gen = 0;
     // (DS4_LIVE_TUNE's other DS4_ / MAYA_ keys, as written: the serve loop's own knobs read them - Model::live_knob)
     mutable std::mutex live_extra_mu;
@@ -2413,6 +2414,7 @@ struct Model::Impl {
         live_tune_size = sz;
         std::unordered_map<std::string, std::string> extra;
         int yoco_min_new = -1;
+        bool skinny_new = false;
         int iq_new = 0;
         double settle_new = -1.0;
         int late_part_new = -1;
@@ -2518,6 +2520,8 @@ struct Model::Impl {
                 fuse_new[3] = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "DS4_MOE_LATE_PART") == 0 || std::strcmp(k, "MAYA_DS4_MOE_LATE_PART") == 0)
                 late_part_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_moe_skinny") == 0)
+                skinny_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
             else if (std::strcmp(k, "DS4_IQ_STATS_EVERY") == 0) {
                 const long rate = std::strtol(v, nullptr, 10);
                 iq_new = rate >= 16 && rate <= 65536 ? (int) rate : 0;
@@ -2564,6 +2568,9 @@ struct Model::Impl {
             for (auto& band : lane_cost) for (auto& item : band) item = {};
         }
         yoco_min_live.store(yoco_min_new);
+        if (moe_skinny != skinny_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_moe_skinny=%d\n", int(skinny_new));
+        moe_skinny = skinny_new;   // live_tune_gen trennt die Split-Graphs
         iq_every.store(iq_new, std::memory_order_relaxed);
         settle_ms_live.store(settle_new);
         late_part_live.store(late_part_new);
@@ -29994,7 +30001,8 @@ struct Model::Impl {
                     wa.do_combine = false;
                     *pending = wa;
                 }
-                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
+                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, pending && moe_skinny)
+                                               : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
                 }
