@@ -1,5 +1,6 @@
 #include "ds4_adaptive.hpp"
 #include "ds4_lane_pipe.hpp"
+#include "ds4_step_trace.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -155,7 +156,43 @@ static void adaptive() {
     REQUIRE(h.limit(10) == 10);
 }
 
+static void trace_test() {
+    using namespace ds4_trace;
+    REQUIRE(interval(nullptr) == 0 && interval("0") == 0 && interval("-1") == 0);
+    REQUIRE(interval("64\n") == 64 && interval("12x") == 0 && interval("1000001") == 0);
+    // One unit per interval, recorded in execution order but stored by half.
+    std::vector<double> t(4 + 80*Width);
+    int tick = 0;
+    t[0] = tick++;
+    t[1] = tick++;
+    auto stamp = [&](int l, int b, int first, int end) {
+        for (int k = first; k < end; ++k) t[2 + Width*(2*l+b) + k] = tick++;
+        return true;
+    };
+    REQUIRE(lp::run(40, [&](int l, int b) { return stamp(l,b,Post,Finish); },
+                        [&](int l, int b) { return stamp(l,b,Finish,Width); }));
+    t[t.size()-2] = tick++;
+    t.back() = tick;
+    Timeline a, b;
+    REQUIRE(a.build(t, 40, 0.5, tick+1));
+    REQUIRE(a.sync[Embed] == 0.5 && a.sync[Wait] == 80 && a.sync[Outside] == 1);
+    REQUIRE(a.sync[Attention] == 160 && a.sync[Tp] == 160 && a.sync[Gap] == 161);
+    double total = 0;
+    for (double ms : a.sync) total += ms;
+    REQUIRE(total == tick+0.5);
+    // Peer in TP across a single half's wait. Clip to the host sync.
+    b.spans.push_back({t[2+Finish]+0.25, t[2+Ready]+1, Tp});
+    REQUIRE(peer_overlap(a,b) == 0.75 && peer_overlap(b,a) == 0.75);
+    Timeline clipped;
+    REQUIRE(clipped.build(t, 40, t[2+Finish]+0.5, t[2+Ready]));
+    REQUIRE(clipped.sync[Wait] == 0.5 && peer_overlap(clipped,b) == 0.5);
+    t[2+Ready] = -1;
+    Timeline invalid;
+    REQUIRE(!invalid.build(t, 40, 0, tick));
+}
+
 int main() {
+    trace_test();
     adaptive();
     graph_keys();
     for (int n : {1, 2, 40, 64}) {
