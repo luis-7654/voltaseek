@@ -55,6 +55,7 @@ const char* name(int type);
 /// ..], entry e's input row e >> 3).  x / h as int8 rows with an F32 scale per 32 (xq, xd: rows of n_embd; hq, hd: row e
 /// = entry e, rows of n_ff).
 struct Args {
+    int n8_pair = 0, n8_sign = 0;
     const unsigned long long* plan_ptr = nullptr;
     const unsigned long long* grp_ptr = nullptr;
     const int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;
@@ -76,7 +77,7 @@ struct Args {
 };
 // Keep Args free of uninitialized interior/trailing padding: MAYA_DS4_GRAPHS audits kernel arguments byte-for-byte,
 // and member-wise copy/assignment (e.g. `ia = iq::Args{}`) does not overwrite padding bytes.
-static_assert(sizeof(Args) == 144, "Args must have no implicit padding bytes");
+static_assert(sizeof(Args) == 152, "Args must have no implicit padding bytes");
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s);
 /// grid (n_embd / 8, groups): part of every entry.

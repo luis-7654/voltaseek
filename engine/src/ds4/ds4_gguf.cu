@@ -2235,6 +2235,8 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
         if ((!mx_gu && !iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts", true)) ||
             (!mx_d && !iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts", false)))
             return false;
+        ia.n8_pair = a.n8_pair;
+        ia.n8_sign = a.n8_sign;
         ia.grp_ptr = a.grp_ptr;
         ia.grp_start = a.grp_start;
         ia.grp_ent = a.grp_ent;
