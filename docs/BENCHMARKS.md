@@ -673,6 +673,13 @@ The rule fixed before the runs (every pair faster, mean ≤ −3 %) failed on on
 `iq1_pf` anyway: production runs `MAYA_DS4_IQ1_PF=1` since Dec 19, 08:16 UTC (image `pr14live-57e4305`, engine binary
 `57e43058…`).
 
+**Warm production run with `iq1_pf` (08:28–08:34 UTC, same process as production, no restart).** Round 86.3 ms, lane
+40.1 ms, prefill 859 tok/s, thinking 42.9 tok/s (engine) with draft acceptance 0.678. The previous build's two warm
+runs on two other restarts measured round 82.3 / 93.0 ms, lane 38.9 / 43.3 ms, thinking 48.0 / 41.8 tok/s and
+acceptance 0.736 / 0.718. The new run lies inside that restart spread, so it shows no gain and no clear loss. The lower
+acceptance is plausible because `iq1_pf` with `MAYA_IQ1S_MULTI=1` moves one-token IQ1_S calls from ggml-cpu's dot to
+the own rows. Those rows are not bit-identical to ggml, so greedy answers and drafts change.
+
 **Census (5,141 decode steps).** Each step makes 113 expert calls with 1.18 tokens per call. By bytes the formats are
 IQ2_XXS 40 %, IQ1_S 36 %, IQ2_XS 14 % and IQ2_S 8 %. The 2 GB recode cache serves about 3 % of the calls and saves
 0.00 ms per step in the model; 0.66 GB of it is slower than the raw rows. A bandwidth model predicts 20 ms per step

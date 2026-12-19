@@ -23,20 +23,21 @@ The chart shows the Dec 17 baseline and goals. [Dec 18 measurements and CSVs](do
 ## Current speed vs. goal
 
 Updated with every production change. Engine-side medians from the warm agent benchmark (`agent_bench.py`, greedy,
-fixed seeds) on the production box. Single user unless stated.
+fixed seeds, three repeats after a discarded warm-up) on the production box. Single user unless stated.
 
-| | Now | Goal | Measured |
+| | Now | Goal | Range of earlier warm runs |
 |---|---|---|---|
-| Decode, thinking | **49.1 tok/s** | 75–90 tok/s | Dec 19, warm, before `iq1_pf` |
-| Decode, code answers | **63.8 tok/s** | 75–90 tok/s | Dec 19, warm, before `iq1_pf` |
-| Decode, edits (high draft acceptance) | **108 tok/s** | — | Dec 19, warm, before `iq1_pf` |
-| Decode step (round) / CPU lane | **82 ms / 39–43 ms** | — | Dec 19, warm, before `iq1_pf` |
-| Prefill | **~856 tok/s** | ≥ 1,000 tok/s | Dec 19, warm |
+| Decode, thinking | **43.5 tok/s** | 75–90 tok/s | 44.3–49.1 |
+| Decode, code answers | **60.0 tok/s** | 75–90 tok/s | 61.4–63.8 |
+| Decode, edits (high draft acceptance) | **105 tok/s** | — | 106–108 |
+| Decode step (round) / CPU lane | **86 ms / 40 ms** | — | 82–93 ms / 39–43 ms |
+| Prefill | **859 tok/s** | ≥ 1,000 tok/s | 840–856 |
 | Decode, two users total | 69–76 tok/s | 2 × 45 tok/s | Dec 17 |
 
-**In production since Dec 19, 08:16 UTC:** `MAYA_DS4_IQ1_PF=1`. It cut CPU-lane time by 4.1 % (mean of five in-process
-ABAB pairs, [details](docs/BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026)). A warm re-measurement with
-it on is pending. Until then the table shows the numbers from before.
+"Now" = production with `MAYA_DS4_IQ1_PF=1`, measured warm on Dec 19, 08:28–08:34 UTC. The range comes from two warm
+runs of the previous build on two different restarts the same night. Expert placement changes with every restart and
+moves these numbers by up to ±10 %, so a single run cannot show a 4 % CPU-lane gain. In one process, `iq1_pf` cut lane
+time by 4.1 % ([details](docs/BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026)).
 
 **Contributor project** · [Broadwell CPU replay, kernels and NUMA placement](docs/CPU-WORK.md) · [#13](https://github.com/luis-7654/voltaseek/issues/13)
 
