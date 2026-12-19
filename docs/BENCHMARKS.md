@@ -230,6 +230,12 @@ each side, so a pair's shape seldom repeats; every miss captures (host_timing `p
 
 Counters: one line per request, `ds4: multi rid=… graph_skips=… graph_captures=… pipe3=…`, next to the `split` line.
 
+**Measured Dec 19** ([data](data/2026-12-19-multi/README.md), two concurrent agent loops, ABAB in one process):
+`multi_graphs=0` cuts the paired round from 109 to 92 ms pooled (−16 %) and raises decode over the run by 16 %;
+it is faster at every width except the one 6 + 6 shape that graphs replay (98–100 ms against 100–113 ms eager).
+`multi_unsplit=1` is slower than pipelined eager pairs at every width (rejected). `TLLX_LIVE_graph_wins` above 8 ran
+a capture out of GPU1 memory and disarmed all graphs: keep 8. `multi_graphs=2` and `multi_pipe=1` are not measured yet.
+
 Measure in one process (ABAB on ms per round, DraftCost `2 at once` / `3 at once` / `4 at once`, `host_timing`):
 
 ```sh
