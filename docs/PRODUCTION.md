@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **19 December 2026, ~16:00 UTC**, and how to build the engine binary. Keys,
+What the production box runs, read on **19 December 2026, ~19:00 UTC**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -17,9 +17,9 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:cl1-de13c3b521e8` (image id `sha256:9fe4490be4c986a338fa092e57dc1b1651b50b8fa95173412f5ce438e09fa8f5`), running since 19 Dec 2026, 14:30 UTC |
-| Binary | `/opt/maya/build/maya-ds4`, sha256 **`de13c3b521e8def90f32653a9b74fa8baf0d2c12b7ed51fe35d931e41666e265`**, `maya-ds4 1.2.17 (build ee53614-sf3)` |
-| Source of that binary | the tree called `cl1` below: `ee53614` plus the "sf3" production overlay, the live trace-draft cut, the 1CatRT attention tile (`TLLX_LIVE_index_tile128`), MoE skinny (`TLLX_LIVE_moe_skinny`), the Q6_K warp GEMV (`TLLX_LIVE_q6k_fast`), the Night8 IQ / HC kernels (`TLLX_LIVE_n8_sign`, `_n8_pair`, `_n8_hc`) and the attention sub-trace; every new switch defaults to off |
+| Image | `tllx-ds4-bridge:cl3-9b37ff057a4a` (image id `sha256:0beb2dd08e313b24d706c77cf1a8d55251024735f78911b3e32dc0f6337d0bb2`), production since 19 Dec 2026, 17:23 UTC (container restarted 17:40 UTC after the 4-slot attempt of window 3) |
+| Binary | `/opt/maya/build/maya-ds4`, sha256 **`9b37ff057a4aee1aa5364d3a130fa894617155235ce57339e74ff17dd108f6a9`** |
+| Source of that binary | the tree called `cl3`: `cl1` (`ee53614` + "sf3" overlay, trace-draft cut, 1CatRT attention tile, MoE skinny, Q6_K warp GEMV, Night8 IQ / HC, attention sub-trace) plus runtime kernel plugins, the bit-exact Q6_K repack, prefill switches `DS4_W4_*`, the restore ladder and sparse attention v2. `main`'s `engine/` is that tree merged with the experiment branches of 19 Dec; see below |
 | Container cpuset | `0-12,14-26,28-40,42-54` (52 logical CPUs; 13, 27, 41, 55 stay free for the host's ZFS ARC threads) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
 | Command line | `maya-ds4 --serve --pack /data/UD-IQ1_M/maya-ds4 --gpus 0,1 --tp 2 --cpu-threads 38 --mmap-experts off --dspark on --dspark-conf 0.30 --vision on --max-context 262144 --parallel 2 --serve --layer-split auto --profile-readonly --no-expert-cache` (started by the image's `serve.py`) |
@@ -60,6 +60,7 @@ DS4_FLOW_COPY_DMA=0
 DS4_FLOW_CPU_MAX_ROWS=14000
 DS4_FLOW_CPU_MAX_TOKS=10
 DS4_FLOW_LM_CHUNKS=0
+DS4_FLOW_STATS=1
 DS4_FLOW_TP=1
 DS4_LANE_PIPE=1
 DS4_LIVE_TUNE=/data/UD-IQ1_M/maya-ds4/slots/live_tune.env
@@ -77,8 +78,10 @@ DS4_PROMPT_TOPK=4
 DS4_PROMPT_TOPK_FROM=2
 DS4_PROMPT_TOPK_TO=19
 DS4_PUB_FOLD=1
+DS4_Q6K_REPACK=1
 DS4_RAM_MARGIN_GB=3
 DS4_REUSE_CHECK=1
+DS4_RING_MB=26,392
 DS4_ROUTE_FUSE=2
 DS4_ROUTE_PRIOR=0.25
 DS4_ROUTE_WARP=1
@@ -203,22 +206,30 @@ MAYA_DS4_RESTORE_SHARED_ONLY=1
 # 19.12.2026 15:40 UTC claude24 Fenster 1: bitgleich, Indexer -0,19 ms / Combine -0,27 ms je Schritt
 TLLX_LIVE_index_tile128=1
 TLLX_LIVE_n8_hc=1
+# 19.12.2026 17:25 UTC claude24 Fenster 2: Q6_K-Repack eine Zeile/Warp ohne Tail (bitgleich), Sparse-Attention v2 (FP32-Reihenfolge, Freigabe Luis)
+TLLX_LIVE_q6k_repack_rows=1
+TLLX_LIVE_q6k_repack_tail=0
+TLLX_LIVE_sparse_v2=1
 ```
 
-Since 19 Dec 2026, 15:40 UTC two kernels from the first test window are live (bit-identical output, see
-[the window's results](results/2026-12-19-claude24/README.md)): `TLLX_LIVE_index_tile128=1` (indexer −0.19 ms a step)
-and `TLLX_LIVE_n8_hc=1` (combine −0.27 ms a step).
+Live since 19 Dec 2026 (see [the windows' results](results/2026-12-19-claude24/README.md)):
+`TLLX_LIVE_index_tile128=1` (indexer −0.19 ms a step) and `TLLX_LIVE_n8_hc=1` (combine −0.27 ms a step) since 15:40 UTC,
+both bit-identical; `TLLX_LIVE_q6k_repack_rows=1` / `_tail=0` (bit-identical, projection −1.44 ms, output −0.50 ms a
+step) and `TLLX_LIVE_sparse_v2=1` (sparse attention 8.19 → 3.87 ms a step) since 17:25 UTC. Sparse v2 is **not**
+bit-identical: it changes the summation order in FP32. Its logprob differences (max 0.32, mean TV 0.01–0.10) were the
+same size as between two restarts of the unchanged engine, which was the acceptance rule set for it. An independent
+check later saw the draft acceptance fall from 74.5 to 63.0 % in the run with sparse v2 on; that is open and is
+re-measured with fixed seeds in the next window (docs/WINDOW.md).
 
 ## The source in this repository vs. the running binary
 
-`engine/` on this branch is the production line merged onto `main`, so it contains everything the running binary
+`engine/` on `main` is the production line (`cl3`) merged with the experiment branches, so it contains everything the running binary
 contains plus:
 
-- **the next candidates (`cl3`), all default off**: runtime kernel plugins (`TLLX_LIVE_plugin`, `src/ds4/ds4_plugin*`,
+- **the `cl3` additions, default off unless the environment or live-tune file above turns them on**: runtime kernel plugins (`TLLX_LIVE_plugin`, `src/ds4/ds4_plugin*`,
   `tools/ds4/plugin/`), live prompt / GEMV knobs, the bit-exact Q6_K repack (`DS4_Q6K_REPACK`, `TLLX_LIVE_q6k_repack`),
   prefill switches (`DS4_W4_*`), the restore ladder (`DS4_LADDER`, `DS4_RESTORE_NEAR`) and the decode sparse attention
-  v2 (`TLLX_LIVE_sparse_v2`). They are not in `de13c3b5…`; they are what production gets next once a test window
-  passes;
+  v2 (`TLLX_LIVE_sparse_v2`). The running binary `9b37ff05…` is built from exactly this `cl3` tree;
 - **features from `main` that production does not build, all default off**: the adaptive TP2 policies
   (`src/ds4/ds4_adaptive.hpp`: `DS4_LANE_SESSION`, `DS4_LANE_BALANCE`, `DS4_LANE_GRAPH_HOT`, `DS4_DRAFT_FEEDBACK`;
   only on the serving path and only with those switches), the recode plan (`MAYA_DS4_Q4X_PLAN=gain`,

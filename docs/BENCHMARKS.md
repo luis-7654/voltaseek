@@ -2,6 +2,33 @@
 
 **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## Headline measure since 19 Dec 2026: milliseconds per round
+
+Reports lead with **ms per decode round** (median, p90, round-weighted mean with 95 % interval) per request kind, and
+give tok/s only together with tokens per round and draft acceptance; see [WINDOW.md](WINDOW.md) for the rule and
+`engine/tools/window/roundstat.py` for the tool. Older sections below keep their tok/s tables; the runs of 19 Dec
+re-read in ms per round (agent bench, greedy, seed 1000, warm, fenced):
+
+| Run | thinking ms/round: median / p90 / mean (95 %) | tok/round, acceptance | tok/s | other ms/round: median / mean (95 %) | tok/round | lane ms |
+|---|---|---|---|---|---|---|
+| window 1, `cl1` base | 78.2 / 84.6 / 79.2 (77.5–82.6) | 3.26, 0.66 | 41.2 | 85.5 / 89.1 (79.8–104.3) | 4.96 | 38.9 |
+| window 2, `cl3` + repack | 74.2 / 85.9 / 77.9 (75.5–83.3) | 2.91, 0.57 | 37.4 | 79.0 / 84.9 (78.5–98.2) | 4.99 | 39.6 |
+| window 2b, final production | 74.4 / 87.3 / 77.1 (75.0–83.6) | 3.00, 0.63 | 38.9 | 75.4 / 86.0 (74.2–110.6) | 5.72 | 36.2 |
+
+The thinking round got ~2 ms (mean) to ~4 ms (median) shorter from `cl1` to production, inside the intervals; tok/s fell
+because the tokens per round fell (3.26 → 2.91–3.00). That is the reason tok/s is no longer the headline.
+
+Sparse attention v2 (`TLLX_LIVE_sparse_v2`) in the ABAB of window 2, thinking, mean ms/round and tokens per round:
+
+| Pair | off | on | Δ ms/round | tok/round off → on |
+|---|---|---|---|---|
+| 1 | 81.0 | 79.2 | −1.8 (−2.3 %) | 3.40 → 3.10 |
+| 2 | 81.0 | 76.6 | −4.4 (−5.4 %) | 3.50 → 2.95 |
+
+The round gets shorter in both pairs, and the tokens per round fall in both pairs (−9 % and −16 %), so thinking tok/s
+falls (42.0 → 39.2 and 43.3 → 38.5). With FLy approximate verify on, a changed summation order changes which drafts are
+kept; whether the acceptance loss is systematic is re-measured with fixed seeds and longer runs.
+
 ## Dec 17 production baseline (routing level L1)
 
 | Metric | Value | Source |

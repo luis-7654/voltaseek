@@ -44,12 +44,13 @@ where a step goes: attention 44 %, VRAM experts 21 %, routing/combine/TP 27 %, w
 lane is no longer the bottleneck; next are faster V100 kernels for attention, MoE and the all-reduce
 ([details](docs/BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026)).
 
-**Since Dec 19, 14:30 UTC** production runs the binary `cl1-de13c3b521e8` (new V100 kernels, all behind live
-switches). Since 15:40 UTC two of them are on: the indexer's 128-key tiles (−0.19 ms a step) and the Night8 HC combine
-(−0.27 ms a step), output bit-identical; three others were rejected or had no effect. The CPU governor is `schedutil`
-since 14:05 UTC (CPU-lane median +1–2 ms, TTFT unchanged). The table above has not been re-measured with its method
-since then. [Window results](docs/results/2026-12-19-claude24/README.md) ·
-[exact production configuration and build](docs/PRODUCTION.md).
+**Since Dec 19, 17:23 UTC** production runs `cl3-9b37ff057a4a`, built from `main`'s engine tree: the bit-exact
+Q6_K repack and a fixed prompt ring (`DS4_Q6K_REPACK=1`, `DS4_RING_MB=26,392`), live since 15:40 / 17:25 UTC the
+indexer's 128-key tiles, the Night8 HC combine, the one-row-per-warp Q6_K GEMV (all bit-identical) and sparse attention
+v2 (FP32 reorder, not bit-identical). GPU step 65.3 → 59.8 ms, attention 32.2 → 25.2 ms. **The headline measure is now
+ms per decode round** (tok/s moves ±20 % with the draft acceptance alone): thinking 79.2 → 77.1 ms mean per round at
+3.0 tokens per round. How changes are measured and rolled out: [WINDOW.md](docs/WINDOW.md) ·
+[window results](docs/results/2026-12-19-claude24/README.md) · [exact production configuration and build](docs/PRODUCTION.md).
 
 **Where help counts now** · faster V100 (sm_70) kernels for attention, VRAM experts and the all-reduce ([Phase 4](docs/ROADMAP.md#phase-4-gpu-side-and-drafting-current-priority-since-dec-19)). The CPU-lane project ([#13](https://github.com/luis-7654/voltaseek/issues/13)) is parked: since the decode pipeline the lane is no longer on the critical path.
 
