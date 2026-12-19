@@ -2733,7 +2733,14 @@ struct Model::Impl {
             else if (std::strcmp(k, "MAYA_DS4_FLY_WINDOW") == 0) fly_live.window = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "MAYA_DS4_FLY_TOPK") == 0) fly_live.topk = std::atoi(v);
             else if (std::strcmp(k, "MAYA_DS4_FLY_MIN_P") == 0) fly_live.min_p = (float) std::atof(v);
-            else if (std::strcmp(k, "DS4_DSPARK_CONF") == 0) conf_threshold = std::max(0.0f, std::min(1.0f, (float) std::atof(v)));
+            else if (std::strcmp(k, "DS4_DSPARK_CONF") == 0) {
+                conf_threshold = std::max(0.0f, std::min(1.0f, (float) std::atof(v)));
+                // (the serve loop's floor reads it through Model::live_knob; until 19 Dec 2026 the live line only
+                //  changed this logged value, the drafts kept --dspark-conf)
+                std::string val(v);
+                while (!val.empty() && (val.back() == '\n' || val.back() == '\r' || val.back() == ' ')) val.pop_back();
+                extra[k] = val;
+            }
             else if (std::strcmp(k, "DS4_PROMPT_ROUTE_PRIOR") == 0 || std::strcmp(k, "MAYA_DS4_PROMPT_ROUTE_PRIOR") == 0)
                 prompt_route_prior = std::max(0.0f, (float) std::atof(v));
             else if (std::strcmp(k, "DS4_PROMPT_SKIP_LIGHT") == 0 || std::strcmp(k, "MAYA_DS4_PROMPT_SKIP_LIGHT") == 0)
