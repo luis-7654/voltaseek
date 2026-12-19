@@ -23,6 +23,42 @@ def digest(value):
     return hashlib.sha256(value.encode()).digest()
 
 
+# MAYA_DS4_PREFIX_PIN_CACHE=1 (w5kv; the environment's value, else DS4_LIVE_TUNE's): the layouts pinned per initial prompt
+# are also kept in this process.  fields.db is opened with a 0.25 s lock timeout; a request that found it busy (another
+# request's BEGIN IMMEDIATE, two conversations at once) used the default layout instead of its pinned one, so that one
+# request rendered its system text differently and read the whole conversation again (a fork-like full re-read
+# mid-conversation).  With the cache a pin seen once in this process is used whatever the database says then; the
+# database stays the store across restarts.  Off: as before.
+_PINS = {}
+_PINS_MAX = 4096
+_PIN_ERRORS = {"n": 0}
+
+
+def _pin_cache_on():
+    v = os.environ.get("MAYA_DS4_PREFIX_PIN_CACHE")
+    if v is None:
+        try:
+            from serve.frontend import _live_tune_value
+            v = _live_tune_value("MAYA_DS4_PREFIX_PIN_CACHE")
+        except Exception:
+            v = None
+    return (v or "0") not in ("", "0")
+
+
+def _pin_put(kind, pin, value):
+    if len(_PINS) >= _PINS_MAX:
+        _PINS.pop(next(iter(_PINS)))
+    _PINS[(kind, pin)] = value
+
+
+def _pin_error(where, e):
+    _PIN_ERRORS["n"] += 1
+    n = _PIN_ERRORS["n"]
+    if n <= 5 or n % 100 == 0:
+        print(f"[maya] prefix learning: fields.db not used for {where} ({type(e).__name__}: {e}); {n} so far"
+              f"{' - layout from this process' if _pin_cache_on() else ''}", flush=True)
+
+
 def shape_of(p):
     if len(p) > 4096:
         return None
@@ -61,6 +97,10 @@ def classify(paragraphs, first_user, learn):
     shape = digest(repr([('key', fields[i]) if i in fields else ('text', p)
                          for i, p in enumerate(paragraphs)]))
     pin = digest(repr((shape, paragraphs, first_user)))
+    cache = _pin_cache_on()
+    if cache and ('fields', pin) in _PINS:
+        moving = _PINS[('fields', pin)]
+        return config - moving, set(moving)
     try:
         os.makedirs(root, mode=0o700, exist_ok=True)
         if os.stat(root).st_mode & 0o077:
@@ -72,6 +112,8 @@ def classify(paragraphs, first_user, learn):
             found = db.execute("SELECT mask FROM pins WHERE k=?", (pin,)).fetchone()
             if found:
                 moving = {i for i, bit in zip(fields, found[0]) if bit == '1'}
+                if cache:
+                    _pin_put('fields', pin, frozenset(moving))
                 return config - moving, moving
             if not learn:
                 return config, set()
@@ -85,8 +127,11 @@ def classify(paragraphs, first_user, learn):
             db.execute("INSERT INTO pins VALUES(?,?)", (pin, ''.join('01'[i in moving] for i in fields)))
             for table in ('pins', 'fields'):
                 db.execute(f"DELETE FROM {table} WHERE rowid <= (SELECT max(rowid) FROM {table})-16384")
+            if cache:
+                _pin_put('fields', pin, frozenset(moving))
             return config - moving, moving
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as e:
+        _pin_error("a system prompt's layout", e)
         return config, set()
 
 
@@ -111,6 +156,9 @@ def reminder_layout(texts, session, first_user, learn):
     shape = digest(repr([anchor(t) for t in texts]))
     values = [digest(t) for t in texts]
     pin = digest(repr((shape, values, first_user)))
+    cache = _pin_cache_on()
+    if cache and ('reminders', pin) in _PINS:
+        return set(_PINS[('reminders', pin)])
     try:
         os.makedirs(root, mode=0o700, exist_ok=True)
         if os.stat(root).st_mode & 0o077:
@@ -121,7 +169,10 @@ def reminder_layout(texts, session, first_user, learn):
             db.execute("CREATE TABLE IF NOT EXISTS reminder_pins(k BLOB UNIQUE,mask TEXT)")
             found = db.execute("SELECT mask FROM reminder_pins WHERE k=?", (pin,)).fetchone()
             if found:
-                return {i for i, bit in enumerate(found[0]) if bit == '1'}
+                got = {i for i, bit in enumerate(found[0]) if bit == '1'}
+                if cache:
+                    _pin_put('reminders', pin, frozenset(got))
+                return got
             if not learn:
                 return default
             moving = set(default)
@@ -140,6 +191,9 @@ def reminder_layout(texts, session, first_user, learn):
                        (pin, ''.join('01'[i in moving] for i in range(len(texts)))))
             for table in ('reminder_pins', 'reminder_values'):
                 db.execute(f"DELETE FROM {table} WHERE rowid <= (SELECT max(rowid) FROM {table})-16384")
+            if cache:
+                _pin_put('reminders', pin, frozenset(moving))
             return moving
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as e:
+        _pin_error("the leading reminders' layout", e)
         return default

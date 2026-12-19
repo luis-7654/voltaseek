@@ -29,7 +29,7 @@ jobs:
         working-directory: engine
         run: |
           python -m pip install "jinja2>=3.1.6,<4"
-          python -m unittest serve.test_prefix_tiers serve.test_ds4_restore_points
+          python -m unittest serve.test_prefix_tiers serve.test_ds4_restore_points serve.test_prefix_pin_cache serve.test_ds4_reuse_check
           d=$(mktemp -d)
           g++ -std=c++17 -Isrc/ds4 tests/test_prefix_disk.cpp -o "$d/check"
           cd "$d"
