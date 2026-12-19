@@ -1592,6 +1592,17 @@ bool q8_share() {   // jobs on one input share its rounding (DS4_Q8_SHARE=0: eac
     }();
     return on;
 }
+#ifdef DS4_Q6_BENCH
+void q6_bench_quant(const iq::MvJob* jobs, const x3::MvJob* input, int n, cudaStream_t s) {
+    Q8Jobs batch{};
+    for (int i = 0; i < n; ++i) {
+        const auto& b = jobs[i];
+        batch.j[i] = {input[i].xf, size_t(b.k), const_cast<int8_t*>(b.xq), const_cast<float*>(b.xd), b.k, b.ncol};
+    }
+    q8_quant_jobs(batch, n, s);
+}
+#endif
+
 void q8_mode(int m) { g_q8_mode.store(m, std::memory_order_relaxed); }
 
 // DS4_Q8_CHECK=1 (at load, before any request): eight jobs - k 5120 / 2304 / 256 / 32, rows 1 / 4 / 16, strided rows,

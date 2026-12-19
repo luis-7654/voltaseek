@@ -1406,6 +1406,7 @@ constexpr int kMaxJobs = 8;
 struct Jobs {
     MvJob j[kMaxJobs];
 };
+#include "ds4_q6k_warp.cuh"
 // A Q8_0 block (2-byte aligned: its scale, then 32 codes) in 9 aligned 4-byte loads where decode<kQ8_0> takes 17 of 2
 // bytes - the same codes and scale.  The 36 bytes read are the block's and, a block that starts 2 bytes past a 4-byte
 // boundary, the 2 before it; a block on a boundary, the 2 after it: inside the row where the matrix starts on a 4-byte
@@ -3306,6 +3307,12 @@ bool set_down(const SetArgs& a, cudaStream_t s) {
     return true;
 }
 
+void q6k_set(int value) {
+#if !defined(MAYA_USE_HIP)
+    q6_override.store(value, std::memory_order_relaxed);
+#endif
+}
+
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     // the jobs by type, up to kMaxJobs a launch
     bool done[64] = {};
@@ -3326,6 +3333,13 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                 max_c = std::max(max_c, jobs[k].ncol);
                 done[k] = true;
             }
+#if !defined(MAYA_USE_HIP)
+            if (t == kQ6_K && q6_warp(J, nj, max_n, max_c, s)) continue;
+#ifdef DS4_Q6_BENCH
+            // Ein unbemerkter Fallback würde im A/B-Test zweimal die Referenz messen.
+            if (t == kQ6_K && q6_override.load(std::memory_order_relaxed) == 1) return false;
+#endif
+#endif
 #define MV_(T) mv_nc<T>(J, nj, max_n, max_c, s, wide)
             DS4_IQ_SWITCH_MV(t, MV_)
 #undef MV_

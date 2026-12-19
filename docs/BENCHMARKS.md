@@ -962,3 +962,55 @@ mit 1770 Event-Slots, je 10 µs für Aufzeichnung und Auslesen zusammen
 und weiteren 5 ms pro Probe ergibt 22,7 ms bzw. 0,42 %. Diese Annahmen
 sind ungemessen. Zusätzliche Verdrängungen und Captures im Graph-Cache
 können den Ansatz übersteigen. Bei mehr als 3 % seltener messen.
+
+## Q6_K auf Volta messen
+
+Der Versuch ist standardmäßig aus. `MAYA_DS4_Q6K_FAST=1` hat Vorrang vor
+`DS4_Q6K_FAST=1`. Im laufenden Prozess setzt eine Zeile
+`TLLX_LIVE_q6k_fast=1` in der Datei aus `DS4_LIVE_TUNE` den Versuch für
+beide Ranks. `=0` schaltet zurück. Nach Entfernen der Zeile und erneutem
+Einlesen gilt der Startwert. Der Reload ändert die Graph-Generation.
+Vor Messungen die neuen Graphen aufwärmen.
+
+Der Warp bearbeitet eine Ausgabezeile. Er lädt bis zu vier 210-Byte-Blöcke
+gemeinsam über ausgerichtete 16-Byte-Zugriffe in Shared Memory und den
+Rest in 16-Bit-Schritten. Das GGUF-Layout bleibt unverändert. Die Lanes
+verarbeiten dieselben 32er-Gruppen mit demselben DP4A- und FP32-Code.
+Für andere K, unpassende Ausrichtung, gemischte Spaltenzahlen oder mehr
+als acht Spalten bleibt der bisherige Pfad aktiv. Der Versuch kostet
+6912 Byte Shared Memory pro Block. Zusätzliche Synchronisation und
+Bankkonflikte können den Vorteil der gebündelten Lesezugriffe aufheben.
+
+Im Verzeichnis `engine` mit einem für CUDA und sm_70 konfigurierten Build:
+
+```sh
+c++ -std=c++20 -O2 -ffp-contract=off tests/ds4_q6_cpu.cpp -o build/q6_cpu
+build/q6_cpu
+cmake --build build --target ds4_gguf_test -j3
+# Ausschließlich im freigegebenen Fenster auf einer freien GPU
+tests/ds4_q6_window.sh 0 build/ds4_gguf_test > q6.csv
+```
+
+Der CPU-Test prüft den Byte-Transfer und einen analytischen Skalarfall.
+Der CUDA-Test verwendet synthetische Gewichte und alle B von 1 bis 8.
+Er vergleicht pro Spalte neun Zeilen je Job mit der CPU und sämtliche
+Ausgaben aller GPU-Varianten bitweise. Ein Fehler oder unerwarteter
+Fallback bricht den Lauf ab. Nur bei Exitcode 0 auswerten.
+
+| Aufruf pro Rank | K | Ausgabezeilen | Häufigkeit pro vollem Split-Schritt |
+|---|---:|---:|---:|
+| qa_kv | 5120 | 1280 + 512 mit gemeinsamer Eingabe | 80 |
+| qb | 1280 | 16384 | 80 |
+| oa | 4096 | 4 × 1024 mit getrennten Eingaben | 80 |
+| ob | 4096 | 5120 | 80 |
+| engram | 6144 | 25600 | 4 |
+
+Die CSV enthält den Median aus sieben CUDA-Event-Intervallen mit je
+50 Aufrufen nach zehn Aufwärmrunden. `mv_nc` und `warp` messen nur den
+GEMV, `full_base` und `full_warp` zusätzlich die Rundung in `gguf::mv`.
+GB/s zählt jeweils nur die Gewichtsbytes einmal pro Aufruf. `q8` misst
+`q8_quant_jobs_kernel` separat mit 164 Byte pro 32 Eingabewerte.
+Das sind logische Bytes. Kleine Matrizen können im L2 liegen.
+Für einen Schritt mit B₁ und B₂ je Form die beiden Zeiten addieren und
+mit der halben Häufigkeit multiplizieren. Vor Übernahme zusätzlich
+warme A/B/B/A-Replays und Greedy-Parität für Solo und Paar prüfen.

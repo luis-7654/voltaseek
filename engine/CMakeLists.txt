@@ -1408,6 +1408,9 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_executable(ds4_gguf_test tests/ds4_gguf_test.cu src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu
                                  src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_kernels.cu src/ds4/ds4_lane_parity.cpp
                                  src/ds4/ds4_host_ar.cpp)
+    if(MAYA_ENABLE_CUDA)
+      target_compile_definitions(ds4_gguf_test PRIVATE DS4_Q6_BENCH=1)
+    endif()
     target_include_directories(ds4_gguf_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
     if(NOT MSVC)   # (its host side computes exp_portable too: no fused multiply-adds there either, as ds4_lane_parity.cpp)
       target_compile_options(ds4_gguf_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
