@@ -1,0 +1,53 @@
+name: prod-sm70
+# The production binary for the dl380 (2x V100 sm_70, 2x Broadwell): the same flags as the box's reference build
+# (Release, CUDA arch 70, g++-13 host compiler, -march=broadwell, tests off). The binary and its sha256 are kept as an
+# artifact; the box pulls it with `gh run download` and puts it into an image on top of the running one.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['claude/**']
+    paths: ['engine/**', '.github/workflows/prod-sm70.yml']
+
+jobs:
+  maya-ds4-broadwell:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates cmake ninja-build git curl unzip python3 ccache g++-13
+      - uses: actions/checkout@v4
+      - name: llama.cpp (ggml CPU backend, commit pinned in engine/setup.py)
+        run: |
+          commit=$(python3 -c "import re;print(re.search(r'LLAMA_CPP_COMMIT = \"([0-9a-f]+)\"', open('engine/setup.py').read()).group(1))")
+          curl -fsSL -o /tmp/llama.zip "https://github.com/ggml-org/llama.cpp/archive/${commit}.zip"
+          unzip -q /tmp/llama.zip -d /tmp && mv "/tmp/llama.cpp-${commit}" /tmp/llama.cpp
+      - uses: actions/cache@v4
+        with:
+          path: /root/.cache/ccache
+          key: ccache-ds4-prod-${{ github.sha }}
+          restore-keys: ccache-ds4-prod-
+      - name: Configure
+        run: |
+          cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 \
+            -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13 -DCMAKE_CXX_COMPILER=/usr/bin/g++-13 \
+            -DCMAKE_C_FLAGS="-march=broadwell -mtune=broadwell" -DCMAKE_CXX_FLAGS="-march=broadwell -mtune=broadwell" \
+            -DMAYA_GGML_DIR=/tmp/llama.cpp -DMAYA_BUILD_TESTS=OFF -DMAYA_ENABLE_CUDA=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+      - name: Build maya-ds4
+        env:
+          CCACHE_DIR: /root/.cache/ccache
+        run: cmake --build build --target maya-ds4 -j 4
+      - name: Checksum
+        run: |
+          cd build && sha256sum maya-ds4 | tee maya-ds4.sha256
+          ./maya-ds4 --version || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maya-ds4-sm70-broadwell-${{ github.sha }}
+          path: |
+            build/maya-ds4
+            build/maya-ds4.sha256
+          retention-days: 30
