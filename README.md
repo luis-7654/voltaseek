@@ -126,6 +126,8 @@ cmake --build build --target maya-ds4
 
 Volta (sm_70) needs CUDA 12.x. CI builds `maya-ds4` for sm_70 on every push ([.github/workflows/build.yml](.github/workflows/build.yml)). Running it needs the model files and the packing steps from Project Maya ([engine/docs/maya/README.md](engine/docs/maya/README.md)).
 
+This fork targets `maya-ds4`. The upstream setup menus and model guides still describe other engines. The GLM/Qwen, Inkling, Hy4 and MiniMax CUDA launchers have been retired. Use the explicit DeepSeek build above.
+
 ## Status
 
 Production (Dec 19) uses fixed placement, XS2, IQ1x, selective IQ2, the TP2 pipeline, eight shared CUDA graph buckets, persistent shared starts with learned reminders and `iq1_pf` for one-token IQ1_S rows. Main includes additional default-off experiments. Session migration and restore consistency need [further investigation](docs/BUGS.md#greedy-divergence).
