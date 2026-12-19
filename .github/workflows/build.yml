@@ -53,6 +53,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build g++ ccache
+      - name: Simulate FP4p index score tiles
+        run: python3 engine/tests/index_tile128.py
       - &llama-cpp
         name: llama.cpp (ggml CPU backend, commit pinned in engine/setup.py)
         run: |

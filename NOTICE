@@ -1,0 +1,8 @@
+1CatRT (formerly 1Cat-vLLM V2)
+Copyright (c) 2025-2026 1CatAI and contributors
+Licensed under the Apache License, Version 2.0 (see third_party/1catrt/LICENSE).
+
+Quelle https://github.com/1CatAI/1CatRT/blob/1232761c4a84a85207a166845e8cbd6ed491e360/csrc/sm70/kernels/attention/mla_indexer_v4.cu
+Änderungen in engine/src/ds4/ds4_kernels.cu (index_score_tile128_kernel)
+Die Mode-A-Kachelung und das kooperative Laden der Key-Zeilen wurden für
+FP4p, direkte Zeilenadressen, 128 Threads und FP32-Summen angepasst.

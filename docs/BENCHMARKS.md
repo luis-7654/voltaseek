@@ -1014,3 +1014,34 @@ Das sind logische Bytes. Kleine Matrizen können im L2 liegen.
 Für einen Schritt mit B₁ und B₂ je Form die beiden Zeiten addieren und
 mit der halben Häufigkeit multiplizieren. Vor Übernahme zusätzlich
 warme A/B/B/A-Replays und Greedy-Parität für Solo und Paar prüfen.
+
+## FP4p-Indexer auf Volta mit 128 Keys pro Block
+
+In der von DS4_LIVE_TUNE bezeichneten Datei aktiviert eine eigene Zeile
+`TLLX_LIVE_index_tile128=1` die Variante beim nächsten Request. 0 oder Entfernen
+der Zeile deaktiviert sie. Standard aus. Die Live-Generation trennt die Graphen.
+Der Test betrifft CUDA-Decode mit 32 Köpfen zu 128 Werten und bis zu acht Zeilen
+pro Aufruf, einschließlich der Kandidaten aus Schicht 20. Der bestehende
+Tensor-Core-Pfad hat Vorrang. Prefill und Mehrfachsessions bleiben unverändert.
+
+[1CatRT Mode A](https://github.com/1CatAI/1CatRT/blob/1232761c4a84a85207a166845e8cbd6ed491e360/csrc/sm70/kernels/attention/mla_indexer_v4.cu)
+liefert das Vorbild für die Kachelung. Je 16 Lanes laden 64 zusammenhängende
+Codebytes und vier Skalenbytes. 17 Wörter pro Zeile verteilen die späteren
+Zugriffe auf 32 Shared-Memory-Bänke. FP32-Reihenfolge und Score-Layout bleiben
+erhalten. Zusätzliche Barriere, doppelte Query-Loads und 25.728 Byte Shared
+Memory pro Block können den Vorteil aufheben. Noch keine GPU-Messung.
+
+- CPU mit `python3 engine/tests/index_tile128.py` und g++ mit C++20. Simuliert
+  beide Kerneltexte mit synchronen Phasen und prüft jedes Score-Bit und Padding.
+  GPU-Codegenerierung und Scheduling bleiben offen.
+- Auf einer freien V100 mit aktiviertem Test-Build `cmake --build build --target ds4_index_score_tc`
+  und `build/ds4_index_score_tc`. Der zusätzliche Bytevergleich läuft auf sm_70
+  vor dem bisherigen TC-Benchmark. Dessen Zeiten messen weiter den TC-Vergleich.
+- Im freigegebenen Fenster zuerst Token- und Pair/Solo-Parität prüfen. Dann
+  A/B/A/B im selben Prozess bei identischen Prompts, Seed, Temperatur 0 und
+  konstantem Draft. Mit GPU-Trace aus PR #20 in jeder Phase denselben
+  Abtastabstand verwenden. Nur warme 3+2-Replays, mindestens 20 je Phase und
+  Kontext (20k und 45k). Beide Paare müssen je Kontext den Median der
+  Attention im Sync um mindestens 0,25 ms verbessern, bei höchstens 1 %
+  Verschlechterung von Sync und Decode-Zeit je Token. Abweichungen bei
+  Ausgaben, fehlende Stichproben oder Fehler schließen eine Freigabe aus.

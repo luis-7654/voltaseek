@@ -1739,6 +1739,69 @@ void index_tc_launch(int gx, int gy, cudaStream_t s, const float* q, const float
 
 // a thread a position: its key row (KF: kKvFp4p packed, or BF16) against every head's query (shared memory), relu,
 // weighted sum
+// Adapted from 1CatRT mla_indexer_v4.cu (Apache-2.0, see NOTICE).
+// Mode A's 128 keys and cooperative gather, also for candidate rows.
+// Keep FP4p packed. A 17-word pitch maps consecutive keys to distinct
+// banks for each scalar read, including the four scale bytes.
+__global__ void __launch_bounds__(128) index_score_tile128_kernel(
+    const float* q, const float* w, const uint8_t* kc, int n, const int* cand,
+    int cand_stride, int blk, Rows lim, float* out, long long out_stride) {
+    pdl_wait();
+    pdl_trigger();
+    constexpr int kKTile = 128, HD = 128, heads = 32;
+    constexpr size_t stride = kv_row_bytes(kKvFp4p, HD);
+    __shared__ int s_row_idx[kKTile];
+    __shared__ uint32_t keys[kKTile][17];
+    __shared__ float qs[heads * HD + heads];
+    const int tid = threadIdx.x, t = blockIdx.y, i = blockIdx.x * kKTile + tid;
+    int ln, lk;
+    rows_at(lim, t, ln, lk);
+    int p = i;
+    if (i >= n || (cand && i >= lk * blk)) p = -1;
+    else if (cand) p = cand[(size_t) t * cand_stride + i / blk] * blk + i % blk;
+    s_row_idx[tid] = p < ln ? p : -1;
+    for (int h = 0; h < heads; ++h) qs[h * HD + tid] = q[((size_t) t * heads + h) * HD + tid];
+    if (tid < heads) qs[heads * HD + tid] = w[(size_t) t * 64 + tid];
+    __syncthreads();
+    // Two keys per warp per round. All lanes participate even on the last tile.
+#pragma unroll 4
+    for (int u = 0; u < 16; ++u) {
+        const int row = u * 8 + (tid >> 4), col = tid & 15;
+        const int ridx = s_row_idx[row];
+        if (ridx >= 0) {
+            const uint32_t* src = (const uint32_t*) (kc + (size_t) ridx * stride);
+            keys[row][col] = src[col];
+            if (col == 0) keys[row][16] = src[16];
+        }
+    }
+    __syncthreads();
+    if (i >= n) return;
+    float* o = out + (long long) t * out_stride;
+    if (s_row_idx[tid] < 0) {
+        o[i] = -INFINITY;
+        return;
+    }
+    const uint32_t scales = keys[tid][16];
+    float acc[heads] = {};
+#pragma unroll 2
+    for (int c = 0; c < HD; c += 8) {
+        const uint32_t cw = keys[tid][c / 8];
+        const float ks = ue8m0_val((scales >> (8 * (c / 32))) & 255u);
+        float kv[8];
+#pragma unroll
+        for (int x = 0; x < 8; ++x) kv[x] = e2m1_val14(cw >> (4 * x)) * 16384.0f * ks;
+#pragma unroll
+        for (int h = 0; h < heads; ++h) {
+#pragma unroll
+            for (int x = 0; x < 8; ++x) acc[h] += qs[h * HD + c + x] * kv[x];
+        }
+    }
+    float score = 0.0f;
+#pragma unroll
+    for (int h = 0; h < heads; ++h) score += fmaxf(acc[h], 0.0f) * qs[heads * HD + h];
+    o[i] = score;
+}
+
 template <int HD, int KF>
 __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __restrict__ q, const float* __restrict__ w,
                                                                const uint8_t* __restrict__ kc,
@@ -5187,7 +5250,7 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
 
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
-                 int kfmt, bool tc) {
+                 int kfmt, bool tc, bool tile128) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: lim - the rows the query sees - and the grid its length sets)
     if (hd != 128 || heads > 32 || (kfmt != kKvFp4p && kfmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 index_score: %d heads of %d (keys %d) not covered\n", heads, hd, kfmt);
@@ -5275,6 +5338,13 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
             return;
         }
     }
+#if !defined(MAYA_USE_HIP)
+    if (tile128 && kfmt == kKvFp4p && heads == 32 && T <= 8) {
+        pdl_launch(index_score_tile128_kernel, dim3(cdiv(n, 128), T), 128, 0, s, q, w, (const uint8_t*) k,
+                   n, cand, cand_stride, blk, lim, out, out_stride);
+        return;
+    }
+#endif
     const dim3 grid(cdiv(n, kThreads), T);
 #if defined(MAYA_USE_HIP)
     if (kfmt == kKvFp4p && hd == 128 && heads > 0 && heads <= 32) {
