@@ -81,7 +81,10 @@ int main() {
             for (auto task:tasks) { assert(task.handle.done()); task.handle.destroy(); }
         }
         for (int i=0;i<3*ss;++i) {
-            assert(std::bit_cast<uint32_t>(a[i])==std::bit_cast<uint32_t>(b[i]));
+            if (std::bit_cast<uint32_t>(a[i])!=std::bit_cast<uint32_t>(b[i])) {
+                std::fprintf(stderr,"n=%d sparse=%d i=%d ref=%a tile=%a\n",n,sparse,i,a[i],b[i]);
+                return 1;
+            }
             if (i%ss>=n) assert(a[i]==-99);
             else ++count;
         }
@@ -94,6 +97,6 @@ if "--emit" in sys.argv:
 else:
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "parity"
-        subprocess.run(["g++", "-std=c++20", "-O2", "-fno-strict-aliasing", "-x", "c++",
+        subprocess.run(["g++", "-std=c++20", "-O2", "-ffp-contract=off", "-fno-strict-aliasing", "-x", "c++",
                         "-", "-o", exe], input=cpp, text=True, check=True)
         subprocess.run([exe], check=True)
