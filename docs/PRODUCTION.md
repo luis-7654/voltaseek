@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **19 December 2026, ~19:00 UTC**, and how to build the engine binary. Keys,
+What the production box runs, read on **19 December 2026, ~20:00 UTC**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -17,9 +17,9 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:cl3-9b37ff057a4a` (image id `sha256:0beb2dd08e313b24d706c77cf1a8d55251024735f78911b3e32dc0f6337d0bb2`), production since 19 Dec 2026, 17:23 UTC (container restarted 17:40 UTC after the 4-slot attempt of window 3) |
-| Binary | `/opt/maya/build/maya-ds4`, sha256 **`9b37ff057a4aee1aa5364d3a130fa894617155235ce57339e74ff17dd108f6a9`** |
-| Source of that binary | the tree called `cl3`: `cl1` (`ee53614` + "sf3" overlay, trace-draft cut, 1CatRT attention tile, MoE skinny, Q6_K warp GEMV, Night8 IQ / HC, attention sub-trace) plus runtime kernel plugins, the bit-exact Q6_K repack, prefill switches `DS4_W4_*`, the restore ladder and sparse attention v2. `main`'s `engine/` is that tree merged with the experiment branches of 19 Dec; see below |
+| Image | `tllx-ds4-bridge:main-1b46355` (image id `sha256:8c0ac35accf0e0d51790296e5536ce2e1088f979cf74d45142614d5ed4873d7c`, the `cl3` image with only the binary replaced), production since 19 Dec 2026, 19:32 UTC |
+| Binary | `/opt/maya/build/maya-ds4`, sha256 **`77f35eb8eaf33ff423818025a76a52eb32babc7224bf0462b159c46e72263d5b`**, `maya-ds4 1.2.17 (build ee53614-sf3)`, the `prod-sm70` artifact of `1b46355` (tree identical to `main` at `58217a4`) |
+| Source of that binary | `main` (`58217a4`). Its output is bit-identical to the previous production binary `9b37ff05…` (`cl3`, built on the box): 667 of 667 parity tokens, max Δlogprob 0 (window 4, 19 Dec 2026, 19:36 UTC). New switches on `main` are off unless listed below |
 | Container cpuset | `0-12,14-26,28-40,42-54` (52 logical CPUs; 13, 27, 41, 55 stay free for the host's ZFS ARC threads) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
 | Command line | `maya-ds4 --serve --pack /data/UD-IQ1_M/maya-ds4 --gpus 0,1 --tp 2 --cpu-threads 38 --mmap-experts off --dspark on --dspark-conf 0.30 --vision on --max-context 262144 --parallel 2 --serve --layer-split auto --profile-readonly --no-expert-cache` (started by the image's `serve.py`) |

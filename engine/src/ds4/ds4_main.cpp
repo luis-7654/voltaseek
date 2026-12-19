@@ -1233,6 +1233,12 @@ void start_watchdog(const maya::ds4::Model& m) {
 
 std::vector<int> g_vram_gpus;   // --gpus (empty: every visible GPU): the cards the prompt line's free VRAM is asked of
 
+// The drafts' confidence floor: DS4_DSPARK_CONF from the live-tune file when it has the line, else --dspark-conf.
+static float live_conf(const maya::ds4::Model& m, float start) {
+    const double v = m.live_knob("DS4_DSPARK_CONF", start);
+    return (float) std::max(0.0, std::min(1.0, v));
+}
+
 int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack,
           Lookup* lk, DraftCost* dc) {
     const maya::ds4::Stats s_serve0 = m.stats();   // (DS4_PROF: the whole serve's windows, the shutdown line)
@@ -2783,7 +2789,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool;
                 m.set_logprobs(r.logprobs, close_think ? r.think_end : -1);
                 if (lk != nullptr) lk->trust_req = r.trust;
-                if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
+                if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : live_conf(m, conf_min), r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
                            off, acc, err, r.cum, r.lookup == 0 ? nullptr : lk, dc, solo.phase(in_think), feedback.get(in_think))) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
@@ -3645,7 +3651,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
                 if (L != nullptr) L->trust_req = a.r.trust;
                 const long long lw0 = L ? L->windows : 0, lo0 = L ? L->offered : 0, la0 = L ? L->accepted : 0;
-                const bool round_ok = round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature,
+                const bool round_ok = round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : live_conf(m, conf_min), a.r.temperature,
                                             a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err,
                                             a.r.cum, L, dc, a.solo.phase(a.in_think), a.feedback.get(a.in_think));
                 if (L != nullptr) {
@@ -3777,7 +3783,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     const std::vector<float>& conf = confs[(size_t) i];
                     if (auto* feedback = a.feedback.get(a.in_think))
                         d.resize((size_t) feedback->limit((int) d.size()));
-                    const float cmin = a.r.conf >= 0 ? a.r.conf : conf_min;
+                    const float cmin = a.r.conf >= 0 ? a.r.conf : live_conf(m, conf_min);
                     if (sp != nullptr && a.r.cum < 0) {
                         int n = 0;
                         while (n < (int) d.size() && n < room_all[(size_t) i] - 1 &&
