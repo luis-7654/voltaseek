@@ -6387,6 +6387,14 @@ struct Model::Impl {
             d.attn_scr.max_t = kAttnScratchT;
             d.attn_scr.cap = (int) topk_stride();
             if (!dalloc(d, d.attn_scr.rows, (size_t) kAttnScratchT * topk_stride() * g.hd, err)) return false;
+            if (const char* e = std::getenv("DS4_SPARSE_V2_SPLITS")) {   // (sparse v2's fixed split count: its own
+                const int S = std::atoi(e);                               //  partials, S splits at kWin queries - the
+                if (S >= 1 && S <= 64) {                                  //  shared scratch holds only ~3 there)
+                    const size_t slot = 16 * 512 + 2 * 16;                // (kV2Slot: o[16][512], m[16], l[16])
+                    d.attn_scr.v2_floats = (size_t) S * (size_t) ((g.heads + 15) / 16) * kWin * slot;
+                    if (!dalloc(d, d.attn_scr.v2, d.attn_scr.v2_floats, err)) return false;
+                }
+            }
             d.tks.T = (int) kTksRows, d.tks.P = (int) tks_p(), d.tks.K = g.ix_topk;
             if ((decode_trim & 1) && !(dalloc(d, d.shq8, (size_t) kWin * g.ff, err) &&
                                        dalloc(d, d.shd8, (size_t) kWin * g.ff / 32, err)))

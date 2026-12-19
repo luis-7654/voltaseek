@@ -5941,7 +5941,8 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         scr->rows != nullptr) {
         const size_t floats = (size_t) scr->max_t * (size_t) scr->cap * 512 / 2;   // (its BF16 rows' bytes as floats)
         const int fixed = v2_fixed_splits();
-        const int S = v2_splits(T, heads, floats, v2_blocks(), fixed);
+        const bool own = fixed > 0 && scr->v2 != nullptr;   // (its own partials: room for the fixed count at kWin)
+        const int S = v2_splits(T, heads, own ? scr->v2_floats : floats, v2_blocks(), fixed);
         if (fixed > 0 && S != fixed) {   // (the scratch too small for the fixed count at this T: say so once)
             static std::atomic<int> told{0};
             if (!told.exchange(1))
@@ -5950,7 +5951,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         }
         if (S >= 1) {
             v2_prep(s);
-            float* part = (float*) scr->rows;
+            float* part = own ? scr->v2 : (float*) scr->rows;
             pdl_launch(sparse_v2_kernel, dim3(S, heads / kV2Heads, T), kV2Threads, 0, s, q, win, (const uint8_t*) ckv, sel,
                        sel_stride, a, heads, S, scale, part);
             if (fin != nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->vpp >= 1 && d <= kFinMax * kThreads) {
