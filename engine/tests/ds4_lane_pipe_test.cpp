@@ -1,5 +1,6 @@
 #include "ds4_adaptive.hpp"
 #include "ds4_lane_pipe.hpp"
+#include "ds4_multi_graphs.hpp"
 #include "ds4_step_trace.hpp"
 
 #include <algorithm>
@@ -247,7 +248,75 @@ static void trace_parts_test() {
     REQUIRE(shortened.build(t, layers, 0, tick, &sub) && !shortened.parts);
 }
 
+// DS4_MULTI_PIPE: runs, the most even conversation boundary, each half's first snapshot; DS4_MULTI_GRAPHS' parse and
+// recurrence table
+static void multi_test() {
+    REQUIRE(lp::runs(0, nullptr) == 0 && lp::runs(5, nullptr) == 1);
+    int one[] = {3, 3, 3, 3};
+    REQUIRE(lp::runs(4, one) == 1 && lp::cut_multi(4, one) == 0 && lp::cut_multi(4, nullptr) == 0);
+    int two[] = {1, 1, 1, 0, 0};
+    REQUIRE(lp::runs(5, two) == 2 && lp::cut_multi(5, two) == 3 && lp::cut(5, two) == 3);
+    // four conversations of 4 rows: the middle boundary
+    int four[16];
+    for (int t = 0; t < 16; ++t) four[t] = t / 4;
+    REQUIRE(lp::runs(16, four) == 4 && lp::cut(16, four) == 0 && lp::cut_multi(16, four) == 8);
+    auto a = lp::half(16, four, 8, 0), b = lp::half(16, four, 8, 1);
+    REQUIRE(a.row == 0 && a.n == 8 && a.snapshot == 0 && !a.continuation);
+    REQUIRE(b.row == 8 && b.n == 8 && b.snapshot == 2 && !b.continuation);
+    REQUIRE(lp::runs(b.n, four + b.row) == 2);
+    // 1 + 5 + 2 rows: the boundary at 6 (6 against 2) is more even than the one at 1 (1 against 7)
+    int three[] = {7, 2, 2, 2, 2, 2, 5, 5};
+    REQUIRE(lp::runs(8, three) == 3 && lp::cut_multi(8, three) == 6);
+    b = lp::half(8, three, 6, 1);
+    REQUIRE(b.snapshot == 2 && !b.continuation && b.n == 2);
+    // a tie keeps the earlier boundary
+    int tie[] = {0, 1, 1, 2};
+    REQUIRE(lp::cut_multi(4, tie) == 1 || lp::cut_multi(4, tie) == 3);
+    REQUIRE(lp::cut_multi(4, tie) == 1);
+    // every split of every 2..4 conversation layout: whole conversations each side, the second half's first snapshot
+    // is its first run's index
+    std::mt19937 rng(7);
+    for (int it = 0; it < 2000; ++it) {
+        const int nconv = 2 + (int) (rng() % 3);
+        int seq[16], rows = 0;
+        for (int c = 0; c < nconv && rows < 16; ++c) {
+            const int n = 1 + (int) (rng() % 4);
+            for (int j = 0; j < n && rows < 16; ++j) seq[rows++] = 10 + c;
+        }
+        const int cut = lp::cut_multi(rows, seq);
+        if (lp::runs(rows, seq) < 2) {
+            REQUIRE(cut == 0);
+            continue;
+        }
+        REQUIRE(cut > 0 && cut < rows && seq[cut] != seq[cut - 1]);
+        const auto h = lp::half(rows, seq, cut, 1);
+        REQUIRE(h.snapshot == lp::runs(cut, seq) && !h.continuation);
+        for (int i = 1; i < rows; ++i)   // no boundary is more even
+            if (seq[i] != seq[i - 1]) REQUIRE(std::abs(2 * i - rows) >= std::abs(2 * cut - rows));
+    }
+    namespace mg = ds4_multi_graphs;
+    REQUIRE(mg::parse(nullptr) == -1 && mg::parse("") == -1 && mg::parse("3") == -1 && mg::parse("1x") == -1);
+    REQUIRE(mg::parse("0") == 0 && mg::parse("1\n") == 1 && mg::parse("2 \r\n") == 2);
+    mg::Seen seen;
+    auto key = [](int rows, int split) {
+        lp::GraphKey k{rows, split, 0, 0, 1, true, true, 1, {}};
+        k.layer(4, 64, 64 + split, true);
+        return k;
+    };
+    REQUIRE(!seen.visit(key(8, 4)) && !seen.visit(key(8, 4)) && seen.visit(key(8, 4)) && seen.visit(key(8, 4)));
+    REQUIRE(!seen.visit(key(9, 4)));
+    // kRecent other shapes, each once, push it out: it starts again; clear() forgets all
+    seen.clear();
+    for (int i = 0; i < 3; ++i) seen.visit(key(8, 4));
+    for (int i = 0; i < mg::Seen::kRecent; ++i) REQUIRE(!seen.visit(key(10 + i / 8, 1 + i % 8)));
+    REQUIRE(!seen.visit(key(8, 4)));
+    REQUIRE(!seen.visit(key(8, 4)) && seen.visit(key(8, 4)));
+    seen.clear();
+    REQUIRE(!seen.visit(key(8, 4)));
+}
+
 int main() {
+    multi_test();
     trace_test();
     trace_parts_test();
     adaptive();

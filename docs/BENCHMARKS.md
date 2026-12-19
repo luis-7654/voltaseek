@@ -207,6 +207,45 @@ bitwise equal ordinary logits and equal tokens in all exact passes. Repeat with 
 run a long mixed-width soak. Any unexpected fallback, hang, missing coverage
 or output drift needs investigation before interpreting throughput.
 
+### Several conversations in one step (`DS4_MULTI_GRAPHS`, `DS4_MULTI_PIPE`)
+
+Off by default; both also live (`TLLX_LIVE_multi_graphs`, `TLLX_LIVE_multi_pipe`, read between requests).
+
+**Why.** The production process's DraftCost table on Dec 19 (`gov-sched-2-engine.log`, process from 08:16 to 14:55
+UTC) prices a step of two conversations at 9–12 rows at **150–175 ms** (ctx ≥ 64K, 37–175 rounds each), a solo step at
+4–6 rows at 72–91 ms and at 10–16 rows at 118–156 ms. On Dec 17, before split graphs, a paired step at 8 rows cost
+95–102 ms. A split graph's key names the rows, the cut, both conversations and every layer's compressor completions on
+each side, so a pair's shape seldom repeats; every miss captures (host_timing `prep_cap` 75–90 ms against
+`prep_rep` ~7 ms) and evicts a solo bucket (`buckets=8/8`). Steps of three or more conversations get no cut at all
+(`ds4_lane_pipe::cut` returns 0), so they run unsplit, eager, with the CPU lane in series.
+
+| Switch | Value | What changes | Output |
+|---|---|---|---|
+| `DS4_MULTI_GRAPHS` | 1 (default) | as before: every new multi shape is captured | – |
+| | 0 | a multi step's split window runs eager, no lookup, no capture, no eviction | same launches, same bits |
+| | 2 | replays a resident multi bucket; a missing shape is captured only after it came 3 times among the last 32 multi shapes, into a free bucket or the least recently used multi bucket, never a solo one; else eager | same |
+| `DS4_MULTI_PIPE` | 1 | a step of 3+ conversations is cut at the most even conversation boundary (`cut_multi`); a half that holds several conversations rotates q by each row's position and runs attention a conversation at a time, each with its own snapshot (as the unsplit multi step does); these windows always run eager | must match the unsplit path; **check with `--multi-check` at `--parallel 3/4` before timing** |
+
+Counters: one line per request, `ds4: multi rid=… graph_skips=… graph_captures=… pipe3=…`, next to the `split` line.
+
+Measure in one process (ABAB on ms per round, DraftCost `2 at once` / `3 at once` / `4 at once`, `host_timing`):
+
+```sh
+# live_tune.env, a block each, 240 s of 2 (then 3, 4) concurrent agent loops
+TLLX_LIVE_host_timing=50
+TLLX_LIVE_multi_graphs=1   # control
+TLLX_LIVE_multi_graphs=0   # eager pairs
+TLLX_LIVE_multi_graphs=2   # admission (with TLLX_LIVE_graph_wins=16 for room beside the solo buckets)
+TLLX_LIVE_multi_pipe=1     # 3+ conversations through the pipeline (needs --parallel 3 or 4)
+```
+
+Correctness of `DS4_MULTI_PIPE` before any timing (isolated GPUs, as the multi check above):
+
+```sh
+DS4_LANE_PIPE=1 DS4_MULTI_PIPE=1 timeout -k 30s 30m maya-ds4 "${common[@]}" \
+  --no-expert-cache --parallel 4 --multi-check --dspark on --n 128
+```
+
 ### Resident TP2 benchmark
 
 Use the test CLI on isolated GPUs. The model loads once, with a read-only
