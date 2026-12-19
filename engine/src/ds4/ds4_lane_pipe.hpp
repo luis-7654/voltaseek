@@ -29,10 +29,35 @@ inline int cut(int rows, const int* seq) {
     return boundary ? boundary : (rows + 1) / 2;
 }
 
+// A step's runs: one conversation's consecutive rows each (a solo window is one run).
+inline int runs(int rows, const int* seq) {
+    if (rows < 1) return 0;
+    int n = 1;
+    if (seq)
+        for (int i = 1; i < rows; ++i) n += seq[i] != seq[i - 1];
+    return n;
+}
+
+// DS4_MULTI_PIPE (off by default): a step of three or more conversations is cut too, at the conversation boundary
+// that leaves the two halves the most even (the earlier one on a tie), so each half keeps whole conversations and
+// the second half depends on none of the first half's K/V.  0: no boundary (one conversation).
+inline int cut_multi(int rows, const int* seq) {
+    if (rows < 2 || !seq) return 0;
+    int best = 0, gap = rows + 1;
+    for (int i = 1; i < rows; ++i)
+        if (seq[i] != seq[i - 1]) {
+            const int d = i > rows - i ? i - (rows - i) : (rows - i) - i;
+            if (d < gap) gap = d, best = i;
+        }
+    return best;
+}
+
+// The second half's snapshot is the run index of its first row (a verify window's backups are kept per run, in
+// row order): 1 for two conversations, as before; a run's own index when the first half holds several.
 inline Half half(int rows, const int* seq, int split, int side) {
     if (!side) return {0, split, 0, false};
-    const bool independent = seq && seq[split] != seq[0];
-    return {split, rows - split, independent ? 1 : 0, !independent};
+    const bool independent = seq && seq[split] != seq[split - 1];
+    return {split, rows - split, independent ? runs(split, seq) : 0, !independent};
 }
 
 // Post A0, B0. Finish A0 before A1 and B0 before B1, etc. Both ranks

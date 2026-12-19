@@ -14,6 +14,7 @@
 #include "ds4_model.hpp"
 #include "ds4_iq_stats.hpp"
 #include "ds4_lane_pipe.hpp"
+#include "ds4_multi_graphs.hpp"
 #include "ds4_adaptive.hpp"
 #include "ds4_borrow.hpp"
 #include "ds4_cache_swap.hpp"
@@ -2129,6 +2130,19 @@ struct Model::Impl {
     int lane_pf_bad[2] = {0, 0};         // [rank] a post refused: the rest of that rank's posts eager
     long lane_pf_launched[2] = {0, 0};   // [rank] graphs launched this window
     int graph_wins_live = 0;             // (w9host) TLLX_LIVE_graph_wins=N: the graph buckets (8 .. 64; 0: the start's)
+    // DS4_MULTI_GRAPHS / TLLX_LIVE_multi_graphs=0|1|2 (ds4_multi_graphs.hpp): a multi step's split windows - 1 (the
+    // default, as before) captures every new shape, 0 runs them eager, 2 replays resident multi buckets and captures a
+    // shape once it recurred, never in place of a solo bucket.  The same launches whichever way: the same output
+    int multi_graphs = ds4_multi_graphs::env_mode();
+    ds4_multi_graphs::Seen multi_seen;
+    // DS4_MULTI_PIPE / TLLX_LIVE_multi_pipe=1 (off by default): a step of three or more conversations through the TP2
+    // pipeline too, cut at the most even conversation boundary (ds4_lane_pipe::cut_multi); its split windows run
+    // eager (the graph key names two conversations at most).  Off: such a step runs unsplit, as before
+    static bool multi_pipe_env() {
+        const char* v = ds4_env("DS4_MULTI_PIPE");
+        return v != nullptr && std::atoi(v) != 0;
+    }
+    bool multi_pipe = multi_pipe_env();
     // (w9host) TLLX_LIVE_head_poll_us=N (1 .. 2000; 0 off): the decode window's head wait - ~50-65 ms a round on the
     // serve thread - polls the head stream every N us asleep in between, instead of cudaStreamSynchronize, which
     // with the runtime's default (auto: spin while contexts <= CPUs) keeps a logical CPU busy for the whole wait.  The
@@ -2672,6 +2686,8 @@ struct Model::Impl {
         bool sv2_new = false;   // (w7sparse: TLLX_LIVE_sparse_v2)
         int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
+        int mg_new = -1;          // (TLLX_LIVE_multi_graphs; -1: DS4_MULTI_GRAPHS)
+        int mp_new = -1;          // (TLLX_LIVE_multi_pipe; -1: DS4_MULTI_PIPE)
         unsigned ht_new = 0;      // (w9host: TLLX_LIVE_host_timing)
         int poll_new = 0;         // (w9host: TLLX_LIVE_head_poll_us)
         int steal_new = 0, lane_workers_new = 0;   // (w10lane: TLLX_LIVE_lane_steal, TLLX_LIVE_lane_workers)
@@ -2837,6 +2853,9 @@ struct Model::Impl {
                 const int n = std::atoi(v);
                 wins_new = n > 0 ? std::max(8, std::min(64, n)) : 0;
             } else if (std::strcmp(k, "TLLX_LIVE_host_timing") == 0) ht_new = ds4_trace::interval(v);
+            else if (std::strcmp(k, "TLLX_LIVE_multi_graphs") == 0) mg_new = ds4_multi_graphs::parse(v);
+            else if (std::strcmp(k, "TLLX_LIVE_multi_pipe") == 0)
+                mp_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_head_poll_us") == 0) poll_new = std::max(0, std::min(2000, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_steal") == 0)   // (w10lane: 0 off, k >= 1 while k left)
                 steal_new = std::max(0, std::min(4096, std::atoi(v)));
@@ -2985,6 +3004,15 @@ struct Model::Impl {
             ht_every = ht_new;
             if (poll_new != head_poll_us) std::fprintf(stderr, "ds4: TLLX_LIVE_head_poll_us=%d\n", poll_new);
             head_poll_us = poll_new;
+            const int mg = mg_new >= 0 ? mg_new : ds4_multi_graphs::env_mode();
+            if (mg != multi_graphs) {
+                std::fprintf(stderr, "ds4: TLLX_LIVE_multi_graphs=%d\n", mg);
+                multi_seen.clear();
+            }
+            multi_graphs = mg;
+            const bool mp = mp_new >= 0 ? mp_new != 0 : multi_pipe_env();
+            if (mp != multi_pipe) std::fprintf(stderr, "ds4: TLLX_LIVE_multi_pipe=%d\n", int(mp));
+            multi_pipe = mp;
         }
         n8_hc = hc_new;
         n8_pair = pair_new;
@@ -28060,7 +28088,10 @@ struct Model::Impl {
                 member(l, 0).dev != groups[0].mem[0] || member(l, 1).dev != groups[0].mem[1])
                 return 0;
         }
-        return ds4_lane_pipe::cut(T, wp.nrow ? wp.rseq : nullptr);
+        const int c = ds4_lane_pipe::cut(T, wp.nrow ? wp.rseq : nullptr);
+        if (c || !wp.nrow || !multi_pipe) return c;
+        // (DS4_MULTI_PIPE: three or more conversations, cut at the most even boundary between two of them)
+        return ds4_lane_pipe::runs(T, wp.rseq) > 2 ? ds4_lane_pipe::cut_multi(T, wp.rseq) : 0;
 #endif
     }
 
@@ -28511,6 +28542,22 @@ struct Model::Impl {
         if (victim->key.split) ++st.lane_graph_evictions;
         drop_graph(*victim);
         return *victim;
+    }
+    // (DS4_MULTI_GRAPHS=2) a bucket for a multi step's shape: a free one, a new one under the budget, else the least
+    // recently used multi bucket - never a solo bucket (null: none, the window runs eager)
+    GraphWin* new_multi_graph() {
+        for (auto& w : gwins) if (w.mem.empty()) return &w;
+        if (gwins.size() < (size_t) wins_max()) {
+            gwins.emplace_back();
+            return &gwins.back();
+        }
+        GraphWin* v = nullptr;
+        for (auto& w : gwins)
+            if (w.key.split && w.key.multi && &w != lane_active && (v == nullptr || w.used < v->used)) v = &w;
+        if (v == nullptr) return nullptr;
+        ++st.lane_graph_evictions;
+        drop_graph(*v);
+        return v;
     }
     GraphWin gscratch;   // (a recap's capture: the window's second traversal, recorded into graphs - a shape that
                          //  left its bucket promotes this, its window the bucket's first run)
@@ -29684,6 +29731,12 @@ struct Model::Impl {
         const int64_t pb = wp.nrow ? wp.rpos[cut] : p0 + cut;
         for (auto& b : gwins)   // (w9host: a bucket a pipelined fill refused - its last launches long synced now)
             if (b.stale) drop_graph(b);
+        // (DS4_MULTI_PIPE: three or more conversations - the key names two - and DS4_MULTI_GRAPHS=0: eager split)
+        if (wp.nrow && (multi_graphs == ds4_multi_graphs::kEager || ds4_lane_pipe::runs(T, wp.rseq) > 2)) {
+            lane_skip = true;
+            ++st.multi_graph_skips;
+            return nullptr;
+        }
         if (!graphs_armed || !graphs_env() || pa < kGraphFirstPos || pb < kGraphFirstPos ||
             !idle_ev.empty() || x_early || sync_decode || lane_picks || ln_win || ln_zc_nowait ||
             lane_failures >= 3 || lane_recaps > graphs_recap_max() ||
@@ -29708,7 +29761,17 @@ struct Model::Impl {
         }
         hit = w != nullptr;
         if (!hit) {
-            w = &new_graph(true);
+            if (wp.nrow && multi_graphs == ds4_multi_graphs::kSeen) {   // (DS4_MULTI_GRAPHS=2: a shape that came back,
+                GraphWin* v = multi_seen.visit(key) ? new_multi_graph() : nullptr;   //  never a solo bucket's room)
+                if (v == nullptr) {
+                    lane_skip = true;
+                    ++st.multi_graph_skips;
+                    return nullptr;
+                }
+                ++st.multi_graph_captures;
+                w = v;
+            } else
+                w = &new_graph(true);
             w->key = std::move(key);
             w->mem.resize(4 * g.nl);
             w->pending.resize(w->mem.size());
@@ -30727,6 +30790,9 @@ struct Model::Impl {
         //  rows are one run)
         const bool ma =
             !half && multi_attn && wp.nrow > 0 && d.mext != nullptr && ma_plan(wp.rseq, wp.rpos, T, g.win, l.mtp, d.mplan);
+        // (DS4_MULTI_PIPE: a pipeline half that holds several conversations - q rotated by each row's own position,
+        //  each conversation's rows through attn_core as a run of their own, its own snapshot)
+        const bool hruns = half && wp.nrow > 0 && ds4_lane_pipe::runs(T, wp.rseq + half->row) > 1;
         // (MAYA_DS4_ATTN_OL: a single conversation's window, one GPU, the hc mixes not on st2 - its KV / indexer
         // chain beside the q side's GEMVs, the same kernels the same bits, joined before the sparse attention)
         static const bool attn_ol_on = [] {
@@ -30828,7 +30894,7 @@ struct Model::Impl {
             fr.pos = (int) p0;
             fr.vpp = NHL;
             fr.freqs = freqs;
-            if (wp.nrow == 0 || half) {
+            if ((wp.nrow == 0 || half) && !hruns) {
                 if (fin_fold && kv_one && !l.mtp) {   // (DS4_FIN_FOLD: attn_core's kv_rows launch rotates q)
                     d.q_fin = fr;
                     d.q_fin_n = T * NHL;
@@ -30836,9 +30902,10 @@ struct Model::Impl {
                     if (ol) CK(cudaEventRecord(d.ol_q, s));   // (re-record: the rotation reads wq_b's output)
                 } else
                     finish(d.q, T * NHL, HD, HD, fr, s);
-            } else if (ma) {   // (DS4_MULTI_ATTN: every row by its own position, one launch)
+            } else if (ma || hruns) {   // (DS4_MULTI_ATTN, DS4_MULTI_PIPE: every row by its own position, one launch)
                 FinishRows fp;
-                for (int t = 0; t < T; ++t) fp.pos[t] = (int) wp.rpos[t];
+                const int r0h = half ? half->row : 0;
+                for (int t = 0; t < T; ++t) fp.pos[t] = (int) wp.rpos[r0h + t];
                 if (!finish_rows(d.q, T * NHL, HD, HD, fr, fp, s)) {
                     err = "DS4_MULTI_ATTN: q's rotation refused";
                     return false;
@@ -30851,7 +30918,17 @@ struct Model::Impl {
         }
         prof_mark(d, 9);   // (DS4_PROF: the attention's input GEMVs, q's norm, wq_b and its rotation)
         if (!trace_sub(l, half, ds4_trace::SubProj, s)) return false;
-        if (half) {
+        if (hruns) {   // (DS4_MULTI_PIPE: the half's conversations a run each, as the multi step's loop below)
+            const int* rs = wp.rseq + half->row;
+            for (int t = 0, k = half->snapshot; t < T; ++k) {
+                int u = t + 1;
+                while (u < T && rs[u] == rs[t]) ++u;
+                const ds4_lane_pipe::Half run{half->row, half->n, k, false};
+                if (!attn_core(l, mi, d, wp.rpos[half->row + t], u - t, t, wp, attn_seq(L0, mi, rs[t]), err, k, &run))
+                    return false;
+                t = u;
+            }
+        } else if (half) {
             const AttnSeq state = wp.nrow ? attn_seq(L0, mi, wp.rseq[half->row]) : attn_bound(l);
             if (!attn_core(l, mi, d, p0, T, 0, wp, state, err, half->snapshot, half)) return false;
         } else if (wp.nrow == 0) {
@@ -31909,6 +31986,7 @@ struct Model::Impl {
             for (int i = 0; i < n; ++i) sqs[(size_t) sv[i]].pos += lens[i];
             st.tokens += T;
             if (wp.lane_cut && n == 2) ++st.lane_pipe_pairs;
+            if (wp.lane_cut && n > 2) ++st.multi_pipe_steps;
             if (wp.lane_cut) lane_finish(T, wp.rpos[0], wp, now_ms() - tl);
             const double ht_tick_start = host_timing ? now_ms() : 0;
             cache_tick(T);

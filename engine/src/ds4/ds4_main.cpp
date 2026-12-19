@@ -3219,6 +3219,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                  (long long)(se.lane_graph_invalidations-a.sd.lane_graph_invalidations),
                                  (long long)(se.lane_graph_fallbacks-a.sd.lane_graph_fallbacks),
                                  (long long)(se.lane_post_swap-a.sd.lane_post_swap));
+                // (DS4_MULTI_GRAPHS / DS4_MULTI_PIPE: the multi steps' eager split windows, recurring shapes captured,
+                //  windows of three or more conversations through the pipeline - over the request's decode)
+                if (se.multi_graph_skips != a.sd.multi_graph_skips || se.multi_graph_captures != a.sd.multi_graph_captures ||
+                    se.multi_pipe_steps != a.sd.multi_pipe_steps)
+                    std::fprintf(stderr, "ds4: multi rid=%lld graph_skips=%lld graph_captures=%lld pipe3=%lld\n", a.r.rid,
+                                 (long long) (se.multi_graph_skips - a.sd.multi_graph_skips),
+                                 (long long) (se.multi_graph_captures - a.sd.multi_graph_captures),
+                                 (long long) (se.multi_pipe_steps - a.sd.multi_pipe_steps));
                 const long long ex = (long long) (se.experts - a.sd.experts);
                 const long long cx = (long long) (se.cpu_experts - a.sd.cpu_experts);
                 std::fprintf(stderr, "maya ds4 serve: anatomy rid=%lld rounds=%.0f wall_ms=%.1f cpu_lane_ms=%.2f "
@@ -4688,6 +4696,7 @@ int check_opt15(maya::ds4::Model& m, const std::vector<int>& ids, int n, uint64_
 
 int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int bench_rows = -1) {
     const auto prior_pairs = m.stats().lane_pipe_pairs;
+    const auto prior_multi = m.stats().multi_pipe_steps;   // (DS4_MULTI_PIPE: windows of 3+ conversations)
     const auto prior_replays = m.stats().lane_graph_pairs;
     const auto prior_fallbacks = m.stats().lane_graph_fallbacks;
     const char* fly = ds4_env("DS4_FLY_WINDOW");
@@ -4784,15 +4793,19 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
         }
     }
     const char* pipe_mode = ds4_env("DS4_LANE_PIPE");
-    const bool expect_pairs = bench_rows < 0 ? pipe_mode && std::strcmp(pipe_mode, "1") == 0 : bench_rows == 2;
-    const auto pairs = m.stats().lane_pipe_pairs - prior_pairs;
+    // (DS4_MULTI_PIPE=1 with 3+ conversations: every step through the pipeline as well, its windows eager)
+    const char* multi_pipe_mode = ds4_env("DS4_MULTI_PIPE");
+    const bool multi_pipe = N > 2 && multi_pipe_mode && std::atoi(multi_pipe_mode) != 0;
+    const bool expect_pairs = bench_rows < 0 ? pipe_mode && std::strcmp(pipe_mode, "1") == 0 && (N == 2 || multi_pipe)
+                                             : bench_rows == 2;
+    const auto pairs = multi_pipe ? m.stats().multi_pipe_steps - prior_multi : m.stats().lane_pipe_pairs - prior_pairs;
     if (expect_pairs && pairs != n - 1) {
         std::fprintf(stderr, "multi check: expected %d pipelined pair windows, saw %lld\n",
                      n - 1, (long long) pairs);
         return 1;
     }
     const char* split_graphs = ds4_env("DS4_LANE_PIPE_GRAPHS");
-    const bool require_replay = bench_rows < 0 && expect_pairs && split_graphs && !std::strcmp(split_graphs, "1");
+    const bool require_replay = bench_rows < 0 && expect_pairs && !multi_pipe && split_graphs && !std::strcmp(split_graphs, "1");
     const auto pair_hits = m.stats().lane_graph_pairs - prior_replays;
     if (require_replay) {
         std::printf("multi check: %lld ordinary paired split graph replays\n", (long long) pair_hits);

@@ -129,6 +129,9 @@ struct Stats {
     int64_t lane_graph_pairs = 0;   // replays with two independent conversations
     int64_t lane_graph_invalidations = 0, lane_graph_evictions = 0, lane_graph_fallbacks = 0;
     int64_t lane_shifted = 0, lane_graph_skips = 0, lane_post_swap = 0;
+    // DS4_MULTI_GRAPHS / DS4_MULTI_PIPE (--parallel): multi steps' split windows run eager by the mode (skips), shapes
+    // captured after they recurred (mode 2), and completed windows of three or more conversations through the pipeline
+    int64_t multi_graph_skips = 0, multi_graph_captures = 0, multi_pipe_steps = 0;
     int64_t lane_graph_launches = 0;   // individual half-layer launches, including first use
     int64_t experts = 0, cpu_experts = 0;   // routed experts run, and how many of them on the CPU lane
     int64_t lane_rows = 0, lane_rc_gu = 0, lane_rc_dn = 0;   // IQ lane rows (entry x tokens); of them on a recoded gate/up, down
