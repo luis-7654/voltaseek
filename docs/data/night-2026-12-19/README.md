@@ -24,7 +24,8 @@ Raw data behind "Production A/B on the Broadwell box (Dec 19, 2026)" in [docs/BE
 | `pr14-…-044347` | ABAB in one process | `TLLX_LIVE_iq2_fast2`, `TLLX_LIVE_iq1_pf` (A = 0, B = 1), 2 pairs each |
 | `pr14pf-…-053116` | ABAB in one process | `TLLX_LIVE_iq1_pf`, 3 pairs |
 | `iq1pf-…-080432` | smoke test | production restart with `MAYA_DS4_IQ1_PF=1` (cold) |
+| `warmpf-…-082453` | warm run, no restart | production with `iq1_pf`: discarded warm-up, then three repeats |
 
-Windows `pr14*` and `iq1pf` ran the image `pr14live-57e4305`: engine binary `57e43058…`, built from the production
+Windows `pr14*`, `iq1pf` and `warmpf` ran the image `pr14live-57e4305`: engine binary `57e43058…`, built from the production
 source plus this branch's CPU changes (`perf/iq1-pf-live`). Its `.nv_fatbin` is byte-identical to the previous
 production binary `e170d2a3…`.

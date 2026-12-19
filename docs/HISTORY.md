@@ -67,3 +67,5 @@ Times in UTC, 2026.
   ABAB in one process on CPU-lane ms. [Results](BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026).
 * 08:16 UTC: `iq1_pf` from PR #14 went live (`MAYA_DS4_IQ1_PF=1`, mean −4.1 % lane over five pairs). GPU code
   unchanged.
+* 08:28–08:34 UTC warm production run with `iq1_pf`: inside the spread of the previous build's warm runs across restarts
+  (thinking 43.5 tok/s, lane 40 ms). README table updated.
