@@ -1,0 +1,584 @@
+{
+ "aggregate": {
+  "requests": 20,
+  "round_ms_median": 86.7,
+  "cpu_lane_ms_median": 38.83,
+  "cpu_share": 0.1735,
+  "draft_ms_median": 3.67,
+  "prefill_tok_s": 519.9,
+  "thinking": {
+   "tok_s": 45.63,
+   "ms_round": 80.35,
+   "rows": 4.64,
+   "tok_round": 3.666,
+   "acceptance": 0.732,
+   "rounds": 904
+  },
+  "other": {
+   "tok_s": 61.83,
+   "ms_round": 89.62,
+   "rows": 6.15,
+   "tok_round": 5.541,
+   "acceptance": 0.881,
+   "rounds": 567
+  }
+ },
+ "requests": [
+  {
+   "rid": 6,
+   "prompt": 28,
+   "reused": 0,
+   "read": 28,
+   "read_ms": 691,
+   "gen": 9,
+   "gen_ms": 249,
+   "tps": 36.15,
+   "running": 0,
+   "other": {
+    "rounds": 4,
+    "ms": 247.598,
+    "offered": 7,
+    "accepted": 5
+   },
+   "rounds": 4,
+   "round_ms": 62.2,
+   "cpu_ms": 28.83,
+   "draft_ms": 3.75,
+   "experts": 2820,
+   "cpu_experts": 511
+  },
+  {
+   "rid": 7,
+   "prompt": 124,
+   "reused": 0,
+   "read": 124,
+   "read_ms": 1681,
+   "gen": 1500,
+   "gen_ms": 33463,
+   "tps": 44.83,
+   "running": 0,
+   "thinking": {
+    "rounds": 424,
+    "ms": 33406.814,
+    "offered": 1457,
+    "accepted": 1075
+   },
+   "rounds": 424,
+   "round_ms": 78.9,
+   "cpu_ms": 42.34,
+   "draft_ms": 3.67,
+   "experts": 470520,
+   "cpu_experts": 94082
+  },
+  {
+   "rid": 8,
+   "prompt": 65,
+   "reused": 0,
+   "read": 65,
+   "read_ms": 809,
+   "gen": 700,
+   "gen_ms": 11796,
+   "tps": 59.34,
+   "running": 0,
+   "other": {
+    "rounds": 130,
+    "ms": 11771.755,
+    "offered": 638,
+    "accepted": 569
+   },
+   "rounds": 130,
+   "round_ms": 90.7,
+   "cpu_ms": 57.65,
+   "draft_ms": 3.71,
+   "experts": 190170,
+   "cpu_experts": 42077
+  },
+  {
+   "rid": 9,
+   "prompt": 1691,
+   "reused": 0,
+   "read": 1691,
+   "read_ms": 5657,
+   "gen": 900,
+   "gen_ms": 8388,
+   "tps": 107.3,
+   "running": 0,
+   "other": {
+    "rounds": 61,
+    "ms": 8369.372,
+    "offered": 842,
+    "accepted": 838
+   },
+   "rounds": 11,
+   "round_ms": 762.5,
+   "cpu_ms": 569.29,
+   "draft_ms": 3.76,
+   "experts": 217215,
+   "cpu_experts": 39219
+  },
+  {
+   "rid": 10,
+   "prompt": 57274,
+   "reused": 0,
+   "read": 57274,
+   "read_ms": 88312,
+   "gen": 300,
+   "gen_ms": 6720,
+   "tps": 44.64,
+   "running": 0,
+   "thinking": {
+    "rounds": 44,
+    "ms": 3868.605,
+    "offered": 156,
+    "accepted": 105
+   },
+   "other": {
+    "rounds": 36,
+    "ms": 2834.994,
+    "offered": 131,
+    "accepted": 114
+   },
+   "rounds": 76,
+   "round_ms": 88.4,
+   "cpu_ms": 40.38,
+   "draft_ms": 3.77,
+   "experts": 91980,
+   "cpu_experts": 15062
+  },
+  {
+   "rid": 11,
+   "prompt": 57306,
+   "reused": 57273,
+   "read": 33,
+   "read_ms": 582,
+   "gen": 500,
+   "gen_ms": 12403,
+   "tps": 40.31,
+   "running": 0,
+   "thinking": {
+    "rounds": 70,
+    "ms": 5385.777,
+    "offered": 252,
+    "accepted": 179
+   },
+   "other": {
+    "rounds": 94,
+    "ms": 6992.704,
+    "offered": 245,
+    "accepted": 156
+   },
+   "rounds": 153,
+   "round_ms": 81.1,
+   "cpu_ms": 42.18,
+   "draft_ms": 3.69,
+   "experts": 166005,
+   "cpu_experts": 31482
+  },
+  {
+   "rid": 12,
+   "prompt": 57307,
+   "reused": 57273,
+   "read": 34,
+   "read_ms": 606,
+   "gen": 500,
+   "gen_ms": 11947,
+   "tps": 41.85,
+   "running": 0,
+   "thinking": {
+    "rounds": 73,
+    "ms": 6051.91,
+    "offered": 238,
+    "accepted": 176
+   },
+   "other": {
+    "rounds": 68,
+    "ms": 5871.164,
+    "offered": 253,
+    "accepted": 182
+   },
+   "rounds": 136,
+   "round_ms": 87.8,
+   "cpu_ms": 38.63,
+   "draft_ms": 3.7,
+   "experts": 158520,
+   "cpu_experts": 24874
+  },
+  {
+   "rid": 13,
+   "prompt": 57307,
+   "reused": 57273,
+   "read": 34,
+   "read_ms": 606,
+   "gen": 500,
+   "gen_ms": 10187,
+   "tps": 49.08,
+   "running": 0,
+   "thinking": {
+    "rounds": 62,
+    "ms": 4789.192,
+    "offered": 227,
+    "accepted": 187
+   },
+   "other": {
+    "rounds": 65,
+    "ms": 5374.506,
+    "offered": 243,
+    "accepted": 185
+   },
+   "rounds": 124,
+   "round_ms": 82.2,
+   "cpu_ms": 43.64,
+   "draft_ms": 3.71,
+   "experts": 149100,
+   "cpu_experts": 27244
+  },
+  {
+   "rid": 14,
+   "prompt": 1009,
+   "reused": 0,
+   "read": 1009,
+   "read_ms": 2828,
+   "gen": 77,
+   "gen_ms": 1576,
+   "tps": 48.87,
+   "running": 0,
+   "thinking": {
+    "rounds": 3,
+    "ms": 409.987,
+    "offered": 14,
+    "accepted": 14
+   },
+   "other": {
+    "rounds": 10,
+    "ms": 1161.539,
+    "offered": 60,
+    "accepted": 50
+   },
+   "rounds": 13,
+   "round_ms": 121.2,
+   "cpu_ms": 44.19,
+   "draft_ms": 3.7,
+   "experts": 21465,
+   "cpu_experts": 2591
+  },
+  {
+   "rid": 15,
+   "prompt": 2986,
+   "reused": 1009,
+   "read": 1977,
+   "read_ms": 3986,
+   "gen": 68,
+   "gen_ms": 1266,
+   "tps": 53.71,
+   "running": 0,
+   "thinking": {
+    "rounds": 5,
+    "ms": 467.635,
+    "offered": 14,
+    "accepted": 9
+   },
+   "other": {
+    "rounds": 9,
+    "ms": 794.855,
+    "offered": 47,
+    "accepted": 45
+   },
+   "rounds": 13,
+   "round_ms": 97.4,
+   "cpu_ms": 33.92,
+   "draft_ms": 3.65,
+   "experts": 19065,
+   "cpu_experts": 2100
+  },
+  {
+   "rid": 16,
+   "prompt": 6034,
+   "reused": 2986,
+   "read": 3048,
+   "read_ms": 7242,
+   "gen": 153,
+   "gen_ms": 2926,
+   "tps": 52.28,
+   "running": 0,
+   "thinking": {
+    "rounds": 26,
+    "ms": 2247.805,
+    "offered": 111,
+    "accepted": 77
+   },
+   "other": {
+    "rounds": 8,
+    "ms": 671.3,
+    "offered": 45,
+    "accepted": 42
+   },
+   "rounds": 33,
+   "round_ms": 88.7,
+   "cpu_ms": 37.95,
+   "draft_ms": 3.67,
+   "experts": 47085,
+   "cpu_experts": 5715
+  },
+  {
+   "rid": 17,
+   "prompt": 8976,
+   "reused": 6034,
+   "read": 2942,
+   "read_ms": 8058,
+   "gen": 156,
+   "gen_ms": 3137,
+   "tps": 49.73,
+   "running": 0,
+   "thinking": {
+    "rounds": 27,
+    "ms": 2348.228,
+    "offered": 105,
+    "accepted": 79
+   },
+   "other": {
+    "rounds": 9,
+    "ms": 781.893,
+    "offered": 46,
+    "accepted": 41
+   },
+   "rounds": 35,
+   "round_ms": 89.6,
+   "cpu_ms": 33.97,
+   "draft_ms": 3.68,
+   "experts": 46455,
+   "cpu_experts": 5678
+  },
+  {
+   "rid": 18,
+   "prompt": 11252,
+   "reused": 8976,
+   "read": 2276,
+   "read_ms": 5699,
+   "gen": 101,
+   "gen_ms": 1893,
+   "tps": 53.36,
+   "running": 0,
+   "thinking": {
+    "rounds": 16,
+    "ms": 1171.476,
+    "offered": 53,
+    "accepted": 33
+   },
+   "other": {
+    "rounds": 9,
+    "ms": 716.209,
+    "offered": 45,
+    "accepted": 43
+   },
+   "rounds": 25,
+   "round_ms": 75.7,
+   "cpu_ms": 29.62,
+   "draft_ms": 3.66,
+   "experts": 30645,
+   "cpu_experts": 3389
+  },
+  {
+   "rid": 19,
+   "prompt": 14125,
+   "reused": 11252,
+   "read": 2873,
+   "read_ms": 6756,
+   "gen": 105,
+   "gen_ms": 1932,
+   "tps": 54.35,
+   "running": 0,
+   "thinking": {
+    "rounds": 16,
+    "ms": 1210.593,
+    "offered": 58,
+    "accepted": 37
+   },
+   "other": {
+    "rounds": 9,
+    "ms": 715.543,
+    "offered": 45,
+    "accepted": 43
+   },
+   "rounds": 25,
+   "round_ms": 77.3,
+   "cpu_ms": 31.34,
+   "draft_ms": 3.67,
+   "experts": 31845,
+   "cpu_experts": 3681
+  },
+  {
+   "rid": 20,
+   "prompt": 16561,
+   "reused": 14125,
+   "read": 2436,
+   "read_ms": 6154,
+   "gen": 133,
+   "gen_ms": 2170,
+   "tps": 61.3,
+   "running": 0,
+   "thinking": {
+    "rounds": 18,
+    "ms": 1442.861,
+    "offered": 79,
+    "accepted": 62
+   },
+   "other": {
+    "rounds": 9,
+    "ms": 720.212,
+    "offered": 45,
+    "accepted": 44
+   },
+   "rounds": 26,
+   "round_ms": 83.4,
+   "cpu_ms": 36.7,
+   "draft_ms": 3.65,
+   "experts": 37410,
+   "cpu_experts": 4705
+  },
+  {
+   "rid": 21,
+   "prompt": 18988,
+   "reused": 16561,
+   "read": 2427,
+   "read_ms": 5556,
+   "gen": 158,
+   "gen_ms": 3340,
+   "tps": 47.31,
+   "running": 0,
+   "thinking": {
+    "rounds": 31,
+    "ms": 2653.298,
+    "offered": 128,
+    "accepted": 83
+   },
+   "other": {
+    "rounds": 8,
+    "ms": 677.758,
+    "offered": 40,
+    "accepted": 36
+   },
+   "rounds": 38,
+   "round_ms": 87.9,
+   "cpu_ms": 44.83,
+   "draft_ms": 3.69,
+   "experts": 51390,
+   "cpu_experts": 6806
+  },
+  {
+   "rid": 22,
+   "prompt": 21642,
+   "reused": 18988,
+   "read": 2654,
+   "read_ms": 6513,
+   "gen": 152,
+   "gen_ms": 2688,
+   "tps": 56.55,
+   "running": 0,
+   "thinking": {
+    "rounds": 24,
+    "ms": 1951.728,
+    "offered": 114,
+    "accepted": 76
+   },
+   "other": {
+    "rounds": 9,
+    "ms": 729.503,
+    "offered": 45,
+    "accepted": 43
+   },
+   "rounds": 29,
+   "round_ms": 92.7,
+   "cpu_ms": 40.62,
+   "draft_ms": 3.67,
+   "experts": 47385,
+   "cpu_experts": 5768
+  },
+  {
+   "rid": 23,
+   "prompt": 24555,
+   "reused": 21642,
+   "read": 2913,
+   "read_ms": 6711,
+   "gen": 140,
+   "gen_ms": 2379,
+   "tps": 58.85,
+   "running": 0,
+   "thinking": {
+    "rounds": 21,
+    "ms": 1714.12,
+    "offered": 98,
+    "accepted": 70
+   },
+   "other": {
+    "rounds": 8,
+    "ms": 657.675,
+    "offered": 40,
+    "accepted": 40
+   },
+   "rounds": 28,
+   "round_ms": 85.0,
+   "cpu_ms": 39.02,
+   "draft_ms": 3.67,
+   "experts": 41340,
+   "cpu_experts": 5140
+  },
+  {
+   "rid": 24,
+   "prompt": 26820,
+   "reused": 24555,
+   "read": 2265,
+   "read_ms": 5264,
+   "gen": 154,
+   "gen_ms": 2654,
+   "tps": 58.02,
+   "running": 0,
+   "thinking": {
+    "rounds": 20,
+    "ms": 1642.735,
+    "offered": 86,
+    "accepted": 64
+   },
+   "other": {
+    "rounds": 12,
+    "ms": 1003.645,
+    "offered": 60,
+    "accepted": 57
+   },
+   "rounds": 31,
+   "round_ms": 85.6,
+   "cpu_ms": 36.02,
+   "draft_ms": 3.66,
+   "experts": 44115,
+   "cpu_experts": 5398
+  },
+  {
+   "rid": 25,
+   "prompt": 29483,
+   "reused": 26820,
+   "read": 2663,
+   "read_ms": 7025,
+   "gen": 159,
+   "gen_ms": 2603,
+   "tps": 61.09,
+   "running": 0,
+   "thinking": {
+    "rounds": 24,
+    "ms": 1872.457,
+    "offered": 102,
+    "accepted": 84
+   },
+   "other": {
+    "rounds": 9,
+    "ms": 722.472,
+    "offered": 45,
+    "accepted": 42
+   },
+   "rounds": 32,
+   "round_ms": 81.3,
+   "cpu_ms": 36.76,
+   "draft_ms": 3.66,
+   "experts": 44640,
+   "cpu_experts": 5757
+  }
+ ]
+}

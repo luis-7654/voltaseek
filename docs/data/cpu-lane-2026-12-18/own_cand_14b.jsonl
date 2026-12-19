@@ -1,0 +1,34 @@
+{"event":"segment","idx":0,"round":0,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","total_ms":1350.2413,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":1,"round":0,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","total_ms":1245.7043,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":2,"round":0,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","total_ms":1249.9539,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":3,"round":0,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","total_ms":1348.3583,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":4,"round":0,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","total_ms":1244.6199,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":5,"round":0,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","total_ms":1346.5288,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":6,"round":0,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","total_ms":1350.4576,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":7,"round":0,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","total_ms":1245.9964,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":8,"round":1,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","total_ms":1346.1783,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":9,"round":1,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","total_ms":1246.1619,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":10,"round":1,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","total_ms":1247.8700,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":11,"round":1,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","total_ms":1346.9615,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":12,"round":1,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","total_ms":1248.9279,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":13,"round":1,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","total_ms":1353.1227,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":14,"round":1,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","total_ms":1342.0434,"hash":"7a8c93c2326cf4a5"}
+{"event":"segment","idx":15,"round":1,"arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","total_ms":1242.9971,"hash":"7a8c93c2326cf4a5"}
+{"event":"config","profile":"engine/tests/data/ds4_lane_profile_ci.txt","seed":1,"steps":100,"seqhash":"6a70d60e20df5b96","threads":14,"parts":1,"P":17,"weight_bytes":409018368,"recode_bytes":0,"recode":"none"}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","phase":"total","median":13.18442,"min":7.12960,"max":18.88959,"iqr":2.55470}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","phase":"x-quant","median":0.42918,"min":0.28245,"max":0.65696,"iqr":0.09666}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","phase":"gate/up","median":7.75162,"min":4.11184,"max":11.23284,"iqr":1.54807}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","phase":"h-quant","median":0.36433,"min":0.18036,"max":0.58917,"iqr":0.10184}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","phase":"down","median":4.57861,"min":2.46767,"max":6.52234,"iqr":0.86635}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","phase":"dispatch ovh","median":0.05580,"min":0.03821,"max":0.18636,"iqr":0.00631}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","phase":"wait","median":6.33608,"min":4.56167,"max":10.70051,"iqr":0.95905}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0","phase":"kernel (sum)","median":166.92860,"min":86.02102,"max":242.92903,"iqr":34.19744}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","phase":"total","median":12.18392,"min":6.59084,"max":16.80224,"iqr":2.34851}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","phase":"x-quant","median":0.42814,"min":0.28331,"max":0.71343,"iqr":0.09615}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","phase":"gate/up","median":7.03175,"min":3.75710,"max":9.99635,"iqr":1.43036}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","phase":"h-quant","median":0.36622,"min":0.18072,"max":0.64077,"iqr":0.10410}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","phase":"down","median":4.30897,"min":2.30854,"max":5.73873,"iqr":0.80278}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","phase":"dispatch ovh","median":0.05550,"min":0.03920,"max":0.25788,"iqr":0.00670}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","phase":"wait","median":6.04137,"min":4.48008,"max":10.04750,"iqr":0.86958}
+{"event":"arm","arm":"iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=1","phase":"kernel (sum)","median":153.57479,"min":78.70802,"max":213.47025,"iqr":31.18968}
+{"event":"ratio","median":0.92310,"min":0.91565,"max":0.93228,"n":8}

@@ -89,6 +89,57 @@ target_link_libraries(ds4_par_bench PRIVATE maya_kernels_cpu)
 add_executable(ds4_lane_bench tests/ds4_lane_bench.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp)
 target_include_directories(ds4_lane_bench PRIVATE third_party/ggml)
 target_link_libraries(ds4_lane_bench PRIVATE maya_kernels_cpu)
+add_executable(ds4_lane_distribution_test tests/ds4_lane_distribution_test.cpp)
+add_test(NAME ds4_lane_distribution COMMAND ds4_lane_distribution_test)
+# ds4_lane_bench --replay on the committed CI profile (tests/data/ds4_lane_profile_ci.txt): the census's calls replayed
+# with tiny pools, the recoded forms and live switches against a raw control bit for bit (--check), an ABBA of the
+# live switches (no warm-up, 1 round: the arms must give the same output hashes), and the same seed twice = the same
+# sequence (cmake/ds4_lane_replay_det.cmake); the same under MAYA_FORCE_AVX2
+set(_ds4_replay_args --replay ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ds4_lane_profile_ci.txt --experts-per-layer 4 --steps 2
+    --threads 2 --parts 1 --recode iq1_lut --recode-pct 50)
+set(_ds4_replay_arms "iq1_lut=0,iq2_fast=0\\;iq1_lut=1,iq2_fast=1")
+# (name, whether the plan picks gate+up roles (any|pos|zero), whether it picks down roles, then --replay args after the common ones)
+function(ds4_gain_replay_test name gu dn)
+  string(JOIN " " _x ${ARGN})
+  if(_x MATCHES "--recode iq1_lut")
+    list(APPEND _env MAYA_DS4_IQ1_LUT=1)
+  endif()
+  add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:ds4_lane_bench>
+           "-DARGS=--replay ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ds4_lane_profile_ci.txt --experts-per-layer 4 --steps 2 --threads 2 --parts 1 --recode-policy gain --check ${_x}"
+           -DGU=${gu} -DDN=${dn} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds4_lane_replay_gain.cmake)
+  set_tests_properties(${name} PROPERTIES TIMEOUT 120 ENVIRONMENT "${_env}")
+endfunction()
+foreach(_avx2 0 1)
+  set(_sfx "")
+  set(_env "")
+  if(_avx2)
+    set(_sfx "_avx2")
+    set(_env "MAYA_FORCE_AVX2=1;DS4_IQ_AVX2=1;DS4_IQ512=0;DS4_IQ_OWN=1")
+  endif()
+  add_test(NAME ds4_lane_replay_check${_sfx} COMMAND ds4_lane_bench ${_ds4_replay_args} --check --abba ${_ds4_replay_arms})
+  add_test(NAME ds4_lane_replay_abba${_sfx} COMMAND ds4_lane_bench ${_ds4_replay_args} --warmup-s 0 --rounds 1 --abba ${_ds4_replay_arms})
+  add_test(NAME ds4_lane_replay_det${_sfx} COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:ds4_lane_bench>
+           "-DARGS=${_ds4_replay_args}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds4_lane_replay_det.cmake)
+  set_tests_properties(ds4_lane_replay_check${_sfx} ds4_lane_replay_abba${_sfx} ds4_lane_replay_det${_sfx}
+                       PROPERTIES TIMEOUT 120 ENVIRONMENT "${_env}")
+  # Both B paths must see real jobs, including raw down rows outside the recode budget.
+  set_tests_properties(ds4_lane_replay_check${_sfx} ds4_lane_replay_abba${_sfx}
+                       PROPERTIES FAIL_REGULAR_EXPRESSION "jobs arm B: lut=0;jobs arm B: lut=[0-9]+ iq2_fast=0")
+  # --recode-policy gain (MAYA_DS4_Q4X_PLAN=gain's plan, src/ds4/ds4_recode_plan.hpp) against the raw control, bit for bit
+  # (cmake/ds4_lane_replay_gain.cmake): the built-in table; a table where every role pays (gate+up and down copies, the
+  # iq1_lut form); one where only the down copies pay (gate+up stays raw)
+  set(_gd ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
+  ds4_gain_replay_test(ds4_lane_replay_gain${_sfx} any any --recode iq1x --recode-pct 60)
+  ds4_gain_replay_test(ds4_lane_replay_gain_all${_sfx} pos pos --recode iq1_lut --recode-pct 60 --recode-gain ${_gd}/ds4_recode_gain_all.csv)
+  ds4_gain_replay_test(ds4_lane_replay_gain_dn${_sfx} zero pos --recode iq1x --recode-pct 100 --recode-gain ${_gd}/ds4_recode_gain_dn.csv)
+endforeach()
+set_tests_properties(ds4_lane_replay_check ds4_lane_replay_check_avx2 PROPERTIES PASS_REGULAR_EXPRESSION "check: ALL OK")
+set_tests_properties(ds4_lane_replay_abba ds4_lane_replay_abba_avx2 PROPERTIES PASS_REGULAR_EXPRESSION "B/A ratio")
+# the recode plan (MAYA_DS4_Q4X_PLAN=gain, src/ds4/ds4_recode_plan.hpp): scoring, the greedy under the byte budget, the gain table's CSV,
+# and a copy of the engine hook's glue; CPU only
+add_executable(ds4_recode_plan_test tests/ds4_recode_plan_test.cpp)
+add_test(NAME ds4_recode_plan COMMAND ds4_recode_plan_test)
+set_tests_properties(ds4_recode_plan PROPERTIES TIMEOUT 60)
 # the CPU lane's exact AVX-512 rows without VBMI (src/ds4/ds4_iq512_kern.inc: IQ2_XS, IQ3_XXS, IQ1_M) bit for bit
 # against ggml-cpu's dot, one thread, no GPU: forced on (any CPU with AVX-512 F/BW/VL/DQ and BMI2), and this CPU's
 # default choice; --bench times the rows
@@ -129,8 +180,11 @@ if(_ds4_python3)
                                              ${CMAKE_CURRENT_BINARY_DIR}/ds4_lane_census_test.csv)
   set_tests_properties(ds4_lane_census_tool PROPERTIES FIXTURES_REQUIRED ds4_lane_census
                        PASS_REGULAR_EXPRESSION "recode cache now: 36 roles")
+  # the lane profile export (--export-profile, --synthetic: tools/ds4/test_lane_profile.py) and the committed CI profile
+  add_test(NAME ds4_lane_profile_tool COMMAND ${_ds4_python3} ${CMAKE_CURRENT_SOURCE_DIR}/tools/ds4/test_lane_profile.py)
 endif()
-# IQ1_S's rows with DS4_IQ1_FAST off and on, iq1x and iq1_lut, against the original AVX2 rows and ggml-cpu's dot bit for bit,
+# IQ1_S's rows with DS4_IQ1_FAST off and on, the MAYA_DS4_IQ1_PF / IQ1X_PF / IQ1_FAST8 variants (forced in process, and
+# from the environment in ds4_iq1_fast_pf), iq1x and iq1_lut, against the original AVX2 rows and ggml-cpu's dot bit for bit,
 # 1-16 tokens (no GPU; includes ds4_iq_cpu.cpp as ds4_iq1_bench does); --bench --threads N times them
 add_executable(ds4_iq1_fast_test tests/ds4_iq1_fast_test.cpp)
 target_include_directories(ds4_iq1_fast_test PRIVATE third_party/ggml)
@@ -140,6 +194,9 @@ foreach(_fast 0 1)
   set_tests_properties(ds4_iq1_fast${_fast} PROPERTIES ENVIRONMENT DS4_IQ1_FAST=${_fast} TIMEOUT 120
                        SKIP_RETURN_CODE 77)
 endforeach()
+add_test(NAME ds4_iq1_fast_pf COMMAND ds4_iq1_fast_test)
+set_tests_properties(ds4_iq1_fast_pf PROPERTIES ENVIRONMENT "MAYA_DS4_IQ1_PF=1;MAYA_DS4_IQ1X_PF=1;MAYA_DS4_IQ1_FAST8=1" TIMEOUT 120
+                     SKIP_RETURN_CODE 77)
 # the AVX2 IQ2 rows and the recode cache's 4-bit forms (q4x, q4x16 from IQ2_XXS / IQ2_XS / IQ2_S) against ggml-cpu's dot
 # bit for bit, 1-16 tokens, with DS4_IQ2_FAST and DS4_Q4X_FAST off and on (no GPU); --bench --threads N times them (weight GB/s)
 add_executable(ds4_iq2_rows_test tests/ds4_iq2_rows_test.cpp src/ds4/ds4_iq_cpu.cpp)
@@ -153,6 +210,13 @@ endforeach()
 add_test(NAME ds4_iq2_rows_selective COMMAND ds4_iq2_rows_test)
 set_tests_properties(ds4_iq2_rows_selective PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
                      ENVIRONMENT "DS4_IQ2_FAST=1;DS4_IQ2_SELECTIVE=1;DS4_IQ_OWN=1;DS4_IQ512=0;DS4_IQ_AVX2=1;DS4_Q4XV=0")
+# the second AVX2 down form (DS4_IQ2_FAST2) and DS4_IQ2_SELECT's per-format widths ('|' separates formats: no list quoting)
+add_test(NAME ds4_iq2_rows_fast2 COMMAND ds4_iq2_rows_test)
+set_tests_properties(ds4_iq2_rows_fast2 PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77
+                     ENVIRONMENT "DS4_IQ2_FAST2=1;DS4_IQ_OWN=1;DS4_IQ512=0;DS4_IQ_AVX2=1;DS4_Q4XV=0")
+add_test(NAME ds4_iq2_rows_select COMMAND ds4_iq2_rows_test)
+set_tests_properties(ds4_iq2_rows_select PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77
+                     ENVIRONMENT "DS4_IQ2_FAST=1;DS4_IQ2_FAST2=1;DS4_IQ2_SELECT=xxs:1-4,8|xs:2-4|s:5,7,9,11,13,15;DS4_IQ_OWN=1;DS4_IQ512=0;DS4_IQ_AVX2=1;DS4_Q4XV=0")
 add_executable(ds4_reader_cpus_test tests/ds4_reader_cpus_test.cpp)
 target_include_directories(ds4_reader_cpus_test PRIVATE src)
 add_test(NAME ds4_reader_cpus_test COMMAND ds4_reader_cpus_test)

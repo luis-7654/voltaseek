@@ -35,6 +35,7 @@
 #include "ds4_kernels.cuh"
 #include "ds4_lane_parity.hpp"
 #include "ds4_lane_wave.hpp"
+#include "ds4_recode_plan.hpp"   // (MAYA_DS4_Q4X_PLAN=gain: the preload's choice by measured time saved per byte)
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_peer_vmm.hpp"          // (MAYA_DS4_PEER_VMM: peer access per allocation, not per context)
 #include "ds4_lt.hpp"
@@ -3023,11 +3024,14 @@ struct Model::Impl {
         q4x_on = true;
         q4x_has_room.store(true, std::memory_order_release);
         // Pre-recode top hottest CPU-lane experts from expert-profile.bin in parallel (default 85% of slab, prioritizing
-        // iq1x 2.5x; q4x / q4x16 1.0x)
+        // iq1x 2.5x; q4x / q4x16 1.0x).  MAYA_DS4_Q4X_PLAN=gain (off by default) instead takes the roles (gate+up, down) whose
+        // copies save the most measured lane time a byte (src/ds4/ds4_recode_plan.hpp; MAYA_DS4_Q4X_GAIN=<csv>): the same
+        // slab cap, a pick may hold one role only (gu_p / dn_p are served independently).  Runtime promotion is unchanged.
         int preload_pct = 85;
         if (const char* pp = cs_env("Q4X_PRELOAD")) preload_pct = std::max(0, std::min(100, std::atoi(pp)));
         if (preload_pct > 0 && copy_mode) {
-            struct PreItem { double score; int il, e; size_t off; };
+            struct PreItem { double score; int il, e; size_t off; bool gu = true, dn = true; };
+            const size_t cap = (size_t) ((double) q4x_slab_b * (double) preload_pct / 100.0);
             std::vector<PreItem> cand;
             for (const Layer& l : L) {
                 if (l.mtp || l.il < 0 || (size_t) l.il >= q4x_L.size() || l.ram.empty()) continue;
@@ -3041,12 +3045,49 @@ struct Model::Impl {
                     cand.push_back({cnt * w, l.il, e, 0});
                 }
             }
+            const char* plan_v = cs_env("Q4X_PLAN");
+            if (plan_v != nullptr && std::strcmp(plan_v, "gain") == 0) {
+                // the candidates as (layer, expert, role) items: bytes a node's slab holds, blocks a node converts and reads, the
+                // expert's share of its layer's lane entries (profile hits + 1 over the layer's RAM experts; entries_per_layer_step in all)
+                recode_plan::GainTable table = recode_plan::GainTable::builtin();
+                if (const char* gain_file = cs_env("Q4X_GAIN")) {
+                    std::string perr;
+                    if (!recode_plan::GainTable::load(gain_file, table, perr))
+                        std::fprintf(stderr, "ds4: recode plan: %s (the built-in gain table stays)\n", perr.c_str());
+                }
+                const auto hits = [&](const PreItem& it) {
+                    const size_t pidx = (size_t) it.il * (size_t) g.n_exp + (size_t) it.e;
+                    return pidx < prof.size() ? (double) prof[pidx] + 1.0 : 1.0;
+                };
+                std::vector<double> share(q4x_L.size(), 0.0);
+                for (const PreItem& it : cand) share[(size_t) it.il] += hits(it);
+                std::vector<recode_plan::Item> items;
+                for (const PreItem& it : cand) {
+                    const Q4xLayer& ql = q4x_L[(size_t) it.il];
+                    const double rate = table.entries_per_layer_step * hits(it) / share[(size_t) it.il];
+                    if (ql.gu_kind)
+                        items.push_back({it.il, it.e, recode_plan::kGu, ql.gu_kind, 2 * ql.gu_half,
+                                         (uint64_t) 2 * (uint64_t) (g.ff / NH) * (uint64_t) (g.dim / 256), rate, -1});
+                    if (ql.dn_kind)
+                        items.push_back({it.il, it.e, recode_plan::kDn, ql.dn_kind, ql.dn_half,
+                                         (uint64_t) (g.dim / NH) * (uint64_t) (g.ff / 256), rate, -1});
+                }
+                recode_plan::Params plan_p;
+                plan_p.budget = cap - q4x_off, plan_p.nodes = NH;
+                const recode_plan::Result res = recode_plan::plan(table, items, {}, plan_p);
+                cand.clear();
+                double rank = (double) res.chosen.size();   // (the picks in the plan's order: the sort below keeps it)
+                for (const recode_plan::Pick& pk : recode_plan::merge_roles(items, res.chosen))
+                    cand.push_back({rank -= 1.0, pk.layer, pk.expert, 0, pk.gu, pk.dn});
+                std::fprintf(stderr, "ds4: recode plan (gain): %d gate+up + %d down copies of %d paying roles (%.2f GiB across %d NUMA nodes), "
+                             "expected %.0f us saved a decode step, build ~%.0f ms\n", res.n_gu, res.n_dn, res.n_eligible,
+                             (double) res.bytes * (double) NH / (1024.0 * 1024.0 * 1024.0), NH, res.save_step_us, res.build_us * 1e-3);
+            }
             std::sort(cand.begin(), cand.end(), [](const PreItem& a, const PreItem& b) { return a.score > b.score; });
-            const size_t cap = (size_t) ((double) q4x_slab_b * (double) preload_pct / 100.0);
             std::vector<PreItem> chosen;
             for (PreItem& it : cand) {
                 Q4xLayer& ql = q4x_L[(size_t) it.il];
-                const size_t need = (ql.gu_kind ? 2 * ql.gu_half : 0) + (ql.dn_kind ? ql.dn_half : 0);
+                const size_t need = (ql.gu_kind && it.gu ? 2 * ql.gu_half : 0) + (ql.dn_kind && it.dn ? ql.dn_half : 0);
                 if (need == 0 || q4x_off + need > cap) continue;
                 it.off = q4x_off;
                 q4x_off += need;
@@ -3071,13 +3112,13 @@ struct Model::Impl {
                             for (int X = 0; X < NH; ++X) {
                                 const uint8_t* base = ram_part[(size_t) slot][(size_t) X];
                                 uint8_t* dst = q4x_slab[(size_t) X] + it.off;
-                                if (ql.gu_kind) {
+                                if (ql.gu_kind && it.gu) {
                                     q4x_kind_convert(ql.gu_kind, base + cp_lay[(size_t) l.il][0], gu_rb, FFh, E, dst);
                                     q4x_kind_convert(ql.gu_kind, base + cp_lay[(size_t) l.il][1], gu_rb, FFh, E, dst + ql.gu_half);
                                     ql.gu_p[(size_t) it.e * kMaxNH + (size_t) X].store(dst, std::memory_order_release);
                                     dst += 2 * ql.gu_half;
                                 }
-                                if (ql.dn_kind) {
+                                if (ql.dn_kind && it.dn) {
                                     q4x_kind_convert(ql.dn_kind, base + cp_lay[(size_t) l.il][2], dn_rb, Eh, FF, dst);
                                     ql.dn_p[(size_t) it.e * kMaxNH + (size_t) X].store(dst, std::memory_order_release);
                                 }

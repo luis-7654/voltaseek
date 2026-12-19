@@ -47,6 +47,9 @@ Times in UTC, 2026.
 | More CPU rows in prefill (`FLOW_CPU_MAX_TOKS` 20/40/64) | 658 / 550 / 472 vs ~720 tok/s |
 | Pinned RAM copies | +3 %, not worth the boot cost |
 | Prefill route prior 0.5 (lossy) | **+18 %**, pending a quality decision |
+| IQ1_S rows + IQ1_FAST on the production box (Dec 19) | lane +8.9 %, round +7.3 % |
+| `MAYA_DS4_Q4X_MODE=iq1x` (Dec 19) | no clear effect |
+| PR #14 `iq2_fast2` (Dec 19) | 0 % / +5.4 % lane |
 
 ## Dec 18
 
@@ -57,3 +60,10 @@ Times in UTC, 2026.
 * 12:41–14:03. Tested adaptive cuts, graph admission, session migration,
   draft feedback and two MXFP4 layouts. Restored the same deployment.
   [Results and machine-readable counters](results/2026-12-18/README.md).
+
+## Dec 19
+
+* Overnight on the production box: restart A/B proved too noisy (cold start, expert placement ±10 %). Switched to
+  ABAB in one process on CPU-lane ms. [Results](BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026).
+* 08:16 UTC: `iq1_pf` from PR #14 went live (`MAYA_DS4_IQ1_PF=1`, mean −4.1 % lane over five pairs). GPU code
+  unchanged.

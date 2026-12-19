@@ -23,4 +23,6 @@ Comment on the issue before you start, so two people do not build the same thing
 
 CI green → merge to `main` (switch off) → A/B on the box (control, candidate, candidate, control, warm) → switch enabled in production only if it wins and the pair-vs-solo check passes → [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) updated with the numbers.
 
+**Every production change and every measurement window updates the README table "Current speed vs. goal"** (and the chart when the numbers move), publishes its raw data under `docs/data/` and adds a line to [docs/HISTORY.md](docs/HISTORY.md). Anyone opening the repo should see how fast production is right now and how far it is from the goal.
+
 The engine's general contributor notes from Project Maya are in [engine/CONTRIBUTING.md](engine/CONTRIBUTING.md).

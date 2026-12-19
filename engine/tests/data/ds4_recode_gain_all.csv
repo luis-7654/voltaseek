@@ -1,0 +1,11 @@
+# ds4 recode gain table for the replay checks (ds4_lane_replay_gain_all): every role of every kind pays, so the plan picks gate+up
+# AND down copies - a CPU-test table, not a measurement (docs/BENCHMARKS.md "Recode plan")
+gain,gu,1,1,10,5
+gain,gu,2,1,10,5
+gain,gu,3,1,10,5
+gain,gu,4,1,10,5
+gain,gu,5,1,10,5
+gain,dn,1,1,10,5
+gain,dn,2,1,10,5
+gain,dn,3,1,10,5
+gain,dn,4,1,10,5

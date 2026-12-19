@@ -7,10 +7,15 @@
 // picks in RAM, how many it streams) - for a PC whose GPU cannot run the engine, what its CPU side would give.
 // --check instead: each low-bit format's expert on the CPU lane against a double reference (no GPU needed).
 //
+// --replay <profile> (tests/ds4_lane_replay.hpp, docs/BENCHMARKS.md "Replay bench"): the lane census's calls replayed, with ABBA of live switches.
+// --gain-calibrate <out.csv> (tests/ds4_lane_gain.hpp): the recode plan's gain table (MAYA_DS4_Q4X_GAIN) measured on this machine.
+//
 //   ds4_lane_bench [--threads N] [--formats mxfp4,iq2_xxs,iq2_s] (also iq3_xxs, iq3_s, iq1_s, iq1_m, iq2_xs) [--experts 24] [--link 12] [--gpu-ms 0.03]
 #include "../src/ds4/ds4_gguf_cpu.hpp"
 #include "../src/ds4/ds4_pcie.hpp"
 #include "../src/ds4/ds4_pool.hpp"
+#include "ds4_lane_gain.hpp"     // (--gain-calibrate: the recode plan's gain table)
+#include "ds4_lane_replay.hpp"   // (--replay: the census profile's calls)
 #include "maya/kernels/cpu/native_expert.hpp"   // (--check: whether the exact rows passed their ggml check)
 
 #include "ggml.h"   // (--check: ggml's dequantize_row_* for the reference)
@@ -246,6 +251,10 @@ std::vector<int> core_cpus() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--replay") return maya::ds4::replay::replay_main(argc, argv);
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--gain-calibrate") return maya::ds4::replay::gain_calibrate_main(argc, argv);
     int threads = 0, n_exp = 24;
     double link = 12.0, gpu_ms = 0.03;
     std::string formats = "mxfp4,iq2_xxs,iq2_s";

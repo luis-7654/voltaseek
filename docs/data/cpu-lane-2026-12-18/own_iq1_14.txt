@@ -1,0 +1,190 @@
+replay: profile engine/tests/data/ds4_lane_profile_ci.txt (synthetic, 8 layers, 1000 steps), seed 1: 100 steps = 800 lane calls, 2536 entries, 6357 tokens, sequence hash 6a70d60e20df5b96
+replay: step 1 distinct layer/expert=23 pool experts=18
+replay: step 2 distinct layer/expert=26 pool experts=20
+replay: step 3 distinct layer/expert=21 pool experts=17
+replay: step 4 distinct layer/expert=27 pool experts=16
+replay: step 5 distinct layer/expert=29 pool experts=21
+replay: step 6 distinct layer/expert=22 pool experts=21
+replay: step 7 distinct layer/expert=24 pool experts=19
+replay: step 8 distinct layer/expert=24 pool experts=20
+replay: step 9 distinct layer/expert=18 pool experts=16
+replay: step 10 distinct layer/expert=30 pool experts=23
+replay: step 11 distinct layer/expert=24 pool experts=20
+replay: step 12 distinct layer/expert=24 pool experts=19
+replay: step 13 distinct layer/expert=24 pool experts=18
+replay: step 14 distinct layer/expert=28 pool experts=24
+replay: step 15 distinct layer/expert=20 pool experts=19
+replay: step 16 distinct layer/expert=14 pool experts=13
+replay: step 17 distinct layer/expert=30 pool experts=23
+replay: step 18 distinct layer/expert=28 pool experts=18
+replay: step 19 distinct layer/expert=29 pool experts=24
+replay: step 20 distinct layer/expert=27 pool experts=20
+replay: step 21 distinct layer/expert=31 pool experts=26
+replay: step 22 distinct layer/expert=25 pool experts=20
+replay: step 23 distinct layer/expert=22 pool experts=20
+replay: step 24 distinct layer/expert=25 pool experts=18
+replay: step 25 distinct layer/expert=25 pool experts=20
+replay: step 26 distinct layer/expert=25 pool experts=21
+replay: step 27 distinct layer/expert=22 pool experts=20
+replay: step 28 distinct layer/expert=27 pool experts=21
+replay: step 29 distinct layer/expert=24 pool experts=18
+replay: step 30 distinct layer/expert=23 pool experts=22
+replay: step 31 distinct layer/expert=26 pool experts=24
+replay: step 32 distinct layer/expert=26 pool experts=21
+replay: step 33 distinct layer/expert=24 pool experts=19
+replay: step 34 distinct layer/expert=21 pool experts=18
+replay: step 35 distinct layer/expert=25 pool experts=19
+replay: step 36 distinct layer/expert=27 pool experts=20
+replay: step 37 distinct layer/expert=29 pool experts=22
+replay: step 38 distinct layer/expert=27 pool experts=22
+replay: step 39 distinct layer/expert=26 pool experts=21
+replay: step 40 distinct layer/expert=28 pool experts=22
+replay: step 41 distinct layer/expert=23 pool experts=21
+replay: step 42 distinct layer/expert=27 pool experts=24
+replay: step 43 distinct layer/expert=26 pool experts=19
+replay: step 44 distinct layer/expert=24 pool experts=19
+replay: step 45 distinct layer/expert=29 pool experts=27
+replay: step 46 distinct layer/expert=21 pool experts=20
+replay: step 47 distinct layer/expert=22 pool experts=19
+replay: step 48 distinct layer/expert=24 pool experts=18
+replay: step 49 distinct layer/expert=30 pool experts=24
+replay: step 50 distinct layer/expert=22 pool experts=18
+replay: step 51 distinct layer/expert=27 pool experts=21
+replay: step 52 distinct layer/expert=26 pool experts=25
+replay: step 53 distinct layer/expert=30 pool experts=23
+replay: step 54 distinct layer/expert=25 pool experts=20
+replay: step 55 distinct layer/expert=24 pool experts=19
+replay: step 56 distinct layer/expert=20 pool experts=19
+replay: step 57 distinct layer/expert=26 pool experts=22
+replay: step 58 distinct layer/expert=26 pool experts=21
+replay: step 59 distinct layer/expert=23 pool experts=20
+replay: step 60 distinct layer/expert=24 pool experts=22
+replay: step 61 distinct layer/expert=27 pool experts=20
+replay: step 62 distinct layer/expert=23 pool experts=16
+replay: step 63 distinct layer/expert=23 pool experts=21
+replay: step 64 distinct layer/expert=26 pool experts=20
+replay: step 65 distinct layer/expert=26 pool experts=21
+replay: step 66 distinct layer/expert=27 pool experts=22
+replay: step 67 distinct layer/expert=28 pool experts=22
+replay: step 68 distinct layer/expert=26 pool experts=22
+replay: step 69 distinct layer/expert=22 pool experts=18
+replay: step 70 distinct layer/expert=20 pool experts=16
+replay: step 71 distinct layer/expert=24 pool experts=18
+replay: step 72 distinct layer/expert=28 pool experts=22
+replay: step 73 distinct layer/expert=29 pool experts=23
+replay: step 74 distinct layer/expert=20 pool experts=18
+replay: step 75 distinct layer/expert=26 pool experts=19
+replay: step 76 distinct layer/expert=24 pool experts=20
+replay: step 77 distinct layer/expert=26 pool experts=24
+replay: step 78 distinct layer/expert=22 pool experts=20
+replay: step 79 distinct layer/expert=24 pool experts=22
+replay: step 80 distinct layer/expert=23 pool experts=19
+replay: step 81 distinct layer/expert=26 pool experts=23
+replay: step 82 distinct layer/expert=21 pool experts=17
+replay: step 83 distinct layer/expert=26 pool experts=19
+replay: step 84 distinct layer/expert=31 pool experts=24
+replay: step 85 distinct layer/expert=22 pool experts=20
+replay: step 86 distinct layer/expert=21 pool experts=18
+replay: step 87 distinct layer/expert=24 pool experts=19
+replay: step 88 distinct layer/expert=25 pool experts=19
+replay: step 89 distinct layer/expert=28 pool experts=23
+replay: step 90 distinct layer/expert=29 pool experts=21
+replay: step 91 distinct layer/expert=28 pool experts=22
+replay: step 92 distinct layer/expert=25 pool experts=23
+replay: step 93 distinct layer/expert=28 pool experts=23
+replay: step 94 distinct layer/expert=24 pool experts=21
+replay: step 95 distinct layer/expert=22 pool experts=19
+replay: step 96 distinct layer/expert=28 pool experts=23
+replay: step 97 distinct layer/expert=23 pool experts=20
+replay: step 98 distinct layer/expert=22 pool experts=17
+replay: step 99 distinct layer/expert=19 pool experts=18
+replay: step 100 distinct layer/expert=25 pool experts=21
+replay: overall distinct layer/expert=317 pool experts=51
+replay: 14 threads (14 a node, 1 part), 3 format pairs, P = 17 experts a pair, weights 390.1 MB, row jobs lane_rows()
+  iq1_s/iq2_xxs       2 layers, expert 7.29 MB raw
+  iq1_s/iq2_s         3 layers, expert 8.00 MB raw
+  iq1_s/iq2_xs        3 layers, expert 7.65 MB raw
+warm-up: 50 replays in 65.6 s
+segment  0 round 0 arm A: 1358.1 ms, outputs 7a8c93c2326cf4a5
+jobs arm A: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment  1 round 0 arm B: 1279.1 ms, outputs 7a8c93c2326cf4a5
+jobs arm B: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment  2 round 0 arm B: 1279.5 ms, outputs 7a8c93c2326cf4a5
+jobs arm B: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment  3 round 0 arm A: 1346.9 ms, outputs 7a8c93c2326cf4a5
+jobs arm A: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment  4 round 0 arm B: 1275.7 ms, outputs 7a8c93c2326cf4a5
+jobs arm B: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment  5 round 0 arm A: 1345.0 ms, outputs 7a8c93c2326cf4a5
+jobs arm A: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment  6 round 0 arm A: 1346.4 ms, outputs 7a8c93c2326cf4a5
+jobs arm A: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment  7 round 0 arm B: 1276.7 ms, outputs 7a8c93c2326cf4a5
+jobs arm B: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment  8 round 1 arm A: 1351.3 ms, outputs 7a8c93c2326cf4a5
+jobs arm A: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment  9 round 1 arm B: 1283.2 ms, outputs 7a8c93c2326cf4a5
+jobs arm B: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment 10 round 1 arm B: 1276.4 ms, outputs 7a8c93c2326cf4a5
+jobs arm B: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment 11 round 1 arm A: 1349.4 ms, outputs 7a8c93c2326cf4a5
+jobs arm A: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment 12 round 1 arm B: 1277.2 ms, outputs 7a8c93c2326cf4a5
+jobs arm B: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment 13 round 1 arm A: 1346.6 ms, outputs 7a8c93c2326cf4a5
+jobs arm A: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment 14 round 1 arm A: 1345.0 ms, outputs 7a8c93c2326cf4a5
+jobs arm A: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+segment 15 round 1 arm B: 1279.4 ms, outputs 7a8c93c2326cf4a5
+jobs arm B: lut=0 iq2_fast=0 iq2_fast2=0 iq1x=0 q4x=0 q4x16=0 raw_iq1_s=91296 raw_iq2_s=75120 raw_iq2_xs=75760 raw_iq2_xxs=52000
+
+arm A [iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=0,iq1_fast8=0,iq2_fast2=0]: 8 segments x 100 steps, 6400 calls; ms a step (median, min, max, IQR over steps and segments)
+  total            13.2138    7.1465   18.9243    2.4693
+  x-quant           0.4253    0.2832    0.6754    0.0963
+  gate/up           7.7499    4.1109   11.2300    1.5223
+  h-quant           0.3606    0.1806    0.6404    0.0958
+  down              4.5841    2.4679    6.5210    0.8395
+  dispatch ovh      0.0553    0.0375    0.0723    0.0065
+  wait              6.3450    4.4939   10.0085    0.9937
+  kernel (sum)    167.2200   86.1063  241.9117   33.2797
+  call wall      median 1.4986 ms, IQR 0.9224, min 0.3713, max 4.8343; weight 390.1 MB
+  by format          calls  call ms (med)  gate/up ms  down ms   kernel us/entry (med)
+    iq1_s/iq2_xxs      1600       1.5220      0.9233   0.5029         5407.5
+    iq1_s/iq2_s        2400       1.4812      0.8644   0.5064         5506.2
+    iq1_s/iq2_xs       2400       1.4978      0.8578   0.5458         5753.6
+  by tokens/expert   entries  kernel us (med): gate/up  down   per token
+    n 1            8192                2648.1 1927.0     4604.1
+    n 2            4848                3353.8 2209.3     2811.4
+    n 3-4          4432                4472.9 2655.1     2218.8
+    n 5-8          2816                7754.1 3904.6     1941.4
+
+arm B [iq1_lut=0,iq2_fast=0,iq1_pf=0,iq1x_pf=0,iq1s_rows=1,iq1_fast=1,iq1_fast8=1,iq2_fast2=0]: 8 segments x 100 steps, 6400 calls; ms a step (median, min, max, IQR over steps and segments)
+  total            12.4702    6.7691   17.6572    2.3408
+  x-quant           0.4252    0.2835    0.6428    0.0963
+  gate/up           7.0207    3.7724   10.0062    1.4140
+  h-quant           0.3598    0.1804    0.6114    0.0940
+  down              4.6100    2.4682    6.5151    0.8453
+  dispatch ovh      0.0559    0.0381    0.1617    0.0064
+  wait              6.1559    4.4845   10.8479    0.9556
+  kernel (sum)    157.5055   81.0892  225.2224   31.4680
+  call wall      median 1.4213 ms, IQR 0.8734, min 0.3594, max 4.6312; weight 390.1 MB
+  by format          calls  call ms (med)  gate/up ms  down ms   kernel us/entry (med)
+    iq1_s/iq2_xxs      1600       1.4526      0.8349   0.5065         5041.8
+    iq1_s/iq2_s        2400       1.4032      0.7874   0.5080         5159.0
+    iq1_s/iq2_xs       2400       1.4202      0.7772   0.5493         5391.3
+  by tokens/expert   entries  kernel us (med): gate/up  down   per token
+    n 1            8192                2509.8 1951.9     4477.1
+    n 2            4848                2990.3 2239.1     2632.3
+    n 3-4          4432                3983.7 2657.9     2062.0
+    n 5-8          2816                6946.8 3904.6     1800.3
+
+B/A ratio of the steps' median total, each adjacent pair of segments (<1: B faster):
+  segments 0 (A) 1 (B): 0.9368
+  segments 3 (A) 2 (B): 0.9485
+  segments 5 (A) 4 (B): 0.9466
+  segments 6 (A) 7 (B): 0.9420
+  segments 8 (A) 9 (B): 0.9475
+  segments 11 (A) 10 (B): 0.9431
+  segments 13 (A) 12 (B): 0.9462
+  segments 14 (A) 15 (B): 0.9464
+  median 0.9463, min 0.9368, max 0.9485
