@@ -3834,9 +3834,16 @@ struct Model::Impl {
     // ... and a run of chunks' (prof_chunk): a layer's start, after its attention, after the routing and the shared
     // expert, after its experts (the streamed ones' waits for their reads in it); printed after the run
     bool prof_chunk = false;
-    double cprof_ms[8] = {};   // (4, 5: the attention's projections, its compression and indexer; 6, 7: its q, its
+    bool pp_prof = false;   // (DS4_PP_PROF: prof_chunk for this run without DS4_PROF)
+    // (DS4_PP_PROF, a live switch: the same marks for prompt runs alone, without DS4_PROF's decode tax; three more
+    //  stages there - 8: a flow slice's experts (the streamed ones' waits in it), 9: a CPU-lane slice's experts
+    //  (DS4_CHUNK_CPU_MAX: the lane's wait in it), 10: the GPU idle while the host waits for the routing and queues
+    //  the experts - so 3 is then the post alone: the CPU lane's sum, the all-reduce and the residual)
+    double cprof_ms[12] = {};   // (4, 5: the attention's projections, its compression and indexer; 6, 7: its q, its
                                // sparse attention - 1 then its output's projections)
-    double hprof_ms[8] = {}, hprof_last = 0;   // (the host's time between the same marks: one GPU)
+    double hprof_ms[12] = {}, hprof_last = 0;   // (the host's time between the same marks: one GPU)
+    double cprof_dev_ms[2][12] = {};            // (DS4_PP_PROF: CUDA0's and CUDA1's apart)
+    int cprof_layers[2][3] = {};                // (DS4_PP_PROF: a device's flow / CPU-lane / other slices)
     // (a decode window is every T now - the verify windows too: under DSpark the T==1-only gate profiled
     //  the drafter's rare resting steps alone, and its between-layers sums ran to the whole request's wall clock; the
     //  rows a window the counter, the six segments read per window and per row)
@@ -3967,8 +3974,11 @@ struct Model::Impl {
         if (sample_ok) {
             if (any) {
                 double* total = chunk_sample ? cprof_ms : st.prof_ms;
-                const int stages = chunk_sample ? 8 : 12;   // (12: 0-5 the six, 8-10 the attention's detail)
+                const int stages = 12;   // (decode: 0-5 the six, 8-10 the attention's detail; prompt: DS4_PP_PROF's 8-10)
                 for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
+                if (chunk_sample)
+                    for (int dv = 0; dv < 2; ++dv)
+                        for (int i = 0; i < 12; ++i) cprof_dev_ms[dv][i] += dev_ms[dv][i];
                 if (!chunk_sample) {
                     for (int dv = 0; dv < 2; ++dv)
                         for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
@@ -5411,8 +5421,8 @@ struct Model::Impl {
         }
         if (const char* v = ds4_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
         devs.resize(ids.size());
+        prof_pool.resize((size_t) ndev);   // (DS4_PP_PROF, live: the prompt runs' marks need it without DS4_PROF too)
         if (prof_on) {
-            prof_pool.resize((size_t) ndev);
             // the tax of a mark a stage a layer a window a GPU: the records are stream ops the launch queue carries
             // beside the kernels, and a record a stage stops the queue folding - measured on a TP pair (v1.1.93,
             // dualcard L40S, L0 vs L0N): C8 128.6 vs 169.5 tok/s (-24%), one stream 73.3 vs 93.0 (-21%)
@@ -24657,7 +24667,9 @@ struct Model::Impl {
             std::fflush(dump_r);
         }
         if (!chunk_profile(c, L0, l, mi, T, k_eff, b, wp.k + 1 == (int) c.fl_T.size(), err)) return false;
+        if (pp_prof) prof_mark(d, 10, true);   // (DS4_PP_PROF: the GPU idle since the shared expert, the host's turn)
         if (c.flow) {
+            if (pp_prof && d.id >= 0 && d.id < 2) ++cprof_layers[d.id][ccl ? 1 : 0];
             if (ccl) {   // (DS4_CHUNK_CPU_MAX: no stream for this slice - the VRAM experts here, the rest on the CPU lane)
                 if (!chunk_cpu_run(d, c, L0, mi, T, b, xsum, err, k_eff)) return false;
             } else if (fcl) {   // (DS4_FLOW_CPU_MAX_TOKS: the stream but the thin experts, those on the CPU lane meanwhile)
@@ -24671,6 +24683,7 @@ struct Model::Impl {
                 CK(cudaStreamWaitEvent(s, c.lane_ev, 0));
                 c.lane_pending = false;
             }
+            if (pp_prof) prof_mark(d, ccl ? 9 : 8, true);   // (DS4_PP_PROF: the slice's experts, then post's own time)
             return post();
         }
         // the streamed experts as their batches arrive (each batch's slots freed for the copies at once), the VRAM ones
@@ -27601,7 +27614,10 @@ struct Model::Impl {
             chunk_rec.reset(new std::atomic<int>[chunk_done.size()]);
             for (size_t i = 0; i < chunk_done.size(); ++i) chunk_rec[i].store(0);
         }
-        prof_chunk = prof_on;
+        // (DS4_PP_PROF, live: this run's prompt marks without DS4_PROF - a prompt's layers are few and long, so the
+        //  marks' records cost next to nothing there; the decode windows stay unmarked)
+        pp_prof = !prof_on && w4_knob("DS4_PP_PROF", 0) != 0;
+        prof_chunk = prof_on || pp_prof;
         prof_clear(true);   // (a prompt run that failed midway leaves its marks)
         hprof_last = 0;
         const bool lm = lm_begin(run);
@@ -27906,8 +27922,24 @@ struct Model::Impl {
                          "experts %.0f ms, between layers %.0f ms\n",
                          hprof_ms[4] + hprof_ms[5] + hprof_ms[6] + hprof_ms[7] + hprof_ms[1], hprof_ms[2],
                          hprof_ms[3], hprof_ms[0]);
+            if (pp_prof)   // (DS4_PP_PROF: each device's own GPU time by stage, the experts split by the slice's kind)
+                for (int dv = 0; dv < 2 && dv < (int) devs.size(); ++dv) {
+                    const double* x = cprof_dev_ms[dv];
+                    std::fprintf(stderr,
+                                 "ds4 pp_prof CUDA%d, %d tokens, %.0f ms wall: attention %.0f ms (Engram + mixing + "
+                                 "projections %.0f, compression + indexer %.0f, q %.0f, sparse %.0f, output %.0f), routing "
+                                 "+ shared expert %.0f ms, idle for the host's routing turn %.0f ms, experts of %d flow "
+                                 "slices %.0f ms (with the stream's waits), experts of %d CPU-lane slices %.0f ms (with "
+                                 "the lane's wait), post (lane sum, all-reduce, residual) %.0f ms, between layers %.0f ms\n",
+                                 devs[(size_t) dv].id, n, now_ms() - tl, x[4] + x[5] + x[6] + x[7] + x[1], x[4], x[5], x[6],
+                                 x[7], x[1], x[2], x[10], cprof_layers[dv][0], x[8], cprof_layers[dv][1], x[9], x[3], x[0]);
+                }
             for (double& v : cprof_ms) v = 0;
             for (double& v : hprof_ms) v = 0;
+            for (auto& r : cprof_dev_ms)
+                for (double& v : r) v = 0;
+            for (auto& r : cprof_layers)
+                for (int& v : r) v = 0;
             prof_chunk = false;
         }
         if (o.verbose || std::getenv("DS4_FLOW_STATS") != nullptr) {
