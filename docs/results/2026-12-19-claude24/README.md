@@ -61,6 +61,57 @@ and one warm-up run (`warm`), so the pair mixes the binary change with a new exp
 - **RAM bandwidth per socket** (a small STREAM-like reader, threads pinned to one socket): 31–37 GB/s read. Reading the
   CPU lane's expert copies in chunks, about 30 % of the chunks came in at only 17–24 GB/s.
 
+## Windows 4 and 5 (19:28–20:25 UTC): main in production, host submission, sparse v2
+
+Production since 19:32 UTC: `tllx-ds4-bridge:main-1b46355`, the `prod-sm70` build of `main` (binary `77f35eb8…`).
+Two earlier starts of a `main` build (19:08, 19:13, 19:18) died silently at load: GitHub's runner had compiled ggml-cpu
+with AVX-512 (8,627 such instructions outside Maya's run-time-dispatched kernels); the workflow now builds with
+`-DMAYA_PORTABLE=ON` and fails on that. The `main` build gave the same 667 parity tokens as `cl3` (Δlogprob 0) and kept
+the 515 saved conversations (fixed build id `ee53614-sf3`).
+
+Agent bench, greedy, warm, ABAB in one process with `TLLX_LIVE_host_timing=50`; ms per round is the round-weighted mean
+(`roundstat.py`), the 95 % interval is a bootstrap over requests:
+
+| Candidate | Pair | thinking ms/round off → on | Δ | tok/round | other ms/round off → on | verdict |
+|---|---|---|---|---|---|---|
+| `TLLX_LIVE_lane_pipefill=1` | 1 | 70.9 → 63.4 | −10.6 % | 2.94 → 3.02 | 90.0 → 81.7 | adopted 20:27 UTC, bit-identical |
+| | 2 | 71.8 → 61.6 | −14.1 % (intervals apart) | 3.21 → 2.78 | 84.8 → 82.7 | |
+| `TLLX_LIVE_lane_small=24,64` | 1 | 67.9 → 70.4 | +3.7 % | 2.88 → 3.05 | 82.3 → 88.4 | off (noise) |
+| | 2 | 69.6 → 71.0 | +2.0 % | 3.28 → 3.14 | 85.2 → 88.5 | |
+| `TLLX_LIVE_reader_free=1` | 1 | 72.3 → 70.1 | −3.0 % | 3.15 → 3.12 | 85.2 → 88.9 | off for now (noise; prefill −2 %) |
+| | 2 | 74.1 → 69.8 | −5.7 % | 3.21 → 3.03 | 88.5 → 87.7 | |
+| `TLLX_LIVE_sparse_v2=1` (2 reps a arm) | 1 | 73.6 → 68.2 | −7.3 % | 2.97 → 2.92 | 91.8 → 89.2 | stays on |
+| | 2 | 76.1 → 72.5 | −4.7 % | 3.18 → 2.99 | 94.1 → 91.3 | |
+
+The pipelined refill (each rank fills, re-feeds and launches its 80 split-graph posts one by one) cut the host time to
+the first GPU launch of a round from 11.9 to 4.1 ms (host-timing lines) and ran 1,100+ rounds without a refused post.
+
+Window 5 (parity only, FLy off): with sparse v2 off two runs of the same prompts were identical (667/667), and so were
+the pipelined refill, `lane_small` and `reader_free` against them. With sparse v2 on two runs differed (185/631 common,
+max Δlogprob 0.33): its split count follows the number of queries in the verify window, which follows the drafts.
+`DS4_SPARSE_V2_SPLITS` fixes the count (PR #35); it is measured in the next window.
+
+## Window 6 (20:35–21:11 UTC): fixed sparse-v2 splits, the drafts' confidence floor
+
+`main` with the live `DS4_DSPARK_CONF` fix and `DS4_SPARSE_V2_SPLITS=16` (image `main-3078c83`): parity with v2 off
+identical to window 5 (667/667). With v2 on, two runs now agreed on 628 of 632 tokens (was 185 of 631; max Δlogprob
+0.17, was 0.33). The shared scratch holds only 3 splits at 15 queries, so wide windows still fell back to fewer splits;
+the next build gives the fixed count its own buffer (33.7 MB a GPU).
+
+Sparse v2 (fixed 16) off → on, pipelined refill on, 2 reps a arm: thinking 67.0 → 61.8 ms/round (−7.8 %, intervals
+apart) and 65.3 → 65.1 (−0.3 %); other 76.4 → 83.9 and 88.6 → 83.8 (noise).
+
+The drafts' confidence floor (now live through the fix), one run each, twice:
+
+| Floor | thinking ms/round | tok/round | thinking tok/s | other tok/s |
+|---|---|---|---|---|
+| 0.20 | 65.5 / 65.2 | 3.27 / 3.12 | **50.0 / 47.8** | 84.6 / 80.4 |
+| 0.30 (production) | 63.2 / 60.9 | 2.87 / 2.84 | 45.4 / 46.5 | 81.6 / 83.7 |
+| 0.40 | 63.0 / 64.6 | 2.83 / 3.03 | 44.9 / 47.0 | 80.9 / 78.4 |
+
+A lower floor verifies more drafts: the round gets a little longer and carries more tokens. Here tok/s is the measure,
+because the floor trades one against the other; the verified tokens do not change (FLy aside).
+
 ## Why the same greedy request can give different answers
 
 Root cause: **FLy** (`MAYA_DS4_FLY_WINDOW=1`, approximate speculative verification), which is active at temperature 0.

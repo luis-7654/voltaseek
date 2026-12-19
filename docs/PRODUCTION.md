@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **19 December 2026, ~20:00 UTC**, and how to build the engine binary. Keys,
+What the production box runs, read on **19 December 2026, ~21:40 UTC**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -17,9 +17,9 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:main-1b46355` (image id `sha256:8c0ac35accf0e0d51790296e5536ce2e1088f979cf74d45142614d5ed4873d7c`, the `cl3` image with only the binary replaced), production since 19 Dec 2026, 19:32 UTC |
-| Binary | `/opt/maya/build/maya-ds4`, sha256 **`77f35eb8eaf33ff423818025a76a52eb32babc7224bf0462b159c46e72263d5b`**, `maya-ds4 1.2.17 (build ee53614-sf3)`, the `prod-sm70` artifact of `1b46355` (tree identical to `main` at `58217a4`) |
-| Source of that binary | `main` (`58217a4`). Its output is bit-identical to the previous production binary `9b37ff05…` (`cl3`, built on the box): 667 of 667 parity tokens, max Δlogprob 0 (window 4, 19 Dec 2026, 19:36 UTC). New switches on `main` are off unless listed below |
+| Image | `tllx-ds4-bridge:main-dbe462b` (image id `sha256:da002ead45c618620da65f8bb62cc93ac7bd44855ba74206c54612be2bc4ba28`, the `cl3` image with only the binary replaced), production since 19 Dec 2026, 21:28 UTC |
+| Binary | `/opt/maya/build/maya-ds4`, sha256 **`db9fadd227c231a9246d74870155c194d7114d13f38b07824ceac90592bd2896`**, `maya-ds4 1.2.17 (build ee53614-sf3)`, the `prod-sm70` artifact of `dbe462b` (PR #35) |
+| Source of that binary | `main` after PR #35. With sparse v2 off its output matched the previous build except for the expert placement: `DS4_SPARSE_V2_SPLITS=16` takes 33.7 MB a GPU for sparse v2's own partials, so 9 fewer experts a GPU sit in VRAM (1,558 / 1,555 instead of 1,567 / 1,564), and the routing prior for VRAM experts changes some answers by the same amount as a restart does (306/667 parity tokens common, max Δlogprob 0.46, twice the same). With sparse v2 on, two runs in one process are identical (664/664) |
 | Container cpuset | `0-12,14-26,28-40,42-54` (52 logical CPUs; 13, 27, 41, 55 stay free for the host's ZFS ARC threads) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
 | Command line | `maya-ds4 --serve --pack /data/UD-IQ1_M/maya-ds4 --gpus 0,1 --tp 2 --cpu-threads 38 --mmap-experts off --dspark on --dspark-conf 0.30 --vision on --max-context 262144 --parallel 2 --serve --layer-split auto --profile-readonly --no-expert-cache` (started by the image's `serve.py`) |
@@ -93,6 +93,7 @@ DS4_SESSION_SWAP_MS=40
 DS4_SESSION_SWAP_PREFILL=0
 DS4_SESSION_SWAP_RATIO=1.30
 DS4_SOLO_STATS=1
+DS4_SPARSE_V2_SPLITS=16
 DS4_SPEC_Q=0.98
 DS4_STREAM_WIN=0
 DS4_TP_SHARES=3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3
@@ -190,7 +191,6 @@ MAYA_DS4_EFFORT_AFTER_SYSTEM=1
 DS4_ROUTE_PRIOR=0.40
 MAYA_DS4_RAM_SKIP_W=0.22
 DS4_DSPARK_CHAIN=0
-DS4_DSPARK_CONF=0.30
 DS4_SETTLE_MS=150
 DS4_CHUNK_CPU_MAX=160
 DS4_PROMPT_SKIP_LIGHT=0
@@ -210,6 +210,10 @@ TLLX_LIVE_n8_hc=1
 TLLX_LIVE_q6k_repack_rows=1
 TLLX_LIVE_q6k_repack_tail=0
 TLLX_LIVE_sparse_v2=1
+# 19.12.2026 20:27 UTC claude24 Fenster 4/5: Refill Post fuer Post (bitgleich 667/667), Thinking -10,6 % / -14,1 % ms pro Runde
+TLLX_LIVE_lane_pipefill=1
+# 19.12.2026 21:24 UTC claude24 Fenster 6: Draft-Schwelle 0,20 statt 0,30 (Thinking 50,0/47,8 statt 45,4/46,5 tok/s; geprüfte Tokens unverändert)
+DS4_DSPARK_CONF=0.20
 ```
 
 Live since 19 Dec 2026 (see [the windows' results](results/2026-12-19-claude24/README.md)):

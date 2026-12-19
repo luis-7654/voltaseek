@@ -325,10 +325,13 @@ __global__ void __launch_bounds__(kThreads) sparse_v2_combine_kernel(const float
 
 // host: the splits a query takes (0: this path cannot run - the scratch too small), for T queries of `heads`
 // heads with a scratch of `floats` floats; target ~`blocks` blocks (DS4_SPARSE_V2_BLOCKS, default 240)
-static inline int v2_splits(int T, int heads, size_t floats, int blocks) {
+// fixed > 0 (DS4_SPARSE_V2_SPLITS): every query takes that many splits whatever T is, so a token's attention does not
+// depend on how many queries share its window (T follows the drafts, and the drafts follow timing: with the adaptive
+// count the same prompt gave other logits from run to run, window 5 of 19 Dec 2026)
+static inline int v2_splits(int T, int heads, size_t floats, int blocks, int fixed = 0) {
     const int gT = (heads / kV2Heads) * T;
     if (gT <= 0) return 0;
-    int S = (blocks + gT - 1) / gT;
+    int S = fixed > 0 ? fixed : (blocks + gT - 1) / gT;
     S = S < 1 ? 1 : S > kV2MaxSplits ? kV2MaxSplits : S;
     const size_t cap = floats / ((size_t) kV2Slot * (size_t) gT);
     if ((size_t) S > cap) S = (int) cap;
