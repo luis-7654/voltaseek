@@ -28924,6 +28924,14 @@ struct Model::Impl {
     // attn_core's compressed part for T queries from position p0 of one conversation (A), rows r0 .. of the window's
     // buffers: the compressor, the indexer and its top k, the new compressed rows - each query's selected count to
     // nsel[t] and the compressed KV it selects from to ckv (a layer without them: neither touched)
+    // GPU trace: a split half's attention sub-marks up to `upto` on its stream (ds4_step_trace.hpp SubMark). Only
+    // with the trace on: no events, no graph nodes otherwise; a fill keeps the nodes its capture recorded.
+    bool trace_sub(const Layer& l, const ds4_lane_pipe::Half* half, int upto, cudaStream_t s, bool begin = false) {
+        if (!half || !gpu_trace.active || graphs::t_mode == graphs::Mode::kFill) return true;
+        auto& tr = gpu_trace.rank[l.dev];
+        if (begin) tr.sub_next = 0;
+        return tr.sub_marks(l.il, half->row != 0, upto, s, graphs::t_mode == graphs::Mode::kCapture);
+    }
     bool attn_sel(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
                   std::string& err, int snap, int* nsel, const void*& ckv, cudaStream_t s_ = nullptr,
                   cudaEvent_t qev = nullptr, bool skip_indexer = false,
@@ -29038,6 +29046,7 @@ struct Model::Impl {
                                               (size_t) ng * ik_rb(), l.dev, s, err))
                         return false;
                 }
+                if (!trace_sub(l, half, ds4_trace::SubWin, s)) return false;   // (ring, compressor, index keys)
                 if (clen_max > 0 && !skip_indexer) {   // (skip: the multi window's runs one chain, attn_indexer_multi)
                     // (MAYA_DS4_ATTN_OL: i_wq_b reads q's norm, which the q side still writes on st)
                     if (qev != nullptr) CK(cudaStreamWaitEvent(s, qev, 0));
@@ -29069,6 +29078,7 @@ struct Model::Impl {
                                     (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
                         if (index_check)
                             index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, nmax, cand_r, g.cand_blk, cl, ss, s);
+                        if (!trace_sub(l, half, ds4_trace::SubIdx, s)) return false;   // (index query and scores)
                         Rows tr{};
                         for (int t = 0; t < T; ++t) {
                             tr.n[t] = wp.cand[l.il][original + t] * g.cand_blk;
@@ -29081,6 +29091,7 @@ struct Model::Impl {
                                     lim, d.scores, ss, s);
                         if (index_check)
                             index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, clen_max, nullptr, 1, lim, ss, s);
+                        if (!trace_sub(l, half, ds4_trace::SubIdx, s)) return false;   // (index query and scores)
                         if (l.cand_src) {
                             Rows cr{};
                             for (int t = 0; t < T; ++t) {
@@ -29110,6 +29121,7 @@ struct Model::Impl {
                         }
                     }
                 }
+                if (!trace_sub(l, half, ds4_trace::SubTopk, s)) return false;   // (candidate blocks and top-k)
             }
             if (l.kv_src && ng > 0) {
                 Finish fc;
@@ -29140,6 +29152,7 @@ struct Model::Impl {
                     xfer_put(x, sr.x_flag, wp.win, d.xcnt, s);
                 }
             }
+            if (!trace_sub(l, half, ds4_trace::SubKv, s)) return false;   // (the compressed KV rows' write)
             for (int t = 0; t < T; ++t) nsel[t] = lim.n[t] > 0 ? wp.topk[l.il][original + t] : 0;
             ckv = (*A.ckv)[(size_t) l.dev];
         }
@@ -29267,6 +29280,7 @@ struct Model::Impl {
         const void* ckv = nullptr;
         int ckv_fmt = kKvFp4;
         if (!attn_sel(l, mi, d, p0, T, r0, wp, A, err, snap, ar.nsel, ckv, nullptr, nullptr, false, half)) return false;
+        if (!trace_sub(l, half, ds4_trace::SubKv, s)) return false;   // (no compressor / indexer: the ring alone)
         if (l.mtp) {   // the block's rows (BF16), after the ring's in ext, as every query's selection
             ckv = d.ext + (size_t) g.win * HD;
             ckv_fmt = kKvBf16;
@@ -29283,9 +29297,10 @@ struct Model::Impl {
             bool fd = false;   // (DS4_FIN_FOLD: the few-queries kernel finished the output itself)
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr, fin_fold ? &fo : nullptr, &fd);
+            if (!trace_sub(l, half, ds4_trace::SubSparse, s)) return false;
             if (!fd) finish(o_r, T * NHL, HD, HD, fo, s);
         }
-        return true;
+        return trace_sub(l, half, ds4_trace::SubRope, s);   // (the output's inverse rotation)
     }
     // (DS4_MULTI_ATTN) a multi step's attention for its T rows, each run of them (a conversation's: mp) what attn_core
     // makes of it, in one launch a step where the rows read only their own state: the runs' window buffers side by side
@@ -29611,6 +29626,7 @@ struct Model::Impl {
                         T <= kWin && d.st2 != nullptr;   // (DS4_HELPER's work is its own GPU's stream and host
                                                           // queues, beside these streams: it may run beside this)
         prof_mark(d, 0);
+        if (!trace_sub(l, half, -1, s, true)) return false;   // (GPU trace: this half's attention parts from here)
         // Engram
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
@@ -29628,6 +29644,7 @@ struct Model::Impl {
             if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
             engram_gate(d.h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
         }
+        if (!trace_sub(l, half, ds4_trace::SubEngram, s)) return false;
         // attention
         // (hc_side: hc_mix + hc_split on st2 beside the attention - the pre norm takes the lagged pre, a_post / a_comb /
         // a_pre are read from the attention's hc_post on, where st waits for them)
@@ -29668,11 +29685,13 @@ struct Model::Impl {
             hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
         }
         prof_mark(d, 8);   // (DS4_PROF: the hc entry / engram before the attention's inputs)
+        if (!trace_sub(l, half, ds4_trace::SubHc, s)) return false;
         {
             x3::MvJob j[4];
             const int nj = attn_in_jobs(l, d.x, d.qr, d.kvr, d.ckr, d.cgr, T, j);
             if (!mv_n(d, j, nj, err, fuse && hc_q8 ? &xq8 : nullptr)) return false;
         }
+        if (!trace_sub(l, half, ds4_trace::SubQa, s)) return false;   // (q_a + kv: one Q6_K call)
         if (ol) CK(cudaEventRecord(d.ol_go, s));   // (MAYA_DS4_ATTN_OL: the attention's inputs done, st2 may start)
         Finish fq;
         fq.w = l.q_norm;
@@ -29720,6 +29739,7 @@ struct Model::Impl {
                 }
         }
         prof_mark(d, 9);   // (DS4_PROF: the attention's input GEMVs, q's norm, wq_b and its rotation)
+        if (!trace_sub(l, half, ds4_trace::SubProj, s)) return false;
         if (half) {
             const AttnSeq state = wp.nrow ? attn_seq(L0, mi, wp.rseq[half->row]) : attn_bound(l);
             if (!attn_core(l, mi, d, p0, T, 0, wp, state, err, half->snapshot, half)) return false;
@@ -29754,8 +29774,10 @@ struct Model::Impl {
             for (int gi = 0; gi < OG; ++gi)
                 j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
             if (!mv_n(d, j, OG, err)) return false;
+            if (!trace_sub(l, half, ds4_trace::SubOa, s)) return false;
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
         } else if (!dry) CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
+        if (!trace_sub(l, half, ds4_trace::SubOa, s)) return false;   // (every sub-mark once before ArBegin)
         auto trace_post = [&](ds4_trace::Mark mark) {
             if (!half || dry || !gpu_trace.active) return true;
             auto& tr = gpu_trace.rank[l.dev];
