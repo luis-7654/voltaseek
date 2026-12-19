@@ -210,6 +210,8 @@ TLLX_LIVE_n8_hc=1
 TLLX_LIVE_q6k_repack_rows=1
 TLLX_LIVE_q6k_repack_tail=0
 TLLX_LIVE_sparse_v2=1
+# 19.12.2026 20:27 UTC claude24 Fenster 4/5: Refill Post fuer Post (bitgleich 667/667), Thinking -10,6 % / -14,1 % ms pro Runde
+TLLX_LIVE_lane_pipefill=1
 ```
 
 Live since 19 Dec 2026 (see [the windows' results](results/2026-12-19-claude24/README.md)):

@@ -61,6 +61,36 @@ and one warm-up run (`warm`), so the pair mixes the binary change with a new exp
 - **RAM bandwidth per socket** (a small STREAM-like reader, threads pinned to one socket): 31–37 GB/s read. Reading the
   CPU lane's expert copies in chunks, about 30 % of the chunks came in at only 17–24 GB/s.
 
+## Windows 4 and 5 (19:28–20:25 UTC): main in production, host submission, sparse v2
+
+Production since 19:32 UTC: `tllx-ds4-bridge:main-1b46355`, the `prod-sm70` build of `main` (binary `77f35eb8…`).
+Two earlier starts of a `main` build (19:08, 19:13, 19:18) died silently at load: GitHub's runner had compiled ggml-cpu
+with AVX-512 (8,627 such instructions outside Maya's run-time-dispatched kernels); the workflow now builds with
+`-DMAYA_PORTABLE=ON` and fails on that. The `main` build gave the same 667 parity tokens as `cl3` (Δlogprob 0) and kept
+the 515 saved conversations (fixed build id `ee53614-sf3`).
+
+Agent bench, greedy, warm, ABAB in one process with `TLLX_LIVE_host_timing=50`; ms per round is the round-weighted mean
+(`roundstat.py`), the 95 % interval is a bootstrap over requests:
+
+| Candidate | Pair | thinking ms/round off → on | Δ | tok/round | other ms/round off → on | verdict |
+|---|---|---|---|---|---|---|
+| `TLLX_LIVE_lane_pipefill=1` | 1 | 70.9 → 63.4 | −10.6 % | 2.94 → 3.02 | 90.0 → 81.7 | adopted 20:27 UTC, bit-identical |
+| | 2 | 71.8 → 61.6 | −14.1 % (intervals apart) | 3.21 → 2.78 | 84.8 → 82.7 | |
+| `TLLX_LIVE_lane_small=24,64` | 1 | 67.9 → 70.4 | +3.7 % | 2.88 → 3.05 | 82.3 → 88.4 | off (noise) |
+| | 2 | 69.6 → 71.0 | +2.0 % | 3.28 → 3.14 | 85.2 → 88.5 | |
+| `TLLX_LIVE_reader_free=1` | 1 | 72.3 → 70.1 | −3.0 % | 3.15 → 3.12 | 85.2 → 88.9 | off for now (noise; prefill −2 %) |
+| | 2 | 74.1 → 69.8 | −5.7 % | 3.21 → 3.03 | 88.5 → 87.7 | |
+| `TLLX_LIVE_sparse_v2=1` (2 reps a arm) | 1 | 73.6 → 68.2 | −7.3 % | 2.97 → 2.92 | 91.8 → 89.2 | stays on |
+| | 2 | 76.1 → 72.5 | −4.7 % | 3.18 → 2.99 | 94.1 → 91.3 | |
+
+The pipelined refill (each rank fills, re-feeds and launches its 80 split-graph posts one by one) cut the host time to
+the first GPU launch of a round from 11.9 to 4.1 ms (host-timing lines) and ran 1,100+ rounds without a refused post.
+
+Window 5 (parity only, FLy off): with sparse v2 off two runs of the same prompts were identical (667/667), and so were
+the pipelined refill, `lane_small` and `reader_free` against them. With sparse v2 on two runs differed (185/631 common,
+max Δlogprob 0.33): its split count follows the number of queries in the verify window, which follows the drafts.
+`DS4_SPARSE_V2_SPLITS` fixes the count (PR #35); it is measured in the next window.
+
 ## Why the same greedy request can give different answers
 
 Root cause: **FLy** (`MAYA_DS4_FLY_WINDOW=1`, approximate speculative verification), which is active at temperature 0.
