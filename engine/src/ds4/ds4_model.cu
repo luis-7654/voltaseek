@@ -902,6 +902,7 @@ struct Chunk {
     uint8_t* stage = nullptr;
     size_t stage_stride = 0;
     std::unique_ptr<Pool> readers;
+    std::vector<int> reader_cpus, reader_free;   // (w10lane) as pinned at load; the node's CPUs no lane worker takes
     cublasHandle_t blas = nullptr;
     // the busy experts' path (run_set, DS4_FAT_ROWS): one expert's weights as FP16 (gate and up, then down), the rows
     // gathered for its GEMM, the GEMM's gate | up output - fat_r rows a piece, fat_ff FFN columns at most (the widest
@@ -2112,6 +2113,96 @@ struct Model::Impl {
     }();
     bool lane_eager = false;   // resident bench control, retain graph cache
     bool lane_refuse = false;  // lane_pipe_check only, reject a fully refilled rank before dispatch
+    // (w9host) TLLX_LIVE_lane_pipefill=1 (DS4_LANE_PIPEFILL=1 the start's value): a split-graph bucket hit is no
+    // longer filled and re-fed for all 2 x layers posts on both ranks before the first launch (the GPUs idle the
+    // whole time) - each rank fills, re-feeds and launches post by post inside its own run, so the GPU starts
+    // after one post's fill and the rest of the fills hide behind the GPU's work.  The same journal, the same
+    // re-feed, the same graphs and the same eager combines: the same launches in the same stream order.  A post
+    // whose fill or re-feed is refused runs eager from there on (that rank only - the ranks meet through the
+    // same host-mapped collectives either way), and the bucket is dropped before the next window
+    static bool lane_pf_env() {
+        const char* v = ds4_env("DS4_LANE_PIPEFILL");
+        return v != nullptr && std::atoi(v) != 0;
+    }
+    bool lane_pf = lane_pf_env();
+    bool lane_pf_win = false;            // this window's posts fill as they go
+    int lane_pf_bad[2] = {0, 0};         // [rank] a post refused: the rest of that rank's posts eager
+    long lane_pf_launched[2] = {0, 0};   // [rank] graphs launched this window
+    int graph_wins_live = 0;             // (w9host) TLLX_LIVE_graph_wins=N: the graph buckets (8 .. 64; 0: the start's)
+    // (w9host) TLLX_LIVE_head_poll_us=N (1 .. 2000; 0 off): the decode window's head wait - ~50-65 ms a round on the
+    // serve thread - polls the head stream every N us asleep in between, instead of cudaStreamSynchronize, which
+    // with the runtime's default (auto: spin while contexts <= CPUs) keeps a logical CPU busy for the whole wait.  The
+    // free logical CPUs here are the SMT siblings of CPU-lane cores, so the spin competes with lane threads.  The
+    // same completion, at most N us later; nothing else changes
+    int head_poll_us = 0;
+    cudaError_t head_wait(cudaStream_t s) const {
+        const int us = head_poll_us;
+        if (us <= 0) return cudaStreamSynchronize(s);
+        for (;;) {
+            const cudaError_t e = cudaStreamQuery(s);
+            if (e != cudaErrorNotReady) return e;
+            std::this_thread::sleep_for(std::chrono::microseconds(us));
+        }
+    }
+    // (w9host) TLLX_LIVE_host_timing=N: every N decode windows one line - the layers' host time taken apart (the
+    // split graphs' prepare by capture / replay, each rank's sync, fill, re-feed, SetParams count, capture and
+    // upload, its first enqueue after the window began, its graph launches) and each GPU's free memory
+    unsigned ht_every = 0;
+    double ht_t0 = 0;   // the window's forward_par start (the ranks' first enqueue is timed from it)
+    struct HostTime {
+        long n = 0, rows = 0, split = 0, cap = 0, rep = 0, pf = 0, pf_fail = 0, full = 0, eager = 0;
+        double ms = 0, ms_split = 0, ms_full = 0, ms_eager = 0, prep_cap = 0, prep_rep = 0, run = 0;
+        double sync[2] = {}, fill[2] = {}, refill[2] = {}, capt[2] = {}, upl[2] = {}, first[2] = {}, launch[2] = {},
+               post[2] = {};
+        long set[2] = {}, ent[2] = {};
+        long long evict0 = 0, fb0 = 0;
+    } ht;
+    void ht_window(int kind, double ms, int T) {   // kind 0 split, 1 one graph a member, 2 eager
+        if (ht_every == 0) return;
+        ++ht.n;
+        ht.rows += T;
+        ht.ms += ms;
+        if (kind == 0) ++ht.split, ht.ms_split += ms;
+        else if (kind == 1) ++ht.full, ht.ms_full += ms;
+        else ++ht.eager, ht.ms_eager += ms;
+        if (ht.n < (long) ht_every) return;
+        auto per = [](double v, long n) { return n > 0 ? v / (double) n : 0.0; };
+        std::string mem;
+        for (size_t di = 0; di < devs.size(); ++di) {
+            size_t fr = 0, tot = 0;
+            cudaSetDevice(devs[di].id);
+            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
+            mem += (di ? "," : "") + std::to_string(fr >> 20);
+        }
+        cudaSetDevice(devs[(size_t) head_dev].id);
+        char m[2][256];
+        for (int r = 0; r < 2; ++r)
+            std::snprintf(m[r], sizeof m[r], "first=%.3f sync=%.3f fill=%.3f refill=%.3f set=%.0f ent=%.0f cap=%.3f "
+                                             "upl=%.3f launch=%.3f post=%.3f",
+                          per(ht.first[r], ht.split), per(ht.sync[r], ht.split), per(ht.fill[r], ht.split),
+                          per(ht.refill[r], ht.split), per((double) ht.set[r], ht.split),
+                          per((double) ht.ent[r], ht.split), per(ht.capt[r], ht.cap), per(ht.upl[r], ht.cap),
+                          per(ht.launch[r], ht.split), per(ht.post[r], ht.split));
+        std::fprintf(stderr, "ds4: host_timing n=%ld rows=%.2f split=%ld (cap=%ld rep=%ld pf=%ld pf_fail=%ld fb=%lld "
+                             "evict=%lld) full=%ld eager=%ld buckets=%zu/%d | layers_ms=%.3f split=%.3f full=%.3f "
+                             "eager=%.3f prep_cap=%.3f prep_rep=%.3f run=%.3f | m0 %s | m1 %s | free_mb=%s\n",
+                     ht.n, per((double) ht.rows, ht.n), ht.split, ht.cap, ht.rep, ht.pf, ht.pf_fail,
+                     (long long) st.lane_graph_fallbacks - ht.fb0, (long long) st.lane_graph_evictions - ht.evict0,
+                     ht.full, ht.eager, ht_buckets(), ht_wins(), per(ht.ms, ht.n), per(ht.ms_split, ht.split),
+                     per(ht.ms_full, ht.full), per(ht.ms_eager, ht.eager), per(ht.prep_cap, ht.cap),
+                     per(ht.prep_rep, ht.rep), per(ht.run, ht.split), m[0], m[1], mem.c_str());
+        ht = HostTime();
+        ht.evict0 = st.lane_graph_evictions;
+        ht.fb0 = st.lane_graph_fallbacks;
+    }
+#if !defined(MAYA_USE_HIP)
+    size_t ht_buckets() const { return gwins.size(); }
+    int ht_wins() const { return wins_max(); }
+    int wins_max() const { return graph_wins_live > 0 ? graph_wins_live : graphs_wins_max(); }
+#else
+    size_t ht_buckets() const { return 0; }
+    int ht_wins() const { return 0; }
+#endif
     int lane_min_rows = 2;
     static bool lane_flag(const char* name) {
         const char* v = ds4_env(name);
@@ -2529,6 +2620,12 @@ struct Model::Impl {
     bool moe_skinny = false;
     bool index_tile128 = false;
     bool sparse_v2 = false;    // (w7sparse) TLLX_LIVE_sparse_v2: the decode sparse attention's one-pass kernels
+    int lane_workers_live = 0; // (w10lane) TLLX_LIVE_lane_workers: workers a lane pool takes tickets with (0: all)
+    int reader_free_live = 0;  // (w10lane) TLLX_LIVE_reader_free: the prompt readers on CPUs no lane worker takes
+    // (w10lane) TLLX_LIVE_lane_small=<gu>,<down>[,<ne>] (0: the lane_rows choice)
+    std::atomic<int> lane_small_gu{0}, lane_small_dn{0}, lane_small_ne{2};
+    std::vector<std::vector<int>> lane_pinned;   // (w10lane) each lane pool's workers' CPUs (part 0: and svc)
+    std::vector<int> reader_free_taken;          // (w10lane) the free CPUs already given to a device's readers
     uint32_t live_tune_gen = 0;
     // (DS4_LIVE_TUNE's other DS4_ / MAYA_ keys, as written: the serve loop's own knobs read them - Model::live_knob)
     mutable std::mutex live_extra_mu;
@@ -2573,6 +2670,14 @@ struct Model::Impl {
         bool skinny_new = false;
         bool tile_new = false;
         bool sv2_new = false;   // (w7sparse: TLLX_LIVE_sparse_v2)
+        int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
+        int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
+        unsigned ht_new = 0;      // (w9host: TLLX_LIVE_host_timing)
+        int poll_new = 0;         // (w9host: TLLX_LIVE_head_poll_us)
+        int steal_new = 0, lane_workers_new = 0;   // (w10lane: TLLX_LIVE_lane_steal, TLLX_LIVE_lane_workers)
+        int reader_free_new = 0;                   // (w10lane: TLLX_LIVE_reader_free)
+        int small_gu_new = 0, small_dn_new = 0, small_ne_new = 2;   // (w10lane: lane_small)
+        int pause_new = 1;                                                          // (w10lane: lane_pause)
         int iq_new = 0;
         double settle_new = -1.0;
         int late_part_new = -1;
@@ -2719,6 +2824,25 @@ struct Model::Impl {
                 tile_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
             else if (std::strcmp(k, "TLLX_LIVE_sparse_v2") == 0)
                 sv2_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
+            else if (std::strcmp(k, "TLLX_LIVE_lane_pipefill") == 0)
+                pf_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_graph_wins") == 0) {
+                const int n = std::atoi(v);
+                wins_new = n > 0 ? std::max(8, std::min(64, n)) : 0;
+            } else if (std::strcmp(k, "TLLX_LIVE_host_timing") == 0) ht_new = ds4_trace::interval(v);
+            else if (std::strcmp(k, "TLLX_LIVE_head_poll_us") == 0) poll_new = std::max(0, std::min(2000, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_lane_steal") == 0)   // (w10lane: 0 off, k >= 1 while k left)
+                steal_new = std::max(0, std::min(4096, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_lane_workers") == 0)   // (w10lane: workers a lane pool, 0 all)
+                lane_workers_new = std::max(0, std::min(4096, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_reader_free") == 0)   // (w10lane: readers off the lane's CPUs)
+                reader_free_new = v[0] == '1' ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_lane_small") == 0) {   // (w10lane: <gu>,<down>[,<ne>])
+                int a = 0, b = 0, c = 2;
+                if (std::sscanf(v, "%d,%d,%d", &a, &b, &c) >= 2 && a > 0 && b > 0 && c >= 1 && c <= kSlots)
+                    small_gu_new = a, small_dn_new = b, small_ne_new = c;
+            } else if (std::strcmp(k, "TLLX_LIVE_lane_pause") == 0)   // (w10lane: pauses an idle poll, 1 as before)
+                pause_new = std::max(1, std::min(256, std::atoi(v)));
             else if (std::strcmp(k, "DS4_IQ_STATS_EVERY") == 0) {
                 const long rate = std::strtol(v, nullptr, 10);
                 iq_new = rate >= 16 && rate <= 65536 ? (int) rate : 0;
@@ -2807,8 +2931,54 @@ struct Model::Impl {
         std::fclose(f);
         set_resident_skip(res_skip_w_live, res_topk_live);
         index_tile128 = tile_new;  // generation is part of both graph keys
+        if (Pool::lane_steal().load() != steal_new || lane_workers_live != lane_workers_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_lane_steal=%d TLLX_LIVE_lane_workers=%d (w10lane; 0 / 0: as before)\n",
+                         steal_new, lane_workers_new);
+        if (lane_small_gu.load() != small_gu_new || lane_small_dn.load() != small_dn_new ||
+            lane_small_ne.load() != small_ne_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_lane_small=%d,%d,%d (w10lane; 0,0: as before)\n", small_gu_new,
+                         small_dn_new, small_ne_new);
+        lane_small_ne.store(small_ne_new);
+        lane_small_dn.store(small_dn_new);
+        lane_small_gu.store(small_gu_new);
+        if (Pool::lane_pause().load() != pause_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_lane_pause=%d (w10lane; 1: as before)\n", pause_new);
+        Pool::lane_pause().store(pause_new);
+        Pool::lane_steal().store(steal_new);   // (the lane's pools only: set_siblings, lane_pools_linked)
+        lane_workers_live = lane_workers_new;
+        for (auto& pl : pools) pl->set_active(lane_workers_new);
+        if (reader_free_new != reader_free_live) {
+            std::string said;
+            for (size_t di = 0; di < chunks.size(); ++di) {
+                Chunk* cp = chunks[di].get();
+                if (cp == nullptr || !cp->readers || cp->reader_free.empty()) continue;
+                cp->readers->repin(reader_free_new ? cp->reader_free : cp->reader_cpus);
+                said += " dev" + std::to_string(di) + ":";
+                for (int c : (reader_free_new ? cp->reader_free : cp->reader_cpus)) said += " " + std::to_string(c);
+            }
+            std::fprintf(stderr, "ds4: TLLX_LIVE_reader_free=%d: the prompt readers pinned on%s\n", reader_free_new,
+                         said.empty() ? " (no free CPUs: unchanged)" : said.c_str());
+            reader_free_live = reader_free_new;
+        }
         if (sparse_v2 != sv2_new) std::fprintf(stderr, "ds4: TLLX_LIVE_sparse_v2=%d\n", int(sv2_new));
         sparse_v2 = sv2_new;       // (w7sparse; the decode graphs recapture by live_tune_gen)
+        {   // (w9host; between requests: no window runs)
+            const bool pf = pf_new >= 0 ? pf_new != 0 : lane_pf_env();
+            if (pf != lane_pf) std::fprintf(stderr, "ds4: TLLX_LIVE_lane_pipefill=%d\n", int(pf));
+            lane_pf = pf;
+            if (wins_new != graph_wins_live)
+                std::fprintf(stderr, "ds4: TLLX_LIVE_graph_wins=%d (0: MAYA_DS4_GRAPHS_WINS)\n", wins_new);
+            graph_wins_live = wins_new;
+            if (ht_new != ht_every) {
+                std::fprintf(stderr, "ds4: TLLX_LIVE_host_timing=%u\n", ht_new);
+                ht = HostTime();
+                ht.evict0 = st.lane_graph_evictions;
+                ht.fb0 = st.lane_graph_fallbacks;
+            }
+            ht_every = ht_new;
+            if (poll_new != head_poll_us) std::fprintf(stderr, "ds4: TLLX_LIVE_head_poll_us=%d\n", poll_new);
+            head_poll_us = poll_new;
+        }
         n8_hc = hc_new;
         n8_pair = pair_new;
         n8_sign = sign_new;
@@ -6781,6 +6951,28 @@ struct Model::Impl {
                             reader_off[(size_t) gn] += n_workers;
                         }
                     cp->readers = std::make_unique<Pool>(n_readers - 1, reader_cpus, 50);
+                    cp->reader_cpus = reader_cpus;
+                    // (w10lane, TLLX_LIVE_reader_free=1) the node's logical CPUs that no lane worker is pinned to -
+                    // the SMT siblings MAYA_DS4_CPU_LANE=smt with --cpu-threads leaves - the cores' last CPUs first
+                    if (core_threads.size() > 1)
+                        if (const int gn = gpu_numa_node(devs[di].id); gn >= 0 && (size_t) gn < core_threads.size()) {
+                            std::vector<int> lane_cpus;
+                            for (const auto& v : lane_pinned) lane_cpus.insert(lane_cpus.end(), v.begin(), v.end());
+                            const auto& node = core_threads[(size_t) gn];
+                            for (size_t k = 4; k-- > 0;)
+                                for (size_t ci = node.size(); ci-- > 0;)
+                                    if (k < node[ci].cpus.size()) {
+                                        const int c = node[ci].cpus[k];
+                                        if (std::find(lane_cpus.begin(), lane_cpus.end(), c) == lane_cpus.end() &&
+                                            std::find(reader_free_taken.begin(), reader_free_taken.end(), c) ==
+                                                reader_free_taken.end())
+                                            cp->reader_free.push_back(c);
+                                    }
+                            // (a second GPU on the same node takes the next free CPUs)
+                            const size_t nr = std::min(cp->reader_free.size(), (size_t) std::max(0, n_readers - 1));
+                            cp->reader_free.resize(nr);
+                            reader_free_taken.insert(reader_free_taken.end(), cp->reader_free.begin(), cp->reader_free.end());
+                        }
                     if (!fl) continue;
                     cudaSetDevice(devs[di].id);
                     cp->flow = true;
@@ -13203,7 +13395,8 @@ struct Model::Impl {
         if (bad != nullptr) *bad = v != nullptr && !ok;
         return ok ? (int) n : 20000;
     }
-    std::vector<std::unique_ptr<Pool>> pools_for(const LaneCfg& c) const {
+    std::vector<std::unique_ptr<Pool>> pools_for(const LaneCfg& c, std::vector<std::vector<int>>* pinned = nullptr) const {
+        if (pinned != nullptr) pinned->clear();
         std::vector<std::unique_ptr<Pool>> out;
         const int svc = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
         // cores of the first part left free beside the service thread's, for the thread that launches the decode's
@@ -13251,8 +13444,23 @@ struct Model::Impl {
             int nw = (int) v.size();
             if (o.cpu_threads > 0) nw = std::max(X == 0 ? 0 : 1, std::min(nw, o.cpu_threads / NH - (X == 0 ? 1 : 0)));
             out.push_back(std::make_unique<Pool>(nw, v, lane_spin_us()));
+            if (pinned != nullptr) {   // (w10lane: the CPUs its workers took - Pool pins worker i on v[i % size])
+                std::vector<int> u;
+                for (int i = 0; i < nw && !v.empty(); ++i) u.push_back(v[(size_t) i % v.size()]);
+                if (X == 0 && svc >= 0) u.push_back(svc);   // (the service thread helps part 0)
+                pinned->push_back(u);
+            }
         }
         return out;
+    }
+    // (w10lane) each lane pool knows the other nodes' pools (TLLX_LIVE_lane_steal), and takes the live worker count
+    void lane_pools_linked() {
+        std::vector<Pool*> all;
+        for (auto& pl : pools) all.push_back(pl.get());
+        for (auto& pl : pools) {
+            pl->set_siblings(all);
+            pl->set_active(lane_workers_live);
+        }
     }
     // the CPU lane's workers: lane_cfgs' first (cores), or the one MAYA_DS4_CPU_LANE=<name> asks for; tune_lane may
     // change them once the experts are placed
@@ -13263,7 +13471,8 @@ struct Model::Impl {
             for (size_t i = 0; i < cfgs.size(); ++i)
                 if (cfgs[i].name == v) pick = i;
         lane_name = cfgs[pick].name;
-        pools = pools_for(cfgs[pick]);
+        pools = pools_for(cfgs[pick], &lane_pinned);
+        lane_pools_linked();
         bool spin_bad = false;
         const int spin = lane_spin_us(&spin_bad);
         if (spin_bad)
@@ -13377,6 +13586,7 @@ struct Model::Impl {
             pools.swap(cand[pick]);
             lane_name = cfgs[pick].name;
         }
+        lane_pools_linked();
         cand.clear();   // (the others' workers stopped)
         std::fprintf(stderr, "ds4: CPU lane: %s, %d threads (measured, %d experts of one token a call: %s)\n",
                      lane_name.c_str(), cpu_threads(), kPer, lane_report.c_str());
@@ -14766,7 +14976,10 @@ struct Model::Impl {
         std::atomic<int> gu{0}, q{0};
     };
     static void flow_until(const std::atomic<int>& a, int n) {
-        while (a.load(std::memory_order_acquire) < n) cpu_relax();
+        while (a.load(std::memory_order_acquire) < n) {
+            cpu_relax();
+            for (int k = Pool::lane_pause().load(std::memory_order_relaxed); k > 1; --k) cpu_relax();   // (w10lane)
+        }
     }
 
     void run_nodes(int n, const std::function<void(int)>* f, int ph = -1) {
@@ -15112,7 +15325,8 @@ struct Model::Impl {
             return v != nullptr ? std::max(0L, std::strtol(v, nullptr, 10)) : 0L;
         }();
         static const bool wave = lane_wave_enabled(ds4_env("DS4_LANE_WAVE"));
-        return lane_row_block(rows_per_node, ne, pools[0]->size(), jobs, jobs_unit, wave, wave_unit, wave_max_r);
+        // (w10lane: the workers taking tickets - TLLX_LIVE_lane_workers; all of them as before when unset)
+        return lane_row_block(rows_per_node, ne, pools[0]->active() + 1, jobs, jobs_unit, wave, wave_unit, wave_max_r);
     }
 
     // (DS4_LANE_PAR_QUANT=1) the inputs' quantization to Q8_K split over the lane's pool by blocks (each block's bytes
@@ -15127,7 +15341,16 @@ struct Model::Impl {
     void cpu_experts_iq(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord, ds4_iq_stats::Sample* sample = nullptr) {
         if (lane_par_layer(l)) return cpu_experts_par(l, x, ents, ldx, ord);
         const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH, ne = (int) ents.size();
-        const int RB = lane_rows(FFh, ne, 8, 4, 96), RD = lane_rows(Eh, ne, 8, 8, 96);   // rows a job: gate / up, down
+        int RB = lane_rows(FFh, ne, 8, 4, 96), RD = lane_rows(Eh, ne, 8, 8, 96);   // rows a job: gate / up, down
+        // (w10lane, TLLX_LIVE_lane_small=<gu>,<down>[,<ne>]: a call of at most ne entries (2 by default) takes these
+        //  rows a job instead - gate / up rows a multiple of 4, down rows of 8; each row's sum is its own, whatever
+        //  the block, so the same bits.  lanebench on dl380 (real experts, production pinning): 24,64 cut a 1-entry
+        //  call 319 -> 263 us p50, a 2-entry one 499 -> 422 - the wave model's 64 / 8 and 4 / 16 assume equal workers,
+        //  but a third of them share a core with another worker, so 18 gate / up jobs of 64 rows end on the slowest)
+        if (const int sg = lane_small_gu.load(std::memory_order_relaxed); sg > 0 && ne <= lane_small_ne.load(std::memory_order_relaxed)) {
+            RB = std::max(4, std::min(256, sg / 4 * 4));
+            RD = std::max(8, std::min(256, lane_small_dn.load(std::memory_order_relaxed) / 8 * 8));
+        }
         const int GB = (FFh + RB - 1) / RB, DB = (Eh + RD - 1) / RD;
         gg::IqCpu fm;
         std::string ferr;
@@ -28037,12 +28260,16 @@ struct Model::Impl {
         } trace_scope{gpu_trace};
         if (wplan.lane_cut && gpu_trace.every && ++gpu_trace.step % gpu_trace.every == 0)
             gpu_trace.start(devs, g.nl);
+        int ht_kind = 2;   // (w9host: TLLX_LIVE_host_timing's window kind)
         if (!wplan.lane_cut && graphs_want(p0, T)) {   // (MAYA_DS4_GRAPHS: a decode step's window as one replayed graph - one GPU or,
+            ht_kind = 1;
             if (!graphs_run(p0, T, err)) return false;   // the threads form, every member's own graph)
         } else if (par) {
+            if (wplan.lane_cut) ht_kind = 0;
             if (!forward_par(p0, T, err)) return false;
         } else if (!forward_serial(p0, T, err)) return false;
         st.layer_ms += now_ms() - tl;
+        ht_window(ht_kind, now_ms() - tl, T);
         if (part_link() && !part_window_out(p0, T, tk, logits_rows, seed_rows, err)) {
             part_failed = true;
             return false;
@@ -28054,7 +28281,7 @@ struct Model::Impl {
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         const double th = now_ms();
-        CK(cudaStreamSynchronize(d.st));
+        CK(head_wait(d.st));   // (w9host: TLLX_LIVE_head_poll_us, else cudaStreamSynchronize)
         const double sync_end = now_ms();
         st.head_ms += sync_end - th;
         if (gpu_trace.active) gpu_trace.report(devs, g.nl, head_dev, T, wplan.lane_cut, th, sync_end);
@@ -28176,6 +28403,7 @@ struct Model::Impl {
         ds4_lane_pipe::GraphKey key{};
         std::vector<x3::WinArgs> pending;
         uint64_t used = 0;
+        bool stale = false;   // (w9host: a pipelined fill refused mid-window - dropped before the next window)
     };
     // (the recap's snapshot: the window's host bookkeeping as its fill finds it.  The fill - a window's one cheap
     //  traversal - advances it once, as any window's does, and a recap's capture must run from this same start to
@@ -28258,7 +28486,7 @@ struct Model::Impl {
             }
         }
         for (auto& w : gwins) if (w.mem.empty()) return w;
-        if (gwins.size() < (size_t) graphs_wins_max()) {
+        if (gwins.size() < (size_t) wins_max()) {   // (w9host: TLLX_LIVE_graph_wins, else MAYA_DS4_GRAPHS_WINS)
             gwins.emplace_back();
             return gwins.back();
         }
@@ -28510,6 +28738,7 @@ struct Model::Impl {
                     return false;
                 }
                 if (changed) std::memcpy(m.capa.data() + c.at, src.a.data() + f.at, changed);
+                if (ht_every != 0 && m.dev >= 0 && m.dev < 2) ++ht.set[m.dev];   // (w9host: SetParams a window)
                 continue;
             }
             if (memcmp(&f.grid, &c.grid, sizeof(dim3)) != 0 || memcmp(&f.block, &c.block, sizeof(dim3)) != 0 ||
@@ -29184,16 +29413,28 @@ struct Model::Impl {
     bool forward_par(int64_t p0, int T, std::string& err) {
         wplan.win = ++win_seq;
         win_now.store(wplan.win, std::memory_order_release);
+        const bool hton = ht_every != 0;   // (w9host: TLLX_LIVE_host_timing)
+        ht_t0 = hton ? now_ms() : 0;
 #if !defined(MAYA_USE_HIP)
         bool hit = false;
         lane_hit = lane_skip = false;
         admission.current = nullptr;
+        lane_pf_win = false;
+        lane_pf_bad[0] = lane_pf_bad[1] = 0;
+        lane_pf_launched[0] = lane_pf_launched[1] = 0;
         if (wplan.lane_cut && lane_graphs && !lane_eager) {
             lane_active = prepare_lane_graphs(p0, T, hit);
             if (lane_skip) ++st.lane_graph_skips;
             else if (!lane_active) ++st.lane_graph_fallbacks;
+            lane_pf_win = lane_active != nullptr && hit && lane_pf_ok();
+            if (hton && lane_active) {
+                if (hit) ++ht.rep, ht.prep_rep += now_ms() - ht_t0;
+                else ++ht.cap, ht.prep_cap += now_ms() - ht_t0;
+                if (lane_pf_win) ++ht.pf;
+            }
         }
 #endif
+        const double ht_run = hton ? now_ms() : 0;
         std::vector<std::string> errs(devs.size());
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, p0, T, &errs] {
@@ -29213,16 +29454,32 @@ struct Model::Impl {
                 }
             });
         for (auto& w : workers) w->wait();
+        if (hton && wplan.lane_cut) ht.run += now_ms() - ht_run;
 #if !defined(MAYA_USE_HIP)
         if (lane_active) {
-            if (gpu_trace.active) gpu_trace.mode = hit ? "replay" : "capture";
-            const auto count = lane_active->mem.size();
+            if (gpu_trace.active) gpu_trace.mode = lane_pf_win ? "pipefill" : hit ? "replay" : "capture";
+            const auto count = lane_pf_win ? (size_t) (lane_pf_launched[0] + lane_pf_launched[1]) : lane_active->mem.size();
             lane_hit = hit;
             // Each graph binds the stable vram_tab, not a particular entry.
             // lane_graph_member joins both device streams before refreshing
             // parameters, including tick_flush updates since its last use.
             if (hit && lane_session && lane_active->last_swaps != st.swaps) ++st.lane_post_swap;
             lane_active->last_swaps = st.swaps;
+            if (lane_pf_win) {   // (w9host: a refused post ran eager from there on; the bucket goes before the next
+                                 //  window - its other execs launched this window, so nothing of it drops now)
+                if (lane_pf_bad[0] || lane_pf_bad[1]) {
+                    lane_active->stale = true;
+                    ++st.lane_graph_invalidations;
+                    ++st.lane_graph_fallbacks;
+                    ++lane_recaps;
+                    if (hton) ++ht.pf_fail;
+                    if (graphs_debug() || lane_recaps == graphs_recap_max() + 1)
+                        std::fprintf(stderr, "ds4: split graph pipelined refill refused at %d+%d (members %d/%d), "
+                                             "the rest of that rank's posts eager\n", wplan.lane_cut,
+                                     T - wplan.lane_cut, lane_pf_bad[0], lane_pf_bad[1]);
+                } else lane_recaps = 0;
+            }
+            lane_pf_win = false;
             lane_active = nullptr;
             graphs_launched += (unsigned) count;
             st.lane_graph_launches += count;
@@ -29308,11 +29565,20 @@ struct Model::Impl {
     // Each rank prepares one post at a time. graphs_refill copies parameters
     // into the executable before returning, so only the capture must persist.
     std::array<graphs::Journal, 2> lane_refill;
+    // (w9host) The pipelined fill runs only on the plain path: main's compact hot journals (DS4_LANE_GRAPH_HOT) and
+    // session swaps (DS4_LANE_SESSION) refill through lane_refill / lane_graph_member, which it does not use.
+    bool lane_pf_ok() const {
+        return lane_pf && devs.size() == 2 && !lane_hot && !lane_session &&
+               !(lane_test_cut && lane_flag("DS4_LANE_GRAPH_HOT"));
+    }
     bool lane_graph_member(GraphWin& w, bool hit, int di, int64_t p0, int T, std::string& err) {
         Dev& d = devs[(size_t) di];
+        const bool hton = ht_every != 0 && di < 2;   // (w9host: TLLX_LIVE_host_timing)
+        double ht_a = hton ? now_ms() : 0;
         CK(cudaSetDevice(d.id));
         CK(cudaStreamSynchronize(d.st));
         if (d.st2) CK(cudaStreamSynchronize(d.st2));
+        if (hton) ht.sync[di] += now_ms() - ht_a;
         // Preparation must be reversible at any post on either rank.
         // LaneRows restores view pointers. Only the real launch counts
         // experts. Neither the head nor the mailbox allocator runs here.
@@ -29338,10 +29604,15 @@ struct Model::Impl {
             }
             graphs::t_journal = &journal;
             graphs::t_mode = hit ? graphs::Mode::kFill : graphs::Mode::kCapture;
+            const double hf = hton ? now_ms() : 0;
             const bool ok = layer(L[(size_t) il], d.mi, start, part.n, wp, err, &part, &w.pending[i]);
             graphs::t_mode = graphs::Mode::kEager;
             graphs::t_journal = nullptr;
             graphs::t_nodes = nullptr;
+            if (hton) {
+                (hit ? ht.fill[di] : ht.capt[di]) += now_ms() - hf;   // (a capture's traversal: capt)
+                ht.ent[di] += (long) journal.e.size();
+            }
             if (!hit) {
                 // Always end a successful begin, even on a failed layer.
                 CK(cudaStreamEndCapture(d.st, &m.g));
@@ -29350,8 +29621,14 @@ struct Model::Impl {
             const unsigned* wait = !d.mi && seq ? &resps[seq % kRing].seq : nullptr;
             if (!ok || d.ar_seq != generation || journal.bad || journal.e.empty() ||
                 w.pending[i].wait_val != seq || w.pending[i].wait_ptr != wait) return false;
-            if (hit) return m.x && graphs_refill(m, journal, true);
+            if (hit) {
+                const double hr = hton ? now_ms() : 0;
+                const bool rf = m.x && graphs_refill(m, journal, true);
+                if (hton) ht.refill[di] += now_ms() - hr;
+                return rf;
+            }
             if (!m.g || m.node.empty()) return false;
+            const double hc = hton ? now_ms() : 0;
             m.cap = std::move(journal.e);
             m.capa = std::move(journal.a);
             if (compact) {
@@ -29361,15 +29638,18 @@ struct Model::Impl {
             }
             if (!graphs_match(m)) return false;
             CK(cudaGraphInstantiateWithFlags(&m.x, m.g, 0));
+            if (hton) ht.capt[di] += now_ms() - hc;
             return true;
         };
         bool ok = ds4_lane_pipe::prepare(g.nl, ar, post);
         // Upload before either rank starts spinning on its first collective.
         if (ok && !hit) {
+            ht_a = hton ? now_ms() : 0;
             for (int il = 0; il < g.nl && ok; ++il)
                 for (int side = 0; side < 2 && ok; ++side)
                     ok = cudaGraphUpload(w.mem[lane_index(di, il, side)].x, d.st) == cudaSuccess;
             if (cudaStreamSynchronize(d.st) != cudaSuccess) ok = false;
+            if (hton) ht.upl[di] += now_ms() - ht_a;
         }
         if (hit && lane_refuse && di == 1) ok = false;
         d.ar_seq = ar;
@@ -29387,6 +29667,8 @@ struct Model::Impl {
         const int cut = wp.lane_cut;
         const int64_t pa = wp.nrow ? wp.rpos[0] : p0;
         const int64_t pb = wp.nrow ? wp.rpos[cut] : p0 + cut;
+        for (auto& b : gwins)   // (w9host: a bucket a pipelined fill refused - its last launches long synced now)
+            if (b.stale) drop_graph(b);
         if (!graphs_armed || !graphs_env() || pa < kGraphFirstPos || pb < kGraphFirstPos ||
             !idle_ev.empty() || x_early || sync_decode || lane_picks || ln_win || ln_zc_nowait ||
             lane_failures >= 3 || lane_recaps > graphs_recap_max() ||
@@ -29416,6 +29698,10 @@ struct Model::Impl {
             w->mem.resize(4 * g.nl);
             w->pending.resize(w->mem.size());
         }
+        if (hit && lane_pf_ok()) {   // (w9host: TLLX_LIVE_lane_pipefill - each rank fills, re-feeds
+            w->used = ++graph_clock;                   //  and launches post by post in its own run, run_lane_pipe)
+            return w;
+        }
         std::array<std::string, 2> errors;
         std::array<bool, 2> ok{};
         const int before = gg::launch_errors();
@@ -29438,12 +29724,87 @@ struct Model::Impl {
         w->used = ++graph_clock;
         return w;
     }
+
+    // (w9host: TLLX_LIVE_lane_pipefill) post (il, side) of rank di in this window's bucket hit, as lane_graph_member
+    // prepares it for a hit - the fill (layer() journaled, its launches suppressed, its copies and events left to
+    // the graph), the same checks, the re-feed - but inside the rank's own run, right before the post's launch,
+    // with the run's own view (LaneRows) and collective generation (d.ar_seq: the finishes before it advanced it,
+    // as the schedule lane_graph_member replays does).  true: the exec is re-fed for this window, out its combine's
+    // arguments, d.ar_seq past the post's reduction.  false: nothing was launched or re-fed that a launch would
+    // read (a refused re-feed leaves an exec that is never launched again - its bucket is dropped), the host state
+    // as before the fill, and the caller runs the post eager
+    bool lane_pf_post(Dev& d, int di, int il, int side, const ds4_lane_pipe::Half& part, int64_t pos0,
+                      const WinPlan& wp, x3::WinArgs& out) {
+        const bool hton = ht_every != 0;
+        const size_t i = lane_index(di, il, side);
+        GraphMem& m = lane_active->mem[i];
+        if (m.x == nullptr) return false;
+        const unsigned ar = d.ar_seq, pft = d.pf_tok;
+        const int qn = d.q_fin_n;
+        const bool qp = d.q_fin_on;
+        const Finish q = d.q_fin;
+        float* const h0 = d.h;   // (layer() swaps h / h2 once in a post; the run's LaneRows restores them after the
+        float* const h1 = d.h2;  //  post, but an eager retry of this post must start from the same pair)
+        const int before = gg::launch_errors();
+        std::string e;
+        x3::WinArgs pa;
+        m.jr.clear();
+        graphs::t_journal = &m.jr;
+        graphs::t_mode = graphs::Mode::kFill;
+        const double hf = hton ? now_ms() : 0;
+        bool ok = layer(L[(size_t) il], d.mi, pos0, part.n, wp, e, &part, &pa);
+        graphs::t_mode = graphs::Mode::kEager;
+        graphs::t_journal = nullptr;
+        if (hton) ht.fill[di] += now_ms() - hf, ht.ent[di] += (long) m.jr.e.size();
+        const unsigned seq = side ? wp.seq_b[il] : wp.seq[il];
+        const unsigned* wait = !d.mi && seq ? &resps[seq % kRing].seq : nullptr;
+        ok = ok && d.ar_seq == ar + 1 && !m.jr.bad && !m.jr.e.empty() && pa.wait_val == seq && pa.wait_ptr == wait &&
+             gg::launch_errors() == before;
+        if (ok && lane_refuse && di == 1 && il == g.nl / 2 && side == 1) ok = false;   // (lane_pipe_check's refusal:
+                                                                                       //  a rank refused mid-window)
+        if (ok) {
+            const double hr = hton ? now_ms() : 0;
+            ok = graphs_refill(m, m.jr, true);
+            if (hton) ht.refill[di] += now_ms() - hr;
+        }
+        if (!ok) {
+            d.ar_seq = ar;
+            d.pf_tok = pft;
+            d.h = h0;
+            d.h2 = h1;
+            d.q_fin_n = qn;
+            d.q_fin_on = qp;
+            d.q_fin = q;
+            (void) cudaGetLastError();   // (a refusal's error consumed on its own thread, as lane_graph_member does)
+            if (graphs_debug())
+                std::fprintf(stderr, "ds4: split graph pipelined fill: rank %d post %d/%d refused%s%s\n", di, il, side,
+                             e.empty() ? "" : ": ", e.c_str());
+            return false;
+        }
+        lane_active->pending[i] = pa;
+        out = pa;
+        return true;
+    }
 #endif
 
     bool run_lane_pipe(Dev& d, int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         const int D = g.dim, H = g.hc, mi = d.mi;
         const int* seq = wp.nrow ? wp.rseq : nullptr;
         cudaStream_t s = d.st;
+        const bool hton = ht_every != 0 && di < 2;   // (w9host: TLLX_LIVE_host_timing)
+        const double ht_p = hton ? now_ms() : 0;
+#if !defined(MAYA_USE_HIP)
+        // (w9host: TLLX_LIVE_lane_pipefill - this rank's execs are re-fed below while its stream runs the posts
+        //  before them: the stream drained first, as lane_graph_member's prepare drained it - the drafter's seeding
+        //  launched after the last window's head sync may still run on a member)
+        const bool pf = lane_active && lane_pf_win && di < 2;
+        if (pf) {
+            CK(cudaStreamSynchronize(s));
+            if (d.st2) CK(cudaStreamSynchronize(d.st2));
+            if (hton) ht.sync[di] += now_ms() - ht_p;
+        }
+#endif
+        if (hton) ht.first[di] += now_ms() - ht_t0;   // (from the window's start to this rank's first enqueue)
         auto* tr = gpu_trace.active ? &gpu_trace.rank[di] : nullptr;
         if (tr) tr->mark(tr->events[0], s);
         CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, s));
@@ -29458,10 +29819,25 @@ struct Model::Impl {
             if (!mi && !tap(d, il, part.n, err, part.row)) return false;
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Post], s);
 #if !defined(MAYA_USE_HIP)
-            if (lane_active) {
+            if (pf && !lane_pf_bad[di]) {   // (w9host: this post's fill and re-feed, then its launch)
+                const size_t i = lane_index(di, il, side);
+                if (lane_pf_post(d, di, il, side, part, pos0, wp, pending[side])) {
+                    const double hl = hton ? now_ms() : 0;
+                    CK(cudaGraphLaunch(lane_active->mem[i].x, s));
+                    if (hton) ht.launch[di] += now_ms() - hl;
+                    ++lane_pf_launched[di];
+                    if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
+                    // (the fill advanced d.ar_seq past the post's attention reduction, as layer() does eager)
+                    if (!mi) st.experts += (int64_t) part.n * L[(size_t) il].k_exp;
+                    return true;
+                }
+                lane_pf_bad[di] = 1;   // (this post and the rest of this rank's: eager, below)
+            } else if (lane_active && !pf) {
                 const size_t i = lane_index(di, il, side);
                 pending[side] = lane_active->pending[i];
+                const double hl = hton ? now_ms() : 0;
                 CK(cudaGraphLaunch(lane_active->mem[i].x, s));
+                if (hton) ht.launch[di] += now_ms() - hl;
                 if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
                 ++d.ar_seq;   // the attention reduction inside the post
                 if (!mi) st.experts += (int64_t) part.n * L[(size_t) il].k_exp;
@@ -29494,6 +29870,7 @@ struct Model::Impl {
         if (!ds4_lane_pipe::run(g.nl, post, finish)) return false;
         if (tr) tr->mark(tr->events[tr->events.size()-3], s);
         if (!head_rows_dev(di, T, err)) return false;
+        if (hton) ht.post[di] += now_ms() - ht_p;
         if (tr) tr->mark(tr->events[tr->events.size()-2], s);
         if (!idle_ev.empty() && d.grp != back_grp) {
             CK(cudaEventRecord(idle_ev[(size_t) di], s));
@@ -31491,6 +31868,7 @@ struct Model::Impl {
         }
         spec_win = false;
         st.layer_ms += now_ms() - tl;
+        if (ok) ht_window(par && wp.lane_cut ? 0 : 2, now_ms() - tl, T);   // (w9host: TLLX_LIVE_host_timing)
         if (spec) st.verify_ms += now_ms() - tl;
         for (auto& b : eg_win)
             if (b->live) eg_finish(*b);
@@ -31502,7 +31880,7 @@ struct Model::Impl {
             const double th = now_ms();
             if (host_timing) ht_launch = now_ms() - ht_entry - ht_pre;
             const double ht_sync_start = host_timing ? now_ms() : 0;
-            const cudaError_t se = cudaStreamSynchronize(d.st);
+            const cudaError_t se = head_wait(d.st);   // (w9host: TLLX_LIVE_head_poll_us)
             if (host_timing) ht_sync += now_ms() - ht_sync_start;
             st.head_ms += now_ms() - th;
             if (se != cudaSuccess) {
