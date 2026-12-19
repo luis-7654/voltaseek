@@ -44,6 +44,13 @@ where a step goes: attention 44 %, VRAM experts 21 %, routing/combine/TP 27 %, w
 lane is no longer the bottleneck; next are faster V100 kernels for attention, MoE and the all-reduce
 ([details](docs/BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026)).
 
+**Since Dec 19, 14:30 UTC** production runs the binary `cl1-de13c3b521e8` (new V100 kernels, all behind live
+switches). Since 15:40 UTC two of them are on: the indexer's 128-key tiles (−0.19 ms a step) and the Night8 HC combine
+(−0.27 ms a step), output bit-identical; three others were rejected or had no effect. The CPU governor is `schedutil`
+since 14:05 UTC (CPU-lane median +1–2 ms, TTFT unchanged). The table above has not been re-measured with its method
+since then. [Window results](docs/results/2026-12-19-claude24/README.md) ·
+[exact production configuration and build](docs/PRODUCTION.md).
+
 **Where help counts now** · faster V100 (sm_70) kernels for attention, VRAM experts and the all-reduce ([Phase 4](docs/ROADMAP.md#phase-4-gpu-side-and-drafting-current-priority-since-dec-19)). The CPU-lane project ([#13](https://github.com/luis-7654/voltaseek/issues/13)) is parked: since the decode pipeline the lane is no longer on the critical path.
 
 The model is ~140 GB at ~1.7 bits/weight (unsloth `UD-IQ1_M`). Only 32 GB fit in VRAM, so most experts live in system RAM and are computed by a **CPU expert lane** on two 2016 Xeons, while the GPUs run attention, the shared expert and the hottest ~10 % of routed experts. Since Dec 17 a decode pipeline overlaps the two: the lane runs while the GPUs work, so the GPU side sets the step today. Everything else in this repo is about making that split fast: kernels, placement, overlap, speculative decoding, caching for agent workloads, and correctness under two concurrent users.
