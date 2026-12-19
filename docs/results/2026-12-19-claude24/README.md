@@ -91,6 +91,27 @@ the pipelined refill, `lane_small` and `reader_free` against them. With sparse v
 max Δlogprob 0.33): its split count follows the number of queries in the verify window, which follows the drafts.
 `DS4_SPARSE_V2_SPLITS` fixes the count (PR #35); it is measured in the next window.
 
+## Window 6 (20:35–21:11 UTC): fixed sparse-v2 splits, the drafts' confidence floor
+
+`main` with the live `DS4_DSPARK_CONF` fix and `DS4_SPARSE_V2_SPLITS=16` (image `main-3078c83`): parity with v2 off
+identical to window 5 (667/667). With v2 on, two runs now agreed on 628 of 632 tokens (was 185 of 631; max Δlogprob
+0.17, was 0.33). The shared scratch holds only 3 splits at 15 queries, so wide windows still fell back to fewer splits;
+the next build gives the fixed count its own buffer (33.7 MB a GPU).
+
+Sparse v2 (fixed 16) off → on, pipelined refill on, 2 reps a arm: thinking 67.0 → 61.8 ms/round (−7.8 %, intervals
+apart) and 65.3 → 65.1 (−0.3 %); other 76.4 → 83.9 and 88.6 → 83.8 (noise).
+
+The drafts' confidence floor (now live through the fix), one run each, twice:
+
+| Floor | thinking ms/round | tok/round | thinking tok/s | other tok/s |
+|---|---|---|---|---|
+| 0.20 | 65.5 / 65.2 | 3.27 / 3.12 | **50.0 / 47.8** | 84.6 / 80.4 |
+| 0.30 (production) | 63.2 / 60.9 | 2.87 / 2.84 | 45.4 / 46.5 | 81.6 / 83.7 |
+| 0.40 | 63.0 / 64.6 | 2.83 / 3.03 | 44.9 / 47.0 | 80.9 / 78.4 |
+
+A lower floor verifies more drafts: the round gets a little longer and carries more tokens. Here tok/s is the measure,
+because the floor trades one against the other; the verified tokens do not change (FLy aside).
+
 ## Why the same greedy request can give different answers
 
 Root cause: **FLy** (`MAYA_DS4_FLY_WINDOW=1`, approximate speculative verification), which is active at temperature 0.
