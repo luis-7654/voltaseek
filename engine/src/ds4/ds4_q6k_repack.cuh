@@ -1,0 +1,316 @@
+// src/ds4/ds4_q6k_repack.cuh - the GEMVs and FP16 rows of a Q6_K matrix in the repacked layout (iq::kQ6_KR,
+// ds4_q6k_repack.hpp).  Included inside ds4_iq.cu's anonymous namespace, after Jobs.
+//
+// The sums are the Q6_K kernels' (mv_kernel / mv_rows_kernel / q6_warp_kernel) bit for bit: "virtual lane" L of a row
+// takes the sub-blocks kb = L, L + 32, ... in that order, one fmaf(xd, d * float(s0 lo + s1 hi), acc) each (the dot an
+// exact integer: here 4 times it, with d / 4), and a row's 32 lane sums are added as warp_sum's xor tree (16, 8, 4, 2, 1).
+// What differs is only who computes what:
+//   * a lane's 26.25 bytes a sub-block come in 4 coalesced loads (QA 16 B, QB 8 B, SC 2 B, D 2 B shared by 8 lanes);
+//     the warp reads 512 + 256 + 64 + 8 contiguous bytes a step, where the GGUF blocks took 18 scalar loads a lane;
+//   * the decode is 18 integer ops a sub-block (the Q6_K decode about 80), the activations of a sub-block are loaded
+//     once for R rows, and the next step's weights are loaded before this step's dots (registers, double-buffered);
+//   * TAIL (K = 1280: 40 sub-blocks a row - 32 + 8): R = 32 / 8 = 4 rows a warp; their first 32 sub-blocks as above,
+//     the 4 rows' last 8 each in one more step on all 32 lanes, and each of those products handed (shfl) to the lane
+//     that owns its chain - lane L < 8 adds it there with its own fmaf, so the chains are the same;
+//   * the R x NC sums of a warp are reduced together, halving the values a lane holds at each xor step (16 first): each
+//     partial is the one warp_sum's tree holds at that lane, so the result is the same, with R NC - 1 shuffles in place
+//     of 5 R NC.
+// TLLX_LIVE_q6k_repack=0 (q6k_repack_set(0); DS4_Q6K_REPACK_FAST=0 at start): q6r_simple_kernel - mv_kernel's shape on
+// the repacked layout (a warp a row, warp_sum), the same bits, for the A/B of the kernel alone.  More than 8 columns
+// always take it.  TLLX_LIVE_q6k_repack_tail=0 (DS4_Q6K_REPACK_TAIL=0): K = 1280 takes the general kernel instead of TAIL
+// (q6k_repack_rows rows a warp, its second step on 8 of 32 lanes) - fewer registers, the same bits.
+#if !defined(MAYA_USE_HIP)
+static std::atomic<int> q6r_override{-1};
+static bool q6r_fast() {
+    static const bool env = [] {
+        const char* p = std::getenv("MAYA_DS4_Q6K_REPACK_FAST");
+        if (!p) p = std::getenv("DS4_Q6K_REPACK_FAST");
+        return !(p && p[0] == '0');
+    }();
+    const int v = q6r_override.load(std::memory_order_relaxed);
+    return v < 0 ? env : v == 1;
+}
+// rows a warp for the shapes without a tail: DS4_Q6K_REPACK_ROWS=1|2|4 (default 2); q6r_rows_override: the bench's
+static std::atomic<int> q6r_rows_override{0};
+static int q6r_rows() {
+    static const int env = [] {
+        const char* p = std::getenv("MAYA_DS4_Q6K_REPACK_ROWS");
+        if (!p) p = std::getenv("DS4_Q6K_REPACK_ROWS");
+        const int v = p ? std::atoi(p) : 2;
+        return v == 1 || v == 4 ? v : 2;
+    }();
+    const int o = q6r_rows_override.load(std::memory_order_relaxed);
+    return o == 1 || o == 2 || o == 4 ? o : env;
+}
+// the tail shapes (K = 1280: 8 sub-blocks past the last full step; 16 likewise): the TAIL kernel (1, default) or the
+// general one with q6r_rows() rows a warp and a part step (0) - DS4_Q6K_REPACK_TAIL at start, TLLX_LIVE_q6k_repack_tail
+static std::atomic<int> q6r_tail_override{-1};
+static bool q6r_tail() {
+    static const bool env = [] {
+        const char* p = std::getenv("MAYA_DS4_Q6K_REPACK_TAIL");
+        if (!p) p = std::getenv("DS4_Q6K_REPACK_TAIL");
+        return !(p && p[0] == '0');
+    }();
+    const int v = q6r_tail_override.load(std::memory_order_relaxed);
+    return v < 0 ? env : v == 1;
+}
+
+struct Q6rRaw {
+    uint4 a;
+    uint2 b;
+    uint32_t sc, d;
+};
+struct Q6rSub {
+    uint32_t q[8];
+    float d4;
+    int s0, s1;
+};
+struct Q6rRow {
+    const uint8_t *qa, *qb, *sc, *d;
+};
+__device__ __forceinline__ Q6rRow q6r_row(const MvJob& b, int r) {
+    const q6r::RowOff o = q6r::row_at(b.k, r, b.ld);
+    return Q6rRow{b.w + o.qa, b.w + o.qb, b.w + o.sc, b.w + o.d};
+}
+__device__ __forceinline__ void q6r_load(const Q6rRow& w, int kb, Q6rRaw& r) {
+    r.a = __ldg(reinterpret_cast<const uint4*>(w.qa) + kb);
+    r.b = __ldg(reinterpret_cast<const uint2*>(w.qb) + kb);
+    r.sc = __ldg(reinterpret_cast<const unsigned short*>(w.sc) + kb);
+    r.d = __ldg(reinterpret_cast<const unsigned short*>(w.d) + (kb >> 3));
+}
+__device__ __forceinline__ void q6r_dec(const Q6rRaw& r, Q6rSub& s) {
+    q6r::q6r_words(r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, s.q);
+    s.s0 = (int) (int8_t) (r.sc & 0xffu);
+    s.s1 = (int) (int8_t) (r.sc >> 8);
+    s.d4 = __fmul_rn(__half2float(__ushort_as_half((unsigned short) r.d)), 0.25f);   // (exact)
+}
+// sub_dot<kQ6_K>'s value: fmul(d, float(s0 lo + s1 hi)) = fmul(d / 4, float(4 (s0 lo + s1 hi))) - the same real product
+__device__ __forceinline__ float q6r_dot(const Q6rSub& s, const int4& xa, const int4& xb) {
+    int lo = __dp4a((int) s.q[0], xa.x, 0);
+    lo = __dp4a((int) s.q[1], xa.y, lo);
+    lo = __dp4a((int) s.q[2], xa.z, lo);
+    lo = __dp4a((int) s.q[3], xa.w, lo);
+    int hi = __dp4a((int) s.q[4], xb.x, 0);
+    hi = __dp4a((int) s.q[5], xb.y, hi);
+    hi = __dp4a((int) s.q[6], xb.z, hi);
+    hi = __dp4a((int) s.q[7], xb.w, hi);
+    return __fmul_rn(s.d4, (float) (s.s0 * lo + s.s1 * hi));
+}
+__device__ __forceinline__ void q6r_x(const MvJob& b, int c, int kb, int nsb, int4& xa, int4& xb, float& xd) {
+    const int4* xp = reinterpret_cast<const int4*>(b.xq + (size_t) c * b.k + (size_t) kb * 32);
+    xa = __ldg(xp);
+    xb = __ldg(xp + 1);
+    xd = __ldg(b.xd + (size_t) c * nsb + kb);
+}
+__host__ __device__ constexpr int q6r_pow2(int n) { return n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : n <= 8 ? 8 : 16; }
+
+template <int NC, int R, bool TAIL>
+__global__ void __launch_bounds__(kThreads) q6r_kernel(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const MvJob& b = J.j[blockIdx.y];
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R;
+    if (row0 >= b.n) return;
+    const int nr = min(R, b.n - row0), nsb = b.k / 32, ncol = b.ncol;
+    Q6rRow w[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) w[r] = q6r_row(b, row0 + min(r, nr - 1));   // (rows past n: row n - 1 again, unused)
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+    // the full steps: sub-block kb = 32 j + lane of each row (TAIL: nsb / 32 of them, all lanes busy)
+    const int F = TAIL ? nsb / 32 : (nsb + 31) / 32;
+    Q6rRaw cur[R], nxt[R];
+    if (F > 0 && (TAIL || lane < nsb))
+#pragma unroll
+        for (int r = 0; r < R; ++r) q6r_load(w[r], lane, cur[r]);
+#pragma unroll 1
+    for (int j = 0; j < F; ++j) {
+        const int kb = 32 * j + lane;
+        const bool on = TAIL || kb < nsb;
+        if (j + 1 < F && (TAIL || kb + 32 < nsb))
+#pragma unroll
+            for (int r = 0; r < R; ++r) q6r_load(w[r], kb + 32, nxt[r]);
+        if (on) {
+            Q6rSub s[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) q6r_dec(cur[r], s[r]);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (c < ncol) {
+                    int4 xa, xb;
+                    float xd;
+                    q6r_x(b, c, kb, nsb, xa, xb, xd);
+#pragma unroll
+                    for (int r = 0; r < R; ++r) acc[r][c] = fmaf(xd, q6r_dot(s[r], xa, xb), acc[r][c]);
+                }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) cur[r] = nxt[r];
+    }
+    if constexpr (TAIL) {
+        // the R rows' last RM sub-blocks: lane p takes row p / RM's sub-block 32 F + p % RM; its product goes to lane
+        // p % RM, the owner of that chain, which adds it with its fmaf (its own xd: the same sub-block's)
+        constexpr int RM = 32 / R;
+        const int rt = lane / RM, kb = 32 * F + lane % RM;
+        Q6rRaw raw;
+        q6r_load(q6r_row(b, row0 + min(rt, nr - 1)), kb, raw);
+        Q6rSub s;
+        q6r_dec(raw, s);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < ncol) {
+                int4 xa, xb;
+                float xd;
+                q6r_x(b, c, kb, nsb, xa, xb, xd);
+                const float v = q6r_dot(s, xa, xb);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float t = __shfl_sync(0xffffffffu, v, r * RM + lane % RM);
+                    if (lane < RM) acc[r][c] = fmaf(xd, t, acc[r][c]);
+                }
+            }
+    }
+    // the R x NC sums together: at each xor step a lane keeps half its values (its partner the other half)
+    constexpr int NCP = q6r_pow2(NC), M = R * NCP;
+    static_assert(M <= 32, "R x NC sums at most 32");
+    float v[M];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NCP; ++c) v[r * NCP + c] = c < NC ? acc[r][c < NC ? c : 0] : 0.0f;
+    int idx = 0;
+#pragma unroll
+    for (int st = 0; st < 5; ++st) {
+        const int mask = 16 >> st, cnt = M >> st;
+        if (cnt >= 2) {
+            const int half = cnt / 2;
+            const bool up = (lane & mask) != 0;
+#pragma unroll
+            for (int i = 0; i < half; ++i) {
+                const float send = up ? v[i] : v[i + half], keep = up ? v[i + half] : v[i];
+                v[i] = keep + __shfl_xor_sync(0xffffffffu, send, mask);
+            }
+            if (up) idx += half;
+        } else {
+            v[0] = v[0] + __shfl_xor_sync(0xffffffffu, v[0], mask);
+        }
+    }
+    constexpr int OWN = 32 / M - 1;   // (the lanes that hold a value alike: the lowest writes it)
+    const int r = idx / NCP, c = idx % NCP;
+    if ((lane & OWN) == 0 && r < nr && c < NC && c < ncol)
+        b.y[c * b.ycs + row0 + r] = b.alpha * v[0] + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+}
+
+// mv_kernel's shape on the repacked layout: a warp a row, warp_sum (TLLX_LIVE_q6k_repack=0; 9..16 columns)
+template <int NC>
+__global__ void __launch_bounds__(kThreads) q6r_simple_kernel(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const MvJob& b = J.j[blockIdx.y];
+    const int row = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= b.n) return;
+    const Q6rRow w = q6r_row(b, row);
+    const int nsb = b.k / 32;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    for (int kb = lane; kb < nsb; kb += 32) {
+        Q6rRaw raw;
+        q6r_load(w, kb, raw);
+        Q6rSub s;
+        q6r_dec(raw, s);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                int4 xa, xb;
+                float xd;
+                q6r_x(b, c, kb, nsb, xa, xb, xd);
+                acc[c] = fmaf(xd, q6r_dot(s, xa, xb), acc[c]);
+            }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (c < b.ncol) {
+            const float v = warp_sum(acc[c]);
+            if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+        }
+}
+
+// FP16 rows of the repacked matrix (f16_rows): deq8<kQ6_K>'s values, d * scale first, each product rounded
+__global__ void __launch_bounds__(kThreads) q6r_f16_rows_kernel(const uint8_t* __restrict__ w, int k, int n,
+                                                                 uint16_t* __restrict__ dst, int ldd) {
+    pdl_wait();
+    pdl_trigger();
+    const int nq = k / 8;
+    const size_t ld = q6r::row_bytes(k);
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < (long long) n * nq;
+         i += (long long) gridDim.x * blockDim.x) {
+        const int r = (int) (i / nq), q = (int) (i % nq), kb = q >> 2, p = q & 3;
+        const q6r::RowOff o = q6r::row_at(k, r, ld);
+        const uint4 a = *reinterpret_cast<const uint4*>(w + o.qa + (size_t) kb * 16);
+        const uint2 bq = *reinterpret_cast<const uint2*>(w + o.qb + (size_t) kb * 8);
+        uint32_t qw[8];
+        q6r::q6r_words(a.x, a.y, a.z, a.w, bq.x, bq.y, qw);
+        const int sc = (int) (int8_t) w[o.sc + (size_t) kb * 2 + (p >> 1)];
+        const float dl = __fmul_rn(h2f(w + o.d + (size_t) (kb >> 3) * 2), (float) sc);
+        union {
+            uint4 v;
+            uint16_t h[8];
+        } u;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int qv = ((int) (int8_t) (uint8_t) (qw[2 * p + (j >> 2)] >> (8 * (j & 3)))) >> 2;   // (4 q >> 2: q)
+            u.h[j] = __half_as_ushort(__float2half_rn(__fmul_rn(dl, (float) qv)));
+        }
+        *reinterpret_cast<uint4*>(dst + (size_t) r * ldd + (size_t) q * 8) = u.v;
+    }
+}
+
+// the repacked jobs (every job's w 16-byte aligned, rows whole groups from w: the loader's views)
+static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
+    for (int i = 0; i < nj; ++i) {
+        const auto& b = J.j[i];
+        if (((uintptr_t) b.w & 15) || b.k % 256 != 0 || b.ld != q6r::row_bytes(b.k) || b.ncol < 1 || b.ncol > 16 ||
+            ((uintptr_t) b.xq & 15) || ((uintptr_t) b.xd & 3))
+            return false;
+    }
+    const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
+    if (max_c > 8 || !q6r_fast()) {
+#define Q6S_(N) pdl_launch(q6r_simple_kernel<N>, g1, kThreads, 0, s, J)
+        if (max_c <= 1) Q6S_(1);
+        else if (max_c <= 2) Q6S_(2);
+        else if (max_c <= 4) Q6S_(4);
+        else if (max_c <= 8) Q6S_(8);
+        else Q6S_(16);
+#undef Q6S_
+        return true;
+    }
+    // a tail of 8 (16) sub-blocks in every job: 4 (2) rows a warp, the tails in one step
+    int tail = -1;
+    for (int i = 0; i < nj; ++i) {
+        const int t = (J.j[i].k / 32) % 32;
+        tail = tail < 0 || tail == t ? t : 99;
+    }
+    const bool T = (tail == 8 || tail == 16) && q6r_tail();
+    const int R = !T ? q6r_rows() : tail == 8 ? 4 : 2;
+    const dim3 g((unsigned) ((max_n + kWarps * R - 1) / (kWarps * R)), (unsigned) nj);
+#define Q6R_(N)                                                                           \
+    case N:                                                                               \
+        if (T && R == 4) pdl_launch(q6r_kernel<N, 4, true>, g, kThreads, 0, s, J);        \
+        else if (T) pdl_launch(q6r_kernel<N, 2, true>, g, kThreads, 0, s, J);             \
+        else if (R == 4) pdl_launch(q6r_kernel<N, 4, false>, g, kThreads, 0, s, J);      \
+        else if (R == 1) pdl_launch(q6r_kernel<N, 1, false>, g, kThreads, 0, s, J);      \
+        else pdl_launch(q6r_kernel<N, 2, false>, g, kThreads, 0, s, J);                   \
+        break;
+    switch (max_c) {
+        Q6R_(1) Q6R_(2) Q6R_(3) Q6R_(4) Q6R_(5) Q6R_(6) Q6R_(7) Q6R_(8)
+        default: return false;
+    }
+#undef Q6R_
+    return true;
+}
+#endif

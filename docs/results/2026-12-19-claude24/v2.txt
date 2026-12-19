@@ -1,0 +1,16 @@
+device 0: Tesla V100-PCIE-16GB, 80 SMs, 454 MB free; reps 400, nwin 128, nsel 512, blocks target 240, scratch x1
+sparse_v2_kernel: 235 regs, 37376 B static smem, 0 B local, 2 blocks/SM
+sparse_v2_combine_kernel: 40 regs, 0 B local
+old sparse_attn_kernel<true,0>: 40 regs, 2828 B static smem
+
+ T   S blocks |   old hot   new hot       x |  old cold  new cold       x |   v2 main   v2 comb |    new-old    old-ref    new-ref
+              |   us/call   us/call         |   us/call   us/call         |    us hot    us hot |    rel/vec    rel/vec    rel/vec
+ 1  55    110 |    108.69     30.67   3.54x |    112.73     33.55   3.36x |     17.11     13.58 |  3.611e-06  1.001e-06  1.327e-06  (7.8% bit-equal)
+ 2  27    108 |    103.68     31.23   3.32x |    108.43     34.29   3.16x |     22.78      8.28 |  3.830e-06  1.001e-06  1.268e-06  (12.9% bit-equal)
+ 3  18    108 |    147.47     38.52   3.83x |    150.88     42.22   3.57x |     31.41      7.03 |  3.720e-06  1.614e-06  1.412e-06  (12.7% bit-equal)
+ 4  13    104 |    149.86     48.29   3.10x |    153.65     51.83   2.96x |     41.89      6.18 |  3.502e-06  1.614e-06  1.327e-06  (12.0% bit-equal)
+ 5  11    110 |    154.76     53.17   2.91x |    159.51     56.72   2.81x |     46.94      6.18 |  3.611e-06  1.614e-06  1.412e-06  (13.5% bit-equal)
+ 6   9    108 |    201.07     60.17   3.34x |    205.26     63.67   3.22x |     54.23      5.84 |  3.720e-06  1.614e-06  1.432e-06  (13.7% bit-equal)
+ 7   7     98 |    208.52     73.52   2.84x |    212.03     76.72   2.76x |     67.45      5.94 |  3.720e-06  1.614e-06  2.371e-06  (14.5% bit-equal)
+ 8   6     96 |    304.35     84.03   3.62x |    303.50     87.78   3.46x |     77.42      6.36 |  3.720e-06  1.614e-06  2.443e-06  (14.1% bit-equal)
+RESULT: outputs agree (rel/vec <= 1e-3)

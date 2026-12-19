@@ -25,6 +25,9 @@ constexpr int kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kQ5_K = 13, kIQ2_XXS = 16, kIQ
 // the dense matrices' types (a GGUF's attention, shared experts, output head - maya-mm3's MiniMax quants): the GEMVs
 // (mv), the FP16 rows (f16_rows) and decode_values only - not the routed experts' kernels
 constexpr int kQ8_0 = 8, kQ6_K = 14;
+/// (w3q6k, DS4_Q6K_REPACK=1) a Q6_K matrix in the repacked layout (ds4_q6k_repack.hpp): not a ggml type id - its
+/// GEMVs (mv) and FP16 rows (f16_rows) only, 210 bytes a 256 values as Q6_K; every other path refuses it
+constexpr int kQ6_KR = 114;
 
 /// The routed experts' activation between gate / up and down (Args::act, SetArgs::act):
 ///   kActSwiglu  DeepSeek's clamped SwiGLU: g = min(g, limit), u = clamp(u, -limit, limit), silu(g) u (limit 0: none)
@@ -167,6 +170,18 @@ bool light_gate_up(const SetArgs& a, cudaStream_t s);
 bool light_down(const SetArgs& a, cudaStream_t s);
 
 void q6k_set(int value);  // -1 übernimmt die Startoption
+/// (w3q6k) TLLX_LIVE_q6k_repack: 1 the repacked layout's fast GEMV, 0 its plain one (mv_kernel's shape), -1 the start
+/// value (DS4_Q6K_REPACK_FAST, default 1) - both read kQ6_KR matrices only and give the same bits
+void q6k_repack_set(int value);
+/// (tests, q6k_bench) the repacked GEMV's rows a warp for rows without a tail: 1, 2, 4; 0 back to DS4_Q6K_REPACK_ROWS
+void q6k_repack_rows_set(int rows);
+/// (w3q6k) TLLX_LIVE_q6k_repack_tail: 1 the TAIL kernel for K with 8 / 16 sub-blocks past the last 32 (K = 1280), 0 the
+/// general kernel (q6k_repack_rows rows a warp, a part step), -1 the start value (DS4_Q6K_REPACK_TAIL, default 1)
+void q6k_repack_tail_set(int value);
+/// DS4_LIVE_TUNE: DS4_IQ_TC_RM (the prompt sets' tile rows, 1 / 2 / 4) and MAYA_IQ_MV_ROWS (the Q6_K / Q8_0 GEMVs'
+/// rows a warp, 1 / 2 / 4) between requests - 0: the start's (the environment's, else the device's default)
+void tc_rm_set(int value);
+void mv_rpw_set(int value);
 
 /// GEMV jobs on such matrices (an expert's views on the host-routed path): y[c][r] = alpha (row r . x_c) + bias[r] for
 /// ncol activations, x as int8 rows (xq + c k, scales xd + c k / 32).

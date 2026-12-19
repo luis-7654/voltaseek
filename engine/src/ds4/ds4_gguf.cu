@@ -5,6 +5,7 @@
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 
 #include "ds4_iq.cuh"
+#include "ds4_q6k_repack.hpp"   // (w3q6k: Q6_K_R views)
 #include "ds4_numerics.cuh"
 #include "ds4_par_exp.h"   // (DS4_LANE_PARITY: the CPU lane's MXFP4 rows reproduce this SwiGLU bit for bit)
 
@@ -1989,6 +1990,14 @@ void mv_set(int f, const BfJobs& J, int nj, int max_n, int max_c, bool vec, cuda
 x3::Mat view(const x3::Mat& m, int c0, int nc) {
     x3::Mat v = m;
     const size_t ld = row_stride(m);
+    if (m.fmt == kFmtGG && m.gg_type == iq::kQ6_KR && c0 % maya::ds4::q6r::group_rows(m.k) != 0) {
+        // (w3q6k: a repacked matrix's views start on a group of rows - the prompt's 128-row pieces always do)
+        std::fprintf(stderr, "ds4 gguf view: row %d of a Q6_K_R matrix (k %d) is not a group's first\n", c0, m.k);
+        g_errors.fetch_add(1, std::memory_order_relaxed);
+        v.raw = nullptr;
+        v.n = 0;
+        return v;
+    }
     v.ld = (int) ld;
     v.raw = m.fmt != kFmtBF16 ? (const void*) ((const uint8_t*) m.raw + (size_t) c0 * ld)
                               : (const void*) ((const uint16_t*) m.raw + (size_t) c0 * ld);

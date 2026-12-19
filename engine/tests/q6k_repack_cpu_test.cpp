@@ -1,0 +1,410 @@
+// tests/q6k_repack_cpu_test.cpp (w3q6k) - CPU proof that the repacked Q6_K layout and the q6r kernels' arithmetic give
+// the Q6_K GEMV's FP32 results bit for bit.  No GPU: both kernels are emulated lane by lane - the existing one
+// (mv_kernel / mv_rows_kernel / q6_warp_kernel: decode<kQ6_K>'s word tricks, sub_dot<kQ6_K>, the lane chains of fmaf,
+// warp_sum's xor tree 16..1, y = alpha v + bias) and the new one (ds4_q6k_repack.hpp's planes and q6r_words, dp4a
+// on 4 q, d / 4, R rows a warp, the TAIL hand-off of K = 1280, the joint reduce-scatter) - for the five decode shapes
+// and B = 1..8, R = 1 / 2 / 4, the plain repacked kernel and the FP16 rows.  dp4a is emulated exactly (int8 x int8
+// sums in int32), F32 products and sums are single roundings (build with -ffp-contract=off; fmaf: std::fma).
+// Build: g++ -O2 -std=c++20 -ffp-contract=off -I src/ds4 tests/q6k_repack_cpu_test.cpp -o q6k_repack_cpu_test
+#include "ds4_q6k_repack.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace q6r = maya::ds4::q6r;
+
+static int dp4a(uint32_t a, int b, int c) {
+    for (int e = 0; e < 4; ++e) c += (int) (int8_t) (a >> (8 * e)) * (int) (int8_t) ((uint32_t) b >> (8 * e));
+    return c;
+}
+static float h2f(uint16_t h) {   // exact F16 -> F32
+    const uint32_t s = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 31, m = h & 1023;
+    uint32_t bits;
+    if (e == 0) {
+        if (m == 0) bits = s;
+        else {   // subnormal: m 2^-24
+            float f = std::ldexp((float) m, -24);
+            std::memcpy(&bits, &f, 4);
+            bits |= s;
+        }
+    } else if (e == 31) bits = s | 0x7f800000u | (m << 13);
+    else bits = s | ((e + 112) << 23) | (m << 13);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+static uint16_t f2h_rn(float f) {   // F32 -> F16, round to nearest even (as __float2half_rn)
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t s = (x >> 16) & 0x8000u;
+    const int e = (int) ((x >> 23) & 255);
+    uint32_t m = x & 0x7fffffu;
+    if (e == 255) return (uint16_t) (s | 0x7c00u | (m ? 0x200u : 0));
+    int he = e - 112;
+    if (he >= 31) return (uint16_t) (s | 0x7c00u);
+    if (he <= 0) {   // subnormal or zero
+        if (he < -10) return (uint16_t) s;
+        m |= 0x800000u;
+        const int sh = 14 - he;
+        uint32_t r = m >> sh, rem = m & ((1u << sh) - 1), half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (r & 1))) ++r;
+        return (uint16_t) (s | r);
+    }
+    uint32_t r = ((uint32_t) he << 10) | (m >> 13), rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (r & 1))) ++r;
+    return (uint16_t) (s | r);
+}
+static uint32_t rd32(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+// ---- the existing kernels: decode<kQ6_K> (9-word funnel version: the same 4 bytes as an unaligned read)
+struct Sub {
+    uint32_t q[8];
+    float d;
+    int s0, s1;
+};
+static void decode_q6k(const uint8_t* row, int kb, Sub& s) {
+    const int ib = kb & 7;
+    const uint8_t* b = row + (size_t) (kb >> 3) * 210;
+    const int hf = ib >> 2, qt = ib & 3;
+    const uint8_t* ql = b + 64 * hf + 32 * (qt & 1);
+    const uint8_t* qh = b + 128 + 32 * hf;
+    const int8_t* sc = (const int8_t*) (b + 192 + 8 * hf + 2 * qt);
+    for (int t = 0; t < 8; ++t) {
+        const uint32_t v = ((rd32(ql + 4 * t) >> (4 * (qt >> 1))) & 0x0f0f0f0fu) | (((rd32(qh + 4 * t) >> (2 * qt)) & 0x03030303u) << 4);
+        const uint32_t lo = (~v) & 0x20202020u;
+        s.q[t] = (v ^ 0x20202020u) | (lo << 1) | (lo << 2);
+    }
+    s.s0 = sc[0];
+    s.s1 = sc[1];
+    s.d = h2f((uint16_t) (b[208] | b[209] << 8));
+}
+static float sub_dot(const Sub& s, const int* xa, const int* xb) {
+    int lo = 0, hi = 0;
+    for (int t = 0; t < 4; ++t) lo = dp4a(s.q[t], xa[t], lo);
+    for (int t = 0; t < 4; ++t) hi = dp4a(s.q[4 + t], xb[t], hi);
+    return s.d * (float) (s.s0 * lo + s.s1 * hi);
+}
+
+struct Job {
+    const uint8_t* w;   // original or repacked
+    int k, n, ncol;
+    const int8_t* xq;   // [ncol][k]
+    const float* xd;    // [ncol][k / 32]
+    float* y;           // [ncol][n]
+    const float* bias;
+    float alpha;
+};
+static void xwords(const Job& b, int c, int kb, int* xa, int* xb, float& xd) {
+    const int8_t* p = b.xq + (size_t) c * b.k + (size_t) kb * 32;
+    for (int t = 0; t < 4; ++t) {
+        std::memcpy(&xa[t], p + 4 * t, 4);
+        std::memcpy(&xb[t], p + 16 + 4 * t, 4);
+    }
+    xd = b.xd[(size_t) c * (b.k / 32) + kb];
+}
+// (y = alpha v + bias: both kernels' SASS - FMUL then FADD, not contracted; the same source expression in both)
+static float epilogue(const Job& b, float v, int row) {
+    const float m = b.alpha * v;
+    return m + (b.bias ? b.bias[row] : 0.0f);
+}
+
+// mv_kernel / mv_rows_kernel / q6_warp_kernel: lane L's chain over kb = L, L + 32, ..; warp_sum; the epilogue
+static void old_mv(const Job& b) {
+    const int nsb = b.k / 32;
+    const size_t ld = q6r::row_bytes(b.k);
+    for (int r = 0; r < b.n; ++r)
+        for (int c = 0; c < b.ncol; ++c) {
+            float acc[32];
+            for (int L = 0; L < 32; ++L) {
+                acc[L] = 0.0f;
+                for (int kb = L; kb < nsb; kb += 32) {
+                    Sub s;
+                    decode_q6k(b.w + (size_t) r * ld, kb, s);
+                    int xa[4], xb[4];
+                    float xd;
+                    xwords(b, c, kb, xa, xb, xd);
+                    acc[L] = std::fma(xd, sub_dot(s, xa, xb), acc[L]);
+                }
+            }
+            for (int m = 16; m; m >>= 1) {
+                float nv[32];
+                for (int L = 0; L < 32; ++L) nv[L] = acc[L] + acc[L ^ m];
+                std::memcpy(acc, nv, sizeof acc);
+            }
+            b.y[(size_t) c * b.n + r] = epilogue(b, acc[0], r);
+        }
+}
+
+// ---- the repacked kernels
+struct RSub {
+    uint32_t q[8];
+    float d4;
+    int s0, s1;
+};
+static void q6r_load_dec(const Job& b, int row, int kb, RSub& s) {
+    const q6r::RowOff o = q6r::row_at(b.k, row, q6r::row_bytes(b.k));
+    const uint8_t* a = b.w + o.qa + (size_t) kb * 16;
+    const uint8_t* bq = b.w + o.qb + (size_t) kb * 8;
+    q6r::q6r_words(rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(bq), rd32(bq + 4), s.q);
+    const uint8_t* sc = b.w + o.sc + (size_t) kb * 2;
+    s.s0 = (int8_t) sc[0];
+    s.s1 = (int8_t) sc[1];
+    const uint8_t* d = b.w + o.d + (size_t) (kb >> 3) * 2;
+    s.d4 = h2f((uint16_t) (d[0] | d[1] << 8)) * 0.25f;
+}
+static float q6r_dot(const RSub& s, const int* xa, const int* xb) {
+    int lo = 0, hi = 0;
+    for (int t = 0; t < 4; ++t) lo = dp4a(s.q[t], xa[t], lo);
+    for (int t = 0; t < 4; ++t) hi = dp4a(s.q[4 + t], xb[t], hi);
+    return s.d4 * (float) (s.s0 * lo + s.s1 * hi);
+}
+static int pow2(int n) { return n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : n <= 8 ? 8 : 16; }
+
+// q6r_kernel<NC, R, TAIL> for one warp (rows row0 .. row0 + R), lane by lane
+static void q6r_warp(const Job& b, int NC, int R, bool TAIL, int row0) {
+    const int nr = std::min(R, b.n - row0), nsb = b.k / 32, ncol = b.ncol;
+    std::vector<float> acc((size_t) 32 * R * NC, 0.0f);   // [lane][r][c]
+    auto A = [&](int L, int r, int c) -> float& { return acc[((size_t) L * R + r) * NC + c]; };
+    const int F = TAIL ? nsb / 32 : (nsb + 31) / 32;
+    for (int j = 0; j < F; ++j)
+        for (int L = 0; L < 32; ++L) {
+            const int kb = 32 * j + L;
+            if (!(TAIL || kb < nsb)) continue;
+            std::vector<RSub> s(R);
+            for (int r = 0; r < R; ++r) q6r_load_dec(b, row0 + std::min(r, nr - 1), kb, s[r]);
+            for (int c = 0; c < NC; ++c)
+                if (c < ncol) {
+                    int xa[4], xb[4];
+                    float xd;
+                    xwords(b, c, kb, xa, xb, xd);
+                    for (int r = 0; r < R; ++r) A(L, r, c) = std::fma(xd, q6r_dot(s[r], xa, xb), A(L, r, c));
+                }
+        }
+    if (TAIL) {
+        const int RM = 32 / R;
+        float v[32][8], xdl[32][8];
+        for (int p = 0; p < 32; ++p) {
+            const int rt = p / RM, kb = 32 * F + p % RM;
+            RSub s;
+            q6r_load_dec(b, row0 + std::min(rt, nr - 1), kb, s);
+            for (int c = 0; c < NC; ++c)
+                if (c < ncol) {
+                    int xa[4], xb[4];
+                    xwords(b, c, kb, xa, xb, xdl[p][c]);
+                    v[p][c] = q6r_dot(s, xa, xb);
+                }
+        }
+        for (int c = 0; c < NC; ++c)
+            if (c < ncol)
+                for (int r = 0; r < R; ++r)
+                    for (int L = 0; L < 32; ++L) {
+                        const float t = v[r * RM + L % RM][c];   // (__shfl_sync from lane r RM + L % RM)
+                        if (L < RM) A(L, r, c) = std::fma(xdl[L][c], t, A(L, r, c));
+                    }
+    }
+    // joint reduce-scatter
+    const int NCP = pow2(NC), M = R * NCP;
+    std::vector<float> V((size_t) 32 * M);
+    for (int L = 0; L < 32; ++L)
+        for (int r = 0; r < R; ++r)
+            for (int c = 0; c < NCP; ++c) V[(size_t) L * M + r * NCP + c] = c < NC ? A(L, r, c) : 0.0f;
+    int idx[32] = {};
+    for (int st = 0; st < 5; ++st) {
+        const int mask = 16 >> st, cnt = M >> st;
+        std::vector<float> NV = V;
+        for (int L = 0; L < 32; ++L) {
+            const int P = L ^ mask;
+            if (cnt >= 2) {
+                const int half = cnt / 2;
+                const bool up = (L & mask) != 0, pup = (P & mask) != 0;
+                for (int i = 0; i < half; ++i) {
+                    const float keep = up ? V[(size_t) L * M + i + half] : V[(size_t) L * M + i];
+                    const float recv = pup ? V[(size_t) P * M + i] : V[(size_t) P * M + i + half];   // (partner's send)
+                    NV[(size_t) L * M + i] = keep + recv;
+                }
+                if (up) idx[L] += half;
+            } else {
+                NV[(size_t) L * M] = V[(size_t) L * M] + V[(size_t) P * M];
+            }
+        }
+        V.swap(NV);
+    }
+    const int OWN = 32 / M - 1;
+    for (int L = 0; L < 32; ++L) {
+        const int r = idx[L] / NCP, c = idx[L] % NCP;
+        if ((L & OWN) == 0 && r < nr && c < NC && c < ncol)
+            b.y[(size_t) c * b.n + row0 + r] = epilogue(b, V[(size_t) L * M], row0 + r);
+    }
+}
+static void q6r_mv(const Job& b, int R, bool tail_on = true) {   // q6r_mv's choice for one job (tail_on: q6r_tail())
+    const int tail = (b.k / 32) % 32;
+    const bool T = (tail == 8 || tail == 16) && tail_on;
+    if (T) R = tail == 8 ? 4 : 2;
+    const int NC = b.ncol;
+    for (int row0 = 0; row0 < b.n; row0 += R) q6r_warp(b, NC, R, T, row0);
+}
+static void q6r_simple(const Job& b) {   // q6r_simple_kernel
+    const int nsb = b.k / 32;
+    for (int r = 0; r < b.n; ++r)
+        for (int c = 0; c < b.ncol; ++c) {
+            float acc[32];
+            for (int L = 0; L < 32; ++L) {
+                acc[L] = 0.0f;
+                for (int kb = L; kb < nsb; kb += 32) {
+                    RSub s;
+                    q6r_load_dec(b, r, kb, s);
+                    int xa[4], xb[4];
+                    float xd;
+                    xwords(b, c, kb, xa, xb, xd);
+                    acc[L] = std::fma(xd, q6r_dot(s, xa, xb), acc[L]);
+                }
+            }
+            for (int m = 16; m; m >>= 1) {
+                float nv[32];
+                for (int L = 0; L < 32; ++L) nv[L] = acc[L] + acc[L ^ m];
+                std::memcpy(acc, nv, sizeof acc);
+            }
+            b.y[(size_t) c * b.n + r] = epilogue(b, acc[0], r);
+        }
+}
+// FP16 rows: f16_rows_kernel<kQ6_K> (deq8) and q6r_f16_rows_kernel
+static void old_f16(const uint8_t* w, int k, int n, std::vector<uint16_t>& out) {
+    const size_t ld = q6r::row_bytes(k);
+    out.assign((size_t) n * k, 0);
+    for (int r = 0; r < n; ++r)
+        for (int q = 0; q < k / 8; ++q) {
+            const int kb = q >> 2, p = q & 3, ib = kb & 7, hf = ib >> 2, qt = ib & 3;
+            const uint8_t* b = w + (size_t) r * ld + (size_t) (kb >> 3) * 210;
+            const uint8_t* ql = b + 64 * hf + 32 * (qt & 1) + 8 * p;
+            const uint8_t* qh = b + 128 + 32 * hf + 8 * p;
+            const float dl = h2f((uint16_t) (b[208] | b[209] << 8)) * (float) ((const int8_t*) (b + 192 + 8 * hf + 2 * qt))[p >> 1];
+            for (int j = 0; j < 8; ++j)
+                out[(size_t) r * k + q * 8 + j] =
+                    f2h_rn(dl * (float) ((int) (((ql[j] >> (4 * (qt >> 1))) & 15) | (((qh[j] >> (2 * qt)) & 3) << 4)) - 32));
+        }
+}
+static void new_f16(const uint8_t* w, int k, int n, std::vector<uint16_t>& out) {
+    out.assign((size_t) n * k, 0);
+    for (int r = 0; r < n; ++r)
+        for (int q = 0; q < k / 8; ++q) {
+            const int kb = q >> 2, p = q & 3;
+            const q6r::RowOff o = q6r::row_at(k, r, q6r::row_bytes(k));
+            const uint8_t* a = w + o.qa + (size_t) kb * 16;
+            const uint8_t* bq = w + o.qb + (size_t) kb * 8;
+            uint32_t qw[8];
+            q6r::q6r_words(rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(bq), rd32(bq + 4), qw);
+            const int sc = (int8_t) w[o.sc + (size_t) kb * 2 + (p >> 1)];
+            const uint8_t* d = w + o.d + (size_t) (kb >> 3) * 2;
+            const float dl = h2f((uint16_t) (d[0] | d[1] << 8)) * (float) sc;
+            for (int j = 0; j < 8; ++j) {
+                const int qv = ((int) (int8_t) (uint8_t) (qw[2 * p + (j >> 2)] >> (8 * (j & 3)))) >> 2;
+                out[(size_t) r * k + q * 8 + j] = f2h_rn(dl * (float) qv);
+            }
+        }
+}
+
+int main(int argc, char** argv) {
+    const bool full = argc > 1 && std::strcmp(argv[1], "--full") == 0;   // (all rows of every shape: slow)
+    std::mt19937_64 rng(20261219);
+    struct Shape {
+        const char* name;
+        int k, jobs, rows[4];
+    };
+    const Shape shapes[] = {{"qa_kv", 5120, 2, {1280, 512}},
+                            {"qb", 1280, 1, {16384}},
+                            {"oa", 4096, 4, {1024, 1024, 1024, 1024}},
+                            {"ob", 4096, 1, {5120}},
+                            {"engram", 6144, 1, {25600}},
+                            // (not decode shapes: the general path's part step - 24 of 32 lanes - and the 16-tail, R = 2)
+                            {"k768", 768, 1, {64}},
+                            {"k1536", 1536, 1, {64}}};
+    long long checked = 0;
+    int fails = 0;
+    for (const Shape& sh : shapes) {
+        const int k = sh.k, nsb = k / 32;
+        const int fails0 = fails;
+        const size_t ld = q6r::row_bytes(k);
+        const int G = q6r::group_rows(k);
+        for (int j = 0; j < sh.jobs; ++j) {
+            // rows: all with --full; else 72 (G = 8) or 70 (70 % 4 = 2: R = 4 ends on a part warp)
+            const int n = full || sh.rows[j] <= 72 ? sh.rows[j] : G == 8 ? 72 : 70;
+            std::vector<uint8_t> w((size_t) n * ld);
+            for (auto& v : w) v = (uint8_t) rng();
+            for (size_t b = 0; b < w.size() / 210; ++b) {   // d: any finite F16 (sign, subnormals, zero included)
+                uint16_t h = (uint16_t) rng();
+                if (((h >> 10) & 31) == 31) h &= 0xbfffu;
+                if (b % 97 == 0) h = (uint16_t) (rng() & 0x83ffu);   // (some subnormal d)
+                w[b * 210 + 208] = (uint8_t) h;
+                w[b * 210 + 209] = (uint8_t) (h >> 8);
+            }
+            // the round trip: unpack(repack(w)) == w, byte for byte
+            std::vector<uint8_t> wr = w, back;
+            if (!q6r::repack_matrix(wr.data(), n, k)) { std::printf("%s: repack refused\n", sh.name); return 1; }
+            back = wr;
+            q6r::repack_matrix(back.data(), n, k, true);
+            if (back != w) { std::printf("%s job %d: round trip differs\n", sh.name, j); ++fails; }
+            for (int B = 1; B <= 8; ++B) {
+                std::vector<int8_t> xq((size_t) B * k);
+                std::vector<float> xd((size_t) B * nsb), bias(n);
+                for (auto& v : xq) v = (int8_t) rng();   // (-128 .. 127: past q8_quant's +-127)
+                for (int i = 0; i < 64 && i < (int) xq.size(); ++i) xq[i] = (int8_t) (i & 1 ? 127 : -128);
+                std::uniform_real_distribution<float> U(-3.0f, 3.0f);
+                for (auto& v : xd) v = std::ldexp(U(rng), -(int) (rng() % 12));
+                for (auto& v : bias) v = U(rng);
+                for (int withb = 0; withb < 2; ++withb) {
+                    const float alpha = withb ? 0.70710677f : 1.0f;
+                    std::vector<float> y0((size_t) B * n), y1((size_t) B * n), y2((size_t) B * n);
+                    Job jo{w.data(), k, n, B, xq.data(), xd.data(), y0.data(), withb ? bias.data() : nullptr, alpha};
+                    old_mv(jo);
+                    Job jn = jo;
+                    jn.w = wr.data();
+                    jn.y = y2.data();
+                    q6r_simple(jn);
+                    if (std::memcmp(y0.data(), y2.data(), y0.size() * 4)) {
+                        std::printf("%s B=%d: simple differs\n", sh.name, B);
+                        ++fails;
+                    }
+                    // (a shape with a tail: TAIL (R fixed), then DS4_Q6K_REPACK_TAIL=0's general path, R = 1 / 2 / 4)
+                    const bool tshape = (k / 32) % 32 == 8 || (k / 32) % 32 == 16;
+                    for (int mode = 0; mode < (tshape ? 2 : 1); ++mode)
+                        for (int R : {1, 2, 4}) {
+                            std::fill(y1.begin(), y1.end(), std::nanf(""));
+                            jn.y = y1.data();
+                            q6r_mv(jn, R, mode == 0);
+                            if (std::memcmp(y0.data(), y1.data(), y0.size() * 4)) {
+                                int bad = 0;
+                                for (size_t i = 0; i < y0.size(); ++i) bad += std::memcmp(&y0[i], &y1[i], 4) != 0;
+                                std::printf("%s job %d B=%d R=%d tail=%d bias=%d: %d of %zu differ\n", sh.name, j, B, R,
+                                            mode == 0, withb, bad, y0.size());
+                                ++fails;
+                            }
+                            checked += (long long) y0.size();
+                            if (tshape && mode == 0) break;   // (TAIL: R is fixed)
+                        }
+                }
+            }
+            if (j == 0) {   // FP16 rows (the prompt path) on 2 G rows
+                std::vector<uint16_t> f0, f1;
+                old_f16(w.data(), k, G * 2, f0);
+                new_f16(wr.data(), k, G * 2, f1);
+                if (f0 != f1) { std::printf("%s: f16 rows differ\n", sh.name); ++fails; }
+            }
+        }
+        const bool tsh = nsb % 32 == 8 || nsb % 32 == 16;
+        std::printf("%-7s K=%d G=%d rows/job=%s: %s%s\n", sh.name, k, G,
+                    full || sh.rows[0] <= 72 ? "all" : G == 8 ? "72" : "70",
+                    fails > fails0 ? "FAIL" : "bit-identical (GEMV B=1..8 x bias/alpha, simple, f16 rows, round trip, ",
+                    fails > fails0 ? "" : tsh ? "TAIL R=32/tail + tail off R=1/2/4)" : "R=1/2/4)");
+    }
+    std::printf("%lld outputs compared, %d failures\n", checked, fails);
+    return fails ? 1 : 0;
+}

@@ -2772,6 +2772,11 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
     }
 }
 
+// ---------------------------------------------------------------- (w7sparse) the few-queries path in one pass
+#if !defined(MAYA_USE_HIP)
+#include "ds4_sparse_v2.cuh"
+#endif
+
 // ---------------------------------------------------------------- sparse attention on RDNA 3 / 4's matrix cores
 // kAttnWmma: 16 heads of one query a block; each tile of 16 selected rows staged once as BF16 (as the packed kernel),
 // the dots and the weighted sums as v_wmma_f32_16x16x16_bf16 with the query and the probabilities each a BF16 high
@@ -5872,9 +5877,40 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
     return T <= kAttnScratchT && attn_scr_fits(T, sel_stride, scr);
 }
 
+#if !defined(MAYA_USE_HIP)
+// (w7sparse) DS4_SPARSE_V2_BLOCKS: the blocks sparse_v2_kernel aims at (splits = that / (heads / 16 x queries), at most
+// what the scratch holds); read once, default 240 (three a multiprocessor of a V100's 80)
+static int v2_blocks() {
+    static const int b = [] {
+        const char* v = std::getenv("DS4_SPARSE_V2_BLOCKS");
+        const int n = v != nullptr ? std::atoi(v) : 0;
+        return n >= 1 && n <= 4096 ? n : 240;
+    }();
+    return b;
+}
+// its shared memory (37 KB a block, two a multiprocessor) as the carveout's preference, once a device (a hint; not
+// while a stream captures)
+static void v2_prep(cudaStream_t s) {
+    static std::atomic<int> done[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || done[dev].load(std::memory_order_relaxed)) return;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &st) != cudaSuccess || st != cudaStreamCaptureStatusNone) {
+        cudaGetLastError();
+        return;
+    }
+    (void) cudaFuncSetAttribute(sparse_v2_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                (int) cudaSharedmemCarveoutMaxShared);
+    cudaGetLastError();
+    std::fprintf(stderr, "ds4: CUDA%d sparse attention v2 (TLLX_LIVE_sparse_v2: one pass over the packed rows, %d blocks)\n",
+                 dev, v2_blocks());
+    done[dev].store(1, std::memory_order_relaxed);
+}
+#endif
+
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
-                 int ckv_fmt, int heads_per_block, const AttnScratch* scr, const Finish* fin, bool* fin_done) {
+                 int ckv_fmt, int heads_per_block, const AttnScratch* scr, const Finish* fin, bool* fin_done, bool v2) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: a - the window's rows, its first window row and its selection's count)
     if (fin_done != nullptr) *fin_done = false;
     if (d != 512 || (ckv_fmt != kKvFp4 && ckv_fmt != kKvBf16)) {
@@ -5886,6 +5922,32 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
                    sink, heads, d, scale, out, Finish());
         return;
     }
+#if !defined(MAYA_USE_HIP)
+    // (w7sparse, TLLX_LIVE_sparse_v2) a decode step's few queries: one pass over the packed rows, 16 heads a block,
+    // the rows split over blocks, the splits' partials in the scratch (its BF16 rows unused here), then their merge -
+    // the same values as below up to FP32 re-association (not the same bits)
+    if (v2 && a.gen == 0 && heads_per_block <= 0 && heads % kV2Heads == 0 && T >= 1 && T <= kWin && scr != nullptr &&
+        scr->rows != nullptr) {
+        const size_t floats = (size_t) scr->max_t * (size_t) scr->cap * 512 / 2;   // (its BF16 rows' bytes as floats)
+        const int S = v2_splits(T, heads, floats, v2_blocks());
+        if (S >= 1) {
+            v2_prep(s);
+            float* part = (float*) scr->rows;
+            pdl_launch(sparse_v2_kernel, dim3(S, heads / kV2Heads, T), kV2Threads, 0, s, q, win, (const uint8_t*) ckv, sel,
+                       sel_stride, a, heads, S, scale, part);
+            if (fin != nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->vpp >= 1 && d <= kFinMax * kThreads) {
+                pdl_launch(sparse_v2_combine_kernel<true>, dim3(heads, T), kThreads, 0, s, (const float*) part, a, sink,
+                           heads, S, out, *fin);   // (DS4_FIN_FOLD: the output's finish in the merge)
+                if (fin_done != nullptr) *fin_done = true;
+            } else
+                pdl_launch(sparse_v2_combine_kernel<false>, dim3(heads, T), kThreads, 0, s, (const float*) part, a, sink,
+                           heads, S, out, Finish());
+            return;
+        }
+    }
+#else
+    (void) v2;
+#endif
     if (heads_per_block == kAttnWmma) {   // (a prompt chunk: the matrix cores where there are, else as 0)
         static_assert(kThreads == 256, "the WMMA kernel's softmax: a thread a (head, row) of 16 x 16");
         if (attn_wmma_now() && heads % 16 == 0) {
