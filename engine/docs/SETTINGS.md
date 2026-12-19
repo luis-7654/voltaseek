@@ -856,6 +856,12 @@ Engram layer waits for its own. The layers before an Engram layer run while its 
 rows arrive behind the layers in between. The same rows go in, so the answers are bit for bit the same; it pays where
 the rows come from the SSD. Off (the default): unchanged.
 
+`DS4_EG_LATE` does not apply when the tensor-parallel pair shares one Engram prefetch (`DS4_ENGRAM_PREFETCH=1` on
+two GPUs), and `DS4_EG_LATE0` needs a prompt of two chunks or more. `DS4_EG_LATE_TP1CH=1` (live, default 0) gives that
+case the same table-by-table wait for a prompt of one chunk: both GPUs start layer 0 while the reader reads the
+tables, the first Engram layer's table first. Same rows, same order of the computation: bit for bit the same answers.
+With `DS4_TURN_TRACE` the `ds4 trace run` line also shows the run's Engram waits (the lead GPU's) and the switch.
+
 
 ## Drafting with DFlash2
 
