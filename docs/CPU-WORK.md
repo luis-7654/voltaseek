@@ -1,5 +1,11 @@
 # Broadwell CPU lane project
 
+> **Parked (Dec 19, 2026).** Since the decode pipeline (Dec 17) the CPU lane is hidden behind the GPU work: a GPU step
+> trace on production shows the GPUs waiting for it only 2–4 ms of an 84 ms step. Faster lane kernels therefore did not
+> move decode: `iq1_pf` (#14, live) cut lane time by 4 % in one process, the one-token rows (#19) measured −0.4 / ±0 %
+> offline. This work matters again once the GPU side is under ~40 ms a step. Until then the focus is the GPU side
+> ([roadmap Phase 4](ROADMAP.md)). The brief below is kept as it was.
+
 Start from current main, including 100241d. The maintainer runs hardware
 tests. No weights or GPU are required for the first PR. Aim for 15% lower
 CPU time at equal memory cost. A reproducible negative result is useful.

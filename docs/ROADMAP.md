@@ -27,7 +27,7 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 Production runs `pr14live-57e4305`: fixed placement, selective IQ2, IQ1x, XS2, pipeline, FLy 1, eight graph buckets,
 persistent shared starts with learned reminders (PR #15) and `MAYA_DS4_IQ1_PF=1` (PR #16). The current numbers are in
 the [README table](../README.md#current-speed-vs-goal). Decode for one user has barely moved since the Dec 17 baseline.
-The big steps below (shorter lane, leaner GPU path, better drafting) are still open.
+The big steps below (leaner GPU path first, then the lane again, and better drafting) are still open.
 
 **Where the time goes now (GPU step trace, Dec 19).** Of an 84 ms step the host waits 61 ms for the GPUs; of their
 58 ms sync, attention takes 44 %, VRAM experts 21 %, routing/combine/TP 27 %, and waiting for the CPU lane only 3.6 %.
@@ -47,7 +47,7 @@ switch is therefore measured in one process, ABAB, on CPU-lane ms (±1.5 % A/A),
 
 | Task | Starting point | Hardware |
 |---|---|---|
-| CPU replay, IQ1x, IQ2_S and NUMA-aware recoding | [#13](https://github.com/luis-7654/voltaseek/issues/13) · [brief and acceptance](CPU-WORK.md) | CPU only, maintainer times on Broadwell |
+| CPU replay, IQ1x, IQ2_S and NUMA-aware recoding (**parked**: lane off the critical path, see Phase 2) | [#13](https://github.com/luis-7654/voltaseek/issues/13) · [brief and acceptance](CPU-WORK.md) | CPU only, maintainer times on Broadwell |
 | Split the first differing restore state from placement effects | [B8 and B9](BUGS.md#greedy-divergence) | GPU box |
 | Repeat warm paired eager vs replay vs selective admission with identical cache hits | [Dec 18 CSVs](results/2026-12-18/README.md) | GPU box |
 | Complete live tuning coverage and distinguish reload-only options | [#5](https://github.com/luis-7654/voltaseek/issues/5) | CPU tests and GPU validation |
@@ -60,15 +60,17 @@ The projections below retain the original Dec 17 baseline.
 
 ## Decode: where the speed has to come from
 
-| Stage | Step | tok/s | Phase |
-|---|---|---|---|
-| Dec 17 before the pipeline | ~62 ms | ~43 | |
-| Shorter CPU lane (~23 → ~12 ms) | ~51 ms | ~53 | 2 |
-| Pipelining: GPU and CPU work on two halves at once | ~39 ms | ~69 | 3 |
-| Leaner GPU path (~28 → ~20 ms) | ~31 ms | ~87 | 4 |
-| Better drafting (3.3 instead of 2.7 tokens per step) | ~31 ms | ~100+ | 4 |
+Updated Dec 19 from the GPU step trace. The Dec 17 plan put a shorter CPU lane first; the pipeline came first and
+hid the lane, so the order changed.
 
-Estimates from live counters, not measurements; derivation in [CEILING.md](CEILING.md). Overlap *inside* a layer is not on this list: the engine already does it (the GPU computes its own experts' gate/up while the CPU lane runs and waits only before the expert sum), and it hides almost nothing because the GPU's own expert work per layer is far shorter than the lane.
+| Stage | Step | Tokens a step | tok/s | Phase |
+|---|---|---|---|---|
+| Dec 19 production (pipeline live, lane hidden) | 84 ms | 3.77 | ~45 | measured |
+| Faster GPU kernels: attention, VRAM experts, fused all-reduce, more of the step in graphs | ~45–60 ms | 3.77 | ~63–84 | 4 |
+| Then the CPU lane sets the step again (~36 ms a step today) | ≥ ~40–45 ms | 3.77 | ~85–95 | 2 |
+| Better drafting (+0.7 tokens a step) | same | ~4.5 | +~20 % | 4 |
+
+Estimates, not measurements, except the first row. The Dec 17 derivation is in [CEILING.md](CEILING.md). Overlap *inside* a layer is not on this list: the engine already does it (the GPU computes its own experts' gate/up while the CPU lane runs and waits only before the expert sum), and it hides almost nothing because the GPU's own expert work per layer is far shorter than the lane.
 
 ## Phases
 
@@ -87,8 +89,8 @@ Some knobs had an initial Dec 18 screen. Repeat the comparisons below with match
 - [ ] TP 4:5 on layers 0–19, once every path is verified to support it
 - [ ] Lossy, decision needed: `DS4_PROMPT_ROUTE_PRIOR=0.5` (+18 % prefill measured) with a needle test
 
-### Phase 2: a shorter CPU lane (~43 → ~53 tok/s)
-In the Dec 17 baseline GPU0 waited ~27 of ~62 ms per step for the CPU lane. The lane is bound by unpacking 1–2-bit IQ weights, not by DDR4. Every millisecond off the lane comes off the step almost one to one.
+### Phase 2: a shorter CPU lane (parked since Dec 19)
+**Parked.** Since the pipeline (Phase 3, Dec 17) the lane runs hidden behind the GPU work: the GPUs wait for it only 2–4 ms a step (GPU step trace, Dec 19). Lane work only shortens the step again once the GPU side is under ~40 ms. The text below is the Dec 17 reasoning: In the Dec 17 baseline GPU0 waited ~27 of ~62 ms per step for the CPU lane. The lane is bound by unpacking 1–2-bit IQ weights, not by DDR4.
 - [x] Per-format kernel timings on the real box (Dec 17): `iq1x` only 14–21 % faster than `iq1_s`; `q4x`/`q4x16` are not faster than IQ2 with the old kernels, 8–25 % faster with `DS4_Q4X_FAST`. Recode cache cut 7 → 2 GB (RAM pressure), live
 - [x] Lane census (#6), Dec 19 on the production box with benchmark traffic: 113 expert calls a step, 1.18 tokens a call; bytes IQ2_XXS 40 %, IQ1_S 36 %, IQ2_XS 14 %, IQ2_S 8 %; the lane is compute-bound (~41 ms measured vs ~20 ms bandwidth model); the 2 GB recode cache saves ~0 ms a step (decision: turn it off and free the RAM?)
 - [x] `iq1_pf` (#14) live since Dec 19 (−4.1 % lane, five ABAB pairs). Rejected on the box: IQ1_S rows + `IQ1_FAST` (+8.9 % lane), lane on physical cores only (+6.4 %), `iq2_fast2` (0 / +5.4 %)
@@ -106,7 +108,7 @@ The one remaining way to hide the lane. Split each decode step into two halves (
 - [x] Verify and time [opt-in split CUDA graphs](BENCHMARKS.md#split-cuda-graphs-on-two-v100s) on both V100s ([#12](https://github.com/luis-7654/voltaseek/issues/12))
 - [ ] Measure with the production setting `MAYA_DS4_FLY_WINDOW=1` (the Dec 17 runs used 0) and the real cross-half sharing (`DS4_LANE_PIPE=stats`)
 
-### Phase 4: GPU side and drafting (~69 → 87–100 tok/s)
+### Phase 4: GPU side and drafting (current priority since Dec 19)
 - [x] Decode round anatomy and GPU step trace (#20, Dec 19): attention 44 %, VRAM experts 21 %, routing/combine/TP 27 %, lane wait 3.6 %
 - [x] Fixed draft cut 0.35 vs. cost plan (Dec 19, in one process): cost plan wins; `DS4_DRAFT_PRUNE` no clear gain
 - [ ] GPU work per step ~28 → ~20 ms: fewer syncs, fusions (all-reduce + residual + RMSNorm + Q8), CUDA graphs over more of the step

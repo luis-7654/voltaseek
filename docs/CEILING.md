@@ -1,5 +1,11 @@
 # How fast can this hardware go?
 
+> **Correction (Dec 19, 2026).** This page describes the state before the decode pipeline (Dec 17). The pipeline went
+> live that evening and hides the CPU lane behind the GPU work. A GPU step trace on production (Dec 19) shows the GPUs
+> waiting for the lane only 2–4 ms of an 84 ms step; attention (44 %), VRAM experts (21 %) and routing/combine/TP
+> (29 %) set the step. The statement "the CPU lane is the bottleneck today" below is outdated. The current order of
+> the stages is in the [roadmap](ROADMAP.md#decode-where-the-speed-has-to-come-from).
+
 Back-of-the-envelope limits for single-user decode, from live engine counters and datasheets. These are calculations, not measurements (Dec 17, 2026).
 
 ## Dec 17 baseline per decode step
