@@ -9,6 +9,15 @@
 #include "ds4_iq_dn_pair.hpp"
 #include "ds4_par_exp.h"
 #include "ds4_pdl.cuh"
+// TLLX_LIVE_plugin (ds4_plugin.hpp): three call sites may launch a plugin's kernel in place of the built-in one -
+// the Q6_K GEMVs (mv), the token / window experts (gate_up, down) and the prompt sets' tiles (launch_set).  Not in the
+// HIP or Intel (SYCL) build, maya-mm3 / hy4 (MAYA_DS4_IQ_ONLY) or a plugin's own build (DS4_PLUGIN_SDK)
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL) && !defined(MAYA_DS4_IQ_ONLY) && !defined(DS4_PLUGIN_SDK)
+#define DS4_PLUGIN_HOOKS 1
+#include "ds4_plugin.hpp"
+#else
+#define DS4_PLUGIN_HOOKS 0
+#endif
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 #if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)   // (#354; maya-mm3 builds ds4_iq.cu without it)
 #include "maya/prefill/moe_mmq.hpp"
@@ -61,6 +70,7 @@
 #include <mutex>
 #include <utility>
 
+#include "ds4_n8.hpp"
 namespace maya::ds4::gguf::iq {
 namespace {
 
@@ -249,7 +259,32 @@ __device__ __forceinline__ void iq1_decode(const Raw1& r, int kb, const uint32_t
     }
     (void) ib;
 }
-template <int T, bool CT = false>
+template <int T>
+constexpr int sign_words = T == kIQ2_S ? 512 : 256;
+
+template <int T>
+__device__ __forceinline__ void load_signs(uint32_t* tab) {
+    const unsigned i = threadIdx.x;
+    if (i < sign_words<T> / 2) {
+        const unsigned b = T == kIQ2_S ? i : ksigns8(i);
+        ((uint2*) (tab + Ty<T>::TAB))[i] = make_uint2(n8::mask(b), n8::mask(b >> 4));
+    }
+}
+
+template <int T, bool LUT>
+__device__ __forceinline__ void signed_grid(const uint32_t* tab, uint2 g, unsigned bits, int* q) {
+    if constexpr (LUT) {
+        const uint2 m = ((const uint2*) (tab + Ty<T>::TAB))[bits & (sign_words<T> / 2 - 1)];
+        q[0] = n8::apply(g.x, m.x);
+        q[1] = n8::apply(g.y, m.y);
+    } else {
+        const unsigned sg = T == kIQ2_S ? bits : ksigns8(bits);
+        q[0] = sgn4(g.x, sg);
+        q[1] = sgn4(g.y, sg >> 4);
+    }
+}
+
+template <int T, bool CT = false, bool LUT = false>
 __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, const uint32_t* tab, Sub& s) {
     const int ib = kb & 7;
     const uint8_t* b = row + (size_t) (kQK<T> == 32 ? kb : kb >> 3) * Ty<T>::B;
@@ -273,9 +308,7 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint2 g = ((const uint2*) tab)[(a0 >> (8 * l)) & 255u];
-            const uint32_t sg = ksigns8(a1 >> (7 * l));
-            s.q[2 * l] = sgn4(g.x, sg);
-            s.q[2 * l + 1] = sgn4(g.y, sg >> 4);
+            signed_grid<T, LUT>(tab, g, a1 >> (7 * l), &s.q[2 * l]);
         }
         s.s0 = s.s1 = 2 * (int) (a1 >> 28) + 1;
         s.d = h2f(b) * 0.125f;
@@ -286,9 +319,7 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
         for (int l = 0; l < 4; ++l) {
             const uint32_t v = *(const uint16_t*) (q + 2 * l);
             const uint2 g = ((const uint2*) tab)[v & 511u];
-            const uint32_t sg = ksigns8(v >> 9);
-            s.q[2 * l] = sgn4(g.x, sg);
-            s.q[2 * l + 1] = sgn4(g.y, sg >> 4);
+            signed_grid<T, LUT>(tab, g, v >> 9, &s.q[2 * l]);
         }
         s.s0 = 2 * (int) (sc & 15) + 1;
         s.s1 = 2 * (int) (sc >> 4) + 1;
@@ -299,9 +330,7 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint2 g = ((const uint2*) tab)[((i4 >> (8 * l)) & 255u) | ((h << (8 - 2 * l)) & 0x300u)];
-            const uint32_t sg = sg4 >> (8 * l);
-            s.q[2 * l] = sgn4(g.x, sg);
-            s.q[2 * l + 1] = sgn4(g.y, sg >> 4);
+            signed_grid<T, LUT>(tab, g, sg4 >> (8 * l), &s.q[2 * l]);
         }
         s.s0 = 2 * (int) (sc & 15) + 1;
         s.s1 = 2 * (int) (sc >> 4) + 1;
@@ -884,7 +913,7 @@ constexpr int kGuRW = 1, kDnRW = 2;   // rows a warp: gate / up (n_embd 5120: 10
 
 // AH: a lane's next sub-block's raw words loaded a step ahead (IQ1 only); else each decoded from the row as before
 // (CT: IQ1_M through its code table)
-template <int T, bool AH, bool CT = false>
+template <int T, bool AH, bool CT = false, bool LUT = false>
 struct Ahead {
     static constexpr bool on = AH && (T == kIQ1_S || T == kIQ1_M);
     Raw1 r{};
@@ -893,7 +922,7 @@ struct Ahead {
     }
     __device__ __forceinline__ void get(const uint8_t* __restrict__ row, int kb, const uint32_t* tab, Sub& s) const {
         if constexpr (on) iq1_decode<T, CT>(r, kb, tab, s);
-        else decode<T, CT>(row, kb, tab, s);
+        else decode<T, CT, LUT>(row, kb, tab, s);
     }
 };
 
@@ -946,7 +975,7 @@ __device__ __forceinline__ int live_groups(const Args& a, int groups) {
 // the sums RW 1's lanes lane and lane + 16 make - added, then lanes_sum<2>: RW 1's tree (its xor-16 step that add), the
 // same bits as RW 1 with half the lanes a row (a V100, Hy4's 1536-wide experts: 48 sub-blocks were 2 for lanes 0-15
 // and 1 for 16-31)
-template <int T, int NE, int RP = 1, bool AH = false, int RW = kGuRW, int EPI = 0, bool PS = false, bool PAIR = false>
+template <int T, int NE, int RP = 1, bool AH = false, int RW = kGuRW, int EPI = 0, bool PS = false, bool PAIR = false, bool LUT = false>
 __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int groups) {
 #if DS4_IQ_STRICT_FP
 #pragma clang fp contract(off)
@@ -957,7 +986,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
     constexpr bool TWO = kBoth<EPI>;
     constexpr bool CT = kCodes<T, PS>;
     static_assert(!PS || RP == 1, "a persistent item: one pass of rows");
-    __shared__ __align__(16) uint32_t tab[kTabW<T, CT>];
+    __shared__ __align__(16) uint32_t tab[kTabW<T, CT> + (LUT ? sign_words<T> : 0)];
     __shared__ int es[NE], xr[NE];
     const int lane32 = threadIdx.x & 31, lane = lane32 % LPR;
     const size_t rb = row_bytes_t<T>(a.n_embd);
@@ -972,6 +1001,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
         if (!group(a, grp, blob, m0, m1)) continue;   // (uniform; the full grid's block: its one item)
         if (!loaded) {   // (the codebook once a block; the barrier before the first use is the loop's below)
             load_tab_k<T, CT>(tab);
+            if constexpr (LUT) load_signs<T>(tab);
             loaded = true;
         }
         for (int mm = m0; mm < m1; mm += NE) {
@@ -992,13 +1022,13 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 #pragma unroll
                 for (int i = 0; i < NE; ++i) ag[i] = au[i] = bg[i] = bu[i] = 0.0f;
                 bool odd = false;   // (PAIR: this step's sum - kb's (kb - lane) / 16 odd: the second)
-                Ahead<T, AH, CT> pg, pu;
+                Ahead<T, AH, CT, LUT> pg, pu;
                 if (lane < nsb) {
                     pg.load(g, lane);
                     if constexpr (TWO) pu.load(u, lane);
                 }
                 for (int kb = lane; kb < nsb; kb += LPR) {
-                    Ahead<T, AH, CT> ng = pg, nu = pu;
+                    Ahead<T, AH, CT, LUT> ng = pg, nu = pu;
                     if (kb + LPR < nsb) {
                         ng.load(g, kb + LPR);
                         if constexpr (TWO) nu.load(u, kb + LPR);
@@ -1053,7 +1083,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 // PAIR (RW 4): 8 lanes a row, each lane's sub-blocks in two sums - kb = lane, lane + 16, .. and lane + 8, lane + 24, ..,
 // the sums RW 2's lanes lane and lane + 8 make - added, then lanes_sum<4>: RW 2's tree (its xor-8 step that add), the
 // same bits as RW 2 with half the lanes a row (DS4 2304-wide down: 72 sub-blocks were 5 for lanes 0-7 and 4 for 8-15)
-template <int T, int NE, int RP = 1, bool AH = false, int RW = kDnRW, bool PS = false, bool PAIR = false>
+template <int T, int NE, int RP = 1, bool AH = false, int RW = kDnRW, bool PS = false, bool PAIR = false, bool LUT = false>
 __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups) {
 #if DS4_IQ_STRICT_FP
 #pragma clang fp contract(off)
@@ -1064,7 +1094,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
     constexpr bool CT = kCodes<T, PS>;
     static_assert(!PS || RP == 1, "a persistent item: one pass of rows");
     static_assert(!PAIR || (!PS && RP == 1 && RW == 4), "PAIR runs RW=4 without PS or RP");
-    __shared__ __align__(16) uint32_t tab[kTabW<T, CT>];
+    __shared__ __align__(16) uint32_t tab[kTabW<T, CT> + (LUT ? sign_words<T> : 0)];
     __shared__ int es[NE];
     const int lane32 = threadIdx.x & 31, lane = lane32 % LPR;
     const size_t rb = row_bytes_t<T>(a.n_ff);
@@ -1079,6 +1109,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
         if (!group(a, grp, blob, m0, m1)) continue;
         if (!loaded) {
             load_tab_k<T, CT>(tab);
+            if constexpr (LUT) load_signs<T>(tab);
             loaded = true;
         }
         for (int mm = m0; mm < m1; mm += NE) {
@@ -1094,10 +1125,10 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
 #pragma unroll
                 for (int i = 0; i < NE; ++i) ad[i] = bd[i] = 0.0f;
                 bool odd = false;
-                Ahead<T, AH, CT> pd;
+                Ahead<T, AH, CT, LUT> pd;
                 if (lane < nsb) pd.load(d, lane);
                 for (int kb = lane; kb < nsb; kb += LPR) {
-                    Ahead<T, AH, CT> nd = pd;
+                    Ahead<T, AH, CT, LUT> nd = pd;
                     if (kb + LPR < nsb) nd.load(d, kb + LPR);
                     Sub sd;
                     pd.get(d, kb, tab, sd);
@@ -1406,6 +1437,14 @@ constexpr int kMaxJobs = 8;
 struct Jobs {
     MvJob j[kMaxJobs];
 };
+#include "ds4_q6k_warp.cuh"
+}  // namespace
+}  // namespace maya::ds4::gguf::iq
+#include "ds4_q6k_repack.hpp"
+namespace maya::ds4::gguf::iq {
+namespace {
+namespace q6r = maya::ds4::q6r;
+#include "ds4_q6k_repack.cuh"
 // A Q8_0 block (2-byte aligned: its scale, then 32 codes) in 9 aligned 4-byte loads where decode<kQ8_0> takes 17 of 2
 // bytes - the same codes and scale.  The 36 bytes read are the block's and, a block that starts 2 bytes past a 4-byte
 // boundary, the 2 before it; a block on a boundary, the 2 after it: inside the row where the matrix starts on a 4-byte
@@ -1547,8 +1586,11 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 
                 if (lane == 0) b.y[c * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
             }
 }
+std::atomic<int> g_rpw_live{0};   // (MAYA_IQ_MV_ROWS from DS4_LIVE_TUNE, mv_rpw_set; 0: the start's)
 static int rows_a_warp(int max_n, int max_c, bool q6 = false) {
-    static const int env = std::getenv("MAYA_IQ_MV_ROWS") ? std::atoi(std::getenv("MAYA_IQ_MV_ROWS")) : 0;
+    static const int env0 = std::getenv("MAYA_IQ_MV_ROWS") ? std::atoi(std::getenv("MAYA_IQ_MV_ROWS")) : 0;
+    const int live = g_rpw_live.load(std::memory_order_relaxed);
+    const int env = live > 0 ? live : env0;
     if (env == 1 || env == 2 || env == 4) return env;
     static const int sms = [] {
         int dev = 0, n = 0;
@@ -1964,6 +2006,11 @@ bool tc_ok() {
 #endif
 }
 
+#if defined(DS4_PLUGIN_SDK)
+// (a plugin's build, tools/ds4/plugin/: the types, decoders and kernel templates above, none of the dispatch below -
+//  the plugin compiles in seconds and instantiates only its own kernels)
+}  // namespace
+#else
 // ---------------------------------------------------------------- dispatch
 // F(T) for the type t at run time; false when it is not one of these
 #define DS4_IQ_SWITCH(t, F)          \
@@ -2114,6 +2161,27 @@ static bool dn_pair() {
 }
 template <int T, int NE, int EPI = 0>
 void launch_gu(const Args& a, dim3 grid, cudaStream_t s) {
+    if constexpr (NE <= 8 && EPI == 0) {
+        if constexpr (T == kIQ1_S) {
+            // PAIR hält die beiden ursprünglichen Teilsummen bis zum ersten Shuffle getrennt.
+            if (a.n8_pair && grid.x % 2 == 0) {
+                pdl_launch(gate_up_kernel<T, NE, 1, false, 2, 0, false, true>,
+                           dim3(grid.x / 2, grid.y), kThreads, 0, s, a, (int) grid.y);
+                return;
+            }
+        }
+        if constexpr (T == kIQ2_XXS || T == kIQ2_XS || T == kIQ2_S) {
+            if (a.n8_sign) {
+                if (((T == kIQ2_XXS && gu_pair()) || (T == kIQ2_XS && gu_pair_ex())) && grid.x % 2 == 0)
+                    pdl_launch(gate_up_kernel<T, NE, 1, false, 2, 0, false, true, true>,
+                               dim3(grid.x / 2, grid.y), kThreads, 0, s, a, (int) grid.y);
+                else
+                    pdl_launch(gate_up_kernel<T, NE, 1, false, 1, 0, false, false, true>,
+                               grid, kThreads, 0, s, a, (int) grid.y);
+                return;
+            }
+        }
+    }
 #if DS4_IQ_PERSIST_BUILD
     if constexpr (kPersist<T, EPI>)
         if (persist_plain<T>()) {   // (an item a block (x, group) of the grid below)
@@ -2145,6 +2213,27 @@ void launch_gu(const Args& a, dim3 grid, cudaStream_t s) {
 }
 template <int T, int NE>
 void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
+    if constexpr (NE <= 8) {
+        if constexpr (T == kIQ1_S) {
+            // PAIR hält die beiden ursprünglichen Teilsummen bis zum ersten Shuffle getrennt.
+            if (a.n8_pair && grid.x % 2 == 0) {
+                pdl_launch(down_kernel<T, NE, 1, false, 4, false, true>,
+                           dim3(grid.x / 2, grid.y), kThreads, 0, s, a, (int) grid.y);
+                return;
+            }
+        }
+        if constexpr (T == kIQ2_XXS || T == kIQ2_XS || T == kIQ2_S) {
+            if (a.n8_sign) {
+                if ((dn_pair() && dn_pair_shape_ok(grid.x, a.n_ff)) && grid.x % 2 == 0)
+                    pdl_launch(down_kernel<T, NE, 1, false, 4, false, true, true>,
+                               dim3(grid.x / 2, grid.y), kThreads, 0, s, a, (int) grid.y);
+                else
+                    pdl_launch(down_kernel<T, NE, 1, false, 2, false, false, true>,
+                               grid, kThreads, 0, s, a, (int) grid.y);
+                return;
+            }
+        }
+    }
     if constexpr (T != kIQ1_S && T != kIQ1_M) {
         const bool rw4 = dn_rw4() && a.n_ff / 32 <= 32 / 4 && a.n_embd % (kWarps * 4) == 0 && kDnRW == 2;
         const dim3 g4((unsigned) (a.n_embd / (kWarps * 4)), grid.y);
@@ -2190,8 +2279,22 @@ static bool ne56() {
     static const bool on = !(std::getenv("MAYA_IQ_NE56") && std::getenv("MAYA_IQ_NE56")[0] == '0');
     return on;
 }
+#if DS4_PLUGIN_HOOKS
+// TLLX_LIVE_plugin: a plugin's kernel for this type and entry count, in place of gu_ne / dn_ne's (the same
+// parameters; grid: the plugin's rows a block over n, else the built-in's)
+static bool plugin_rows(int slot, int T, const Args& a, dim3 grid, int ne, int n, cudaStream_t s) {
+    const plugin::Entry* e = plugin::find(slot, T, plugin::ne_bucket(ne, ne56()), n);
+    if (e == nullptr) return false;
+    const dim3 g = e->rows ? dim3((unsigned) ((n + (int) e->rows - 1) / (int) e->rows), grid.y) : grid;
+    return plugin::launch<const Args, int>(*e, g, 0, s, a, (int) grid.y);
+}
+#endif
 template <int T, int EPI = 0>
 void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+#if DS4_PLUGIN_HOOKS
+    if constexpr (EPI == 0)
+        if (plugin_rows(ds4p::kSlotGateUp, T, a, grid, ne, a.n_ff, s)) return;
+#endif
     if (ne <= 1) launch_gu<T, 1, EPI>(a, grid, s);
     else if (ne <= 4) launch_gu<T, 4, EPI>(a, grid, s);
     else if (ne <= 5 && ne56()) launch_gu<T, 5, EPI>(a, grid, s);
@@ -2201,6 +2304,9 @@ void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
 }
 template <int T>
 void dn_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+#if DS4_PLUGIN_HOOKS
+    if (plugin_rows(ds4p::kSlotDown, T, a, grid, ne, a.n_embd, s)) return;
+#endif
     if (ne <= 1) launch_dn<T, 1>(a, grid, s);
     else if (ne <= 4) launch_dn<T, 4>(a, grid, s);
     else if (ne <= 5 && ne56()) launch_dn<T, 5>(a, grid, s);
@@ -2208,7 +2314,9 @@ void dn_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
     else if (ne <= 8) launch_dn<T, 8>(a, grid, s);
     else launch_dn<T, 16>(a, grid, s);
 }
+std::atomic<int> g_tc_rm_live{0};   // (DS4_IQ_TC_RM from DS4_LIVE_TUNE, tc_rm_set; 0: the start's)
 static int tc_rows_mult() {   // (set_tc_kernel's RM for this device: DS4_IQ_TC_RM, else 4 on gfx11, 2 on Volta, else 1)
+    if (const int lv = g_tc_rm_live.load(std::memory_order_relaxed); lv > 0) return lv;
     static const int env = [] {
         const char* v = std::getenv("DS4_IQ_TC_RM");
         if (v == nullptr) return 0;
@@ -2269,6 +2377,16 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
             grid.x = 1;
             grid.z = b.n_tiles;
         }
+#if DS4_PLUGIN_HOOKS
+        if constexpr (EPI == 0) {   // TLLX_LIVE_plugin: set_tc_kernel<T, GU, 0, RM>'s replacement, on its grid
+            const int rv = rm > 1 && a.max_rows > BM ? rm : 1;
+            if (const plugin::Entry* e = plugin::find(GU ? ds4p::kSlotSetGateUp : ds4p::kSlotSetDown, T, rv, a.max_rows)) {
+                dim3 gp = grid;
+                if (rv > 1 && !b.n_tiles) gp.x = (unsigned) ((a.max_rows + BM * rv - 1) / (BM * rv));
+                if (plugin::launch<const SetArgs>(*e, gp, 0, s, b)) return;
+            }
+        }
+#endif
         if (rm > 1 && a.max_rows > BM) {
             dim3 g2 = grid;
             if (!b.n_tiles) g2.x = (unsigned) ((a.max_rows + BM * rm - 1) / (BM * rm));
@@ -2665,14 +2783,15 @@ void mv_heads_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t 
 
 }  // namespace
 
-bool supported(int t) { return t != kQ6_K && t != kQ8_0 && block_bytes(t) > 0; }
+bool supported(int t) { return t != kQ6_K && t != kQ6_KR && t != kQ8_0 && block_bytes(t) > 0; }
 bool down_supported(int t) { return expert_supported(t); }
-bool expert_supported(int t) { return t == kQ6_K || t == kQ8_0 || supported(t); }
+bool expert_supported(int t) { return t == kQ6_K || t == kQ8_0 || supported(t); }   // (not kQ6_KR)
 bool mv_supported(int t) { return block_bytes(t) > 0; }
 
 int block_bytes(int t) {
     switch (t) {
         case kQ6_K: return Ty<kQ6_K>::B;
+        case kQ6_KR: return Ty<kQ6_K>::B;   // (the same bytes, repacked)
         case kQ8_0: return Ty<kQ8_0>::B;
         case kIQ2_XXS: return Ty<kIQ2_XXS>::B;
         case kIQ2_XS: return Ty<kIQ2_XS>::B;
@@ -2694,6 +2813,7 @@ int block_bytes(int t) {
 const char* name(int t) {
     switch (t) {
         case kQ6_K: return "Q6_K";
+        case kQ6_KR: return "Q6_K_R";
         case kQ8_0: return "Q8_0";
         case kIQ2_XXS: return "IQ2_XXS";
         case kIQ2_XS: return "IQ2_XS";
@@ -3306,6 +3426,29 @@ bool set_down(const SetArgs& a, cudaStream_t s) {
     return true;
 }
 
+void q6k_set(int value) {
+#if !defined(MAYA_USE_HIP)
+    q6_override.store(value, std::memory_order_relaxed);
+#endif
+}
+void q6k_repack_set(int value) {
+#if !defined(MAYA_USE_HIP)
+    q6r_override.store(value, std::memory_order_relaxed);
+#endif
+}
+void q6k_repack_rows_set(int rows) {
+#if !defined(MAYA_USE_HIP)
+    q6r_rows_override.store(rows, std::memory_order_relaxed);
+#endif
+}
+void q6k_repack_tail_set(int value) {
+#if !defined(MAYA_USE_HIP)
+    q6r_tail_override.store(value, std::memory_order_relaxed);
+#endif
+}
+void tc_rm_set(int value) { g_tc_rm_live.store(value >= 4 ? 4 : value >= 2 ? 2 : value >= 1 ? 1 : 0); }
+void mv_rpw_set(int value) { g_rpw_live.store(value == 1 || value == 2 || value == 4 ? value : 0); }
+
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     // the jobs by type, up to kMaxJobs a launch
     bool done[64] = {};
@@ -3326,6 +3469,25 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                 max_c = std::max(max_c, jobs[k].ncol);
                 done[k] = true;
             }
+#if DS4_PLUGIN_HOOKS
+            if (t == kQ6_K && max_c <= 8)   // TLLX_LIVE_plugin: a plugin's Q6_K GEMV (rows a block: its own, else 8)
+                if (const plugin::Entry* e = plugin::find(ds4p::kSlotMvQ6K, kQ6_K, max_c, max_n)) {
+                    const int r = e->rows ? (int) e->rows : kWarps;
+                    if (plugin::launch<const Jobs>(*e, dim3((unsigned) ((max_n + r - 1) / r), (unsigned) nj), 0, s, J))
+                        continue;
+                }
+#endif
+#if !defined(MAYA_USE_HIP)
+            if (t == kQ6_KR) {   // (w3q6k: the repacked layout - its own kernels or nothing)
+                if (!q6r_mv(J, nj, max_n, max_c, s)) return false;
+                continue;
+            }
+            if (t == kQ6_K && q6_warp(J, nj, max_n, max_c, s)) continue;
+#ifdef DS4_Q6_BENCH
+            // Ein unbemerkter Fallback würde im A/B-Test zweimal die Referenz messen.
+            if (t == kQ6_K && q6_override.load(std::memory_order_relaxed) == 1) return false;
+#endif
+#endif
 #define MV_(T) mv_nc<T>(J, nj, max_n, max_c, s, wide)
             DS4_IQ_SWITCH_MV(t, MV_)
 #undef MV_
@@ -3400,6 +3562,13 @@ bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, 
     if (k % block_values(type) != 0 || k % 32 != 0 || n < 1 || ldd % 8 != 0 || ((uintptr_t) dst & 15) != 0)
         return false;
     const unsigned blocks = grid_for((long long) n * (k / 8));
+#if !defined(MAYA_USE_HIP)
+    if (type == kQ6_KR) {   // (w3q6k: whole groups of rows from w - the loader's matrices and views)
+        if (((uintptr_t) w & 15) != 0 || n % q6r::group_rows(k) != 0) return false;
+        pdl_launch(q6r_f16_rows_kernel, blocks, kThreads, 0, s, w, k, n, dst, ldd);
+        return cudaGetLastError() == cudaSuccess;
+    }
+#endif
 #define FR_(T) pdl_launch(f16_rows_kernel<T>, blocks, kThreads, 0, s, w, k, n, dst, ldd)
     DS4_IQ_SWITCH_MV(type, FR_)
 #undef FR_
@@ -3427,4 +3596,5 @@ bool decode_values(int type, const uint8_t* w, int k, int n, float* sub, float* 
     return true;
 }
 
+#endif  // !DS4_PLUGIN_SDK
 }  // namespace maya::ds4::gguf::iq

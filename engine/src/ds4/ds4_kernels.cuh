@@ -243,7 +243,7 @@ struct Rows {
 /// DS4_INDEX_TC=0 off; CUDA (8.0+) with DS4_INDEX_TC=1. The same products, FP32 sums in another order.
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
-                 int kfmt = kKvFp4p, bool tc = true);
+                 int kfmt = kKvFp4p, bool tc = true, bool tile128 = false);
 /// index_score_rows' keys a row each: row t's conversation's own array.  Passed by value with the launch, so the
 /// caller may fill the next layer's at once (#1743: a pinned host array uploaded with cudaMemcpyAsync and filled again
 /// for the next layer before the copy ran gave a row another layer's keys)
@@ -308,7 +308,11 @@ struct AttnRows {
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
-                 const Finish* fin = nullptr, bool* fin_done = nullptr);
+                 const Finish* fin = nullptr, bool* fin_done = nullptr, bool v2 = false);
+/// (v2, w7sparse - TLLX_LIVE_sparse_v2=1; CUDA, kKvFp4, a.gen 0, heads_per_block 0 / -1, heads % 16 == 0, T <= kWin and
+/// a scratch) one pass over the packed rows, 16 heads a block, the rows split over blocks and merged by a second
+/// launch, the splits' partials in scr's memory: the same values up to FP32 re-association (not the old path's bits).
+/// DS4_SPARSE_V2_BLOCKS (start, default 240): the blocks it aims at.
 /// (fin, DS4_FIN_FOLD: the few-queries path's plain kernel applies finish(out vectors, fin) in the same launch and sets
 /// *fin_done; elsewhere *fin_done stays false and the caller runs finish)
 /// Whether sparse_attn (kKvFp4, heads_per_block 0) takes T queries through the few-queries path: the selected rows

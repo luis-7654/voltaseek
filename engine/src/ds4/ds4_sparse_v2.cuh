@@ -1,0 +1,336 @@
+// src/ds4/ds4_sparse_v2.cuh - (w7sparse, TLLX_LIVE_sparse_v2=1) the few-queries decode sparse attention in one pass
+// over the packed rows: no BF16 scratch of the selected rows, 16 heads of a query sharing each row staged once, the
+// query's rows split over several blocks (flash-decoding) and the splits combined by a second, small kernel.
+//
+// Included by ds4_kernels.cu (inside namespace maya::ds4, after its helpers) and by the standalone microbenchmark
+// (w7sparse/bench), which defines the same helpers: bf16f, e4m3_value, e2m1_val14, kv_row_bytes, kKvFp4, AttnRows,
+// pdl_wait / pdl_trigger, Finish, finish_vec<false>, kThreads (256), kFinMax.
+//
+// What a block does: query t (blockIdx.z), heads g * 16 .. + 16 (blockIdx.y; 4 warps, 4 heads each), rows
+// [s * chunk, (s + 1) * chunk) of the query's window + selected rows (blockIdx.x = s of S splits; chunk from the
+// query's own row count, so any count splits evenly).  The rows go through shared memory 8 at a time as FP32 (the
+// window's BF16 values and the compressed rows' E2M1 x E4M3 values exactly as unpack32 makes them), double
+// buffered with the next tile's global loads in registers.  A warp keeps its 4 heads' query values (16 a lane) and
+// its 4 heads' output accumulators (16 a lane) in registers; a lane owns values d = 4 lane + 128 k + i (k, i < 4),
+// so every shared-memory read is one contiguous 512-byte row segment a warp (conflict-free with the padding below).
+// Scores: 4 rows x 4 heads a lane, then one reduce-scatter over the warp (16 shuffles for 16 dots).  Softmax: online,
+// per head, in FP32 with expf, the running max / denominator exactly as sparse_attn_kernel does it but over tiles of
+// 8 rows; a rescale by exactly 1 is skipped (a no-op).  The partial (unnormalized output, running max, denominator)
+// of each split goes to the scratch the old path decoded its rows into; sparse_v2_combine_kernel merges the splits
+// a (head, query) a block and divides by the denominator plus the sink's exp - and, as DS4_FIN_FOLD asks, finishes
+// the output vector with finish_vec (the same code finish_kernel runs).
+//
+// Numerics: FP32 throughout, the same input values, the same expf; only the order of the additions differs (the
+// dot products' 512 terms, the softmax denominators and the weighted sums are re-associated: tiles of 8 rows instead
+// of 64, splits merged by exp(m_s - M)).  Not bit-identical to sparse_attn_kernel; the difference is FP32 rounding
+// of re-associated sums (see w7sparse/README.md for the measured bound).
+#pragma once
+
+constexpr int kV2Heads = 16;                               // heads a block
+constexpr int kV2Threads = 128;                            // 4 warps, 4 heads each
+constexpr int kV2Rows = 8;                                 // rows a staged tile
+constexpr int kV2Ld = 576;                                 // a staged row's floats: 512 + 4 a 32 (no bank conflicts)
+constexpr int kV2Slot = kV2Heads * 512 + 2 * kV2Heads;     // a split's partial: o[16][512], m[16], l[16] (floats)
+constexpr int kV2MaxSplits = 64;
+
+__device__ __forceinline__ int v2_pad(int d) { return d + ((d >> 5) << 2); }
+
+// query t's window rows (from w0 of the window buffer) and selected rows, as the other sparse kernels take them
+__device__ __forceinline__ void v2_rows(const AttnRows& ar, int t, int& n_win, int& n_sel, int& w0) {
+    if (ar.gen) {
+        const long long ta = ar.t0 + t, pa = ar.p0 + ta;
+        const long long first = max((long long) ar.win - ar.p0 + ar.lo, ta + 1);
+        w0 = (int) first;
+        n_win = (int) (ar.win + ta - first + 1);
+        n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
+    } else {
+        n_win = ar.nwin[t], n_sel = ar.nsel[t], w0 = ar.win0[t];
+    }
+}
+// a split's rows: the total over S splits, a multiple of 4 (both kernels compute it the same way)
+__device__ __forceinline__ int v2_chunk(int total, int S) { return ((total + S - 1) / S + 3) & ~3; }
+
+struct V2Raw {
+    uint4 a[4];
+    uint32_t sc;
+    int kind;   // 0 none, 1 a window row (BF16), 2 a compressed row (kKvFp4)
+};
+
+// row j of the query (window rows first, then the selected ones) as the staging thread p (0 .. 15) of that row needs
+// it: a window row's 16-byte units p, p + 16, p + 32, p + 48 (values 8 u .. 8 u + 7); a compressed row's code unit p
+// (values 32 p .. 32 p + 31) and its two scale bytes
+__device__ __forceinline__ void v2_fetch(V2Raw& r, int j, int end, int n_win, const uint16_t* __restrict__ wbase,
+                                         const uint8_t* __restrict__ ckv, const int* __restrict__ sl, int p) {
+    if (j >= end) {
+        r.kind = 0;
+    } else if (j < n_win) {
+        const uint4* src = (const uint4*) (wbase + (size_t) j * 512);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) r.a[k] = src[p + 16 * k];
+        r.kind = 1;
+    } else {
+        const uint8_t* rr = ckv + (size_t) sl[j - n_win] * kv_row_bytes(kKvFp4, 512);
+        r.a[0] = *(const uint4*) (rr + 16 * p);
+        r.sc = *(const uint16_t*) (rr + 256 + 2 * p);
+        r.kind = 2;
+    }
+}
+// ... and into the staged row as FP32: the values unpack32 / bf16f give, bit for bit
+__device__ __forceinline__ void v2_put(const V2Raw& r, float* __restrict__ row, int p) {
+    if (r.kind == 1) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint4 u = r.a[k];
+            const int d0 = 8 * (p + 16 * k);
+            float* dst = row + v2_pad(d0);
+            *(float4*) dst = make_float4(bf16f((uint16_t) (u.x & 0xffffu)), bf16f((uint16_t) (u.x >> 16)),
+                                         bf16f((uint16_t) (u.y & 0xffffu)), bf16f((uint16_t) (u.y >> 16)));
+            *(float4*) (dst + 4) = make_float4(bf16f((uint16_t) (u.z & 0xffffu)), bf16f((uint16_t) (u.z >> 16)),
+                                               bf16f((uint16_t) (u.w & 0xffffu)), bf16f((uint16_t) (u.w >> 16)));
+        }
+    } else if (r.kind == 2) {
+        const float k0 = e4m3_value((uint8_t) (r.sc & 0xffu)) * 16384.0f, k1 = e4m3_value((uint8_t) (r.sc >> 8)) * 16384.0f;
+        const uint32_t wv[4] = {r.a[0].x, r.a[0].y, r.a[0].z, r.a[0].w};
+        float* dst = row + v2_pad(32 * p);   // (32 p: one padded run of 32)
+#pragma unroll
+        for (int i2 = 0; i2 < 8; ++i2) {   // values 4 i2 .. 4 i2 + 3: bytes 2 i2, 2 i2 + 1
+            float v[4];
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int i = 2 * i2 + e;
+                const uint32_t b = wv[i >> 2] >> (8 * (i & 3));
+                const float ks = i < 8 ? k0 : k1;
+                const float lo = e2m1_val14(b) * ks, hi = e2m1_val14(b >> 4) * ks;   // (unpack32's values, its BF16 bits)
+                v[2 * e] = __uint_as_float(__float_as_uint(lo) & 0xffff0000u);
+                v[2 * e + 1] = __uint_as_float(__float_as_uint(hi) & 0xffff0000u);
+            }
+            *(float4*) (dst + 4 * i2) = make_float4(v[0], v[1], v[2], v[3]);
+        }
+    }
+}
+
+// x[i] (i = row * 4 + head) summed over the warp's 32 lanes, scattered: lane l ends with the sum of index
+// ((l >> 3) & 3) * 4 + ((l >> 1) & 3) (lanes l and l ^ 1 the same)
+__device__ __forceinline__ float v2_reduce16(float (&x)[16], int lane) {
+    const bool b4 = (lane >> 4) & 1, b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1, b1 = (lane >> 1) & 1;
+    float y[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {   // rows {0, 1} | {2, 3}
+        const float send = b4 ? x[i] : x[i + 8], keep = b4 ? x[i + 8] : x[i];
+        y[i] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
+    }
+    float z[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {   // row even | odd
+        const float send = b3 ? y[i] : y[i + 4], keep = b3 ? y[i + 4] : y[i];
+        z[i] = keep + __shfl_xor_sync(0xffffffffu, send, 8);
+    }
+    float u[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {   // heads {0, 1} | {2, 3}
+        const float send = b2 ? z[i] : z[i + 2], keep = b2 ? z[i + 2] : z[i];
+        u[i] = keep + __shfl_xor_sync(0xffffffffu, send, 4);
+    }
+    const float send = b1 ? u[0] : u[1], keep = b1 ? u[1] : u[0];   // head even | odd
+    float v = keep + __shfl_xor_sync(0xffffffffu, send, 2);
+    return v + __shfl_xor_sync(0xffffffffu, v, 1);
+}
+
+__global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_kernel(const float* __restrict__ q,
+                                                                  const uint16_t* __restrict__ win,
+                                                                  const uint8_t* __restrict__ ckv,
+                                                                  const int* __restrict__ sel, int sel_stride,
+                                                                  AttnRows ar, int heads, int S, float scale,
+                                                                  float* __restrict__ part) {
+    pdl_wait();
+    pdl_trigger();
+    const int s = blockIdx.x, g = blockIdx.y, t = blockIdx.z, gN = gridDim.y;
+    int n_win, n_sel, w0;
+    v2_rows(ar, t, n_win, n_sel, w0);
+    const int total = n_win + n_sel, chunk = v2_chunk(total, S);
+    const int rb = s * chunk;
+    if (rb >= total) return;   // (the combine reads only the splits with rows)
+    const int re = min(total, rb + chunk);
+    __shared__ __align__(16) float ks[2][kV2Rows * kV2Ld];
+    __shared__ __align__(16) float pw[4][kV2Rows][4];   // a warp's probabilities: [row][head]
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int h0 = g * kV2Heads + w * 4;
+    const int lo = 4 * lane + 4 * (lane >> 3);   // v2_pad(4 lane); + 144 k for k = 0 .. 3
+    float4 qv[4][4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) qv[h][k] = *(const float4*) (q + ((size_t) t * heads + h0 + h) * 512 + 4 * lane + 128 * k);
+    const uint16_t* wbase = win + (size_t) w0 * 512;
+    const int* sl = sel + (size_t) t * sel_stride;
+    const int sr = threadIdx.x >> 4, sp = threadIdx.x & 15;   // the staging: a thread's row of the tile, its part
+    const int ntile = (re - rb + kV2Rows - 1) / kV2Rows;
+    V2Raw raw;
+    v2_fetch(raw, rb + sr, re, n_win, wbase, ckv, sl, sp);
+    v2_put(raw, ks[0] + sr * kV2Ld, sp);
+    if (ntile > 1) v2_fetch(raw, rb + kV2Rows + sr, re, n_win, wbase, ckv, sl, sp);
+    __syncthreads();
+    float4 o[4][4];
+    float M[4], L[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        M[h] = -1e30f, L[h] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) o[h][k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    const int my_h = (lane >> 1) & 3, my_r = (lane >> 3) & 3;   // the (head, row) v2_reduce16 leaves this lane
+    for (int it = 0; it < ntile; ++it) {
+        const float* kt = ks[it & 1];
+        const int nr = min(kV2Rows, re - rb - it * kV2Rows);
+        // the scores of the tile's rows (two groups of 4) for the warp's 4 heads
+        float sv[2];
+#pragma unroll
+        for (int grp = 0; grp < 2; ++grp) {
+            const int r0 = grp * 4;
+            if (r0 < nr) {
+                float x[16];
+#pragma unroll
+                for (int i = 0; i < 16; ++i) x[i] = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+#pragma unroll
+                    for (int rr = 0; rr < 4; ++rr) {
+                        const float4 v = *(const float4*) (kt + (r0 + rr) * kV2Ld + lo + 144 * k);
+#pragma unroll
+                        for (int h = 0; h < 4; ++h) {
+                            float a = x[rr * 4 + h];
+                            a = fmaf(qv[h][k].x, v.x, a);
+                            a = fmaf(qv[h][k].y, v.y, a);
+                            a = fmaf(qv[h][k].z, v.z, a);
+                            a = fmaf(qv[h][k].w, v.w, a);
+                            x[rr * 4 + h] = a;
+                        }
+                    }
+                }
+                const float d = v2_reduce16(x, lane);
+                sv[grp] = r0 + my_r < nr ? d * scale : -INFINITY;
+            } else {
+                sv[grp] = -INFINITY;
+            }
+        }
+        // the online softmax, head my_h: the tile's max over its 8 rows (lanes differing in bits 3 and 4)
+        float tm = fmaxf(sv[0], sv[1]);
+        tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, 8));
+        tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, 16));
+        const float m_old = my_h == 0 ? M[0] : my_h == 1 ? M[1] : my_h == 2 ? M[2] : M[3];
+        const float m_new = fmaxf(m_old, tm);
+        const float p0 = expf(sv[0] - m_new), p1 = expf(sv[1] - m_new);
+        float psum = p0 + p1;
+        psum += __shfl_xor_sync(0xffffffffu, psum, 8);
+        psum += __shfl_xor_sync(0xffffffffu, psum, 16);
+        if ((lane & 1) == 0) {
+            pw[w][my_r][my_h] = p0;
+            pw[w][4 + my_r][my_h] = p1;
+        }
+        const float c_own = expf(m_old - m_new);   // (the tile's rescale of head my_h)
+        float c[4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {   // (lane 2 h holds head h's)
+            const float mn = __shfl_sync(0xffffffffu, m_new, 2 * h);
+            const float sm = __shfl_sync(0xffffffffu, psum, 2 * h);
+            c[h] = __shfl_sync(0xffffffffu, c_own, 2 * h);
+            L[h] = L[h] * c[h] + sm;
+            M[h] = mn;
+        }
+        __syncwarp();
+#pragma unroll
+        for (int h = 0; h < 4; ++h)
+            if (c[h] != 1.0f)   // (warp-uniform; a rescale by 1 changes nothing)
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    o[h][k].x *= c[h];
+                    o[h][k].y *= c[h];
+                    o[h][k].z *= c[h];
+                    o[h][k].w *= c[h];
+                }
+        // the weighted sums, row by row in order
+        for (int r = 0; r < nr; ++r) {
+            const float4 pp = *(const float4*) pw[w][r];
+            const float pa[4] = {pp.x, pp.y, pp.z, pp.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float4 v = *(const float4*) (kt + r * kV2Ld + lo + 144 * k);
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    o[h][k].x = fmaf(pa[h], v.x, o[h][k].x);
+                    o[h][k].y = fmaf(pa[h], v.y, o[h][k].y);
+                    o[h][k].z = fmaf(pa[h], v.z, o[h][k].z);
+                    o[h][k].w = fmaf(pa[h], v.w, o[h][k].w);
+                }
+            }
+        }
+        __syncwarp();   // (pw read before the next tile writes it)
+        if (it + 1 < ntile) {   // the next tile into the other buffer, the one after that's loads in flight
+            v2_put(raw, ks[(it + 1) & 1] + sr * kV2Ld, sp);
+            if (it + 2 < ntile) v2_fetch(raw, rb + (it + 2) * kV2Rows + sr, re, n_win, wbase, ckv, sl, sp);
+        }
+        __syncthreads();
+    }
+    float* po = part + ((size_t) (t * gN + g) * S + s) * kV2Slot;
+#pragma unroll
+    for (int h = 0; h < 4; ++h)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) *(float4*) (po + (w * 4 + h) * 512 + 4 * lane + 128 * k) = o[h][k];
+    if (lane == 0)
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            po[kV2Heads * 512 + w * 4 + h] = M[h];
+            po[kV2Heads * 512 + kV2Heads + w * 4 + h] = L[h];
+        }
+}
+
+// the splits of head blockIdx.x of query blockIdx.y merged: out = sum_s o_s e^(m_s - M) / (sum_s l_s e^(m_s - M) +
+// e^(sink - M)), M the largest m_s (-1e30 with no rows: as sparse_attn_kernel's start).  kThreads threads, a thread
+// output values 2 c, 2 c + 1 as sparse_attn_kernel; kFin: then finish_vec on the vector (DS4_FIN_FOLD)
+template <bool kFin>
+__global__ void __launch_bounds__(kThreads) sparse_v2_combine_kernel(const float* __restrict__ part, AttnRows ar,
+                                                                     const float* __restrict__ sink, int heads, int S,
+                                                                     float* __restrict__ out, Finish fin) {
+    pdl_wait();
+    pdl_trigger();
+    const int h = blockIdx.x, t = blockIdx.y, g = h / kV2Heads, hh = h % kV2Heads, gN = heads / kV2Heads;
+    int n_win, n_sel, w0;
+    v2_rows(ar, t, n_win, n_sel, w0);
+    const int total = n_win + n_sel, chunk = v2_chunk(total, S);
+    const int nu = total > 0 ? (total + chunk - 1) / chunk : 0;
+    const float* base = part + (size_t) (t * gN + g) * S * kV2Slot;
+    float m_all = -1e30f;
+    for (int s = 0; s < nu; ++s) m_all = fmaxf(m_all, base[(size_t) s * kV2Slot + kV2Heads * 512 + hh]);
+    const int c = threadIdx.x * 2;
+    float den = 0.0f, o0 = 0.0f, o1 = 0.0f;
+    for (int s = 0; s < nu; ++s) {
+        const float* ps = base + (size_t) s * kV2Slot;
+        const float e = expf(ps[kV2Heads * 512 + hh] - m_all);
+        den = fmaf(ps[kV2Heads * 512 + kV2Heads + hh], e, den);
+        const float2 v = *(const float2*) (ps + hh * 512 + c);
+        o0 = fmaf(v.x, e, o0);
+        o1 = fmaf(v.y, e, o1);
+    }
+    den += expf(sink[h] - m_all);
+    float* ov = out + ((size_t) t * heads + h) * 512;
+    ov[c] = o0 / den;
+    ov[c + 1] = o1 / den;
+    if (kFin) {   // (DS4_FIN_FOLD) finish_kernel<false>'s vector v = t heads + h, its code
+        __syncthreads();
+        const long long v = (long long) t * heads + h;
+        finish_vec<false>(ov, 512, fin, fin.rd > 0 ? fin.pos + (int) (v / fin.vpp) * fin.pos_step : 0,
+                          fin.dst != nullptr ? fin.dst + v * fin.dst_stride : nullptr, v);
+    }
+}
+
+// host: the splits a query takes (0: this path cannot run - the scratch too small), for T queries of `heads`
+// heads with a scratch of `floats` floats; target ~`blocks` blocks (DS4_SPARSE_V2_BLOCKS, default 240)
+static inline int v2_splits(int T, int heads, size_t floats, int blocks) {
+    const int gT = (heads / kV2Heads) * T;
+    if (gT <= 0) return 0;
+    int S = (blocks + gT - 1) / gT;
+    S = S < 1 ? 1 : S > kV2MaxSplits ? kV2MaxSplits : S;
+    const size_t cap = floats / ((size_t) kV2Slot * (size_t) gT);
+    if ((size_t) S > cap) S = (int) cap;
+    return S;
+}

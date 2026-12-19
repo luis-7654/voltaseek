@@ -221,6 +221,35 @@ add_executable(ds4_reader_cpus_test tests/ds4_reader_cpus_test.cpp)
 target_include_directories(ds4_reader_cpus_test PRIVATE src)
 add_test(NAME ds4_reader_cpus_test COMMAND ds4_reader_cpus_test)
 
+# The production line's host-side checks (Dec 19, 2026; no GPU, no model, header code only, a few seconds in all).
+# They use assert(): built without NDEBUG whatever the build type.
+#  - ds4_q6k_repack_cpu_test (w3q6k, DS4_Q6K_REPACK): the repacked Q6_K layout and the q6r kernels' arithmetic,
+#    emulated lane by lane, against the Q6_K GEMV's FP32 results bit for bit (single roundings: -ffp-contract=off)
+#  - ds4_q6_cpu_test: the Q6_K warp GEMV's reference (tests/ds4_q6_ref.hpp) on the TP2 shapes
+#  - ds4_moe_skinny_test: the MoE skinny kernels' slot addresses and group loop (src/ds4/ds4_moe_skinny.hpp)
+#  - ds4_n8_cpu_test: the Night8 byte signs, odd sub-block counts and the XOR tree (src/ds4/ds4_n8.hpp)
+#  - ds4_w5kv_ladder_test (w5kv, DS4_LADDER): the restore ladder's victim / rung choice and a 300K agent simulation
+set(_ds4_prod_tests
+    "ds4_q6k_repack_cpu_test\;tests/q6k_repack_cpu_test.cpp"
+    "ds4_q6_cpu_test\;tests/ds4_q6_cpu.cpp"
+    "ds4_moe_skinny_test\;tests/ds4_moe_skinny_test.cpp"
+    "ds4_n8_cpu_test\;tests/ds4_n8_cpu.cpp"
+    "ds4_w5kv_ladder_test\;tests/w5kv_ladder_test.cpp")
+foreach(_pt IN LISTS _ds4_prod_tests)
+  list(GET _pt 0 _name)
+  list(GET _pt 1 _src)
+  add_executable(${_name} ${_src})
+  target_include_directories(${_name} PRIVATE src/ds4 tests)
+  set_target_properties(${_name} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+  if(MSVC)
+    target_compile_options(${_name} PRIVATE /UNDEBUG /fp:precise)
+  else()
+    target_compile_options(${_name} PRIVATE -UNDEBUG -ffp-contract=off)
+  endif()
+  add_test(NAME ${_name} COMMAND ${_name})
+  set_tests_properties(${_name} PROPERTIES TIMEOUT 120)
+endforeach()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_packinfo_test.cpp")
   # maya-ds4 --pack-info on packs written for it (healthy, dead, short, a type no kernel takes, a drafter its
   # metadata leaves out, a profile of another size): host code only, no GPU
