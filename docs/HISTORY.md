@@ -88,4 +88,3 @@ Times in UTC, 2026.
   | #27 | Q6_K GEMV with cooperative 128-bit loads | `TLLX_LIVE_q6k_fast` | CPU probe passed, GPU window pending ([details](BENCHMARKS.md#q6_k-auf-volta-messen)) |
   | #28 | Night8 sub-warps, IQ2 signs, HC fusion in the split | `TLLX_LIVE_n8_pair`, `TLLX_LIVE_n8_sign`, `TLLX_LIVE_n8_hc` | no GPU measurement yet ([details](BENCHMARKS.md#night8-auf-sm_70--noch-ohne-gpu-messung)) |
   | #30 | Attention split in the GPU step trace | part of `TLLX_LIVE_gpu_trace` | runs in production ([details](BENCHMARKS.md#attention-unterabschnitte)) |
-
