@@ -190,7 +190,7 @@ layer's end (~1.1-1.2 s a 2,663-token read), so the lane, not the x8 link, sets 
 
 A hybrid layer copied all T rows of x (54 MB at 2,663 rows) to the host for the lane, which reads only the rows with
 a thin expert's pick (about a fifth). With the switch the copy waits for the bounds and the picks: `flow_x_rows`
-takes the rows with a pick of a masked expert (any pick column: a superset of what `chunk_cpu_moe` reads), gathers
+takes the rows with a pick of a masked expert (`chunk_cpu_moe`'s own terms: its picks, weight not 0), gathers
 them on the side stream (`gather_rows`, FP32, 128 rows a time) and copies them to the front of `cc_x`; the lane reads
 row t at `xmap[t]`. The same FP32 values reach the same quantisation: bit-identical. `lane_ev` follows the last
 copy, so the stream still waits before it writes x again. Without room for the 2.6 MB gather buffer it falls back

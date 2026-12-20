@@ -10583,20 +10583,25 @@ struct Model::Impl {
         return true;
     }
     // (DS4_FLOW_X_ROWS) the lane's input rows of a hybrid layer: once ridx is back (lane_ev), the rows with a pick of
-    // a thin expert (mask) - every pick column, a superset of what chunk_cpu_moe reads - gathered on the side stream
+    // a thin expert (mask) - chunk_cpu_moe's own terms (its KP picks, weight not 0) - gathered on the side stream
     // into xg, kXRows a time, and copied to the front of cc_x; xmap[t] its place there (-1: not copied).  The same
     // FP32 values the whole copy gave; lane_ev after the last copy, so the stream still waits for them before it
     // writes x again.  No room for xg: the whole copy, as before (xmap empty)
     static constexpr int kXRows = (int) (sizeof(Gather::src) / sizeof(int));
-    bool flow_x_rows(Dev& d, Chunk& c, const Layer& L0, const std::vector<uint8_t>& mask, int T, std::vector<int>& xmap,
-                     std::string& err) {
+    bool flow_x_rows(Dev& d, Chunk& c, const Layer& L0, const std::vector<uint8_t>& mask, int T, int k_pick,
+                     std::vector<int>& xmap, std::string& err) {
         const int D = g.dim;
         const cudaStream_t ls = c.lane_s;
         CK(cudaEventSynchronize(c.lane_ev));   // (ridx and rw landed)
         if (c.xg == nullptr && !c.xg_failed) {
-            if (cudaMalloc((void**) &c.xg, (size_t) kXRows * D * sizeof(float)) != cudaSuccess) {
-                cudaGetLastError();
+            const cudaError_t me = cudaMalloc((void**) &c.xg, (size_t) kXRows * D * sizeof(float));
+            if (me != cudaSuccess) {
                 c.xg = nullptr;
+                if (me != cudaErrorMemoryAllocation) {   // (an earlier error, not the room: the run fails as it would)
+                    err = std::string("DS4_FLOW_X_ROWS: ") + cudaGetErrorString(me);
+                    return false;
+                }
+                cudaGetLastError();
                 c.xg_failed = true;
                 std::fprintf(stderr, "ds4: DS4_FLOW_X_ROWS: no room for its %d rows on CUDA%d - the whole copy there\n",
                              kXRows, d.id);
@@ -10612,10 +10617,12 @@ struct Model::Impl {
         }
         xmap.assign((size_t) T, -1);
         std::vector<int> rows;
+        const int KP = k_pick > 0 ? std::min(k_pick, kPicks) : L0.k_exp;   // (chunk_cpu_moe's picks, its terms)
         for (int t = 0; t < T; ++t)
-            for (int p = 0; p < kPicks; ++p) {
+            for (int p = 0; p < KP; ++p) {
                 const int e = c.cc_ridx[(size_t) t * kPicks + p];
-                if (e >= 0 && e < L0.n_exp && (size_t) e < mask.size() && mask[(size_t) e]) {
+                if (e >= 0 && e < L0.n_exp && c.cc_rw[(size_t) t * kPicks + p] != 0.0f && (size_t) e < mask.size() &&
+                    mask[(size_t) e]) {
                     xmap[(size_t) t] = (int) rows.size();
                     rows.push_back(t);
                     break;
@@ -10626,6 +10633,7 @@ struct Model::Impl {
             Gather gt{};
             for (int i = 0; i < nr; ++i) gt.src[i] = rows[r0 + (size_t) i];
             gather_rows(c.x, gt, nr, D, c.xg, ls);
+            CK(cudaGetLastError());
             CK(cudaMemcpyAsync(c.cc_x + r0 * (size_t) D, c.xg, (size_t) nr * D * 4, cudaMemcpyDeviceToHost, ls));
             dma_add(d.id, 1, (size_t) nr * D * 4);   // DS4_DSTEST_DMA_TRACE: CPU lane's input, D2H
         }
@@ -10663,7 +10671,7 @@ struct Model::Impl {
             return false;
         }
         std::vector<int> xmap;   // (DS4_FLOW_X_ROWS: row t's place in cc_x; empty: every row at its own)
-        if (xrp && !flow_x_rows(d, c, L0, mask, T, xmap, err)) return false;
+        if (xrp && !flow_x_rows(d, c, L0, mask, T, k_pick, xmap, err)) return false;
         struct Lane {
             bool ok = false;
             uint64_t picks = 0;
