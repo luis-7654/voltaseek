@@ -10,6 +10,27 @@
 // stream spinning on a mailbox while its producer is starved.
 namespace ds4_lane_pipe {
 
+// TLLX_LIVE_tp_balance, also DS4_TP_BALANCE for standalone parity checks.
+enum BalanceBits { PeerPublish = 1, KvSide = 2 };
+
+inline int balance_mode(const char* v) {
+    if (!v || *v < '0' || *v > '3') return 0;
+    const int mode = *v++ - '0';
+    for (; *v; ++v)
+        if (*v != ' ' && *v != '\t' && *v != '\r' && *v != '\n') return 0;
+    return mode;
+}
+
+// Both workers choose from the same layer metadata. Only the producer moves.
+// The consumer still adds the CPU result once, before the TP reduction.
+inline bool publishes(int mode, bool split, int rank, unsigned seq, bool same_prior) {
+    return seq != 0 && rank == (split && (mode & PeerPublish) && same_prior ? 1 : 0);
+}
+
+inline bool kv_side(int mode, int rank, bool multi_run, bool folded_q, bool scratch_free) {
+    return (mode & KvSide) && rank == 0 && !multi_run && !folded_q && scratch_free;
+}
+
 struct Half {
     int row, n, snapshot;
     bool continuation;
