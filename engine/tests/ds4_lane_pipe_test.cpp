@@ -4,8 +4,10 @@
 #include "ds4_step_trace.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -157,6 +159,43 @@ static void adaptive() {
     REQUIRE(h.limit(10) == 10);
 }
 
+// Let every early combine complete immediately, the maximum overlap of live
+// outputs. Alternate mailbox and inline layers so B(l) must survive A(l+1)
+// and an inline B(l) must not clobber A(l+1). Compare to serial finish.
+static void early_combine_test() {
+    for (int rows = 2; rows <= 16; ++rows) for (int cut = 1; cut < rows; ++cut) {
+        float out[16] = {};
+        auto sum = [](int l, int r) {
+            const float gpu = std::fma(0.13f, float(16*l+r), -42.1f);
+            // (r+1)/16 is exact for every row, so contracting the multiply with
+            // the following add in just one inlined copy cannot change the bits.
+            const float cpu = l % 3 ? 0.0625f * (r+1) : 0.0f;
+            return (gpu + cpu) + 1.7f;
+        };
+        auto combine = [&](int l, int side) {
+            auto h = lp::half(rows, nullptr, cut, side);
+            for (int i = 0; i < h.n; ++i)
+                out[lp::output_row(cut, side) + i] = sum(l, h.row+i);
+        };
+        auto post = [&](int l, int side) {
+            if (l % 3) combine(l, side);
+            return true;
+        };
+        auto finish = [&](int l, int side) {
+            if (!(l % 3)) combine(l, side);
+            auto h = lp::half(rows, nullptr, cut, side);
+            for (int i = 0; i < h.n; ++i) {
+                const float expected = sum(l, h.row+i);
+                float& actual = out[h.row+i];
+                REQUIRE(std::memcmp(&actual, &expected, sizeof(float)) == 0);
+                actual = 0;  // an in-place collective may overwrite every output
+            }
+            return true;
+        };
+        REQUIRE(lp::run(40, post, finish));
+    }
+}
+
 static void trace_test() {
     using namespace ds4_trace;
     REQUIRE(interval(nullptr) == 0 && interval("0") == 0 && interval("-1") == 0);
@@ -187,6 +226,14 @@ static void trace_test() {
     Timeline clipped;
     REQUIRE(clipped.build(t, 40, t[2+Finish]+0.5, t[2+Ready]));
     REQUIRE(clipped.sync[Wait] == 0.5 && peer_overlap(clipped,b) == 0.5);
+    REQUIRE(ready_time(NoWait, 5, 99) == 5);
+    REQUIRE(ready_time(SideWait, 5, 7) == 7);
+    REQUIRE(ready_time(InlineWait, 5, 4) == 4);
+    t[2+Ready] = ready_time(SideWait, t[2+Finish], t[2+Posted]);
+    Timeline hidden;
+    REQUIRE(hidden.build(t, 40, 0, tick));
+    REQUIRE(hidden.full[Wait] == 79 && hidden.full[Combine] == 81);
+    REQUIRE(hidden.full[Tp] == a.full[Tp]);
     t[2+Ready] = -1;
     Timeline invalid;
     REQUIRE(!invalid.build(t, 40, 0, tick));
@@ -316,6 +363,7 @@ static void multi_test() {
 }
 
 int main() {
+    early_combine_test();
     multi_test();
     trace_test();
     trace_parts_test();

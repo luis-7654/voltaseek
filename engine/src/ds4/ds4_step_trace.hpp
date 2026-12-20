@@ -17,6 +17,12 @@ inline unsigned interval(const char* v) {
 }
 
 enum Mark { Post, ArBegin, ArEnd, Route, Experts, Posted, Finish, Ready, Combined, Reduced, Done, Width };
+enum WaitKind : unsigned char { NoWait, InlineWait, SideWait };
+// Only a side-stream Ready can precede Finish. Count just the wait still exposed
+// at the join. Combined stays on the main stream, after the join.
+inline double ready_time(WaitKind kind, double finish, double ready) {
+    return kind == NoWait ? finish : kind == SideWait ? std::max(finish, ready) : ready;
+}
 enum Section { Embed, Attention, Routing, Vram, Wait, Combine, Tp, Residual, Head, Gap, Outside, Count };
 constexpr const char* names[] = {"embed", "attn", "route", "experts", "wait", "combine", "tp",
                                  "residual", "head", "gap", "outside"};

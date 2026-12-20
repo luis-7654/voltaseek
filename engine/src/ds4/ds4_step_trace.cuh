@@ -9,7 +9,7 @@ namespace ds4_trace {
 struct Rank {
     int device = -1;
     std::vector<cudaEvent_t> events;
-    std::vector<unsigned char> waited;
+    std::vector<WaitKind> waited;
     std::vector<cudaEvent_t> sub;   // attention sub-marks, SubWidth a half
     bool valid = true, sub_valid = true;
     int sub_next = SubWidth;        // the half's next sub-mark (layer() resets it)
@@ -83,13 +83,12 @@ struct Rank {
         uncertainty = (b-a)/2;
         std::vector<double> t(events.size()-1);
         for (size_t i = 0; i < t.size(); ++i) {
-            if (i >= 2 && i < t.size()-2 && (i-2)%Width == Ready && !waited[(i-2)/Width]) {
-                t[i] = t[i-1];
-                continue;
-            }
-            float ms;
-            if (cudaEventElapsedTime(&ms, events[i], anchor) != cudaSuccess) return false;
-            t[i] = (a+b)/2 - ms;
+            const bool ready = i >= 2 && i < t.size()-2 && (i-2)%Width == Ready;
+            const auto kind = ready ? waited[(i-2)/Width] : InlineWait;
+            float ms = 0;
+            if (kind != NoWait && cudaEventElapsedTime(&ms, events[i], anchor) != cudaSuccess) return false;
+            const double stamp = (a+b)/2 - ms;
+            t[i] = ready ? ready_time(kind, t[i-1], stamp) : stamp;
         }
         std::vector<double> st(sub_valid ? sub.size() : 0);
         for (size_t i = 0; i < st.size(); ++i) {

@@ -1181,6 +1181,47 @@ Memory pro Block können den Vorteil aufheben. Noch keine GPU-Messung.
   Verschlechterung von Sync und Decode-Zeit je Token. Abweichungen bei
   Ausgaben, fehlende Stichproben oder Fehler schließen eine Freigabe aus.
 
+### CPU-Antwort im Split-Decode parallel addieren
+
+`TLLX_LIVE_lane_combine_side=1` in der privaten `DS4_LIVE_TUNE`-Datei
+schaltet den Versuch zwischen Anfragen ein, `=0` wieder aus. Ohne Eintrag
+gilt der Startwert `MAYA_DS4_LANE_COMBINE_SIDE`, ersatzweise
+`DS4_LANE_COMBINE_SIDE` (Standard aus). Nur für GGUF mit TP2 und aktivem
+Split. Die Wahl der Zeilengrenze durch `DS4_LANE_BALANCE` bleibt unabhängig.
+
+Rank 0 startet nach dem Post jeder Hälfte auf einem eigenen CUDA-Stream
+den Wait auf die CPU-Antwort und den bisherigen Combine-Kernel. Parallel
+kann der Hauptstream die andere Hälfte rechnen. Beide Hälften nutzen
+getrennte Zeilen in `moe_out`, auch wenn eine Schicht ohne Mailbox im
+Hauptstream bleibt. Vor dem MoE-All-Reduce wartet der Hauptstream auf das
+Ende der Summe. Das gilt auch bei Capture und Replay der einzelnen Posts.
+Mit `DS4_LANE_RESP_DMA=1` folgt die Summe auf demselben Stream direkt auf
+die Kopie der Zeilen und Flags. Ohne DMA liest sie wie bisher Hostspeicher.
+
+Bitgleichheit ist zu erwarten. Die FP32-Reihenfolge bleibt auf Rank 0
+VRAM-Picks, CPU-Summe, Shared Expert, danach die TP-Summe. Die CPU-Summe
+auf Rank 1 zu verschieben würde die Rundung ändern. Der CPU-Test
+`ds4_lane_pipe` simuliert überlappende Ausgaben und die Zeitzuordnung.
+CUDA-Parität und Gewinn sind offen.
+
+1. Im isolierten Fenster die [GPU-Prüfung](#gpu-verification) mit Startwert
+   0 und 1 bei fester Platzierung ausführen, zuerst ohne DMA. Für
+   `--lane-pipe-check` Eager, Capture, Replay, erzwungenen Rückfall,
+   Rollback, Logits und Folgetokens prüfen. Für `--parallel 2 --multi-check`
+   die normalen Paar-Graphs eingeschaltet lassen. Zusätzlich die Paarläufe
+   mit `TLLX_LIVE_multi_graphs=0` gegen dieselbe Referenz prüfen. Keine
+   Abweichungen bei exakten Vergleichen zulassen. Mit DMA separat wiederholen.
+2. Im selben warmen Prozess A/B/A/B mit Live-Werten 0/1/0/1,
+   `TLLX_LIVE_gpu_trace=16` und festen Aufgaben, Kontexten und Seeds messen.
+   Nach jedem Wechsel die Graphs aufwärmen. Solo und Paar (Paar eager)
+   getrennt nach Zeilenzahl und Modus auswerten. Median der ms je Runde,
+   volle Stream-Zeit beider Ranks, `tp` auf Rank 1 sowie `wait` und
+   `combine` auf Rank 0 vergleichen. `tp` enthält beide Reduktionen samt
+   Wartezeit. Bei früher Summe zeigen `wait` und `combine` nur die am
+   Hauptstream verbleibende Zeit inklusive Join. Bereits überlappte Arbeit
+   ist in den anderen Abschnitten enthalten. Auf verworfene Traces, Hänger,
+   Tokenabweichungen und Verlagerung der Zeit in andere Abschnitte achten.
+
 ### Kleine IQ-Gruppen im Split-Decode auf sm_70
 
 Im bestehenden `DS4_LIVE_TUNE`-File schaltet `TLLX_LIVE_moe_skinny=1` ab
