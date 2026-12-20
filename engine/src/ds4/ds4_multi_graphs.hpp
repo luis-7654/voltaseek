@@ -70,4 +70,34 @@ struct Seen {
     void clear() { *this = Seen{}; }
 };
 
+// A full solo cache can lose a frequently replayed graph to one rare
+// compressor phase. Remember only missed keys, with no CUDA resources.
+// A second miss in the last kRecent eligible misses earns one capture.
+// Forget it on promotion so a later eviction starts a fresh observation.
+struct SoloReuse {
+    static constexpr unsigned kRecent = 16;
+    std::array<ds4_lane_pipe::GraphKey, kRecent> recent{};
+    unsigned next = 0;
+
+    bool admit(const ds4_lane_pipe::GraphKey& key, bool full) {
+        if (!full || key.multi) return true;
+        for (auto& previous : recent) {
+            if (previous.rows && previous == key) {
+                previous.rows = 0;
+                recent[next].rows = 0;
+                next = (next + 1) % kRecent;
+                return true;
+            }
+        }
+        recent[next] = key;
+        next = (next + 1) % kRecent;
+        return false;
+    }
+
+    void clear() {
+        for (auto& key : recent) key.rows = 0;
+        next = 0;
+    }
+};
+
 }  // namespace ds4_multi_graphs

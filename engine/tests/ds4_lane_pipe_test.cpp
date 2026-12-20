@@ -511,6 +511,55 @@ static void multi_test() {
     REQUIRE(!seen.visit(key(8, 4)));
 }
 
+static void solo_graph_reuse() {
+    namespace mg = ds4_multi_graphs;
+    mg::SoloReuse history;
+    const auto shape = [](int pos) {
+        lp::GraphKey key{8, 4, 0, 0, 0, false, true, 1, {}};
+        key.layer(4, pos, pos + 4, true);
+        key.layer(64, pos, pos + 4, false);
+        return key;
+    };
+    const auto a = shape(60), b = shape(64);
+    REQUIRE(!(a == b));
+    REQUIRE(history.admit(a, false));   // free bucket
+    REQUIRE(!history.admit(a, true));   // full, first encounter
+    auto multi = a;
+    multi.multi = true;
+    REQUIRE(history.admit(multi, true));
+    REQUIRE(!history.admit(b, true));   // same width but a different compressor phase
+    REQUIRE(history.admit(a, true));
+    REQUIRE(!history.admit(a, true));   // a later eviction requires a fresh pair
+    auto tuned = a;
+    ++tuned.tune;
+    REQUIRE(!history.admit(tuned, true));
+    history.clear();
+    REQUIRE(!history.admit(a, true));
+    for (unsigned i = 0; i < mg::SoloReuse::kRecent; ++i) {
+        auto rare = b;
+        rare.tune += i;
+        REQUIRE(!history.admit(rare, true));
+    }
+    REQUIRE(!history.admit(a, true));   // aged out
+    REQUIRE(history.admit(a, true));
+    // Check wraparound and admission against a FIFO of misses, consuming
+    // both occurrences when a key is promoted.
+    history.clear();
+    std::vector<int> fifo;
+    std::mt19937 rng(4242);
+    for (int i = 0; i < 5000; ++i) {
+        auto key = a;
+        const int id = int(rng() % 21);
+        key.tune = (uint32_t) id;
+        const auto it = std::find(fifo.begin(), fifo.end(), id);
+        const bool repeat = it != fifo.end();
+        if (repeat) *it = -1;
+        fifo.push_back(repeat ? -1 : id);
+        if (fifo.size() > mg::SoloReuse::kRecent) fifo.erase(fifo.begin());
+        REQUIRE(history.admit(key, true) == repeat);
+    }
+}
+
 int main() {
     slot_rates();
     balance_three();
@@ -522,6 +571,7 @@ int main() {
     adaptive();
     tp_balance();
     graph_keys();
+    solo_graph_reuse();
     for (int n : {1, 2, 40, 64}) {
         graph_generations(n, 61);
         graph_generations(n, ~7u);
