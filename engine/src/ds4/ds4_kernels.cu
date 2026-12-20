@@ -5547,6 +5547,10 @@ constexpr size_t kV7Smem = kV7RegA + kV7RegB + kV7RegC;
 static_assert(kV7RegA >= (size_t) kV7RowsV * kV7LdQ * 2 && kV7RegA >= (size_t) 16 * 512 * 4, "region A");
 static_assert(kV7RegC >= (size_t) 2 * 16 * kV7LdS * 2, "region C");
 static_assert(kV7Smem <= 96 * 1024, "a V100's shared memory");
+// (DS4_V7_WSYNC, live: WS - phase 1's steps synchronised by each warp alone. A warp writes and reads only its own 16 key
+//  rows of Ks there, so the two block barriers a step become warp barriers; Q is shared, so one block barrier before
+//  the steps. The same loads, MMAs and stores in the same order: the same bits)
+template <bool WS>
 __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const float* __restrict__ q,
                                                                        const uint16_t* __restrict__ win,
                                                                        const uint8_t* __restrict__ ckv,
@@ -5668,11 +5672,14 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
         wm::fragment<wm::accumulator, 16, 16, 16, float> acc, accl;   // (the low parts' own chain)
         wm::fill_fragment(acc, 0.0f);
         wm::fill_fragment(accl, 0.0f);
+        if (WS) __syncthreads();   // (every warp's Q row written before any warp reads Q)
         for (int st = 0; st < steps; ++st) {
             const int r0 = st / P1 * kV7Rows1, kc = st % P1 * 32;
-            __syncthreads();   // (the step before's MMAs done with Ks)
+            if (WS) __syncwarp();
+            else __syncthreads();   // (the step before's MMAs done with Ks)
             put(rw, 16, Ks + (tid >> 1) * kV7LdK + (tid & 1) * 16);
-            __syncthreads();
+            if (WS) __syncwarp();
+            else __syncthreads();
             if (st + 1 < steps) fetch((st + 1) / P1 * kV7Rows1 + (tid >> 1), (st + 1) % P1 * 32 + (tid & 1) * 16, 16, rw);
             if (r0 + warp * 16 < total) {
 #pragma unroll
@@ -5775,6 +5782,8 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
     __trap();
 #endif
 }
+static std::atomic<bool> g_v7_wsync{false};
+void set_v7_wsync(bool on) { g_v7_wsync.store(on, std::memory_order_relaxed); }
 // sparse_attn_v7_kernel's device: compute capability 7.x (V100, RTX 20) on CUDA, unless DS4_ATTN_V7=0
 static bool attn_v7_now() {
 #if !defined(MAYA_USE_HIP)
@@ -5786,7 +5795,9 @@ static bool attn_v7_now() {
     if (v == 0) {
         cudaDeviceProp p{};
         v = cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.major == 7 &&
-                    cudaFuncSetAttribute(sparse_attn_v7_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    cudaFuncSetAttribute(sparse_attn_v7_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int) kV7Smem) == cudaSuccess &&
+                    cudaFuncSetAttribute(sparse_attn_v7_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          (int) kV7Smem) == cudaSuccess
                 ? 2 : 1;
         cudaGetLastError();
@@ -5982,8 +5993,12 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         }
 #if !defined(MAYA_USE_HIP)
         if (a.gen && a.kcap + a.win <= kV7Max && heads % 16 == 0 && attn_v7_now()) {
-            pdl_launch(sparse_attn_v7_kernel, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win, (const uint8_t*) ckv, sel,
-                       sel_stride, a, sink, heads, scale, out);
+            if (g_v7_wsync.load(std::memory_order_relaxed))
+                pdl_launch(sparse_attn_v7_kernel<true>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
+                           (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
+            else
+                pdl_launch(sparse_attn_v7_kernel<false>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
+                           (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
             return;
         }
         if (attn_mma_now() && heads % 16 == 0) {

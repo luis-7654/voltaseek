@@ -147,3 +147,13 @@ check `DS4_OPT15_CHECK`) decode a layer's attention weights (wq_b, wo_a, wo_b) a
 a layer instead of once a slab: a 2,663-token chunk has three attention slabs, so two of three decodes go. Production
 never ran them. These live names turn the same code on per run, for an ABAB without a restart. Estimate (Astra,
 20 Dec): 6-20 ms a read.
+
+## `DS4_V7_WSYNC` (live, default off)
+
+The prompt's tensor-core attention (`sparse_attn_v7_kernel`, 16 heads a block of 16 warps) scores the keys in
+phase 1 in steps: each step a warp writes its own 16 key rows into shared memory and multiplies them with the shared
+query. Each step had two block barriers (96 a block at 640 keys), so all 16 warps moved in lock-step. A warp only
+reads the key rows it wrote, so `DS4_V7_WSYNC=1` uses warp barriers there and one block barrier before the steps
+(the query rows are shared). Softmax and phase 3 keep their block barriers, since their rows are shared. Same loads,
+MMAs and stores in the same order: bit-identical. Estimate (Astra, 20 Dec): 4-14 % of the sparse attention's
+~260 ms a 2,663-token read, so 10-35 ms.
