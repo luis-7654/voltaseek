@@ -252,6 +252,70 @@ ms per round and rank 1 full `tp` (fourth field, includes the collective
 itself), alongside both ranks' `route`, `attn`, `wait` and accepted tokens.
 Confirm the winner with tracing off.
 
+### Split decode for two and three users
+
+**Unmeasured candidates, default off.** The [Dec 20 trace](https://github.com/luis-7654/voltaseek/pull/55)
+covers 105 **two-user** steps on `9442c12`. Mean rank 0 time was 88.32 ms.
+Attention, routing and VRAM experts took 68.07 ms. Wait, combine, TP and residual
+took 18.35 ms. Even subtracting that entire last group, including the attention
+collective that stays on the main stream, would leave 69.97 ms at unchanged
+costs elsewhere. That is an optimistic calculation on the old trace. Stream
+overhead, GPU contention and late CPU replies can erase a gain. At the observed
+2.71 committed tokens per conversation per round, 40 or 50 tok/s would require
+**67.75 or 54.20 ms for the whole round**, including drafting and sampling.
+Three-user costs and acceptance need their own measurements.
+
+| Startup switch | Override between requests | What to test |
+|---|---|---|
+| `MAYA_DS4_MULTI_FINISH=1` | `TLLX_LIVE_multi_finish` | Eager CUDA TP2 split windows of two or three users with AR2. Each rank combines its own rows on a side stream. The next half's attention collective releases the previous MoE collective and residual while the main stream routes and runs experts. Join before reusing those rows and drain both halves before the head. |
+| `MAYA_DS4_MULTI_BALANCE=1` | `TLLX_LIVE_multi_balance` | With three users and `MULTI_PIPE=1`, put a strictly longest middle verification run first. For lengths 2, 5, 2 this gives 5 + 4 instead of 2 + 7. Only the launch descriptors move. Verify and apply feedback in request order. No change to draft lengths or sampling parameters. |
+| `MAYA_DS4_SLOT_RATES=1` | Startup only | In `--serve --parallel N`, count emitted tokens per decoding slot over complete five-second windows. See below. |
+
+The bare `DS4_` names work when their `MAYA_` names are absent. Enable
+`DS4_LANE_PIPE=1`, `DS4_MULTI_GRAPHS=0` and, for triples, `DS4_MULTI_PIPE=1`.
+The finish path retains rank 0's CPU contribution and the sequence of TP sums.
+It requires response streams on both GPUs, mapped AR2 and no peer transport.
+Its counter is `multi_finish` on the existing `ds4: multi` line. The GPU trace
+shows `pair-finish` or `triple-finish`. Side-stream sections show only the time
+exposed at the join. Triple traces omit attention subparts because one half
+can contain two attention runs. Keep single-user measurements separate.
+
+Run the following on isolated hardware with fixed placement, a read-only
+profile, fixed sparse splits, FLy disabled and a timeout. Use the same flags
+with the finish switch off for the control. Repeat triples with balancing off.
+Test the production widths, long contexts and ring wrap. `--multi-check`
+uses startup settings and checks solo logits, accepted tokens, rollback and
+actual split coverage. With DSpark and at least 25 output tokens, the triple
+check also forces rejections in all six slot orders. Reject any drift, hang,
+missing coverage or memory error.
+
+```bash
+for users in 2 3; do
+  MAYA_DS4_LANE_PIPE=1 MAYA_DS4_MULTI_GRAPHS=0 MAYA_DS4_MULTI_PIPE=1 \
+  MAYA_DS4_MULTI_FINISH=1 MAYA_DS4_MULTI_BALANCE=1 MAYA_DS4_FLY_WINDOW=0 \
+  DS4_AR2_DECODE=2 timeout -k 30s 30m maya-ds4 --pack "$PACK" --gpus 0,1 --tp 2 \
+    --ids "@$IDS" --profile-readonly --no-expert-cache --parallel "$users" --multi-check --dspark on --n 128
+done
+```
+
+For each slot count run the [warm A/B protocol](WINDOW.md) in one process,
+one switch at a time, then the combination. For three users include the
+unsplit control and ordinary split control. Compare the same prompts, seeds,
+cache hits and context lengths. Record placement and free VRAM on each boot.
+Report wall ms per round, committed tokens per round, acceptance and TTFT.
+Use the concurrent load driver with sustained overlapping generations and
+a second workload with staggered prompt reads. Confirm with GPU tracing off.
+
+An example `ds4: slot_rates ms=5000 s0=211 s1=204 s2=172` means 42.2, 40.8 and
+34.4 tok/s. That interval misses a 40 tok/s floor. Count all complete intervals
+with the target number of slots and report the minimum and p10 per slot plus
+the fraction where **every** slot reaches 200 tokens. A 50 tok/s floor requires
+250. Pauses count, including full zero windows. The clock starts on the first
+shared output flush and resets when a slot joins or leaves. Discard partial
+intervals. Missing intervals provide no evidence of sustained throughput.
+The counters exclude the initial prompt wait and network delivery. They
+contain no request IDs, prompt text or generated text.
+
 ### Several conversations in one step (`DS4_MULTI_GRAPHS`, `DS4_MULTI_PIPE`)
 
 Off by default; all also live (`TLLX_LIVE_multi_graphs`, `TLLX_LIVE_multi_unsplit`, `TLLX_LIVE_multi_pipe`, read between

@@ -47,6 +47,85 @@ static void schedule(int layers) {
     REQUIRE(done[0] == layers - 1 && done[1] == layers - 1);
 }
 
+// The two streams must present the same sequence of collectives as run().
+// A rank waiting on a different generation can deadlock the other GPU.
+static void overlapped(int layers) {
+    std::vector<int> reference, actual;
+    auto attention = [&](int l, int b) { reference.push_back(4*l + 2*b); return true; };
+    auto moe = [&](int l, int b) { reference.push_back(4*l + 2*b + 1); return true; };
+    REQUIRE(lp::run(layers, attention, moe));
+    int posted[2] = {-1,-1}, combined[2] = {-1,-1}, reduced[2] = {-1,-1}, joined[2] = {-1,-1};
+    int ring[64] = {}, handoff = -1;
+    auto launch = [&](int l, int b, bool prev) {
+        REQUIRE(joined[b] == l-1 && posted[b] == l-1 && handoff == -1);
+        const int id = 2*l+b;
+        REQUIRE(prev == (id != 0));
+        if (prev) {
+            REQUIRE(combined[1-b] == (id-1)/2);
+            handoff = id-1;
+        }
+        REQUIRE(!ring[(61+id)%64]);
+        ring[(61+id)%64] = id+1;
+        actual.push_back(2*id);
+        posted[b] = l;
+        return true;
+    };
+    auto combine = [&](int l, int b) {
+        REQUIRE(handoff == -1 && posted[b] == l && combined[b] == l-1);
+        const int id = 2*l+b;
+        REQUIRE(ring[(61+id)%64] == id+1);
+        combined[b] = l;
+        return true;
+    };
+    auto reduce = [&](int l, int b, bool wait) {
+        const int id = 2*l+b;
+        REQUIRE(wait ? handoff == id : id == 2*layers-1);
+        REQUIRE(combined[b] == l && reduced[b] == l-1);
+        handoff = -1;
+        actual.push_back(2*id+1);
+        reduced[b] = l;
+        return true;
+    };
+    auto join = [&](int l, int b) {
+        REQUIRE(reduced[b] == l && joined[b] == l-1);
+        ring[(61+2*l+b)%64] = 0;
+        joined[b] = l;
+        return true;
+    };
+    REQUIRE(lp::run_overlapped(layers, launch, combine, reduce, join));
+    REQUIRE(actual == reference && joined[0] == layers-1 && joined[1] == layers-1);
+    for (int fail = 0; fail < 8*layers; ++fail) {
+        int calls = 0;
+        auto event = [&](int, int, bool = false) { return calls++ != fail; };
+        REQUIRE(!lp::run_overlapped(layers, event, event, event, event));
+        REQUIRE(calls == fail+1);
+    }
+}
+
+static void balance_three() {
+    // Enumerate all positive triples that fit in a verification window.
+    for (int a = 1; a <= 14; ++a) for (int b = 1; a+b <= 15; ++b) for (int c = 1; a+b+c <= 16; ++c) {
+        const int original[] = {a,b,c}, rows = a+b+c;
+        const int ids[] = {7,1,4};
+        for (int n : {2,3}) for (bool enabled : {false,true}) {
+            int lengths[] = {a,b,c}, slots[] = {7,1,4}, seq[16];
+            const int* ptr[] = {ids,ids+1,ids+2};
+            lp::VerifyOrder layout(enabled, n, slots, ptr, lengths);
+            REQUIRE(layout.swapped == (enabled && n == 3 && b > a && b > c));
+            for (int j = 0, t = 0; j < 3; ++j) {
+                const int r = layout.run(j);
+                REQUIRE(slots[r] == ids[j] && *ptr[r] == ids[j] && lengths[r] == original[j]);
+                for (int q = 0; q < lengths[j]; ++q) seq[t++] = slots[j];
+            }
+            if (!enabled || n != 3) continue;
+            const int split = lp::cut_multi(rows, seq);
+            for (int width : original) REQUIRE(std::abs(rows-2*split) <= std::abs(rows-2*width));
+            const auto right = lp::half(rows, seq, split, 1);
+            REQUIRE(!right.continuation && right.snapshot == (split == lengths[0] ? 1 : 2));
+        }
+    }
+}
+
 static void tp_balance() {
     for (const char* v : {"", "0", "4", "-1", "12", "2x", " 3"}) REQUIRE(lp::balance_mode(v) == 0);
     REQUIRE(lp::balance_mode(nullptr) == 0);
@@ -234,6 +313,27 @@ static void early_combine_test() {
     }
 }
 
+static void slot_rates() {
+    using W = ds4_trace::SlotWindows;
+    W w;
+    std::vector<W::Counts> samples;
+    auto add = [&](int t, W::Counts c) { w.sample(t, c, [&](W::Counts x) { samples.push_back(x); }); };
+    add(0, {1});
+    add(6000, {200, 1});
+    add(11000, {401, 200, 1});   // new output belongs to the next interval
+    add(15999, {601, 421, 177});
+    add(26000, {610, 424, 180}); // two full intervals with no new output
+    add(27000, {612, 0, 183});
+    add(28000, {614, 1, 200});   // reuse after cancellation
+    add(32000, {815, 203, 403});
+    add(33000, {});
+    REQUIRE(samples.size() == 5);
+    REQUIRE(samples[0][0] == 0 && samples[0][1] == 0 && samples[0][2] == -1);
+    REQUIRE(samples[1][0] == 200 && samples[1][1] == 221 && samples[1][2] == 176);
+    for (int i = 2; i < 4; ++i) REQUIRE(!samples[i][0] && !samples[i][1] && !samples[i][2]);
+    REQUIRE(samples[4][0] == 201 && samples[4][1] == 202 && samples[4][2] == 203);
+}
+
 static void trace_test() {
     using namespace ds4_trace;
     REQUIRE(interval(nullptr) == 0 && interval("0") == 0 && interval("-1") == 0);
@@ -267,11 +367,22 @@ static void trace_test() {
     REQUIRE(ready_time(NoWait, 5, 99) == 5);
     REQUIRE(ready_time(SideWait, 5, 7) == 7);
     REQUIRE(ready_time(InlineWait, 5, 4) == 4);
+    for (auto k : {SplitWait, SplitLocal}) {
+        for (auto mark : {Ready, Combined, Reduced}) {
+            REQUIRE(finish_time(k, mark, 5, 3) == 5);
+            REQUIRE(finish_time(k, mark, 5, 8) == (k == SplitLocal && mark == Ready ? 5 : 8));
+        }
+    }
     t[2+Ready] = ready_time(SideWait, t[2+Finish], t[2+Posted]);
     Timeline hidden;
     REQUIRE(hidden.build(t, 40, 0, tick));
     REQUIRE(hidden.full[Wait] == 79 && hidden.full[Combine] == 81);
     REQUIRE(hidden.full[Tp] == a.full[Tp]);
+    for (auto mark : {Ready, Combined, Reduced})
+        t[2+mark] = finish_time(SplitWait, mark, t[2+Finish], t[2+Posted]);
+    Timeline early;
+    REQUIRE(early.build(t, 40, 0, tick));
+    REQUIRE(early.full[Wait] == 79 && early.full[Combine] == 79 && early.full[Tp] == 159);
     t[2+Ready] = -1;
     Timeline invalid;
     REQUIRE(!invalid.build(t, 40, 0, tick));
@@ -401,6 +512,9 @@ static void multi_test() {
 }
 
 int main() {
+    slot_rates();
+    balance_three();
+    for (int n : {0, 1, 2, 40, 64}) overlapped(n);
     early_combine_test();
     multi_test();
     trace_test();

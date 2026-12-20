@@ -1389,6 +1389,7 @@ struct WinPlan {
     int64_t rpos[kWin] = {};
     unsigned seq[kMaxL] = {}, seq_b[kMaxL] = {};
     int lane_cut = 0;   // DS4_LANE_PIPE: first row of the second half, 0 for normal windows
+    bool multi_finish = false;   // eager split, one decision for both workers before dispatch
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
 
@@ -2236,6 +2237,7 @@ struct Model::Impl {
         return v != nullptr && std::atoi(v) != 0;
     }
     bool multi_pipe = multi_pipe_env();
+    bool multi_balance = lane_flag("DS4_MULTI_BALANCE");
     // DS4_MULTI_UNSPLIT / TLLX_LIVE_multi_unsplit=1 (off by default): every multi step runs unsplit, as before the TP2
     // pipeline - its rows' dense weights and shared experts once, its attention in one launch (DS4_MULTI_ATTN), the
     // CPU lane not hidden; the pipeline keeps solo windows.  For the A/B against the pipelined pairs
@@ -2802,6 +2804,7 @@ struct Model::Impl {
     // lead while the other half computes, the combine reading it there (run_lane_pipe); the same bits
     bool resp_dma = false;
     bool lane_combine_side = lane_flag("DS4_LANE_COMBINE_SIDE");
+    bool multi_finish = lane_flag("DS4_MULTI_FINISH");
 
     // On the device's current context. Only DMA needs extra storage. A failed live enable
     // leaves no partial set of events for the next request to reuse.
@@ -2915,6 +2918,8 @@ struct Model::Impl {
         bool tile_new = false;
         bool sv2_new = false;   // (w7sparse: TLLX_LIVE_sparse_v2)
         bool combine_new = lane_flag("DS4_LANE_COMBINE_SIDE");
+        bool multi_finish_new = lane_flag("DS4_MULTI_FINISH");
+        bool multi_balance_new = lane_flag("DS4_MULTI_BALANCE");
         int sx_new = 0;         // (TLLX_LIVE_shared_side)
         int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
@@ -3085,6 +3090,10 @@ struct Model::Impl {
                 sv2_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
             else if (std::strcmp(k, "TLLX_LIVE_lane_combine_side") == 0)
                 combine_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_multi_finish") == 0)
+                multi_finish_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_multi_balance") == 0)
+                multi_balance_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_shared_side") == 0)
                 sx_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_pipefill") == 0)
@@ -3248,6 +3257,22 @@ struct Model::Impl {
         if (lane_combine_side != combine_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_lane_combine_side=%d\n", int(combine_new));
         lane_combine_side = combine_new;
+        if (multi_finish_new && pk.gguf && devs.size() == 2 && groups.size() == 1) {
+            int cur = 0;
+            const bool saved = cudaGetDevice(&cur) == cudaSuccess;
+            multi_finish_new = saved;
+            for (Dev& d : devs)
+                if (multi_finish_new && !d.dma_st && (cudaSetDevice(d.id) != cudaSuccess || !response_stream(d)))
+                    multi_finish_new = false;
+            if (saved && cudaSetDevice(cur) != cudaSuccess) multi_finish_new = false;
+            if (!multi_finish_new) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "ds4: multi response streams unavailable, TLLX_LIVE_multi_finish stays off\n");
+            }
+        }
+        if (multi_finish != multi_finish_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_multi_finish=%d\n", int(multi_finish_new));
+        multi_finish = multi_finish_new;
         if (sx_new > 0 && !shared_side_streams()) sx_new = 0;   // (said there)
         if (shared_side != sx_new) std::fprintf(stderr, "ds4: TLLX_LIVE_shared_side=%d\n", sx_new);
         shared_side = sx_new;      // (the decode graphs recapture by live_tune_gen)
@@ -3278,6 +3303,9 @@ struct Model::Impl {
             const bool mp = mp_new >= 0 ? mp_new != 0 : multi_pipe_env();
             if (mp != multi_pipe) std::fprintf(stderr, "ds4: TLLX_LIVE_multi_pipe=%d\n", int(mp));
             multi_pipe = mp;
+            if (multi_balance != multi_balance_new)
+                std::fprintf(stderr, "ds4: TLLX_LIVE_multi_balance=%d\n", int(multi_balance_new));
+            multi_balance = multi_balance_new;
             const bool mu = mu_new >= 0 ? mu_new != 0 : multi_unsplit_env();
             if (mu != multi_unsplit) std::fprintf(stderr, "ds4: TLLX_LIVE_multi_unsplit=%d\n", int(mu));
             multi_unsplit = mu;
@@ -6738,7 +6766,8 @@ struct Model::Impl {
             {   // (DS4_LANE_RESP_DMA=1: a split window's CPU-lane answers copied in on their own stream - run_lane_pipe)
                 const char* e = ds4_env("DS4_LANE_RESP_DMA");
                 resp_dma = e != nullptr && std::atoi(e) != 0 && pk.gguf;
-                if (resp_dma || (lane_combine_side && pk.gguf && devs.size() == 2 && groups.size() == 1 && !d.mi)) {
+                if (resp_dma || ((multi_finish || (lane_combine_side && !d.mi)) &&
+                                 pk.gguf && devs.size() == 2 && groups.size() == 1)) {
                     CK(cudaSetDevice(d.id));
                     if (!response_stream(d)) {
                         err = "split decode response stream";
@@ -30525,6 +30554,13 @@ struct Model::Impl {
                 if (lane_pf_win) ++ht.pf;
             }
         }
+        // Graphs have no event at the attention/FFN boundary. Decide before
+        // dispatch so the ranks can never choose different collective orders.
+        const int runs = multi_finish && wplan.lane_cut && wplan.nrow ? ds4_lane_pipe::runs(T, wplan.rseq) : 0;
+        wplan.multi_finish = (runs == 2 || runs == 3) && !lane_active && multi_graphs == ds4_multi_graphs::kEager &&
+                             groups[0].ar.ar2 > 0 && groups[0].ar.pflags && !window_peer(devs[0], T * g.dim) &&
+                             !lane_picks && !rh_mir() && devs[0].dma_st && devs[1].dma_st;
+        if (wplan.multi_finish && gpu_trace.active) gpu_trace.mode = "finish";
 #endif
         const double ht_run = hton ? now_ms() : 0;
         std::vector<std::string> errs(devs.size());
@@ -30536,8 +30572,9 @@ struct Model::Impl {
 #if !defined(MAYA_USE_HIP)
                     // The peer can already be waiting at a collective.
                     // Do not wait for that worker or run CUDA teardown.
-                    if (lane_active) {
-                        std::fprintf(stderr, "ds4: split graph member %zu failed after dispatch: %s\n", di,
+                    if (lane_active || wplan.multi_finish) {
+                        std::fprintf(stderr, "ds4: %s member %zu failed after dispatch: %s\n",
+                                     lane_active ? "split graph" : "multi finish", di,
                                      errs[di].c_str());
                         std::fflush(stderr);
                         std::_Exit(kExitUnknown);
@@ -30920,7 +30957,7 @@ struct Model::Impl {
         init_pre(d.pre, T, s);
         if (tr) tr->mark(tr->events[1], s);
         x3::WinArgs pending[2];
-        auto post_launch = [&](int il, int side) {
+        auto post_launch = [&](int il, int side, bool handoff) {
             const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
             const int64_t pos0 = wp.nrow ? wp.rpos[part.row] : p0 + part.row;
             LaneRows rows(d, part.row, D, H, topk_stride(), cand_stride());
@@ -30952,32 +30989,36 @@ struct Model::Impl {
                 return true;
             }
 #endif
-            if (!layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, &pending[side])) return false;
+            // The previous combine has already enqueued its wait on dma_post[1-side].
+            // This new recording gates its reduction, after our attention collective.
+            if (!layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, &pending[side],
+                       handoff ? d.dma_post[1-side] : nullptr)) return false;
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
             return true;
         };
-        // A post (including a split graph launch) has published the request and produced all combine
-        // inputs in LaneRows. Only the ordinary mapped lead response is eligible. Keep the two outputs
-        // disjoint even for inline/host-free halves: finish(B0) can overlap the early combine of A1.
+        // A post has published the request and produced all combine inputs
+        // in LaneRows. Only the ordinary mapped lead response can use DMA.
+        // Multi finish runs both ranks' combines, including host-free layers.
         const bool can_fork = (resp_dma || lane_combine_side) && !mi && d.dma_st && !rh_mir() &&
                               graphs::t_mode == graphs::Mode::kEager;
-        const bool early = can_fork && lane_combine_side;
+        const bool early = wp.multi_finish || (can_fork && lane_combine_side);
         bool forked[2] = {};
-        auto post = [&](int il, int side) {
-            if (!post_launch(il, side)) return false;
+        auto combine_side = [&](int il, int side) {
             forked[side] = false;
-            if (!can_fork) return true;
+            if (!wp.multi_finish && !can_fork) return true;
             x3::WinArgs& pa = pending[side];   // local copy, never the graph bucket's arguments
             if (early) pa.out = d.moe_out + ds4_lane_pipe::output_row(wp.lane_cut, side) * (size_t) D;
             const unsigned sq = side ? wp.seq_b[il] : wp.seq[il];
-            if (sq == 0) return true;
             const int slot = (int) (sq % kRing);
-            if (pa.wait_ptr != &resps[slot].seq || pa.wait_val != sq || pa.cpu_part != &resps[slot].part[0][0] ||
-                pa.cpu_flag != resps[slot].cpu || pa.cpu_picks != nullptr || pa.T < 1 || pa.T > kWin || pa.n_embd != D)
-                return true;
+            const bool mapped = !mi && sq && pa.wait_ptr == &resps[slot].seq && pa.wait_val == sq &&
+                                pa.cpu_part == &resps[slot].part[0][0] && pa.cpu_flag == resps[slot].cpu &&
+                                !pa.cpu_picks && pa.T >= 1 && pa.T <= kWin && pa.n_embd == D;
+            if (!wp.multi_finish && !mapped) return true;
             CK(cudaEventRecord(d.dma_post[side], s));
             CK(cudaStreamWaitEvent(d.dma_st, d.dma_post[side], 0));
-            if (resp_dma) {
+            if (tr && wp.multi_finish)
+                tr->waited[2 * il + side] = pa.wait_ptr ? ds4_trace::SplitWait : ds4_trace::SplitLocal;
+            if (resp_dma && mapped) {
                 wait_seq(&resps[slot].seq, sq, d.dma_st);
                 CK(cudaMemcpy2DAsync(d.dma_part[side], (size_t) D * 4, &resps[slot].part[0][0], (size_t) kMaxDim * 4,
                                      (size_t) D * 4, (size_t) pa.T, cudaMemcpyHostToDevice, d.dma_st));
@@ -30992,15 +31033,36 @@ struct Model::Impl {
                 gg::win_combine(pa, d.dma_st, tr ? tr->half(il, side)[ds4_trace::Ready] : nullptr,
                                 tr ? &tr->valid : nullptr);
             }
-            CK(cudaEventRecord(d.dma_done[side], d.dma_st));
+            if (wp.multi_finish) {
+                if (tr) tr->mark(tr->half(il, side)[ds4_trace::Combined], d.dma_st);
+            } else CK(cudaEventRecord(d.dma_done[side], d.dma_st));
             forked[side] = true;
             return true;
         };
-        auto finish = [&](int il, int side) {
+        // Same rows, transport, rank order and FP32 residual as the inline finish.
+        auto reduce = [&](int il, int side, bool handoff) {
             const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
             const size_t r = part.row;
-            // Keep the original sum order: lane on rank 0, then TP, then
-            // the residual. The next post can now overwrite this side.
+            cudaStream_t stream = wp.multi_finish ? d.dma_st : s;
+            if (handoff) CK(cudaStreamWaitEvent(stream, d.dma_post[side], 0));
+            float* out = pending[side].out;
+            window_allreduce(d, out, part.n * D, mi, groups[0].ar, stream);
+            if (tr) tr->mark(tr->half(il, side)[ds4_trace::Reduced], stream);
+            hc_post(out, d.h2 + r * H * D, d.f_post + r * 8, d.f_comb + r * 64,
+                    D, H, part.n, d.h + r * H * D, stream);
+            if (wp.multi_finish) CK(cudaEventRecord(d.dma_done[side], stream));
+            return true;
+        };
+        auto join = [&](int il, int side) {
+            if (tr) tr->mark(tr->half(il, side)[ds4_trace::Finish], s);
+            CK(cudaStreamWaitEvent(s, d.dma_done[side], 0));
+            if (tr) tr->mark(tr->half(il, side)[ds4_trace::Done], s);
+            return true;
+        };
+        auto post = [&](int il, int side) {
+            return post_launch(il, side, false) && combine_side(il, side);
+        };
+        auto finish = [&](int il, int side) {
             auto* m = tr ? tr->half(il, side) : nullptr;
             const x3::WinArgs& ca = pending[side];
             const bool combined = early && forked[side];
@@ -31014,14 +31076,13 @@ struct Model::Impl {
             if (!combined)
                 gg::win_combine(ca, s, tr && waited ? m[ds4_trace::Ready] : nullptr, tr ? &tr->valid : nullptr);
             if (tr) tr->mark(m[ds4_trace::Combined], s);
-            window_allreduce(d, ca.out, part.n * D, mi, groups[0].ar, s);
-            if (tr) tr->mark(m[ds4_trace::Reduced], s);
-            hc_post(ca.out, d.h2 + r * H * D, d.f_post + r * 8, d.f_comb + r * 64,
-                    D, H, part.n, d.h + r * H * D, s);
+            if (!reduce(il, side, false)) return false;
             if (tr) tr->mark(m[ds4_trace::Done], s);
             return true;
         };
-        if (!ds4_lane_pipe::run(g.nl, post, finish)) return false;
+        if (wp.multi_finish) {
+            if (!ds4_lane_pipe::run_overlapped(g.nl, post_launch, combine_side, reduce, join)) return false;
+        } else if (!ds4_lane_pipe::run(g.nl, post, finish)) return false;
         if (tr) tr->mark(tr->events[tr->events.size()-3], s);
         if (!head_rows_dev(di, T, err)) return false;
         if (hton) ht.post[di] += now_ms() - ht_p;
@@ -31853,7 +31914,8 @@ struct Model::Impl {
     // layer L0 for the window, as group member mi (its share of the heads, of the output projection and of the FFNs;
     // the partial sums all-reduced across the group)
     bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err,
-               const ds4_lane_pipe::Half* half = nullptr, x3::WinArgs* pending = nullptr) {
+               const ds4_lane_pipe::Half* half = nullptr, x3::WinArgs* pending = nullptr,
+               cudaEvent_t after_attention_ar = nullptr) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);
@@ -32085,6 +32147,7 @@ struct Model::Impl {
                 window_allreduce(d, d.ao, T * D, mi, ag, s);
         }
         if (!trace_post(ds4_trace::ArEnd)) return false;
+        if (after_attention_ar) CK(cudaEventRecord(after_attention_ar, s));
         if (hs && !dry) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
         ablate(d, d.ao, T, wp, s);
         if (!ap) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
@@ -33089,16 +33152,18 @@ struct Model::Impl {
         if (host_timing) ht_pre = now_ms() - ht_entry;
         const double tl = now_ms();
         spec_win = spec;
-        // (TLLX_LIVE_gpu_trace: a step of two conversations through the pipeline is traced as the solo split's is,
-        //  its line's mode pair-<mode>; three or more conversations are not)
-        struct PairTraceScope {
+        struct MultiTraceScope {
             ds4_trace::Trace& trace;
-            ~PairTraceScope() { trace.active = false; }
-        } pair_trace_scope{gpu_trace};
-        if (par && wp.lane_cut && ds4_lane_pipe::runs(T, wp.rseq) == 2 && gpu_trace.every &&
+            ~MultiTraceScope() { trace.active = false; }
+        } multi_trace_scope{gpu_trace};
+        if (par && wp.lane_cut && (n == 2 || n == 3) && gpu_trace.every &&
             ++gpu_trace.step % gpu_trace.every == 0) {
             gpu_trace.start(devs, g.nl);
-            gpu_trace.pair = gpu_trace.active;
+            gpu_trace.users = n;
+            // A half can visit attn_core twice. Its fine-grained marks
+            // would cover only the first visit. Keep the full spans.
+            if (n == 3)
+                for (auto& rank : gpu_trace.rank) rank.sub_valid = false;
         }
         {
             PriorScope ps(prior_now, route_prior);   // (a multi step's rows are decoded tokens or verify windows)
@@ -33134,6 +33199,7 @@ struct Model::Impl {
             for (int i = 0; i < n; ++i) sqs[(size_t) sv[i]].pos += lens[i];
             st.tokens += T;
             if (wp.lane_cut && n == 2) ++st.lane_pipe_pairs;
+            if (wp.multi_finish) ++st.multi_finish_steps;
             if (wp.lane_cut && n > 2) ++st.multi_pipe_steps;
             if (wp.lane_cut) lane_finish(T, wp.rpos[0], wp, now_ms() - tl);
             const double ht_tick_start = host_timing ? now_ms() : 0;
@@ -34097,6 +34163,14 @@ int Model::sample_multi(int row, float t, float tp, int tk, float mp, uint64_t s
 }
 bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
     return p_->step_runs(seqs, toks, lens, n, true, err);
+}
+bool Model::balance_three() const {
+#if defined(MAYA_USE_HIP)
+    return false;
+#else
+    return p_->multi_balance && p_->multi_pipe && !p_->multi_unsplit && p_->lane_pipe == 1 &&
+           p_->par && p_->pk.gguf && p_->devs.size() == 2 && p_->groups.size() == 1;
+#endif
 }
 bool Model::pipe_ready() const { return p_->pipe_ready(); }
 bool Model::pipe_submit(int slot, const int* seqs, const int* tokens, int n, std::string& err) {
