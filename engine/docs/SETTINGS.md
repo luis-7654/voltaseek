@@ -1624,6 +1624,7 @@ next all-reduce. The tokens are the same either way.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_HOST_FREE_TP` | off | `1`: a tensor-parallel group's layer with every expert in VRAM decodes without the host, as a one-GPU layer does (the same tokens) |
+| `MAYA_DS4_LANE_BALANCE_DECODE` | off (0) | Experimental comparison switch for a TP2 split window's plain CPU-lane mailbox (`DS4_LANE_BALANCE_DECODE` alias; live `TLLX_LIVE_lane_balance_decode=0\|1`): rank 1 waits for and adds the lane answer while rank 0 skips that contribution, rebalancing PCIe x8/x16 work. Adds the CPU value before the TP reduction on the rank-1 operand, so logits are not bitwise equal when `cpu_flag=1`; disabled for `MAYA_DS4_LANE_PARITY`, mirror helpers and `DS4_MOE_LATE_PART`. With `DS4_LANE_RESP_DMA=1`, the copy runs on this consumer rank. See [CPU-Lane-Verbrauch auf Rang 1](../../docs/BENCHMARKS.md#cpu-lane-verbrauch-auf-rang-1-vergleich-nicht-bitgleich) |
 
 ## DeepSeek: a decoded token's small launches fused
 

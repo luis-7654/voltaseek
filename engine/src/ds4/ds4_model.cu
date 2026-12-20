@@ -2799,6 +2799,14 @@ struct Model::Impl {
     // DS4_LANE_RESP_DMA=1 (the start's; off by default): a split window's CPU-lane answer copied into GPU memory by the
     // lead while the other half computes, the combine reading it there (run_lane_pipe); the same bits
     bool resp_dma = false;
+    // DS4_LANE_BALANCE_DECODE (TLLX_LIVE_lane_balance_decode; off by default): in a split window of a TP2
+    // group, rank 1 waits for and adds the CPU lane's answer while rank 0 adds only its GPU experts and TP partial.
+    // The addition moves before TP reduction, so the floats can differ from the default path (docs/BENCHMARKS.md).
+    int lane_balance_decode = [] {
+        const char* v = std::getenv("MAYA_DS4_LANE_BALANCE_DECODE");
+        if (v == nullptr) v = std::getenv("DS4_LANE_BALANCE_DECODE");
+        return v != nullptr && std::atoi(v) != 0 ? 1 : 0;
+    }();
     int lane_workers_live = 0; // (w10lane) TLLX_LIVE_lane_workers: workers a lane pool takes tickets with (0: all)
     int reader_free_live = 0;  // (w10lane) TLLX_LIVE_reader_free: the prompt readers on CPUs no lane worker takes
     // (w10lane) TLLX_LIVE_lane_small=<gu>,<down>[,<ne>] (0: the lane_rows choice)
@@ -2892,6 +2900,7 @@ struct Model::Impl {
         bool tile_new = false;
         bool sv2_new = false;   // (w7sparse: TLLX_LIVE_sparse_v2)
         int sx_new = 0;         // (TLLX_LIVE_shared_side)
+        int lane_balance_new = -1;   // (TLLX_LIVE_lane_balance_decode; -1: DS4_LANE_BALANCE_DECODE)
         int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
         int mg_new = -1;          // (TLLX_LIVE_multi_graphs; -1: DS4_MULTI_GRAPHS)
@@ -3060,6 +3069,8 @@ struct Model::Impl {
                 sv2_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
             else if (std::strcmp(k, "TLLX_LIVE_shared_side") == 0)
                 sx_new = std::max(0, std::min(2, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_lane_balance_decode") == 0)
+                lane_balance_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_lane_pipefill") == 0)
                 pf_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_graph_wins") == 0) {
@@ -3200,6 +3211,12 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: TLLX_LIVE_reader_free=%d: the prompt readers pinned on%s\n", reader_free_new,
                          said.empty() ? " (no free CPUs: unchanged)" : said.c_str());
             reader_free_live = reader_free_new;
+        }
+        {
+            const char* e = ds4_env("DS4_LANE_BALANCE_DECODE");
+            const bool lb = lane_balance_new >= 0 ? lane_balance_new != 0 : e != nullptr && std::atoi(e) != 0;
+            if (lb != (lane_balance_decode != 0)) std::fprintf(stderr, "ds4: TLLX_LIVE_lane_balance_decode=%d\n", int(lb));
+            lane_balance_decode = lb ? 1 : 0;
         }
         if (sparse_v2 != sv2_new) std::fprintf(stderr, "ds4: TLLX_LIVE_sparse_v2=%d\n", int(sv2_new));
         sparse_v2 = sv2_new;       // (w7sparse; the decode graphs recapture by live_tune_gen)
@@ -30657,7 +30674,8 @@ struct Model::Impl {
                 CK(cudaStreamEndCapture(d.st, &m.g));
             }
             const unsigned seq = side ? wp.seq_b[il] : wp.seq[il];
-            const unsigned* wait = !d.mi && seq ? &resps[seq % kRing].seq : nullptr;
+            const int lane_mi = lane_balance_split(L[(size_t) il], seq) ? 1 : 0;
+            const unsigned* wait = d.mi == lane_mi && seq ? &resps[seq % kRing].seq : nullptr;
             if (!ok || d.ar_seq != generation || journal.bad || journal.e.empty() ||
                 w.pending[i].wait_val != seq || w.pending[i].wait_ptr != wait) return false;
             if (hit) {
@@ -30812,7 +30830,8 @@ struct Model::Impl {
         graphs::t_journal = nullptr;
         if (hton) ht.fill[di] += now_ms() - hf, ht.ent[di] += (long) m.jr.e.size();
         const unsigned seq = side ? wp.seq_b[il] : wp.seq[il];
-        const unsigned* wait = !d.mi && seq ? &resps[seq % kRing].seq : nullptr;
+        const int lane_mi = lane_balance_split(L[(size_t) il], seq) ? 1 : 0;
+        const unsigned* wait = d.mi == lane_mi && seq ? &resps[seq % kRing].seq : nullptr;
         ok = ok && d.ar_seq == ar + 1 && !m.jr.bad && !m.jr.e.empty() && pa.wait_val == seq && pa.wait_ptr == wait &&
              gg::launch_errors() == before;
         if (ok && lane_refuse && di == 1 && il == g.nl / 2 && side == 1) ok = false;   // (lane_pipe_check's refusal:
@@ -30903,7 +30922,8 @@ struct Model::Impl {
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
             return true;
         };
-        // (DS4_LANE_RESP_DMA=1) the lead's half whose combine waits for the CPU lane: right after its post, on dma_st,
+        // (DS4_LANE_RESP_DMA=1) the lane-consuming rank's half whose combine waits for the CPU lane: right after its
+        // post, on dma_st,
         // the post's end (the half's copy buffers free - this half's last combine is before it on st), the answer's
         // seq, then its rows and flags into this GPU's memory - while st runs the other half; its combine waits for
         // the copy's end and reads the copy: the same floats in the same order, the same bits.  Eager windows only
@@ -30913,9 +30933,10 @@ struct Model::Impl {
         auto post = [&](int il, int side) {
             if (!post_launch(il, side)) return false;
             dma_half[side] = false;
-            if (!resp_dma || d.dma_st == nullptr || mi != 0 || rh_mir() || graphs::t_mode != graphs::Mode::kEager)
-                return true;
             const unsigned sq = side ? wp.seq_b[il] : wp.seq[il];
+            const int dma_mi = lane_balance_split(L[(size_t) il], sq) ? 1 : 0;
+            if (!resp_dma || d.dma_st == nullptr || mi != dma_mi || rh_mir() || graphs::t_mode != graphs::Mode::kEager)
+                return true;
             if (sq == 0) return true;
             const int slot = (int) (sq % kRing);
             const x3::WinArgs& pa = pending[side];
@@ -30936,8 +30957,9 @@ struct Model::Impl {
         auto finish = [&](int il, int side) {
             const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
             const size_t r = part.row;
-            // Keep the original sum order: lane on rank 0, then TP, then
-            // the residual. The next post can now overwrite this side.
+            // Default: lane on rank 0, then TP, then the residual. The next
+            // post can now overwrite this side. With DS4_LANE_BALANCE_DECODE
+            // rank 1 adds the lane part before TP (not bit-exact with default).
             auto* m = tr ? tr->half(il, side) : nullptr;
             x3::WinArgs ca = pending[side];
             if (tr) {
@@ -31781,6 +31803,13 @@ struct Model::Impl {
         return true;
     }
 
+    // (DS4_LANE_BALANCE_DECODE) eligibility is the same on both ranks: one TP2 pair, a split-window
+    // pending answer, a plain CPU-lane mailbox (not lane parity, a mirror helper or the late add).
+    bool lane_balance_split(const Layer& L0, unsigned sq) const {
+        return lane_balance_decode && devs.size() == 2 && L0.nm == 2 && sq != 0 && !lane_par && !rh_mir() &&
+               !moe_late_part();
+    }
+
     // layer L0 for the window, as group member mi (its share of the heads, of the output projection and of the FFNs;
     // the partial sums all-reduced across the group)
     bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err,
@@ -32085,6 +32114,8 @@ struct Model::Impl {
             const unsigned sq = half && half->row ? wp.seq_b[l.il] : wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0 && sq != 0;   // (sq 0: a host-free layer - no mailbox, no wait)
+            const bool balance = half != nullptr && lane_balance_split(L0, sq);
+            const bool lane_consume = balance ? mi == 1 : lead;   // (who waits for and adds the CPU lane part)
             // (DS4_ROUTE_FUSE: a decoded token's lead with one layer of lookahead and a next layer to guess - the two
             //  gates in one launch, the routing and the guesses in another; =2 a window's rows too; every other case as
             //  before)
@@ -32247,15 +32278,15 @@ struct Model::Impl {
                 wa.n_groups = d.n_groups;
                 wa.plan_ptr = d.plan_ptr;
                 wa.plan_w = d.rw;
-                wa.cpu_part = lead && !late ? &resps[slot].part[0][0] : nullptr;
+                wa.cpu_part = lane_consume && !late ? &resps[slot].part[0][0] : nullptr;
                 wa.cpu_stride = kMaxDim;
-                wa.cpu_flag = lead && !late ? resps[slot].cpu : nullptr;
+                wa.cpu_flag = lane_consume && !late ? resps[slot].cpu : nullptr;
                 if ((lead || lane_m) && lane_picks != nullptr) {
                     wa.cpu_picks = lane_pick_member(slot, mi);
                     wa.cpu_pick_stride = (size_t) D;
                     wa.cpu_pmask = resps[slot].pmask;
                 }
-                wa.wait_ptr = (lead && !late) || lane_m ? &resps[slot].seq : nullptr;
+                wa.wait_ptr = (lane_consume && !late) || lane_m ? &resps[slot].seq : nullptr;
                 wa.wait_val = sq;
                 if (lead && helper_direct_on(l)) {   // (DS4_HELPER_DIRECT: wait directly on helper_flags, skip CPU bounce)
                     wa.wait_ptr = helper_flags + kRing + slot;

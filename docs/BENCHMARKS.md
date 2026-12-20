@@ -1013,6 +1013,53 @@ Abschnitt. Reine aktive Kernelzeit und alle einzelnen Leerlaufintervalle
 erfordern zusätzlich einen Kernel-Trace. Der Wait enthält auch die Kosten
 einer sofort erfolgreichen Prüfung.
 
+### CPU-Lane-Verbrauch auf Rang 1 (Vergleich, nicht bitgleich)
+
+`DS4_LANE_BALANCE_DECODE=1` (oder `MAYA_DS4_LANE_BALANCE_DECODE=1`) ist ein
+Vergleichsschalter, standardmäßig aus. Im laufenden Prozess schaltet
+`TLLX_LIVE_lane_balance_decode=0|1` in der `DS4_LIVE_TUNE`-Datei ihn zwischen
+Anfragen um; der Live-Tuner erhöht die Graph-Generation und fängt Split-Graphen
+neu. Aktiv ist er nur in geteilten Fenstern eines TP2-Paargruppen-Laufs mit
+Host-Mailbox (`half`, `L0.nm == 2`, `devs.size() == 2`, `sq != 0`), ohne
+`DS4_LANE_PARITY`, gemischte Helper und `DS4_MOE_LATE_PART`.
+
+Rang 0 veröffentlicht die Routing-Anfrage weiterhin, wartet aber nicht mehr im
+`mx_wait_kernel` auf die Antwort und addiert den CPU-Lane-Beitrag nicht mehr in
+seiner Combine-Ausgabe. Rang 1 wartet auf `resps.seq` und addiert den
+Lane-Beitrag in `mx_combine_kernel` vor seiner eigenen Combine-Ausgabe, die
+anschließend in die TP-Summe eingeht. Damit sinken auf Rang 0 `wait` und der
+hostgemappte `combine`-Anteil; Rang 1 trägt sie über PCIe x16. Die GPU-Router-Optimierungen
+(Lookahead, `lead`) bleiben auf Rang 0. Mit `DS4_LANE_RESP_DMA=1` läuft die
+Antwortkopie auf dem neuen Verbraucher-Rang (also Rang 1 statt Rang 0, x16 statt
+x8), weiterhin nur in Eager-Fenstern und nur für einfache Lane-Antworten. Ohne
+Balance bleibt der DMA-Verbraucher Rang 0 wie bisher; der Schalter ist noch
+ungemessen.
+
+**Bitgleichheit: nein.** Der Standard addiert pro Ausgabe
+`A0 = RN(RN(P0, CPU), SH0)`, dann `A1 = RN(P1, SH1)` und schließlich
+`RN(A0, A1)`. Mit dem Schalter sind die beiden Combine-Ausgaben
+`B0 = RN(P0, SH0)` und `B1 = RN(RN(P1, CPU), SH1)`; die All-Reduce-Summe ist
+`RN(B0, B1)`: die gerundete CPU-Addition liegt auf einem anderen Operanden
+und vor einer anderen Teilrundung. Für Koordinaten ohne CPU-Beitrag
+(`cpu_flag` Bit aus) bleibt die Folge `RN(B0,B1)` = `RN(A0,A1)`; sobald
+`cpu_flag=1` kann sie abweichen. Bei `DS4_AR2_DECODE=2` kommen zudem getrennte
+FP16-Rundungen von `B0` und `B1` hinzu. Eine Paritätsprüfung muss deshalb feste
+Prompts, Seed und ein Profil mit echten CPU-Lane-Picks nutzen und Logits/Tokens
+Bit für Bit vergleichen; unterschiedliche Zeilen oder Tokens müssen gegen die
+`cpu_flag`-Bits dieser Schichten geprüft werden, und parallele Läufe mit
+`TLLX_LIVE_lane_balance_decode` 0/1 dürfen nicht tokenidentisch angenommen
+werden. `--lane-pipe-check` vergleicht Referenz und Split bitweise und muss
+solchen Drift in Fenstern mit CPU-Picks melden, statt ihn zu verstecken.
+
+**Messwunsch für das GPU-Fenster.** Im laufenden Prozess in ABAB
+`TLLX_LIVE_lane_balance_decode=0/1/1/0` setzen, bei `TLLX_LIVE_gpu_trace=16`
+warme feste Prompts, gleiche Seeds und gleiche Fensterwahl je Rang messen,
+getrennt Paar und Solo (auch Capture/Replay). Je Runde die Schrittdauer (ms) und
+die Zeilen `ds4: gpu_trace` Rank 0/1: `wait`, `combine`, `tp` (enthält
+Peer-Wartezeit) und `sync_ms` lesen; auf Rank 1 muss `tp` die Verschiebung
+zeigen, während `sync_ms` den Gewinn bestimmt. Zusätzlich beide Läufe
+`DS4_LANE_RESP_DMA=1` (Balance 0/1) gegenüberstellen.
+
 ### Prüfung auf isolierten GPUs
 
 Mit den Variablen aus [GPU verification](#gpu-verification) eine eigene
