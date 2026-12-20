@@ -137,4 +137,13 @@ adds them, although only the rows with a thin expert's pick (about a fifth) have
 copied only those rows, but a row without picks then kept a -0.0f where the whole copy's +0.0f made it +0.0f. It now
 marks the rows with sums on the device and adds `0.0f` (a kernel argument, so it cannot be folded) to every other
 row: the same adds as the whole copy, bit for bit, without the zero rows over the link. The lane also skips its
-T x 5,120 memset. Estimate (Astra, 19 Dec): 0.10-0.16 s a read.
+T x 5,120 memset. Production already runs `DS4_W4_SUM_ROWS=1` (since 19 Dec 23:53), so its time is already in the
+window 14 numbers; the change only makes it exact.
+
+## `DS4_ATTN_W16`, `DS4_INDEX_W16` (live, default off)
+
+The opt15 switches `DS4_OPT15_ATTN_W16` / `DS4_OPT15_INDEX_W16` (start-time, bit-identical by their own reference
+check `DS4_OPT15_CHECK`) decode a layer's attention weights (wq_b, wo_a, wo_b) and the indexer's i_wq_b to FP16 once
+a layer instead of once a slab: a 2,663-token chunk has three attention slabs, so two of three decodes go. Production
+never ran them. These live names turn the same code on per run, for an ABAB without a restart. Estimate (Astra,
+20 Dec): 6-20 ms a read.
