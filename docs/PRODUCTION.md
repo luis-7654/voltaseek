@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **20 December 2026, after the three-slot rollout**, and how to build the engine binary. Keys,
+What the production box runs, read on **20 December 2026, after the full-DSpark rollout (21:48 UTC)**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -17,9 +17,9 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:main-93cb04c09a43`, image ID `sha256:d4a3bbf6e8c70d9a6be4ab71a4a8b55eaf00546854d180c548c9bca283b857dd`. Only the engine binary changed relative to `main-9442c12`. |
-| Binary | `/opt/maya/build/maya-ds4`, SHA256 `81089e832d5e7909555149ecd9c83e6c0d4e374d1a7c9487a1ebf07b7b4ae034`, build ID `ee53614-sf3` |
-| Source | [93cb04c](https://github.com/luis-7654/voltaseek/commit/93cb04c09a431cb73cd2619190450cb1f1099e73), [production build](https://github.com/luis-7654/voltaseek/actions/runs/50672632496) |
+| Image | `tllx-ds4-bridge:main-660e1767e490`, image ID `sha256:28a96d6bc486fad68aab75ac506dcdf90c8973ec94be45d00b0dfaacde7a08b8`. Only the engine binary changed relative to `main-93cb04c09a43`. |
+| Binary | `/opt/maya/build/maya-ds4`, SHA256 `08db628f73ea5667fc1067c5696b250af87393549a50eea8df22cb3eb49c6fad`, build ID `ee53614-sf3` |
+| Source | [660e176](https://github.com/luis-7654/voltaseek/commit/660e1767e49023ce438a8cbeacdc5b3b445f43a2), [production build](https://github.com/luis-7654/voltaseek/actions/runs/50682528519) |
 | Concurrent slots | Three in the engine, bridge, readiness check, backend and Console worker. The launch file is mounted read-only. |
 | Container cpuset | `0-12,14-26,28-40,42-54` (52 logical CPUs; 13, 27, 41, 55 stay free for the host's ZFS ARC threads) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
@@ -108,6 +108,7 @@ MAYA_DS4_CPU_LANE_CPUS=0,14,1,15,2,16,3,17,4,18,5,19,6,20,7,21,8,22,9,23,10,24,1
 MAYA_DS4_DRAFT_COST=1
 MAYA_DS4_DRAFT_SPREAD=1
 MAYA_DS4_DSPARK_CUM=0.35
+MAYA_DS4_DSPARK_FULL=1
 MAYA_DS4_EG_RANDOM=1
 MAYA_DS4_EXPERT_PROFILE=/data/UD-IQ1_M/maya-ds4/slots/expert-profile.bin
 MAYA_DS4_FLOW_DOWN_PART=1
@@ -124,6 +125,7 @@ MAYA_DS4_LANE_LPT=1
 MAYA_DS4_LANE_PIPE_GRAPHS=1
 MAYA_DS4_LANE_WAVE=1
 MAYA_DS4_LANE_XQ=1
+MAYA_DS4_MULTI_STATS=1
 MAYA_DS4_PREFILL_CHUNK=8704
 MAYA_DS4_PREFIX_EPOCH=ds4-1214-UD-IQ1_M-sf3-ee53614-v1
 MAYA_DS4_PREFIX_KEEP=32

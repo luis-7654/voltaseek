@@ -22,7 +22,14 @@ The chart shows the Dec 17 baseline and goals. [Dec 18 measurements and CSVs](do
 
 ## Current speed vs. goal
 
-**Dec 20, 21:00 UTC.** Production runs [93cb04c](docs/PRODUCTION.md) with three 262144-token slots.
+**Dec 20, 21:48 UTC.** Production runs [660e176](docs/PRODUCTION.md) with full DSpark blocks for every request
+(`MAYA_DS4_DSPARK_FULL=1`, live switch). The [window](docs/data/2026-12-20-dspark-full/README.md) measured
+solo code **60.2 tok/s** (+13 % against the adaptive scheduler), two thinking agents 24.1 tok/s each
+(−7.5 %, 119 vs 83 ms per round) and three thinking agents 18.4 tok/s each (−8 %, 158 vs 98 ms).
+The wider block lifts tokens per round by 33–49 % but lengthens the shared round by 44–61 %.
+No slot reached 40 tok/s in a complete five-second interval.
+
+**Dec 20, 21:00 UTC.** Before that, production ran [93cb04c](docs/PRODUCTION.md) with three 262144-token slots.
 The [new measurements](docs/data/2026-12-20-slots/README.md) use synthetic Python tasks on the internal
 bridge. The simultaneous rate includes only complete five-second intervals with all three streams active.
 

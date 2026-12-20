@@ -2,6 +2,14 @@
 
 **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## Full DSpark blocks, Dec 20
+
+[Raw data and recompute script](data/2026-12-20-dspark-full/README.md). `MAYA_DS4_DSPARK_FULL=1` makes every
+request draft the whole block (15 proposals, rotating bonus row at three slots). Two ABAB pairs on `660e176`:
+solo code 53.2 → 60.2 tok/s; two thinking agents 82.8 → 119.1 ms per round, 26.0 → 24.1 tok/s per slot; three
+thinking agents 98.3 → 158.4 ms, 20.0 → 18.4 tok/s. Tokens per round rise by 33-49 %, acceptance falls
+(57 → 39 %, 62 → 41 %). Output is identical between switch off and on at temperature 0.
+
 ## Three slots and solo Python, Dec 20
 
 [Raw data, script and full results](data/2026-12-20-slots/README.md).

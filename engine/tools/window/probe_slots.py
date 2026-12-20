@@ -1,4 +1,4 @@
-"""Fixed concurrent greedy generations against an isolated TLLX bridge.
+"""Fixed concurrent generations against an isolated TLLX bridge.
 
 Run inside the bridge container, only in a drained measurement window. Writes
 counts and output fingerprints. Reads only the log slice for this group.
@@ -49,10 +49,17 @@ def probe(a):
         receipt = secrets.token_urlsafe(32)
         path = url + "/tllx/receipts/" + receipt
         prompt = (CODE if a.code else PROMPTS)[(i + a.offset) % len(PROMPTS)]
+        if a.think:
+            prompt = [
+                "Design a thread-safe disk-backed task scheduler in Rust. Analyze races, starvation and crashes carefully, then supply a complete implementation with property tests.",
+                "Investigate the correctness of a lock-free multi-producer bounded ring queue under the C++ memory model. Analyze ABA, overflow and torn reads. Give a robust implementation and prove the invariants.",
+                "Develop a Python query optimizer for nested SQL joins using dynamic programming. Work through tricky selectivity estimates and present a full implementation with examples and tests."
+            ][i]
         if a.stagger and i == a.clients - 1:
             prompt = ("Notes on rehearsal, tempo and dynamics. " * 480) + "\n" + prompt
-        data = dict(model="TLLX/DeepSeek-V4.1-Flash-1214", stream=True, temperature=0, seed=4242,
-                    reasoning_effort="none", max_tokens=a.tokens, messages=[dict(role="user", content=prompt)])
+        data = dict(model="TLLX/DeepSeek-V4.1-Flash-1214", stream=True,
+                    temperature=1.0 if a.think else 0, seed=4242 + i if a.think else 4242,
+                    reasoning_effort="high" if a.think else "none", max_tokens=a.tokens, messages=[dict(role="user", content=prompt)])
         if a.prefill:
             # Fresh leading tag keeps the body out of cross-arm prefix reuse.
             body = "".join(f"Item {i:04d} for review. Status open, category hardware.\n" for i in range(320))
@@ -97,7 +104,11 @@ def probe(a):
                     raise RuntimeError("incomplete stream")
             if first is None:
                 raise RuntimeError("empty response")
-            result = dict(client=i, ttft_ms=round((first-start)*1000), wall_ms=round((time.monotonic()-start)*1000),
+            body = "".join(thinking) + "".join(text)
+            if not body.strip() or "\x00" in body:
+                raise RuntimeError("empty or invalid stream")
+            result = dict(client=i, reasoning_chars=sum(map(len, thinking)), answer_chars=sum(map(len, text)),
+                          ttft_ms=round((first-start)*1000), wall_ms=round((time.monotonic()-start)*1000),
                           output=fingerprint(["".join(thinking), "".join(text)]))
             if a.parity:
                 if not probs or any(len(p.get("top_logprobs") or []) != 5 for p in probs):
@@ -135,7 +146,14 @@ def probe(a):
                  for row in re.findall(r"ds4: multi rid=[^\r\n]+", log)]
     fair = [list(map(int, x)) for x in re.findall(
         r"ds4: draft_fair slot=(\d+) rounds=(\d+) probes=(\d+) committed=(\d+)", log)]
-    print(json.dumps(dict(label=a.label, clients=clients, requests=reqs, windows=windows, schedules=schedules, fair=fair)))
+
+    def stats(name):
+        return [dict((k, float(v)) for k,v in re.findall(r"([a-z0-9_]+)=([0-9.]+)", row))
+                for row in re.findall(r"ds4: "+name+r" [^\r\n]+", log)]
+    if re.search(r"opt15 verify mismatch|failed to verify|CUDA error|illegal memory|out of memory", log, re.I):
+        raise RuntimeError("engine error in group")
+    print(json.dumps(dict(label=a.label, steps=stats("multi_stats"), slow=stats("slow_multi"),
+                          clients=clients, requests=reqs, windows=windows, schedules=schedules, fair=fair)))
 
 
 if __name__ == "__main__":
@@ -144,6 +162,7 @@ if __name__ == "__main__":
     parser.add_argument("--clients", type=int, choices=(1, 2, 3), required=True)
     parser.add_argument("--tokens", type=int, default=512)
     parser.add_argument("--stagger", type=float, default=0)
+    parser.add_argument("--think", action="store_true")
     parser.add_argument("--code", action="store_true")
     parser.add_argument("--offset", type=int, choices=(0, 1, 2), default=0)
     parser.add_argument("--prefill")
