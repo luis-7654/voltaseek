@@ -13,6 +13,7 @@
 #pragma once
 
 #include "ds4_logprobs.hpp"
+#include "ds4_full_draft.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -267,7 +268,7 @@ public:
     bool draft(int y, std::vector<int>& drafts, std::vector<float>& conf, std::string& err, float temperature = 0.0f,
                float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0, uint64_t counter = 0,
                int max_n = 0, float conf_min = 0.0f, float cum_min = 0.0f, int min_n = 0,
-               const DraftTail& need_more = {});
+               const DraftTail& need_more = {}, bool full = false);
     /// point_tail gives the number of deterministic proposals appended
     /// after a selected prefix of sampled drafts. Zero is the original API.
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
@@ -401,11 +402,16 @@ public:
     /// together.  can_draft_multi: whether these conversations fit one pass (their blocks in a window, each its
     /// block's room in its context); else each drafts alone with draft().
     bool can_draft_multi(const int* seqs, int n) const;
+    int draft_limit() const;
+    /// Full-block mode. Runs in draft order retain disjoint q rows until
+    /// prepare_verify_multi consumes them in physical verification order.
+    bool draft_full(const FullDraft* runs, const int* ys, int n, std::vector<std::vector<int>>& out,
+                    std::string& err);
     bool draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
                      std::vector<std::vector<float>>& conf, std::string& err);
     // After step_multi_spec, queue in run order with each request's penalties/bias set.
     bool prepare_verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k,
-                              float min_p, uint64_t seed, uint64_t counter, std::string& err);
+                              float min_p, uint64_t seed, uint64_t counter, std::string& err, const FullDraft* full = nullptr);
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
 
