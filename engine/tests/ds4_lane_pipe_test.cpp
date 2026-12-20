@@ -167,7 +167,9 @@ static void early_combine_test() {
         float out[16] = {};
         auto sum = [](int l, int r) {
             const float gpu = std::fma(0.13f, float(16*l+r), -42.1f);
-            const float cpu = l % 3 ? 0.07f * (r+1) : 0.0f;
+            // (r+1)/16 is exact for every row, so contracting the multiply with
+            // the following add in just one inlined copy cannot change the bits.
+            const float cpu = l % 3 ? 0.0625f * (r+1) : 0.0f;
             return (gpu + cpu) + 1.7f;
         };
         auto combine = [&](int l, int side) {
