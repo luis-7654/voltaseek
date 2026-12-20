@@ -354,11 +354,11 @@ static void multi_test() {
 }
 
 int main() {
-    tp_balance();
     multi_test();
     trace_test();
     trace_parts_test();
     adaptive();
+    tp_balance();
     graph_keys();
     for (int n : {1, 2, 40, 64}) {
         graph_generations(n, 61);

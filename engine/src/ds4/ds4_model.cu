@@ -2221,6 +2221,9 @@ struct Model::Impl {
     int lane_pf_bad[2] = {0, 0};         // [rank] a post refused: the rest of that rank's posts eager
     long lane_pf_launched[2] = {0, 0};   // [rank] graphs launched this window
     int graph_wins_live = 0;             // (w9host) TLLX_LIVE_graph_wins=N: the graph buckets (8 .. 64; 0: the start's)
+    // TP2 split posts only. Bit 0 moves publication to rank 1, bit 1 overlaps KV with Q-B on rank 0.
+    const int tp_balance_start = ds4_lane_pipe::balance_mode(ds4_env("DS4_TP_BALANCE"));
+    int tp_balance = tp_balance_start;
     // DS4_MULTI_GRAPHS / TLLX_LIVE_multi_graphs=0|1|2 (ds4_multi_graphs.hpp): a multi step's split windows - 1 (the
     // default, as before) captures every new shape, 0 runs them eager, 2 replays resident multi buckets and captures a
     // shape once it recurred, never in place of a solo bucket.  The same launches whichever way: the same output
@@ -2796,8 +2799,6 @@ struct Model::Impl {
     // TLLX_LIVE_shared_side=0|1|2 (off by default): a decode layer's shared expert on its own stream (Dev::sx) beside
     // the routing and the routed experts - 1 from where it runs now, 2 from the FFN's norm on; the same bits (layer())
     int shared_side = 0;
-    const int tp_balance_start = ds4_lane_pipe::balance_mode(ds4_env("DS4_TP_BALANCE"));
-    int tp_balance = tp_balance_start;
     // DS4_LANE_RESP_DMA=1 (the start's; off by default): a split window's CPU-lane answer copied into GPU memory by the
     // lead while the other half computes, the combine reading it there (run_lane_pipe); the same bits
     bool resp_dma = false;
@@ -2893,10 +2894,10 @@ struct Model::Impl {
         bool skinny_new = false;
         bool tile_new = false;
         bool sv2_new = false;   // (w7sparse: TLLX_LIVE_sparse_v2)
-        int balance_new = tp_balance_start;
         int sx_new = 0;         // (TLLX_LIVE_shared_side)
         int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
+        int balance_new = tp_balance_start;
         int mg_new = -1;          // (TLLX_LIVE_multi_graphs; -1: DS4_MULTI_GRAPHS)
         int mp_new = -1;          // (TLLX_LIVE_multi_pipe; -1: DS4_MULTI_PIPE)
         int mu_new = -1;          // (TLLX_LIVE_multi_unsplit; -1: DS4_MULTI_UNSPLIT)
@@ -3061,8 +3062,6 @@ struct Model::Impl {
                 tile_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
             else if (std::strcmp(k, "TLLX_LIVE_sparse_v2") == 0)
                 sv2_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
-            else if (std::strcmp(k, "TLLX_LIVE_tp_balance") == 0)
-                balance_new = ds4_lane_pipe::balance_mode(v);
             else if (std::strcmp(k, "TLLX_LIVE_shared_side") == 0)
                 sx_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_pipefill") == 0)
@@ -3071,6 +3070,8 @@ struct Model::Impl {
                 const int n = std::atoi(v);
                 wins_new = n > 0 ? std::max(8, std::min(64, n)) : 0;
             } else if (std::strcmp(k, "TLLX_LIVE_host_timing") == 0) ht_new = ds4_trace::interval(v);
+            else if (std::strcmp(k, "TLLX_LIVE_tp_balance") == 0)
+                balance_new = ds4_lane_pipe::balance_mode(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_graphs") == 0) mg_new = ds4_multi_graphs::parse(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_pipe") == 0)
                 mp_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
@@ -3208,8 +3209,6 @@ struct Model::Impl {
         }
         if (sparse_v2 != sv2_new) std::fprintf(stderr, "ds4: TLLX_LIVE_sparse_v2=%d\n", int(sv2_new));
         sparse_v2 = sv2_new;       // (w7sparse; the decode graphs recapture by live_tune_gen)
-        if (tp_balance != balance_new) std::fprintf(stderr, "ds4: TLLX_LIVE_tp_balance=%d\n", balance_new);
-        tp_balance = balance_new;   // live_tune_gen separates split graphs with different dependencies and publishers
         if (sx_new > 0 && !shared_side_streams()) sx_new = 0;   // (said there)
         if (shared_side != sx_new) std::fprintf(stderr, "ds4: TLLX_LIVE_shared_side=%d\n", sx_new);
         shared_side = sx_new;      // (the decode graphs recapture by live_tune_gen)
@@ -3229,6 +3228,8 @@ struct Model::Impl {
             ht_every = ht_new;
             if (poll_new != head_poll_us) std::fprintf(stderr, "ds4: TLLX_LIVE_head_poll_us=%d\n", poll_new);
             head_poll_us = poll_new;
+            if (tp_balance != balance_new) std::fprintf(stderr, "ds4: TLLX_LIVE_tp_balance=%d\n", balance_new);
+            tp_balance = balance_new;   // live_tune_gen separates split graphs with different dependencies and publishers
             const int mg = mg_new >= 0 ? mg_new : ds4_multi_graphs::env_mode();
             if (mg != multi_graphs) {
                 std::fprintf(stderr, "ds4: TLLX_LIVE_multi_graphs=%d\n", mg);
