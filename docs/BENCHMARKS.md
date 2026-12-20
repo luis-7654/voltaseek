@@ -269,6 +269,9 @@ Three-user costs and acceptance need their own measurements.
 |---|---|---|
 | `MAYA_DS4_MULTI_FINISH=1` | `TLLX_LIVE_multi_finish` | Eager CUDA TP2 split windows of two or three users with AR2. Each rank combines its own rows on a side stream. The next half's attention collective releases the previous MoE collective and residual while the main stream routes and runs experts. Join before reusing those rows and drain both halves before the head. |
 | `MAYA_DS4_MULTI_BALANCE=1` | `TLLX_LIVE_multi_balance` | With three users and `MULTI_PIPE=1`, put a strictly longest middle verification run first. For lengths 2, 5, 2 this gives 5 + 4 instead of 2 + 7. Only the launch descriptors move. Verify and apply feedback in request order. No change to draft lengths or sampling parameters. |
+| `MAYA_DS4_DRAFT_FAIR=1` | `MAYA_DS4_DRAFT_FAIR` | With `DS4_DRAFT_COST=1`, plan DSpark prefixes and suffix proposals jointly for two or three users in serve mode. |
+| `MAYA_DS4_MULTI_PIPE_ATTN=1` | `TLLX_LIVE_multi_pipe_attn` | Batch the two-run half of a three-user split with `DS4_MULTI_PIPE=1` and `DS4_MULTI_ATTN=1`. |
+| `MAYA_DS4_SPARSE_V2=1` | `TLLX_LIVE_sparse_v2` | Startup equivalent of the existing sparse v2 switch for standalone checks. Keep identical on both arms. With v2 use a fixed `DS4_SPARSE_V2_SPLITS` on both arms. |
 | `MAYA_DS4_SLOT_RATES=1` | Startup only | In `--serve --parallel N`, count emitted tokens per decoding slot over complete five-second windows. See below. |
 
 The bare `DS4_` names work when their `MAYA_` names are absent. Enable
@@ -318,6 +321,69 @@ contain no request IDs, prompt text or generated text. The existing
 `engine/tools/window/multiload.py merge` command adds `engine.slot_rates`
 grouped by active slots. Divide `all_ge_40` or `all_ge_50` by `windows` for the
 fraction of intervals passing the corresponding floor.
+
+### Three-slot test sequence
+
+These are candidates awaiting GPU parity and timing. Use the same context
+limit and weight placement wherever possible. Record any change in expert
+placement when adding a slot. Keep the two-slot control on the current
+production binary as well as a control with all new switches off on the new
+binary. Keep FLy off for parity. Time cold starts separately.
+
+1. Repeat the standalone checks above, setting `MAYA_DS4_SPARSE_V2=1` and
+   `DS4_SPARSE_V2_SPLITS=16` in both arms. At three users set
+   `MAYA_DS4_MULTI_PIPE_ATTN=1` for the candidate. Require DSpark, at
+   least 25 tokens and full shared attention coverage. The two-run side
+   uses one layout across ranks and layers, separate ring backups, original
+   candidate offsets and one compressor snapshot per run. It shares KV
+   and attention launches and compatible indexer work. V2 keeps its
+   per-query split count and merge order. Adaptive v2 uses separate calls
+   and fails the candidate coverage check. No extra VRAM pool is needed.
+2. Check the actual serve path. Use the same four fixed prompts for solo,
+   parallel control and parallel candidate. On a drained test instance
+   run the following from `engine/tools/window` for each arm with `N=2`
+   and again with `N=3`. Use a separate output directory per arm.
+
+   ```bash
+   for clients in 1 "$N"; do
+     python3 -I parity.py --clients "$clients" --url "$URL" --api-key-file "$KEY_FILE" \
+       --label "$ARM-$clients" --out "$OUT/$ARM-$clients.json" || exit 1
+   done
+   python3 -I parity.py --exact "$OUT/$ARM-1.json" "$OUT/$ARM-$N.json" || exit 1
+   ```
+
+   Also compare corresponding control and candidate files with `--exact`.
+   It requires identical returned text, tokens, logprobs and top-five maps.
+   The standalone test checks full logits. Inspect the matching engine log
+   slice for actual overlap and switch coverage, since server queues can
+   serialize concurrent HTTP calls.
+3. Warm each arm after every live reload. Compare control and candidate
+   twice in alternating order. Test fair scheduling alone at two slots.
+   At three slots compare unsplit and split first, then hold the split
+   fixed and toggle attention, scheduling, balance and finish individually
+   before combining winners. Use aligned seeds, equal prompt reuse and the
+   same workload mix. Measure the effect of scheduling on both width and
+   committed tokens. Compare GPU time at matching widths. Run sustained
+   and staggered clients, include long prompts and inspect TTFT.
+4. Merge each isolated log slice with `multiload.py merge`. Check
+   `engine.draft_fair` for planned rounds, probes and committed tokens
+   per planned round for each slot. Require positive
+   `requests_with_triples` and matching `requests_with_full_pipe_attn`
+   for the attention arm. These count request summaries that can cover
+   the same triple. Never add their per-request step counts. Evaluate
+   all complete simultaneous windows as above. Exclude failed requests,
+   missing coverage or parity drift from performance claims.
+
+The fair scheduler learns acceptance corrections per request, phase and
+draft position. It tests a read-only suffix after each eligible DSpark
+prefix, subject to the existing lookup switches, confidence floor, room
+and 16-row cap. It estimates costs by concurrency, context, total rows
+and measured split. Among plans with at least 97% of the best **predicted**
+aggregate rate, it maximizes the lowest predicted slot rate. Equal choices
+rotate. High-confidence probes can explore a larger, poorly measured size.
+The 97% threshold is a tuning choice, not a measured bound. Explicit
+cumulative cuts, other concurrency levels and solo calls keep the existing
+planner. All proposals still pass through the original verifier.
 
 ### Several conversations in one step (`DS4_MULTI_GRAPHS`, `DS4_MULTI_PIPE`)
 

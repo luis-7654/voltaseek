@@ -126,6 +126,7 @@ struct Stats {
     int64_t lane_pipe_solo = 0;   // split single-request verification windows
     int64_t lane_pipe_pairs = 0;   // completed two-conversation windows using DS4_LANE_PIPE
     int64_t multi_finish_steps = 0; // both ranks finished the two MoE halves on side streams
+    int64_t multi_pipe_attn_steps = 0; // triple splits that used a shared attention plan
     int64_t lane_graph_captures = 0, lane_graph_replays = 0;   // whole split windows, both ranks
     int64_t lane_graph_pairs = 0;   // replays with two independent conversations
     int64_t lane_graph_invalidations = 0, lane_graph_evictions = 0, lane_graph_fallbacks = 0;

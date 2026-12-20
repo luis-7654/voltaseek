@@ -32,6 +32,7 @@
 #include "ds4_multi_graphs.hpp"
 #include "ds4_step_trace.hpp"
 #include "ds4_adaptive.hpp"
+#include "ds4_fair.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_prefix_disk.hpp"
@@ -589,6 +590,13 @@ struct DraftFeedback {
 struct DraftCost {
     maya::spec::DraftPolicy alone;                 // a request alone (and the drafter's acceptance table for all)
     std::vector<maya::spec::DraftPolicy> shared;   // --parallel: steps of n requests at [n - 2], by their rows in all
+    std::unique_ptr<ds4_fair::Timings[]> fair;    // separate split measurements for pairs and triples
+    void fair_live(maya::ds4::Model& m) {
+        const char* flag = ds4_env("DS4_DRAFT_FAIR");
+        const bool on = m.live_knob("MAYA_DS4_DRAFT_FAIR", flag && !std::strcmp(flag, "1") ? 1 : 0) == 1;
+        if (on && !fair) fair = std::make_unique<ds4_fair::Timings[]>(2);
+        if (!on) fair.reset();
+    }
     bool prune = false, prune_start = false;
     explicit DraftCost(int max_t) : alone(max_t), shared(7, maya::spec::DraftPolicy(max_t)) {
         if (const char* v = ds4_env("DS4_DRAFT_PRUNE")) prune = std::atoi(v) != 0;
@@ -605,6 +613,7 @@ struct DraftCost {
         for (const auto& p : shared) n += p.rounds();
         if (n < after) return;
         warm_done = true;
+        fair.reset();
         alone.reset_costs();
         for (auto& p : shared) p.reset_costs();
         std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST): warm reset after %.0f rounds - round times "
@@ -627,6 +636,7 @@ struct DraftCost {
             return;
         }
         tune_gen = gen;
+        fair.reset();
         alone.reset_costs();
         for (auto& p : shared) p.reset_costs();
         std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST): DS4_LIVE_TUNE changed (#%u) - round times "
@@ -2937,6 +2947,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             maya::ds4::Stats sd;
             SoloStats solo;
             DraftFeedback feedback;
+            ds4_fair::Phase phase[2];   // one request, answer and thinking calibrated independently
+            long long planned = 0, probes = 0, planned_tokens = 0;
             long long produced = 0, limit = 0, d_off = 0, d_acc = 0;
             long long lk_off = 0, lk_acc = 0, lk_win = 0;   // (the prompt lookup's own rounds/drafts, #590's split)
             // DS4_LOOKUP_PER_SLOT (Lookup, above): its own suffix drafter - its conversation's tokens and every token
@@ -3173,6 +3185,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         const auto finish_act = [&](Act& a) {
             const double t2 = now_ms();
+            if (a.planned)
+                std::fprintf(stderr, "ds4: draft_fair slot=%d rounds=%lld probes=%lld committed=%lld\n",
+                             a.seq, a.planned, a.probes, a.planned_tokens);
             if (slot_rates && windows.last[a.seq]) {   // includes cancellation between turns
                 auto counts = windows.last;
                 counts[a.seq] = 0;
@@ -3239,11 +3254,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 //  windows of three or more conversations through the pipeline - over the request's decode)
                 if (se.multi_graph_skips != a.sd.multi_graph_skips || se.multi_graph_captures != a.sd.multi_graph_captures ||
                     se.multi_pipe_steps != a.sd.multi_pipe_steps || se.multi_finish_steps != a.sd.multi_finish_steps)
-                    std::fprintf(stderr, "ds4: multi rid=%lld graph_skips=%lld graph_captures=%lld pipe3=%lld multi_finish=%lld\n", a.r.rid,
+                    std::fprintf(stderr, "ds4: multi rid=%lld graph_skips=%lld graph_captures=%lld pipe3=%lld multi_finish=%lld pipe_attn=%lld\n", a.r.rid,
                                  (long long) (se.multi_graph_skips - a.sd.multi_graph_skips),
                                  (long long) (se.multi_graph_captures - a.sd.multi_graph_captures),
                                  (long long) (se.multi_pipe_steps - a.sd.multi_pipe_steps),
-                                 (long long) (se.multi_finish_steps - a.sd.multi_finish_steps));
+                                 (long long) (se.multi_finish_steps - a.sd.multi_finish_steps),
+                                 (long long) (se.multi_pipe_attn_steps - a.sd.multi_pipe_attn_steps));
                 const long long ex = (long long) (se.experts - a.sd.experts);
                 const long long cx = (long long) (se.cpu_experts - a.sd.cpu_experts);
                 std::fprintf(stderr, "maya ds4 serve: anatomy rid=%lld rounds=%.0f wall_ms=%.1f cpu_lane_ms=%.2f "
@@ -3391,6 +3407,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     dc->sync(m.live_tune_gen());
                     dc->prune_live((int) m.live_knob("DS4_DRAFT_PRUNE", -1));
                     dc->warm_reset(m.live_knob("DS4_DRAFT_WARM_RESET", warm_reset_env()));
+                    dc->fair_live(m);
                 }
             }
             {   // TLLX: DS4_DSPARK_CUM_LIVE=F (DS4_LIVE_TUNE) - the fixed cut F for a request without its own dspark_cum
@@ -3797,6 +3814,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                     ? &dc->shared[(size_t) (std::min(nn, (int) dc->shared.size() + 1) - 2)]
                                                     : nullptr;
                 std::vector<std::vector<double>> qs((size_t) nn);
+                // Preserve per-request cumulative cuts, including the legacy lookup continuation.
+                const bool fair = sp && dc->fair && nn <= 3 &&
+                    std::none_of(need.begin(), need.end(), [](const Act* a) { return a->r.cum >= 0; });
+                ds4_fair::Plan plan;
+                int eligible[3] = {};
+                double lookup_prior[3] = {};
+                const bool balance = fair && nn == 3 && m.balance_three();
+                const auto split_before = fair ? m.stats().lane_pipe_pairs + m.stats().multi_pipe_steps : 0;
                 std::vector<const double*> pq;
                 std::vector<int> plen, pcap, pix;
                 int fixed_rows = 0;
@@ -3819,6 +3844,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         while (n < (int) d.size() && n < room_all[(size_t) i] - 1 &&
                                n < maya::spec::DraftPolicy::kMaxT - 1 && conf[(size_t) n] >= cmin)
                             ++n;
+                        if (fair) {
+                            eligible[i] = n;
+                            continue;
+                        }
                         qs[(size_t) i].resize((size_t) n);
                         dc->alone.chain(conf.data(), n, qs[(size_t) i].data());
                         pq.push_back(qs[(size_t) i].data());
@@ -3846,6 +3875,36 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     int64_t ctx = 0;   // (the band: the longest context of the step)
                     for (Act* a : need) ctx = std::max<int64_t>(ctx, m.seq_pos(a->seq));
                     sp->set_context(ctx);
+                }
+                std::vector<int> ds_keep((size_t) nn, 0), lk_add((size_t) nn, 0), lk_match((size_t) nn, 0);
+                if (fair) {
+                    ds4_fair::Menu menus[3];
+                    const auto& cfg = lookup_cfg();
+                    for (int i = 0; i < nn; ++i) {
+                        Act& a = *need[i];
+                        const bool lookup = tried[i] && lk && cfg.per_slot && a.r.lookup != 0;
+                        if (lookup) lookup_own(a);
+                        menus[i].build(a.phase[a.in_think], dc->alone, confs[i].data(), drafts[i].data(),
+                                       eligible[i], room_all[i], lookup ? a.sfx.get() : nullptr,
+                                       lookup ? &lk->policy : nullptr, cfg.extend ? cfg.ext_max : 0,
+                                       cfg.ext_min, lookup ? lk->ext_rate() : 0);
+                    }
+                    plan = ds4_fair::choose(menus, nn, m.verify_max(), *sp, dc->fair[nn - 2], balance);
+                    for (int i = 0; i < nn; ++i) {
+                        const auto& pick = menus[i].at[plan.width[i]];
+                        ds_keep[i] = pick.kept;
+                        lk_add[i] = pick.added;
+                        lk_match[i] = pick.match;
+                        lookup_prior[i] = pick.prior;
+                        if (menus[i].proposed) {
+                            ++lk->proposed, ++need[i]->lkt.proposed;
+                            if (!pick.added) ++lk->declined, ++need[i]->lkt.declined;
+                        }
+                        drafts[i].resize((size_t) pick.kept);
+                        drafts[i].insert(drafts[i].end(), pick.points, pick.points + pick.added);
+                        any = any || !drafts[i].empty();
+                    }
+                } else if (sp != nullptr && !failed) {
                     std::vector<int> prow(pix.size(), 1);
                     sp->plan(pq.data(), plen.data(), pcap.data(), (int) pix.size(), m.verify_max(), fixed_rows, fixed_tok,
                              prow.data());
@@ -3858,12 +3917,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 // request's lookup - its own history followed by its kept drafts (none: the lookup at its token) -
                 // continues its window.  The step's drafts are the drafter's argmax (verify_multi: points), so
                 // appending the lookup's points keeps every token the model's own draw
-                std::vector<int> ds_keep((size_t) nn, 0), lk_add((size_t) nn, 0), lk_match((size_t) nn, 0);
                 if (lk && lookup_cfg().per_slot == 0)   // (DS4_LOOKUP_STATS: a step of several has no lookup)
                     for (Act* a : need)
                         if (a->r.lookup != 0) ++a->lk_blocked;
-                for (int i = 0; i < nn; ++i) ds_keep[(size_t) i] = (int) drafts[(size_t) i].size();
-                if (!failed && lk && lookup_cfg().per_slot != 0) {
+                if (!fair)
+                    for (int i = 0; i < nn; ++i) ds_keep[(size_t) i] = (int) drafts[(size_t) i].size();
+                if (!fair && !failed && lk && lookup_cfg().per_slot != 0) {
                     int rows_all = 0;
                     for (const std::vector<int>& d : drafts) rows_all += 1 + (int) d.size();
                     const int max_rows = std::min(m.verify_max(), maya::spec::DraftPolicy::kMaxT);
@@ -3972,6 +4031,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             }
                             stepped = i == nn - 1;   // (every verdict taken)
                             const int dk = ds_keep[(size_t) i], add = lk_add[(size_t) i];   // (DSpark's, the lookup's)
+                            if (fair) {
+                                a.phase[a.in_think].observe(dc->alone, confs[i].data(), dk, add, acc, lookup_prior[i]);
+                                a.planned_tokens += acc;
+                            }
                             if (auto* feedback = a.feedback.get(a.in_think))
                                 feedback->observe(dk, std::min(acc, dk));
                             if (dc != nullptr && dk > 0)
@@ -4011,7 +4074,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (sp != nullptr && stepped) {   // (DS4_DRAFT_COST: the step's time by its rows in all)
                     int rows_all = 0;
                     for (const std::vector<int>& d : drafts) rows_all += 1 + (int) d.size();
-                    sp->observe_cost(rows_all, now_ms() - t_step);
+                    const double ms = now_ms() - t_step;
+                    sp->observe_cost(rows_all, ms);
+                    if (fair) {
+                        if (m.stats().lane_pipe_pairs + m.stats().multi_pipe_steps > split_before)
+                            dc->fair[nn - 2].observe(*sp, rows_all, ds4_fair::split(plan.width, balance), ms);
+                        for (Act* a : need) {
+                            ++a->planned;
+                            a->probes += plan.probe;
+                            ++a->planned_tokens;
+                        }
+                    }
                 }
             }
         };
@@ -4720,6 +4793,7 @@ int check_opt15(maya::ds4::Model& m, const std::vector<int>& ids, int n, uint64_
 int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int bench_rows = -1) {
     const auto prior_pairs = m.stats().lane_pipe_pairs;
     const auto prior_finishes = m.stats().multi_finish_steps;
+    const auto prior_attn = m.stats().multi_pipe_attn_steps;
     const auto prior_multi = m.stats().multi_pipe_steps;   // (DS4_MULTI_PIPE: windows of 3+ conversations)
     const auto prior_replays = m.stats().lane_graph_pairs;
     const auto prior_fallbacks = m.stats().lane_graph_fallbacks;
@@ -4831,6 +4905,12 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
     const char* split_graphs = ds4_env("DS4_LANE_PIPE_GRAPHS");
     const bool eager_pairs = ds4_multi_graphs::env_mode() == ds4_multi_graphs::kEager;
     const char* multi_finish = ds4_env("DS4_MULTI_FINISH");
+    const char* pipe_attn = ds4_env("DS4_MULTI_PIPE_ATTN");
+    const bool require_attn = bench_rows < 0 && N == 3 && pipe_attn && !std::strcmp(pipe_attn, "1");
+    if (require_attn && (n < 25 || m.draft_block() < 1 || m.stats().multi_pipe_attn_steps - prior_attn != n - 1)) {
+        std::fprintf(stderr, "multi check: shared split attention needs DSpark, n >= 25 and full triple coverage\n");
+        return 1;
+    }
     const bool require_finish = bench_rows < 0 && (N == 2 || N == 3) &&
                                 multi_finish && !std::strcmp(multi_finish, "1");
     if (require_finish && m.stats().multi_finish_steps - prior_finishes != n - 1) {
@@ -5005,7 +5085,7 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
         std::printf("multi check: %lld speculative paired split graph replays\n", (long long) hits);
         if (!hits) return 1;
     }
-    if ((require_replay || require_finish || (bench_rows < 0 && N == 3 && m.balance_three())) &&
+    if ((require_replay || require_finish || require_attn || (bench_rows < 0 && N == 3 && m.balance_three())) &&
         m.draft_block() > 0 && n >= 25) {
         // Keep T fixed while moving the cut. Exercise both orders of a pair
         // or all six permutations of a triple. Reject the first draft to
@@ -5053,6 +5133,12 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
         std::printf("multi check: %d variable-cut rows identical, %d triple swaps\n", N * 24, swapped);
         if (N == 3 && m.balance_three() && swapped != 6) return 1;
         if (require_replay && (!asymmetric_hits[0] || !asymmetric_hits[1])) return 1;
+    }
+    if (require_attn) {
+        const auto covered = m.stats().multi_pipe_attn_steps - prior_attn;
+        const auto total = m.stats().multi_pipe_steps - prior_multi;
+        std::printf("multi check: shared split attention covered %lld/%lld triples\n", (long long) covered, (long long) total);
+        if (covered != total || covered < n - 1 + 24) return 1;
     }
     if (require_finish) {
         const auto covered = m.stats().multi_finish_steps - prior_finishes;

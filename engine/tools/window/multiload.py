@@ -215,6 +215,36 @@ def slot_rates(log_lines):
     return result
 
 
+def coverage(log_lines):
+    """Request summaries can overlap. Never sum their shared pipe3 counters."""
+    fair = {}
+    triples = complete = 0
+    for line in log_lines:
+        if "ds4: draft_fair " in line:
+            m = re.search(r"ds4: draft_fair slot=([0-7]) rounds=(\d+) probes=(\d+) committed=(\d+)\s*$", line)
+            if not m:
+                raise ValueError("malformed draft_fair counters")
+            slot, rounds, probes, committed = map(int, m.groups())
+            if not rounds or probes > rounds or committed < rounds:
+                raise ValueError("inconsistent draft_fair counters")
+            d = fair.setdefault(f"s{slot}", dict(rounds=0, probes=0, committed=0))
+            d["rounds"] += rounds
+            d["probes"] += probes
+            d["committed"] += committed
+        elif "ds4: multi " in line and "pipe_attn=" in line:
+            m = re.search(r"\bpipe3=(\d+) .*\bpipe_attn=(\d+)\s*$", line)
+            if not m or int(m[2]) > int(m[1]):
+                raise ValueError("invalid multi attention counters")
+            if int(m[1]):
+                triples += 1
+                complete += int(m[1]) == int(m[2])
+    for d in fair.values():
+        d["tokens_per_round"] = round(d["committed"] / d["rounds"], 3)
+    if not fair and not triples:
+        return {}
+    return dict(draft_fair=fair, requests_with_triples=triples, requests_with_full_pipe_attn=complete)
+
+
 def cmd_merge(a):
     d = json.load(open(a.result))
     reqs = parse_requests(a.engine_log)
@@ -247,6 +277,7 @@ def cmd_merge(a):
     windows = slot_rates(lines(a.engine_log))
     if windows:
         eng["slot_rates"] = windows
+    eng.update(coverage(lines(a.engine_log)))
     d["engine"] = eng
     json.dump(d, open(a.out or a.result, "w"), indent=1)
     print(json.dumps(dict(label=d.get("label"), engine=eng)))

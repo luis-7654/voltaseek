@@ -1390,6 +1390,7 @@ struct WinPlan {
     unsigned seq[kMaxL] = {}, seq_b[kMaxL] = {};
     int lane_cut = 0;   // DS4_LANE_PIPE: first row of the second half, 0 for normal windows
     bool multi_finish = false;   // eager split, one decision for both workers before dispatch
+    const MaPlan* paired_attn = nullptr;  // the two-run half of a triple, shared by both ranks
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
 
@@ -2238,6 +2239,8 @@ struct Model::Impl {
     }
     bool multi_pipe = multi_pipe_env();
     bool multi_balance = lane_flag("DS4_MULTI_BALANCE");
+    bool multi_pipe_attn = lane_flag("DS4_MULTI_PIPE_ATTN");
+    MaPlan paired_plan;
     // DS4_MULTI_UNSPLIT / TLLX_LIVE_multi_unsplit=1 (off by default): every multi step runs unsplit, as before the TP2
     // pipeline - its rows' dense weights and shared experts once, its attention in one launch (DS4_MULTI_ATTN), the
     // CPU lane not hidden; the pipeline keeps solo windows.  For the A/B against the pipelined pairs
@@ -2796,7 +2799,7 @@ struct Model::Impl {
     ds4_trace::Trace gpu_trace;
     bool moe_skinny = false;
     bool index_tile128 = false;
-    bool sparse_v2 = false;    // (w7sparse) TLLX_LIVE_sparse_v2: the decode sparse attention's one-pass kernels
+    bool sparse_v2 = lane_flag("DS4_SPARSE_V2");  // also available in --multi-check before the first live reload
     // TLLX_LIVE_shared_side=0|1|2 (off by default): a decode layer's shared expert on its own stream (Dev::sx) beside
     // the routing and the routed experts - 1 from where it runs now, 2 from the FFN's norm on; the same bits (layer())
     int shared_side = 0;
@@ -2916,10 +2919,11 @@ struct Model::Impl {
         unsigned trace_every = 0;
         bool skinny_new = false;
         bool tile_new = false;
-        bool sv2_new = false;   // (w7sparse: TLLX_LIVE_sparse_v2)
+        bool sv2_new = lane_flag("DS4_SPARSE_V2");   // (w7sparse: TLLX_LIVE_sparse_v2)
         bool combine_new = lane_flag("DS4_LANE_COMBINE_SIDE");
         bool multi_finish_new = lane_flag("DS4_MULTI_FINISH");
         bool multi_balance_new = lane_flag("DS4_MULTI_BALANCE");
+        bool pipe_attn_new = lane_flag("DS4_MULTI_PIPE_ATTN");
         int sx_new = 0;         // (TLLX_LIVE_shared_side)
         int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
@@ -3094,6 +3098,8 @@ struct Model::Impl {
                 multi_finish_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_balance") == 0)
                 multi_balance_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_multi_pipe_attn") == 0)
+                pipe_attn_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_shared_side") == 0)
                 sx_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_pipefill") == 0)
@@ -3306,6 +3312,9 @@ struct Model::Impl {
             if (multi_balance != multi_balance_new)
                 std::fprintf(stderr, "ds4: TLLX_LIVE_multi_balance=%d\n", int(multi_balance_new));
             multi_balance = multi_balance_new;
+            if (multi_pipe_attn != pipe_attn_new)
+                std::fprintf(stderr, "ds4: TLLX_LIVE_multi_pipe_attn=%d\n", int(pipe_attn_new));
+            multi_pipe_attn = pipe_attn_new;
             const bool mu = mu_new >= 0 ? mu_new != 0 : multi_unsplit_env();
             if (mu != multi_unsplit) std::fprintf(stderr, "ds4: TLLX_LIVE_multi_unsplit=%d\n", int(mu));
             multi_unsplit = mu;
@@ -29168,6 +29177,14 @@ struct Model::Impl {
             else if (lane_balance) cut = lane_cost[lane_band(p0)][T].choose(T);
         }
         wp.lane_cut = lane_pipe == 1 ? cut : 0;
+        wp.paired_attn = nullptr;
+        // Triple splits are always eager. The two-run side can share launches but
+        // never change the v2 reduction tree. Adaptive v2 stays on attn_core.
+        if (multi_pipe_attn && multi_attn && wp.lane_cut && wp.nrow && multi_pipe &&
+            devs[0].mext && devs[1].mext &&
+            (!sparse_v2 || (devs[0].attn_scr.v2 && devs[1].attn_scr.v2)) &&
+            ma_triple(wp.rseq, wp.rpos, T, wp.lane_cut, g.win, paired_plan))
+            wp.paired_attn = &paired_plan;
         if (cut && !lane_pipe_said) {
             std::fprintf(stderr, "ds4: DS4_LANE_PIPE=%s active, first window %d + %d rows\n",
                          wp.lane_cut ? "1" : "stats", cut, T - cut);
@@ -30572,9 +30589,9 @@ struct Model::Impl {
 #if !defined(MAYA_USE_HIP)
                     // The peer can already be waiting at a collective.
                     // Do not wait for that worker or run CUDA teardown.
-                    if (lane_active || wplan.multi_finish) {
+                    if (lane_active || wplan.multi_finish || wplan.paired_attn) {
                         std::fprintf(stderr, "ds4: %s member %zu failed after dispatch: %s\n",
-                                     lane_active ? "split graph" : "multi finish", di,
+                                     lane_active ? "split graph" : wplan.paired_attn ? "multi attention" : "multi finish", di,
                                      errs[di].c_str());
                         std::fflush(stderr);
                         std::_Exit(kExitUnknown);
@@ -31679,10 +31696,10 @@ struct Model::Impl {
             int nmax = 0;
             for (int t = 0; t < T; ++t) {
                 cl.n[t] = lim.n[t];
-                cl.k[t] = wp.cand[l.il][t];
-                tr.n[t] = wp.cand[l.il][t] * g.cand_blk;
+                cl.k[t] = wp.cand[l.il][mp.original(t)];
+                tr.n[t] = cl.k[t] * g.cand_blk;
                 tr.k[t] = lim.k[t];
-                nmax = std::max(nmax, wp.cand[l.il][t] * g.cand_blk);
+                nmax = std::max(nmax, tr.n[t]);
             }
             index_score_rows(d.iq, d.iw, krows, g.ix_heads, g.ix_hd, T, nmax, d.cand, (int) cand_stride(),
                              g.cand_blk, cl, d.scores, ss, s);
@@ -31703,7 +31720,8 @@ struct Model::Impl {
         }
         return true;
     }
-    bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err) {
+    bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err,
+                    const ds4_lane_pipe::Half* half = nullptr) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaStream_t s = d.st;
@@ -31714,7 +31732,7 @@ struct Model::Impl {
         for (int k = 0; k < mp.nrun; ++k) {
             const MaRun& u = mp.run[k];
             rr.ring[k] = attn_seq(L0, mi, u.seq).win;
-            rr.bak[k] = spec_win ? l.ring_bak + (size_t) u.r0 * win_rb() : nullptr;
+            rr.bak[k] = spec_win ? l.ring_bak + (size_t) mp.original(u.r0) * win_rb() : nullptr;
             rr.p0[k] = l.mtp ? (long long) g.win : (long long) u.p0;   // (a block's ring: its rows as they lie)
             rr.e0[k] = u.e0;
             rr.T[k] = u.n;
@@ -31772,8 +31790,8 @@ struct Model::Impl {
         for (int k = 0; k < mp.nrun; ++k) {
             const MaRun& u = mp.run[k];
             const void* c = nullptr;
-            if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, attn_seq(L0, mi, u.seq), err, k, ar.nsel + u.r0, c, nullptr,
-                          nullptr, sel_multi))
+            if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, attn_seq(L0, mi, u.seq), err, mp.snapshot(k),
+                          ar.nsel + u.r0, c, nullptr, nullptr, sel_multi, half))
                 return false;
             for (int i = 0; i < u.n; ++i) ck.ckv[u.r0 + i] = c;
         }
@@ -31789,6 +31807,11 @@ struct Model::Impl {
             }
             iota_rows_at(d.topk, T, io, ts, s);
             sparse_attn(d.q, d.mext, d.mext, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, kKvBf16, 0, &d.attn_scr);
+        } else if (half && sparse_v2 && NHL % 16 == 0) {
+            if (!sparse_attn_v2_rows(d.q, d.mext, ck, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, d.attn_scr)) {
+                err = "DS4_MULTI_PIPE_ATTN: fixed v2 splits do not fit";
+                return false;
+            }
         } else {
             // a run's class: the kernels sparse_attn takes for it - the few-queries path for one query (1) or a few
             // (2), else (0) the packed kernel, which keeps its own launch
@@ -32077,7 +32100,11 @@ struct Model::Impl {
         }
         prof_mark(d, 9);   // (DS4_PROF: the attention's input GEMVs, q's norm, wq_b and its rotation)
         if (!trace_sub(l, half, ds4_trace::SubProj, s)) return false;
-        if (hruns) {   // (DS4_MULTI_PIPE: the half's conversations a run each, as the multi step's loop below)
+        if (hruns && wp.paired_attn && wp.paired_attn->first_row == half->row) {
+            // LaneRows already offsets topk/cand. Positions, backup rows and snapshots
+            // still refer to the full window. This split has only one TP group.
+            if (!attn_multi(L0, mi, *wp.paired_attn, wp, err, half)) return false;
+        } else if (hruns) {   // (DS4_MULTI_PIPE: the half's conversations a run each, as the multi step's loop below)
             const int* rs = wp.rseq + half->row;
             for (int t = 0, k = half->snapshot; t < T; ++k) {
                 int u = t + 1;
@@ -33200,6 +33227,7 @@ struct Model::Impl {
             st.tokens += T;
             if (wp.lane_cut && n == 2) ++st.lane_pipe_pairs;
             if (wp.multi_finish) ++st.multi_finish_steps;
+            if (wp.paired_attn) ++st.multi_pipe_attn_steps;
             if (wp.lane_cut && n > 2) ++st.multi_pipe_steps;
             if (wp.lane_cut) lane_finish(T, wp.rpos[0], wp, now_ms() - tl);
             const double ht_tick_start = host_timing ? now_ms() : 0;
