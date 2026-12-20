@@ -4095,7 +4095,8 @@ struct Model::Impl {
     int cprof_layers[2][3] = {};                // (DS4_PP_PROF: a device's flow / CPU-lane / other slices)
     // (DS4_PP_PROF: each device's host thread in the routing turn - the wait for the bounds, the stream's pumping
     //  inside it, its longest single pump, and from the bounds to the experts' first launch)
-    double pp_host_ms[2][4] = {};
+    double pp_host_ms[2][8] = {};   // ([4] [5] [6]: a hybrid layer's flow_layer on the host, the wait for the lane
+                                    //  after it, the lane's own time - the lane's member alone)
     bool pp_slab_used[2] = {};                  // (DS4_PP_PROF: DS4_AR_SLAB2 took the slab path on that device)
     std::atomic<bool> ar_slab_said{false};      // (DS4_AR_SLAB2: a group with unequal slabs reported once)
     // (a decode window is every T now - the verify windows too: under DSpark the T==1-only gate profiled
@@ -10693,6 +10694,7 @@ struct Model::Impl {
             ln.ms = now_ms() - t0;
         };
         bool ok = true;
+        double tf1 = now_ms(), pp_fl = 0;
         {
             std::thread th;
             struct Join {   // (every way out: the lane's thread joined before its state goes)
@@ -10706,7 +10708,15 @@ struct Model::Impl {
             } catch (const std::system_error&) {
                 lane();   // (no thread: the lane first, then the flow - the same sums)
             }
+            const double tf0 = now_ms();
             ok = flow_layer(d, c, L0, mi, k, T, b, err);
+            tf1 = now_ms();
+            pp_fl = tf1 - tf0;
+        }
+        if (pp_prof && d.id >= 0 && d.id < 2) {   // (DS4_PP_PROF: who waits for whom on a hybrid layer)
+            pp_host_ms[d.id][4] += pp_fl;
+            pp_host_ms[d.id][5] += now_ms() - tf1;
+            pp_host_ms[d.id][6] += ln.ms;
         }
         if (!ok) return false;
         if (!ln.ok) {
@@ -28862,13 +28872,15 @@ struct Model::Impl {
                                  x[5], x[6], x[7], x[1], x[2], x[10], cprof_layers[dv][0], x[8], cprof_layers[dv][1], x[9],
                                  x[3], x[0]);
                     const int di = devs[(size_t) dv].id;
-                    static const double none[4] = {};
+                    static const double none[8] = {};
                     const double* h = di >= 0 && di < 2 ? pp_host_ms[di] : none;
                     std::fprintf(stderr,
                                  "ds4 pp_prof CUDA%d: the attention's all-reduce + HC %.0f ms (in its total above); host "
                                  "thread: waited for the routing bounds %.0f ms (pumping the stream inside it %.0f ms, the "
-                                 "longest pump %.1f ms), from the bounds to the experts' launch %.0f ms%s\n",
-                                 devs[(size_t) dv].id, x[11], h[0], h[1], h[2], h[3],
+                                 "longest pump %.1f ms), from the bounds to the experts' launch %.0f ms; hybrid layers: "
+                                 "flow_layer on the host %.0f ms, then waited for the CPU lane %.0f ms (the lane's own "
+                                 "%.0f ms)%s\n",
+                                 devs[(size_t) dv].id, x[11], h[0], h[1], h[2], h[3], h[4], h[5], h[6],
                                  di >= 0 && di < 2 && pp_slab_used[di] ? " (DS4_AR_SLAB2: sums slab by slab)" : "");
                 }
             for (double& v : cprof_ms) v = 0;
