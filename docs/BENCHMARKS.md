@@ -302,6 +302,12 @@ DS4_LANE_PIPE=1 DS4_MULTI_PIPE=1 timeout -k 30s 30m maya-ds4 "${common[@]}" \
   --no-expert-cache --parallel 4 --multi-check --dspark on --n 128
 ```
 
+**Measured Dec 20 in production** ([data](data/2026-12-20-pair-trace/README.md), `TLLX_LIVE_gpu_trace=16` with two real
+users, `multi_graphs=0`): a paired step costs what a solo step of the same width costs (rank 0, full stream time: 6 rows
+80 ms, 8 rows 90 ms, 10+ rows 108 ms). The GPUs set the step (host posts it in ~47 ms); rank 1 waits 22–33 ms a step in
+the all-reduce for rank 0. Note: in `--parallel` serving the live-tune file is re-read only when a request starts while
+no other one runs.
+
 ### Resident TP2 benchmark
 
 Use the test CLI on isolated GPUs. The model loads once, with a read-only
