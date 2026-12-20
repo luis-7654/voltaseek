@@ -747,9 +747,8 @@ struct Dev {
     // stream (made the first time the switch is on, with its own mv scratch), its go (st -> sx) and its done (sx -> st)
     cudaStream_t sx = nullptr;
     cudaEvent_t sx_go = nullptr, sx_done = nullptr;
-    // (DS4_LANE_RESP_DMA) the CPU lane's answer of a split window's half copied into this GPU's memory while the other
-    // half computes: the copy stream, per half its post's end (st -> dma_st) and the copy's end (dma_st -> st), and
-    // per half the answer's rows (kWin x dim floats) and its flags (kWin ints)
+    // Split decode: fork after a post, join before its reduction. DS4_LANE_RESP_DMA stages the answer
+    // here, DS4_LANE_COMBINE_SIDE runs the combine here too (with or without staging).
     cudaStream_t dma_st = nullptr;
     cudaEvent_t dma_post[2] = {nullptr, nullptr}, dma_done[2] = {nullptr, nullptr};
     float* dma_part[2] = {nullptr, nullptr};
@@ -2799,6 +2798,27 @@ struct Model::Impl {
     // DS4_LANE_RESP_DMA=1 (the start's; off by default): a split window's CPU-lane answer copied into GPU memory by the
     // lead while the other half computes, the combine reading it there (run_lane_pipe); the same bits
     bool resp_dma = false;
+    bool lane_combine_side = lane_flag("DS4_LANE_COMBINE_SIDE");
+
+    // On the device's current context. Only DMA needs extra storage. A failed live enable
+    // leaves no partial set of events for the next request to reuse.
+    static void drop_response_stream(Dev& d) {
+        for (auto& e : d.dma_post) if (e) { cudaEventDestroy(e); e = nullptr; }
+        for (auto& e : d.dma_done) if (e) { cudaEventDestroy(e); e = nullptr; }
+        if (d.dma_st) { cudaStreamDestroy(d.dma_st); d.dma_st = nullptr; }
+    }
+    static bool response_stream(Dev& d) {
+        if (d.dma_st) return true;
+        if (cudaStreamCreateWithFlags(&d.dma_st, cudaStreamNonBlocking) != cudaSuccess) return false;
+        for (int h = 0; h < 2; ++h) {
+            if (cudaEventCreateWithFlags(&d.dma_post[h], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&d.dma_done[h], cudaEventDisableTiming) != cudaSuccess) {
+                drop_response_stream(d);
+                return false;
+            }
+        }
+        return true;
+    }
     int lane_workers_live = 0; // (w10lane) TLLX_LIVE_lane_workers: workers a lane pool takes tickets with (0: all)
     int reader_free_live = 0;  // (w10lane) TLLX_LIVE_reader_free: the prompt readers on CPUs no lane worker takes
     // (w10lane) TLLX_LIVE_lane_small=<gu>,<down>[,<ne>] (0: the lane_rows choice)
@@ -2891,6 +2911,7 @@ struct Model::Impl {
         bool skinny_new = false;
         bool tile_new = false;
         bool sv2_new = false;   // (w7sparse: TLLX_LIVE_sparse_v2)
+        bool combine_new = lane_flag("DS4_LANE_COMBINE_SIDE");
         int sx_new = 0;         // (TLLX_LIVE_shared_side)
         int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
@@ -3058,6 +3079,8 @@ struct Model::Impl {
                 tile_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
             else if (std::strcmp(k, "TLLX_LIVE_sparse_v2") == 0)
                 sv2_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
+            else if (std::strcmp(k, "TLLX_LIVE_lane_combine_side") == 0)
+                combine_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_shared_side") == 0)
                 sx_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_pipefill") == 0)
@@ -3203,6 +3226,22 @@ struct Model::Impl {
         }
         if (sparse_v2 != sv2_new) std::fprintf(stderr, "ds4: TLLX_LIVE_sparse_v2=%d\n", int(sv2_new));
         sparse_v2 = sv2_new;       // (w7sparse; the decode graphs recapture by live_tune_gen)
+        if (combine_new && pk.gguf && devs.size() == 2 && groups.size() == 1) {
+            Dev& lead = devs[(size_t) groups[0].mem[0]];
+            if (!lead.dma_st) {
+                int cur = 0;
+                if (cudaGetDevice(&cur) != cudaSuccess || cudaSetDevice(lead.id) != cudaSuccess ||
+                    !response_stream(lead)) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "ds4: no response stream, TLLX_LIVE_lane_combine_side stays off\n");
+                    combine_new = false;
+                }
+                (void) cudaSetDevice(cur);
+            }
+        }
+        if (lane_combine_side != combine_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_lane_combine_side=%d\n", int(combine_new));
+        lane_combine_side = combine_new;
         if (sx_new > 0 && !shared_side_streams()) sx_new = 0;   // (said there)
         if (shared_side != sx_new) std::fprintf(stderr, "ds4: TLLX_LIVE_shared_side=%d\n", sx_new);
         shared_side = sx_new;      // (the decode graphs recapture by live_tune_gen)
@@ -4411,6 +4450,7 @@ struct Model::Impl {
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             for (void* p : d.allocs) cudaFree(p);
+            drop_response_stream(d);
             if (d.st) cudaStreamDestroy(d.st);
             if (d.ev) cudaEventDestroy(d.ev);
         }
@@ -6689,13 +6729,16 @@ struct Model::Impl {
             if (!dalloc(d, d.pub_cnt, 1, err)) return false;   // (DS4_PUB_FOLD's count: zeroed)
             {   // (DS4_LANE_RESP_DMA=1: a split window's CPU-lane answers copied in on their own stream - run_lane_pipe)
                 const char* e = ds4_env("DS4_LANE_RESP_DMA");
-                if (e != nullptr && std::atoi(e) != 0 && pk.gguf) {
-                    resp_dma = true;
+                resp_dma = e != nullptr && std::atoi(e) != 0 && pk.gguf;
+                if (resp_dma || (lane_combine_side && pk.gguf && devs.size() == 2 && groups.size() == 1 && !d.mi)) {
                     CK(cudaSetDevice(d.id));
-                    CK(cudaStreamCreateWithFlags(&d.dma_st, cudaStreamNonBlocking));
+                    if (!response_stream(d)) {
+                        err = "split decode response stream";
+                        return false;
+                    }
+                }
+                if (resp_dma) {
                     for (int h = 0; h < 2; ++h) {
-                        CK(cudaEventCreateWithFlags(&d.dma_post[h], cudaEventDisableTiming));
-                        CK(cudaEventCreateWithFlags(&d.dma_done[h], cudaEventDisableTiming));
                         if (!(dalloc(d, d.dma_part[h], (size_t) kWin * D, err) && dalloc(d, d.dma_flag[h], kWin, err)))
                             return false;
                     }
@@ -30903,34 +30946,44 @@ struct Model::Impl {
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
             return true;
         };
-        // (DS4_LANE_RESP_DMA=1) the lead's half whose combine waits for the CPU lane: right after its post, on dma_st,
-        // the post's end (the half's copy buffers free - this half's last combine is before it on st), the answer's
-        // seq, then its rows and flags into this GPU's memory - while st runs the other half; its combine waits for
-        // the copy's end and reads the copy: the same floats in the same order, the same bits.  Eager windows only
-        // (a whole-window capture or fill keeps the mapped reads); any other answer (a helper's, the lane's own
-        // picks, a late part) keeps them too
-        bool dma_half[2] = {false, false};
+        // A post (including a split graph launch) has published the request and produced all combine
+        // inputs in LaneRows. Only the ordinary mapped lead response is eligible. Keep the two outputs
+        // disjoint even for inline/host-free halves: finish(B0) can overlap the early combine of A1.
+        const bool can_fork = (resp_dma || lane_combine_side) && !mi && d.dma_st && !rh_mir() &&
+                              graphs::t_mode == graphs::Mode::kEager;
+        const bool early = can_fork && lane_combine_side;
+        bool forked[2] = {};
         auto post = [&](int il, int side) {
             if (!post_launch(il, side)) return false;
-            dma_half[side] = false;
-            if (!resp_dma || d.dma_st == nullptr || mi != 0 || rh_mir() || graphs::t_mode != graphs::Mode::kEager)
-                return true;
+            forked[side] = false;
+            if (!can_fork) return true;
+            x3::WinArgs& pa = pending[side];   // local copy, never the graph bucket's arguments
+            if (early) pa.out = d.moe_out + ds4_lane_pipe::output_row(wp.lane_cut, side) * (size_t) D;
             const unsigned sq = side ? wp.seq_b[il] : wp.seq[il];
             if (sq == 0) return true;
             const int slot = (int) (sq % kRing);
-            const x3::WinArgs& pa = pending[side];
             if (pa.wait_ptr != &resps[slot].seq || pa.wait_val != sq || pa.cpu_part != &resps[slot].part[0][0] ||
                 pa.cpu_flag != resps[slot].cpu || pa.cpu_picks != nullptr || pa.T < 1 || pa.T > kWin || pa.n_embd != D)
                 return true;
             CK(cudaEventRecord(d.dma_post[side], s));
             CK(cudaStreamWaitEvent(d.dma_st, d.dma_post[side], 0));
-            wait_seq(&resps[slot].seq, sq, d.dma_st);
-            CK(cudaMemcpy2DAsync(d.dma_part[side], (size_t) D * 4, &resps[slot].part[0][0], (size_t) kMaxDim * 4,
-                                 (size_t) D * 4, (size_t) pa.T, cudaMemcpyHostToDevice, d.dma_st));
-            CK(cudaMemcpyAsync(d.dma_flag[side], resps[slot].cpu, (size_t) pa.T * sizeof(int), cudaMemcpyHostToDevice,
-                               d.dma_st));
+            if (resp_dma) {
+                wait_seq(&resps[slot].seq, sq, d.dma_st);
+                CK(cudaMemcpy2DAsync(d.dma_part[side], (size_t) D * 4, &resps[slot].part[0][0], (size_t) kMaxDim * 4,
+                                     (size_t) D * 4, (size_t) pa.T, cudaMemcpyHostToDevice, d.dma_st));
+                CK(cudaMemcpyAsync(d.dma_flag[side], resps[slot].cpu, (size_t) pa.T * sizeof(int), cudaMemcpyHostToDevice,
+                                   d.dma_st));
+                pa.wait_ptr = nullptr;
+                pa.cpu_part = d.dma_part[side];
+                pa.cpu_stride = (size_t) D;
+                pa.cpu_flag = d.dma_flag[side];
+            }
+            if (early) {
+                gg::win_combine(pa, d.dma_st, tr ? tr->half(il, side)[ds4_trace::Ready] : nullptr,
+                                tr ? &tr->valid : nullptr);
+            }
             CK(cudaEventRecord(d.dma_done[side], d.dma_st));
-            dma_half[side] = true;
+            forked[side] = true;
             return true;
         };
         auto finish = [&](int il, int side) {
@@ -30939,26 +30992,21 @@ struct Model::Impl {
             // Keep the original sum order: lane on rank 0, then TP, then
             // the residual. The next post can now overwrite this side.
             auto* m = tr ? tr->half(il, side) : nullptr;
-            x3::WinArgs ca = pending[side];
+            const x3::WinArgs& ca = pending[side];
+            const bool combined = early && forked[side];
+            const bool waited = forked[side] || ca.wait_ptr;
             if (tr) {
-                tr->waited[2 * il + side] = ca.wait_ptr != nullptr;
+                tr->waited[2 * il + side] = combined ? ds4_trace::SideWait :
+                                            waited ? ds4_trace::InlineWait : ds4_trace::NoWait;
                 tr->mark(m[ds4_trace::Finish], s);
             }
-            if (dma_half[side]) {   // (DS4_LANE_RESP_DMA: the copy's end instead of the mapped answer's seq)
-                CK(cudaStreamWaitEvent(s, d.dma_done[side], 0));
-                ca.wait_ptr = nullptr;
-                ca.cpu_part = d.dma_part[side];
-                ca.cpu_stride = (size_t) D;
-                ca.cpu_flag = d.dma_flag[side];
-                dma_half[side] = false;
-            }
-            if (tr) {
-                gg::win_combine(ca, s, pending[side].wait_ptr ? m[ds4_trace::Ready] : nullptr, &tr->valid);
-                tr->mark(m[ds4_trace::Combined], s);
-            } else gg::win_combine(ca, s);
-            window_allreduce(d, d.moe_out, part.n * D, mi, groups[0].ar, s);
+            if (forked[side]) CK(cudaStreamWaitEvent(s, d.dma_done[side], 0));
+            if (!combined)
+                gg::win_combine(ca, s, tr && waited ? m[ds4_trace::Ready] : nullptr, tr ? &tr->valid : nullptr);
+            if (tr) tr->mark(m[ds4_trace::Combined], s);
+            window_allreduce(d, ca.out, part.n * D, mi, groups[0].ar, s);
             if (tr) tr->mark(m[ds4_trace::Reduced], s);
-            hc_post(d.moe_out, d.h2 + r * H * D, d.f_post + r * 8, d.f_comb + r * 64,
+            hc_post(ca.out, d.h2 + r * H * D, d.f_post + r * 8, d.f_comb + r * 64,
                     D, H, part.n, d.h + r * H * D, s);
             if (tr) tr->mark(m[ds4_trace::Done], s);
             return true;

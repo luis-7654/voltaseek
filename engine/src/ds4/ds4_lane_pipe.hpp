@@ -60,6 +60,10 @@ inline Half half(int rows, const int* seq, int split, int side) {
     return {split, rows - split, independent ? runs(split, seq) : 0, !independent};
 }
 
+// With an early combine, two outputs can be live at once, including across layers.
+// Give the inline fallback the same layout so it cannot overwrite its neighbour.
+inline int output_row(int split, int side) { return side ? split : 0; }
+
 // Post A0, B0. Finish A0 before A1 and B0 before B1, etc. Both ranks
 // issue the same collective order, including the final drain.
 template<class Post, class Finish>
