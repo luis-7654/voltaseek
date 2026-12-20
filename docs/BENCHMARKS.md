@@ -1488,7 +1488,9 @@ applies only to solo split windows with pipelined fill enabled. Use
 `TLLX_LIVE_solo_graph_reuse=1` in the live-tune file for a window.
 Zero turns it off. Removing the line restores the startup setting.
 
-A miss with no free bucket runs the split eagerly. The next miss of that
+A miss first uses an empty bucket or reclaims an unpinned split graph from
+an earlier live-tune generation. When neither exists and the cache cannot
+grow, the split runs eagerly. The next miss of that
 exact shape within 16 eligible misses can evict a graph and capture. The
 history consumes both observations on admission. Hits still use pipelined
 fill. Cold fills, multi windows, adaptive hot journals and session swaps

@@ -522,6 +522,18 @@ static void solo_graph_reuse() {
     };
     const auto a = shape(60), b = shape(64);
     REQUIRE(!(a == b));
+    struct Bucket { lp::GraphKey key; std::vector<int> mem; };
+    std::vector<Bucket> pool{{a, {1}}, {b, {1}}, {a, {1}}};
+    const auto spare = [&](const Bucket* active) { return history.spare(pool, a.tune, active); };
+    REQUIRE(!spare(nullptr));   // every key is current
+    pool[0].key.split = 0;
+    ++pool[0].key.tune;
+    REQUIRE(!spare(nullptr));   // an ordinary bucket uses its own key
+    ++pool[1].key.tune;
+    REQUIRE(!spare(&pool[1]));  // pinned
+    REQUIRE(spare(nullptr) == &pool[1]);
+    pool[2].mem.clear();
+    REQUIRE(spare(nullptr) == &pool[2]);   // empty beats stale
     REQUIRE(history.admit(a, false));   // free bucket
     REQUIRE(!history.admit(a, true));   // full, first encounter
     auto multi = a;

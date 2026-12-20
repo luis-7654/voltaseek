@@ -30856,10 +30856,13 @@ struct Model::Impl {
         if (!hit) {
             // A solo miss can run the same split eagerly. Keep pipefill on
             // hits, including after a skipped capture. Never change multi admission.
-            if (solo_graph_reuse && !wp.nrow && lane_pf_ok()) {
-                const bool full = gwins.size() >= (size_t) wins_max() &&
-                    std::none_of(gwins.begin(), gwins.end(), [](const GraphWin& b) { return b.mem.empty(); });
-                if (!solo_history.admit(key, full)) {
+            if (solo_graph_reuse && !wp.nrow && lane_pf_ok() && gwins.size() >= (size_t) wins_max()) {
+                GraphWin* spare = solo_history.spare(gwins, key.tune, lane_active);
+                if (spare && !spare->mem.empty()) {
+                    ++st.lane_graph_evictions;
+                    drop_graph(*spare);   // new_graph will use the empty bucket
+                }
+                if (!solo_history.admit(key, spare == nullptr)) {
                     lane_skip = true;
                     return nullptr;
                 }
