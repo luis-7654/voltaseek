@@ -2660,6 +2660,7 @@ struct Model::Impl {
         bool attn_w16 = false;      // DS4_ATTN_W16: DS4_OPT15_ATTN_W16 live (a layer's attention weights decoded once)
         bool index_w16 = false;     // DS4_INDEX_W16: DS4_OPT15_INDEX_W16 live (the indexer's i_wq_b decoded once a chunk)
         bool v7_wsync = false;      // DS4_V7_WSYNC: the prompt attention kernel's phase 1 synchronised by warps
+        bool lp_skip = false;       // DS4_PP_LASTPICK_SKIP: no last_picks copy where warm_after never reads them
     } w4;
     // (w4pre) a switch's value: the live-tune file's line (Model::live_knob's map), else the environment, else def
     double w4_knob(const char* name, double def) const {
@@ -2717,6 +2718,7 @@ struct Model::Impl {
         w.attn_w16 = w4_knob("DS4_ATTN_W16", 0) != 0;
         w.index_w16 = w4_knob("DS4_INDEX_W16", 0) != 0;
         w.v7_wsync = w4_knob("DS4_V7_WSYNC", 0) != 0;
+        w.lp_skip = w4_knob("DS4_PP_LASTPICK_SKIP", 0) != 0;
         set_v7_wsync(w.v7_wsync);   // (before the run's devices start: every launch of this run alike)
         const std::string ls = w4_str("DS4_W4_LINK_GBS");
         for (size_t di = 0; di < 8; ++di) w.link_gbs[di] = di < link_meas.size() ? link_meas[di] / 1e9 : 0.0;
@@ -2744,6 +2746,9 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4 w4: DS4_ATTN_W16=%d DS4_INDEX_W16=%d - attention / indexer weights decoded to FP16 once "
                                  "a layer, not once a slab (the same values into the same GEMMs)\n",
                          (int) w.attn_w16, (int) w.index_w16);
+        if ((!w4_said || w4_gen != live_tune_gen) && w.lp_skip)
+            std::fprintf(stderr, "ds4 w4: DS4_PP_LASTPICK_SKIP=1 - no synchronous last_picks copy a layer%s\n",
+                         warm_reads() ? " (off here: warm_after reads them)" : "");
         if ((!w4_said || w4_gen != live_tune_gen) && w.v7_wsync)
             std::fprintf(stderr, "ds4 w4: DS4_V7_WSYNC=1 - the prompt attention's score phase synchronised by warps (the "
                                  "same MMAs in the same order)\n");
@@ -24779,7 +24784,10 @@ struct Model::Impl {
                 pr[e] += (uint32_t) (b[(size_t) v + 1] - b[(size_t) v]);
             }
             st.experts += (int64_t) T * k_eff;
-            if (c.flow && last) {   // (a run's last chunk: its last rows' picks, warm_after)
+            // (DS4_PP_LASTPICK_SKIP, live: not where warm_after returns before it reads them - the copy is synchronous
+            //  and, on the lane's member, waits behind the CPU lane's 53 MB input copy on the D2H engine while the
+            //  device idles after the shared expert: ~5 ms a layer, ~170 ms a 2,663-token read on GPU0)
+            if (c.flow && last && !(w4.lp_skip && !warm_reads())) {   // (a run's last chunk: its last rows' picks, warm_after)
                 const int w = std::min(T, kWarmRows);
                 L0.last_picks.resize((size_t) w * kPicks);
                 CK(cudaMemcpy(L0.last_picks.data(), c.ridx + (size_t) (T - w) * kPicks, L0.last_picks.size() * 4,
@@ -27808,6 +27816,11 @@ struct Model::Impl {
     // most).  Windows used to leave them there (the CPU lane read every pick through the cache, the last ones last);
     // the flow reads past it, and the decode's first tokens read them a page fault at a time - one V100, 64 GB of RAM,
     // Maya-S from an NVMe, after 4K tokens: 2.8 tokens/s the first 64, 8.0 the next.  Only the page cache sees it.
+    // warm_after's terms fixed for the process (its own early returns but n's): false - it never reads last_picks
+    bool warm_reads() const {
+        if (!file_experts || L.empty() || L[0].lay.fmt != gg::kFmtMXFP4) return false;
+        return !(devs.size() > 1 && std::getenv("DS4_WARM_GB") == nullptr);
+    }
     void warm_after(int n) {
         static const int wmin = std::getenv("DS4_WARM_MIN") ? std::atoi(std::getenv("DS4_WARM_MIN")) : 512;
         if (!file_experts || n < wmin || L.empty() || L[0].lay.fmt != gg::kFmtMXFP4) return;
