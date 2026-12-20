@@ -15,6 +15,23 @@ struct Half {
     bool continuation;
 };
 
+// Only one TP member waits for and adds a split half's CPU sum.
+template<class Resp>
+const Resp* reply_for(const Resp* ring, unsigned slots, unsigned seq, int member, int reader) {
+    return seq && member == reader ? ring + seq % slots : nullptr;
+}
+
+// Graph capture/refill must agree with the eager join for this exact
+// generation. A stale flag or row pointer could add a second CPU sum even
+// without a wait. Sequence zero denotes a layer with no mailbox.
+template<class Args, class Resp>
+bool valid_reply(const Args& a, const Resp* ring, unsigned slots, unsigned seq, int member, int reader) {
+    if (a.wait_val != seq) return false;
+    if (!seq || member != reader) return !a.wait_ptr && !a.cpu_flag && !a.cpu_part;
+    const auto& r = ring[seq % slots];
+    return a.wait_ptr == &r.seq && a.cpu_flag == r.cpu && a.cpu_part == r.part[0];
+}
+
 // Keep independent conversations intact. A single conversation has just
 // one compressor snapshot, even when its verify window spans both halves.
 inline int cut(int rows, const int* seq) {

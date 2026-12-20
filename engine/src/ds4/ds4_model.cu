@@ -1390,6 +1390,7 @@ struct WinPlan {
     int64_t rpos[kWin] = {};
     unsigned seq[kMaxL] = {}, seq_b[kMaxL] = {};
     int lane_cut = 0;   // DS4_LANE_PIPE: first row of the second half, 0 for normal windows
+    int lane_reader = 0;   // TP member consuming the CPU sum, fixed before reserving either half
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
 
@@ -2188,11 +2189,12 @@ struct Model::Impl {
     // self-answers (throttled at kRing/2). Do not grow pinned allocations.
     static constexpr unsigned kTags = 4 * kRing;
     static_assert(kTags >= 2 * kMaxL + kRing);
-    struct LaneTag { short layer, cut; };
+    struct LaneTag { short layer; uint8_t cut, reader; };   // reader for per-device DMA accounting
+    static_assert(kWin <= 255);
     std::atomic<LaneTag> layer_of[kTags];
-    unsigned reserve_lane(int il, int cut = 0) {
+    unsigned reserve_lane(int il, int cut = 0, int reader = 0) {
         const unsigned seq = ++seq_issued;
-        layer_of[seq % kTags].store({(short) il, (short) cut}, std::memory_order_release);
+        layer_of[seq % kTags].store({(short) il, (uint8_t) cut, (uint8_t) reader}, std::memory_order_release);
         return seq;
     }
     int lane_pipe = [] {
@@ -2321,6 +2323,7 @@ struct Model::Impl {
         const char* v = ds4_env(name);
         return v && !std::strcmp(v, "1");
     }
+    bool lane_balance_decode = lane_flag("DS4_LANE_BALANCE_DECODE");
     bool lane_session = false, lane_move = true, lane_balance = false, lane_hot = false;
     bool lane_skip = false, lane_hit = false;
     int lane_test_cut = 0;
@@ -2797,7 +2800,7 @@ struct Model::Impl {
     // the routing and the routed experts - 1 from where it runs now, 2 from the FFN's norm on; the same bits (layer())
     int shared_side = 0;
     // DS4_LANE_RESP_DMA=1 (the start's; off by default): a split window's CPU-lane answer copied into GPU memory by the
-    // lead while the other half computes, the combine reading it there (run_lane_pipe); the same bits
+    // reader while the other half computes, the combine reading it there (run_lane_pipe); the same bits
     bool resp_dma = false;
     int lane_workers_live = 0; // (w10lane) TLLX_LIVE_lane_workers: workers a lane pool takes tickets with (0: all)
     int reader_free_live = 0;  // (w10lane) TLLX_LIVE_reader_free: the prompt readers on CPUs no lane worker takes
@@ -2882,7 +2885,7 @@ struct Model::Impl {
         live_tune_mtime = mt;
         live_tune_size = sz;
         bool hc_new = false, pair_new = false, sign_new = false;
-        auto enabled_n8 = [](const char* v) {
+        auto enabled_one = [](const char* v) {
             return v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
         };
         std::unordered_map<std::string, std::string> extra;
@@ -2892,6 +2895,7 @@ struct Model::Impl {
         bool tile_new = false;
         bool sv2_new = false;   // (w7sparse: TLLX_LIVE_sparse_v2)
         int sx_new = 0;         // (TLLX_LIVE_shared_side)
+        bool balance_decode_new = lane_flag("DS4_LANE_BALANCE_DECODE");
         int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
         int mg_new = -1;          // (TLLX_LIVE_multi_graphs; -1: DS4_MULTI_GRAPHS)
@@ -3016,9 +3020,9 @@ struct Model::Impl {
                 xw_chunks = std::atoi(v);
             else if (std::strcmp(k, "DS4_XW_SUB") == 0 || std::strcmp(k, "MAYA_DS4_XW_SUB") == 0)
                 xw_sub = std::atoi(v);
-            else if (std::strcmp(k, "TLLX_LIVE_n8_hc") == 0) hc_new = enabled_n8(v);
-            else if (std::strcmp(k, "TLLX_LIVE_n8_pair") == 0) pair_new = enabled_n8(v);
-            else if (std::strcmp(k, "TLLX_LIVE_n8_sign") == 0) sign_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_n8_hc") == 0) hc_new = enabled_one(v);
+            else if (std::strcmp(k, "TLLX_LIVE_n8_pair") == 0) pair_new = enabled_one(v);
+            else if (std::strcmp(k, "TLLX_LIVE_n8_sign") == 0) sign_new = enabled_one(v);
             else if (std::strcmp(k, "DS4_XW_CHECK") == 0 || std::strcmp(k, "MAYA_DS4_XW_CHECK") == 0)
                 xw_check = std::atoi(v);
             else if (std::strcmp(k, "DS4_XW_MIN_GAIN") == 0 || std::strcmp(k, "MAYA_DS4_XW_MIN_GAIN") == 0)
@@ -3060,6 +3064,8 @@ struct Model::Impl {
                 sv2_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
             else if (std::strcmp(k, "TLLX_LIVE_shared_side") == 0)
                 sx_new = std::max(0, std::min(2, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_lane_balance_decode") == 0)
+                balance_decode_new = enabled_one(v);
             else if (std::strcmp(k, "TLLX_LIVE_lane_pipefill") == 0)
                 pf_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_graph_wins") == 0) {
@@ -3207,6 +3213,9 @@ struct Model::Impl {
         if (shared_side != sx_new) std::fprintf(stderr, "ds4: TLLX_LIVE_shared_side=%d\n", sx_new);
         shared_side = sx_new;      // (the decode graphs recapture by live_tune_gen)
         {   // (w9host; between requests: no window runs)
+            if (balance_decode_new != lane_balance_decode)
+                std::fprintf(stderr, "ds4: TLLX_LIVE_lane_balance_decode=%d\n", int(balance_decode_new));
+            lane_balance_decode = balance_decode_new;
             const bool pf = pf_new >= 0 ? pf_new != 0 : lane_pf_env();
             if (pf != lane_pf) std::fprintf(stderr, "ds4: TLLX_LIVE_lane_pipefill=%d\n", int(pf));
             lane_pf = pf;
@@ -6701,7 +6710,7 @@ struct Model::Impl {
                     }
                     if (di == 0)
                         std::fprintf(stderr, "ds4: DS4_LANE_RESP_DMA=1: a split window's CPU-lane answers copied into "
-                                             "the lead GPU's memory beside the other half (%zu KB a device)\n",
+                                             "the reading GPU's memory beside the other half (%zu KB a device)\n",
                                      (size_t) 2 * kWin * (D * 4 + 4) / 1024);
                 }
             }
@@ -21692,7 +21701,7 @@ struct Model::Impl {
                     if (sample) sample->report(l.il, nslots, (int) ents.size(), tc, stop);
                     st.cpu_experts += nslots;
                     if (l.mtp) st.draft_cpu += nslots;
-                    dma_add(devs[(size_t) l.dev].id, 2, (size_t) T * (size_t) g.dim * 4);   // DS4_DSTEST_DMA_TRACE: the lane's answer
+                    dma_add(devs[(size_t) member(l, tag.reader).dev].id, 2, (size_t) T * (size_t) g.dim * 4);
                 }
                 if (lc >= 0) lane_answer(ln_cls[(size_t) lc], lt);
                 if (hon) {
@@ -29088,6 +29097,7 @@ struct Model::Impl {
             else if (lane_balance) cut = lane_cost[lane_band(p0)][T].choose(T);
         }
         wp.lane_cut = lane_pipe == 1 ? cut : 0;
+        wp.lane_reader = wp.lane_cut && lane_balance_decode ? 1 : 0;
         if (cut && !lane_pipe_said) {
             std::fprintf(stderr, "ds4: DS4_LANE_PIPE=%s active, first window %d + %d rows\n",
                          wp.lane_cut ? "1" : "stats", cut, T - cut);
@@ -29113,8 +29123,8 @@ struct Model::Impl {
             }
             wp.seq[il] = wp.seq_b[il] = 0;
             if (wp.async && !host_free(l) && !away(il)) {
-                wp.seq[il] = reserve_lane(il, lane_pipe == 2 ? cut : 0);
-                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il);
+                wp.seq[il] = reserve_lane(il, lane_pipe == 2 ? cut : 0, wp.lane_reader);
+                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il, 0, wp.lane_reader);
             }
         }
     }
@@ -30657,9 +30667,8 @@ struct Model::Impl {
                 CK(cudaStreamEndCapture(d.st, &m.g));
             }
             const unsigned seq = side ? wp.seq_b[il] : wp.seq[il];
-            const unsigned* wait = !d.mi && seq ? &resps[seq % kRing].seq : nullptr;
             if (!ok || d.ar_seq != generation || journal.bad || journal.e.empty() ||
-                w.pending[i].wait_val != seq || w.pending[i].wait_ptr != wait) return false;
+                !ds4_lane_pipe::valid_reply(w.pending[i], resps, kRing, seq, d.mi, wp.lane_reader)) return false;
             if (hit) {
                 const double hr = hton ? now_ms() : 0;
                 const bool rf = m.x && graphs_refill(m, journal, true);
@@ -30812,8 +30821,8 @@ struct Model::Impl {
         graphs::t_journal = nullptr;
         if (hton) ht.fill[di] += now_ms() - hf, ht.ent[di] += (long) m.jr.e.size();
         const unsigned seq = side ? wp.seq_b[il] : wp.seq[il];
-        const unsigned* wait = !d.mi && seq ? &resps[seq % kRing].seq : nullptr;
-        ok = ok && d.ar_seq == ar + 1 && !m.jr.bad && !m.jr.e.empty() && pa.wait_val == seq && pa.wait_ptr == wait &&
+        ok = ok && d.ar_seq == ar + 1 && !m.jr.bad && !m.jr.e.empty() &&
+             ds4_lane_pipe::valid_reply(pa, resps, kRing, seq, d.mi, wp.lane_reader) &&
              gg::launch_errors() == before;
         if (ok && lane_refuse && di == 1 && il == g.nl / 2 && side == 1) ok = false;   // (lane_pipe_check's refusal:
                                                                                        //  a rank refused mid-window)
@@ -30903,7 +30912,7 @@ struct Model::Impl {
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
             return true;
         };
-        // (DS4_LANE_RESP_DMA=1) the lead's half whose combine waits for the CPU lane: right after its post, on dma_st,
+        // (DS4_LANE_RESP_DMA=1) the reader's half whose combine waits for the CPU lane: right after its post, on dma_st,
         // the post's end (the half's copy buffers free - this half's last combine is before it on st), the answer's
         // seq, then its rows and flags into this GPU's memory - while st runs the other half; its combine waits for
         // the copy's end and reads the copy: the same floats in the same order, the same bits.  Eager windows only
@@ -30913,7 +30922,7 @@ struct Model::Impl {
         auto post = [&](int il, int side) {
             if (!post_launch(il, side)) return false;
             dma_half[side] = false;
-            if (!resp_dma || d.dma_st == nullptr || mi != 0 || rh_mir() || graphs::t_mode != graphs::Mode::kEager)
+            if (!resp_dma || d.dma_st == nullptr || mi != wp.lane_reader || rh_mir() || graphs::t_mode != graphs::Mode::kEager)
                 return true;
             const unsigned sq = side ? wp.seq_b[il] : wp.seq[il];
             if (sq == 0) return true;
@@ -30936,8 +30945,8 @@ struct Model::Impl {
         auto finish = [&](int il, int side) {
             const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
             const size_t r = part.row;
-            // Keep the original sum order: lane on rank 0, then TP, then
-            // the residual. The next post can now overwrite this side.
+            // The reader consumes the answer before TP. Neither rank can
+            // get past that reduction and reuse the slot before the read.
             auto* m = tr ? tr->half(il, side) : nullptr;
             x3::WinArgs ca = pending[side];
             if (tr) {
@@ -32247,15 +32256,19 @@ struct Model::Impl {
                 wa.n_groups = d.n_groups;
                 wa.plan_ptr = d.plan_ptr;
                 wa.plan_w = d.rw;
-                wa.cpu_part = lead && !late ? &resps[slot].part[0][0] : nullptr;
+                // Only split posts defer their combine. The lead above always publishes,
+                // including self-answers. Both devices map the same portable response ring.
+                const Resp* reply = pending ? ds4_lane_pipe::reply_for(resps, kRing, sq, mi, wp.lane_reader)
+                                            : (lead && !late ? resps + slot : nullptr);
+                wa.cpu_part = reply ? reply->part[0] : nullptr;
                 wa.cpu_stride = kMaxDim;
-                wa.cpu_flag = lead && !late ? resps[slot].cpu : nullptr;
+                wa.cpu_flag = reply ? reply->cpu : nullptr;
                 if ((lead || lane_m) && lane_picks != nullptr) {
                     wa.cpu_picks = lane_pick_member(slot, mi);
                     wa.cpu_pick_stride = (size_t) D;
                     wa.cpu_pmask = resps[slot].pmask;
                 }
-                wa.wait_ptr = (lead && !late) || lane_m ? &resps[slot].seq : nullptr;
+                wa.wait_ptr = reply || lane_m ? &resps[slot].seq : nullptr;
                 wa.wait_val = sq;
                 if (lead && helper_direct_on(l)) {   // (DS4_HELPER_DIRECT: wait directly on helper_flags, skip CPU bounce)
                     wa.wait_ptr = helper_flags + kRing + slot;

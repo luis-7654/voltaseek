@@ -146,6 +146,46 @@ wall time per round, CPU lane time and throughput separately for solo and pairs.
 Compare against eager and normal graph-enabled controls. A hang, a different
 logit, missing coverage or a throughput regression blocks adoption.
 
+### Split decode with the CPU reply on rank 1
+
+`DS4_LANE_BALANCE_DECODE=1` (default off, `MAYA_` spelling takes precedence) moves the
+reply to TP member 1 for both halves of a `DS4_LANE_PIPE=1` window. In the file
+selected by `DS4_LIVE_TUNE`, `TLLX_LIVE_lane_balance_decode=0` or `1` overrides
+the environment between requests. Remove the line and reload to restore the
+environment value. This is independent of `DS4_LANE_BALANCE` (where to cut).
+Prefill, unsplit windows and layers without a mailbox keep their old paths.
+
+Rank 0 still publishes each request. Rank 1 waits on the same portable host
+ring and reads the row flags and weighted CPU sums before the MoE all-reduce.
+With `DS4_LANE_RESP_DMA=1` the reader instead stages them on its existing copy
+stream. The main stream waits for the copy event. The reduction keeps the
+publisher from reusing a slot before the reader finishes.
+
+For a flagged row let V0 and V1 be the local routed FMA sums, S0 and S1 the
+shared outputs, C the CPU sum. Each + rounds to FP32. Off retains
+`((V0 + C) + S0) + (V1 + S1)`. On computes `(V0 + S0) + ((V1 + C) + S1)`.
+This can change logits and even tokens. Rows without CPU work skip C.
+
+1. On isolated GPUs run [GPU verification](#gpu-verification) with fixed
+   placement, first off against the original build, then on. Include eager,
+   capture, replay, pipefill, ring wrap, asymmetric pairs and rollback. Enable
+   paired graphs for the replay checks. Off must match exactly. On, keep
+   the strict checks intact. A byte mismatch in `--lane-pipe-check` against
+   unsplit can stop it early. Record the first mismatch and compare full
+   logits (finite values, max absolute error and top-1), taps, greedy IDs,
+   accepted drafts and next tokens after rollback on fixed inputs. Require
+   identical tokens solo and paired and bitwise repeatability within the
+   candidate across eager and replay. Investigate any divergence, missing
+   coverage, hang or fallback before adoption.
+2. In one warm process use A/B/A/B (reader 0/1/0/1) with
+   `TLLX_LIVE_gpu_trace=16`, `TLLX_LIVE_multi_graphs=0` and DMA off. Warm
+   up again after each reload. Hold prompts, seeds, placement and draft
+   widths fixed. Compare wall ms per round, accepted tokens, and full-stream
+   `wait`, `combine` and `tp` by rank, mode and row count for solo and pairs.
+   Rank 0's lane wait should vanish. Rank 1's `tp` includes both reductions
+   and peer stalls, so check both ranks for a shift in waiting. Repeat
+   separately with DMA enabled at startup.
+
 ### Split CUDA graphs on two V100s
 
 Issue [#12](https://github.com/luis-7654/voltaseek/issues/12) is experimental.

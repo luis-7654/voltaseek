@@ -45,6 +45,54 @@ static void schedule(int layers) {
     REQUIRE(done[0] == layers - 1 && done[1] == layers - 1);
 }
 
+static void split_replies() {
+    struct Reply { unsigned seq; int cpu[2]; float part[2][4]; } ring[64]{};
+    struct Args { unsigned wait_val; const unsigned* wait_ptr; const int* cpu_flag; const float* cpu_part; };
+    for (int reader : {0, 1}) {
+        for (unsigned seq : {0u, 63u, 64u, 65u, 127u, 128u}) {
+            int waits = 0;
+            for (int mi : {0, 1}) {
+                const auto* r = lp::reply_for(ring, 64, seq, mi, reader);
+                REQUIRE(r == (seq && mi == reader ? &ring[seq % 64] : nullptr));
+                waits += r != nullptr;
+                Args a{seq, r ? &r->seq : nullptr, r ? r->cpu : nullptr, r ? r->part[0] : nullptr};
+                REQUIRE(lp::valid_reply(a, ring, 64, seq, mi, reader));
+                REQUIRE(!lp::valid_reply(a, ring, 64, seq + 64, mi, reader));
+                if (seq) REQUIRE(!lp::valid_reply(a, ring, 64, seq, mi, 1 - reader));
+                auto& stale = ring[(seq + 1) % 64];
+                auto bad = a;
+                bad.cpu_flag = stale.cpu;
+                REQUIRE(!lp::valid_reply(bad, ring, 64, seq, mi, reader));
+                bad = a;
+                bad.cpu_part = stale.part[0];
+                REQUIRE(!lp::valid_reply(bad, ring, 64, seq, mi, reader));
+                bad = a;
+                bad.wait_ptr = &stale.seq;
+                REQUIRE(!lp::valid_reply(bad, ring, 64, seq, mi, reader));
+            }
+            REQUIRE(waits == (seq != 0));
+        }
+    }
+
+    // One CPU contribution before each reader's shared expert and TP.
+    // 2^24 + 1 rounds to 2^24, while -2^24 + 1 is exact.
+    ring[1].cpu[0] = 1;
+    ring[1].part[0][0] = 1.f;
+    auto sum = [&](int reader, int row, float v0, float v1) {
+        float v[] = {v0, v1};
+        for (int mi : {0, 1}) {
+            const auto* r = lp::reply_for(ring, 64, 1, mi, reader);
+            if (r && r->cpu[row]) v[mi] += r->part[row][0];
+        }
+        return v[0] + v[1];
+    };
+    for (int reader : {0, 1}) {
+        REQUIRE(sum(reader, 0, 2.f, 3.f) == 6.f);
+        REQUIRE(sum(reader, 1, 2.f, 3.f) == 5.f);
+        REQUIRE(sum(reader, 0, 16777216.f, -16777216.f) == float(reader));
+    }
+}
+
 static void graph_keys() {
     auto key = [](int split, int pa, int pb, bool mailbox = true) {
         lp::GraphKey k{6, split, 0, 0, 1, true, true, 12, {}};
@@ -316,6 +364,7 @@ static void multi_test() {
 }
 
 int main() {
+    split_replies();
     multi_test();
     trace_test();
     trace_parts_test();
