@@ -255,8 +255,8 @@ L 601.143082 162.816
    </g>
    <g id="patch_7">
     <path d="M 178.848 185.598726 
-L 485.011934 185.598726 
-L 485.011934 169.17397 
+L 501.059148 185.598726
+L 501.059148 169.17397
 L 178.848 169.17397 
 z
 " clip-path="url(#p9f383abb6b)" style="fill: #338ced"/>
@@ -270,13 +270,13 @@ z
 " clip-path="url(#p9f383abb6b)" style="fill: url(#h4a83aea752); stroke: #338ced; stroke-width: 1.2; stroke-linejoin: miter"/>
    </g>
    <g id="text_22">
-    <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #efefef" x="490.576094" y="179.984395" transform="rotate(-0 490.576094 179.984395)">69–76 tok/s</text>
+    <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #efefef" x="506.623308" y="179.984395" transform="rotate(-0 506.623308 179.984395)">76.3 tok/s</text>
    </g>
    <g id="text_23">
     <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #efefef" x="564.477734" y="206.475937" transform="rotate(-0 564.477734 206.475937)">2 × 45 tok/s</text>
    </g>
    <g id="text_24">
-    <text style="font-weight: 700; font-size: 11.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #efefef" x="178.848" y="156.816" transform="rotate(-0 178.848 156.816)">Decode, two users (total)</text>
+    <text style="font-weight: 700; font-size: 11.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #efefef" x="178.848" y="156.816" transform="rotate(-0 178.848 156.816)">Decode, two users (warm benchmark total)</text>
    </g>
   </g>
   <g id="axes_3">

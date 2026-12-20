@@ -15,36 +15,37 @@ Two Tesla V100 16 GB · two Xeon E5-2680 v4 (Broadwell) · 160 GB DDR4 · one HP
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
-  <img alt="December 17 baseline vs. goal. Decode one user: stock engine 20–23 tok/s, voltaseek 42–45, goal 75–90. Decode two users total: voltaseek 69–76 tok/s (69 sustained with two real coding agents, 76 in the warm benchmark), goal 2 × 45. Prefill on an agent turn with a cache hit: ~720 tok/s, goal at least 1,000. Long read of ~180K tokens: ~1,000 tok/s, goal at least 1,500." src="assets/speed-light.svg">
+  <img alt="December 17 baseline vs. goal. Decode one user: stock engine 20–23 tok/s, voltaseek 42–45, goal 75–90. Decode two users total: voltaseek 76.3 tok/s in the warm benchmark, goal 2 × 45. Prefill on an agent turn with a cache hit: ~720 tok/s, goal at least 1,000. Long read of ~180K tokens: ~1,000 tok/s, goal at least 1,500." src="assets/speed-light.svg">
 </picture>
 
 The chart shows the Dec 17 baseline and goals. [Dec 18 measurements and CSVs](docs/results/2026-12-18/README.md) cover 20 warm blocks, 12 fixed-token traces and 24 greedy checks. At 8k the fixed XS2 controls reached **46.41 and 50.91 tok/s** solo. The combined policy reached **53.05 tok/s** across two warm requests versus **41.96** for the warm control, including prompt reads. Repeat this pair comparison before rollout.
 
 ## Current speed vs. goal
 
-Updated with every production change. Engine-side medians from the warm agent benchmark (`agent_bench.py`, greedy,
-fixed seeds, three repeats after a discarded warm-up) on the production box. Single user unless stated.
+**Dec 20, 21:00 UTC.** Production runs [93cb04c](docs/PRODUCTION.md) with three 262144-token slots.
+The [new measurements](docs/data/2026-12-20-slots/README.md) use synthetic Python tasks on the internal
+bridge. The simultaneous rate includes only complete five-second intervals with all three streams active.
 
-| | Now | Goal | Range of earlier warm runs |
-|---|---|---|---|
-| Decode, thinking | **43.5 tok/s** | 75–90 tok/s | 44.3–49.1 |
-| Decode, code answers | **60.0 tok/s** | 75–90 tok/s | 61.4–63.8 |
-| Decode, edits (high draft acceptance) | **105 tok/s** | — | 106–108 |
-| Decode step (round) / [CPU lane](docs/BENCHMARKS.md#ein-token-auf-broadwell-19122026) | **86 ms / 40 ms** | — | 82–93 ms / 39–43 ms |
-| Prefill | **859 tok/s** | ≥ 1,000 tok/s | 840–856 |
-| Decode, two users total | 69–76 tok/s | 2 × 45 tok/s | Dec 17 |
+| Workload | Measured | Goal | Sample |
+|---|---:|---:|---|
+| Solo Python, production settings | **59.9 tok/s** | 75–90 tok/s | 4 × 320 tokens, 64.56 ms/round, 3.87 tokens/round |
+| Three Python tasks, simultaneous total | **84.7 tok/s** | 120–150 tok/s | 3 × 512 tokens, 143.52 ms/round, 4.16 tokens/round |
+| Slowest five-second slot rate, same run | **23.2 tok/s** | 40–50 tok/s each | All three reached 40 in 0 of 3 intervals |
+| Three mixed tasks, diagnostic with FLy off | 67.6 tok/s total | 120–150 tok/s | 2 runs, 4 complete intervals |
 
-"Now" = production with `MAYA_DS4_IQ1_PF=1`, measured warm on Dec 19, 08:28–08:34 UTC. The range comes from two warm
-runs of the previous build on two different restarts the same night. Expert placement changes with every restart and
-moves these numbers by up to ±10 %, so a single run cannot show a 4 % CPU-lane gain. In one process, `iq1_pf` cut lane
-time by 4.1 % ([details](docs/BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026)).
+The last warm agent benchmark on Dec 19 used a different mix, greedy decoding and
+three repeats. It measured 43.5 tok/s thinking, 60.0 on code answers, 105 on edits,
+86 ms per round, 40 ms CPU lane and 859 tok/s prefill (goal ≥1,000).
+The [Dec 17 resident two-user benchmark](docs/BENCHMARKS.md#tp2-decode-pipeline)
+reached 76.3 tok/s. Adding the two production request averages from that day
+overstated the duration of their overlap.
 
 **Since Dec 19, 10:20 UTC** production also carries a GPU step trace and a live draft switch (both off). The trace shows
 where a step goes: attention 44 %, VRAM experts 21 %, routing/combine/TP 27 %, waiting for the CPU lane under 4 %. The
 lane is no longer the bottleneck; next are faster V100 kernels for attention, MoE and the all-reduce
 ([details](docs/BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026)).
 
-**Since Dec 19, 17:23 UTC** production runs `cl3-9b37ff057a4a`, built from `main`'s engine tree: the bit-exact
+**On Dec 19 at 17:23 UTC** production ran `cl3-9b37ff057a4a`, built from `main`'s engine tree: the bit-exact
 Q6_K repack and a fixed prompt ring (`DS4_Q6K_REPACK=1`, `DS4_RING_MB=26,392`), live since 15:40 / 17:25 UTC the
 indexer's 128-key tiles, the Night8 HC combine, the one-row-per-warp Q6_K GEMV (all bit-identical) and sparse attention
 v2 (FP32 reorder, not bit-identical). GPU step 65.3 → 59.8 ms, attention 32.2 → 25.2 ms. **The headline measure is now
@@ -54,13 +55,13 @@ ms per decode round** (tok/s moves ±20 % with the draft acceptance alone): thin
 
 **Where help counts now** · faster V100 (sm_70) kernels for attention, VRAM experts and the all-reduce ([Phase 4](docs/ROADMAP.md#phase-4-gpu-side-and-drafting-current-priority-since-dec-19)). The CPU-lane project ([#13](https://github.com/luis-7654/voltaseek/issues/13)) is parked: since the decode pipeline the lane is no longer on the critical path.
 
-The model is ~140 GB at ~1.7 bits/weight (unsloth `UD-IQ1_M`). Only 32 GB fit in VRAM, so most experts live in system RAM and are computed by a **CPU expert lane** on two 2016 Xeons, while the GPUs run attention, the shared expert and the hottest ~10 % of routed experts. Since Dec 17 a decode pipeline overlaps the two: the lane runs while the GPUs work, so the GPU side sets the step today. Everything else in this repo is about making that split fast: kernels, placement, overlap, speculative decoding, caching for agent workloads, and correctness under two concurrent users.
+The model is ~140 GB at ~1.7 bits/weight (unsloth `UD-IQ1_M`). Only 32 GB fit in VRAM, so most experts live in system RAM and are computed by a **CPU expert lane** on two 2016 Xeons, while the GPUs run attention, the shared expert and the hottest ~10 % of routed experts. Since Dec 17 a decode pipeline overlaps the two: the lane runs while the GPUs work, so the GPU side sets the step today. Everything else in this repo is about making that split fast: kernels, placement, overlap, speculative decoding, caching for agent workloads, and correctness under three concurrent users.
 
-voltaseek is a fork of [Project Maya](https://github.com/mw00/project-maya) (v1.2.17) specialised for one model on one kind of box. It serves real traffic: Claude Code, agents, long contexts, two users at once.
+voltaseek is a fork of [Project Maya](https://github.com/mw00/project-maya) (v1.2.17) specialised for one model on one kind of box. It serves real traffic: Claude Code, agents, long contexts, up to three users at once.
 
 ## Where the time goes
 
-**Today (Dec 19, GPU step trace on production, 6 warm replays).** A decode step takes 84 ms and yields 3.77 tokens.
+**Dec 19 GPU step trace on production, 6 warm replays.** A decode step takes 84 ms and yields 3.77 tokens.
 The host waits 61 ms of it for the GPUs, 17 ms go to dispatch, 4 ms to the drafter. Of the GPUs' 58 ms sync time:
 
 | Section | ms a step | Share |
@@ -128,7 +129,7 @@ Volta (sm_70) needs CUDA 12.x. CI builds `maya-ds4` for sm_70 on every push ([.g
 
 ## Status
 
-Production (Dec 19) uses fixed placement, XS2, IQ1x, selective IQ2, the TP2 pipeline, eight shared CUDA graph buckets, persistent shared starts with learned reminders and `iq1_pf` for one-token IQ1_S rows. Main includes additional default-off experiments. Session migration and restore consistency need [further investigation](docs/BUGS.md#greedy-divergence).
+Production (Dec 20) uses fixed placement, XS2, IQ1x, selective IQ2, the TP2 pipeline, eight shared CUDA graph buckets, persistent shared starts with learned reminders and `iq1_pf` for one-token IQ1_S rows. Main includes additional default-off experiments. Session migration and restore consistency need [further investigation](docs/BUGS.md#greedy-divergence).
 
 ## License
 
