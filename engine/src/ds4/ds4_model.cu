@@ -2220,6 +2220,9 @@ struct Model::Impl {
     int lane_pf_bad[2] = {0, 0};         // [rank] a post refused: the rest of that rank's posts eager
     long lane_pf_launched[2] = {0, 0};   // [rank] graphs launched this window
     int graph_wins_live = 0;             // (w9host) TLLX_LIVE_graph_wins=N: the graph buckets (8 .. 64; 0: the start's)
+    // TP2 split posts only. Bit 0 moves publication to rank 1, bit 1 overlaps KV with Q-B on rank 0.
+    const int tp_balance_start = ds4_lane_pipe::balance_mode(ds4_env("DS4_TP_BALANCE"));
+    int tp_balance = tp_balance_start;
     // DS4_MULTI_GRAPHS / TLLX_LIVE_multi_graphs=0|1|2 (ds4_multi_graphs.hpp): a multi step's split windows - 1 (the
     // default, as before) captures every new shape, 0 runs them eager, 2 replays resident multi buckets and captures a
     // shape once it recurred, never in place of a solo bucket.  The same launches whichever way: the same output
@@ -2915,6 +2918,7 @@ struct Model::Impl {
         int sx_new = 0;         // (TLLX_LIVE_shared_side)
         int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
+        int balance_new = tp_balance_start;
         int mg_new = -1;          // (TLLX_LIVE_multi_graphs; -1: DS4_MULTI_GRAPHS)
         int mp_new = -1;          // (TLLX_LIVE_multi_pipe; -1: DS4_MULTI_PIPE)
         int mu_new = -1;          // (TLLX_LIVE_multi_unsplit; -1: DS4_MULTI_UNSPLIT)
@@ -3089,6 +3093,8 @@ struct Model::Impl {
                 const int n = std::atoi(v);
                 wins_new = n > 0 ? std::max(8, std::min(64, n)) : 0;
             } else if (std::strcmp(k, "TLLX_LIVE_host_timing") == 0) ht_new = ds4_trace::interval(v);
+            else if (std::strcmp(k, "TLLX_LIVE_tp_balance") == 0)
+                balance_new = ds4_lane_pipe::balance_mode(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_graphs") == 0) mg_new = ds4_multi_graphs::parse(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_pipe") == 0)
                 mp_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
@@ -3261,6 +3267,8 @@ struct Model::Impl {
             ht_every = ht_new;
             if (poll_new != head_poll_us) std::fprintf(stderr, "ds4: TLLX_LIVE_head_poll_us=%d\n", poll_new);
             head_poll_us = poll_new;
+            if (tp_balance != balance_new) std::fprintf(stderr, "ds4: TLLX_LIVE_tp_balance=%d\n", balance_new);
+            tp_balance = balance_new;   // live_tune_gen separates split graphs with different dependencies and publishers
             const int mg = mg_new >= 0 ? mg_new : ds4_multi_graphs::env_mode();
             if (mg != multi_graphs) {
                 std::fprintf(stderr, "ds4: TLLX_LIVE_multi_graphs=%d\n", mg);
@@ -29134,6 +29142,8 @@ struct Model::Impl {
         if (cut && !lane_pipe_said) {
             std::fprintf(stderr, "ds4: DS4_LANE_PIPE=%s active, first window %d + %d rows\n",
                          wp.lane_cut ? "1" : "stats", cut, T - cut);
+            if (tp_balance && wp.lane_cut)
+                std::fprintf(stderr, "ds4: split TP balance mode %d\n", tp_balance);
             lane_pipe_said = true;
         }
         for (int il = 0; il < g.nl; ++il) {
@@ -31165,6 +31175,9 @@ struct Model::Impl {
     // with the trace on: no events, no graph nodes otherwise; a fill keeps the nodes its capture recorded.
     bool trace_sub(const Layer& l, const ds4_lane_pipe::Half* half, int upto, cudaStream_t s, bool begin = false) {
         if (!half || !gpu_trace.active || graphs::t_mode == graphs::Mode::kFill) return true;
+        // A parallel KV chain has no ordered sub-interval on st. Its join closes SubWin
+        // and backfills the remaining marks through SubKv together on the main stream.
+        if (s != devs[(size_t) l.dev].st) return true;
         auto& tr = gpu_trace.rank[l.dev];
         if (begin) tr.sub_next = 0;
         return tr.sub_marks(l.il, half->row != 0, upto, s, graphs::t_mode == graphs::Mode::kCapture);
@@ -31464,9 +31477,10 @@ struct Model::Impl {
     // (a verify window - spec_win - keeps its backups at its rows r0 .. of the ring's and the compressor's rows, and
     //  the compressor's state in snapshot `snap`: a multi step's windows each their own)
     bool attn_core(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
-                   std::string& err, int snap = 0, const ds4_lane_pipe::Half* half = nullptr) {
+                   std::string& err, int snap = 0, const ds4_lane_pipe::Half* half = nullptr,
+                   bool kv_side = false) {
         const int original = r0 + (half ? half->row : 0);
-        cudaStream_t s = d.st;
+        cudaStream_t s = kv_side ? d.st2 : d.st;
         const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         float* q = d.q + (size_t) r0 * HQ;
@@ -31517,7 +31531,14 @@ struct Model::Impl {
         }
         const void* ckv = nullptr;
         int ckv_fmt = kKvFp4;
-        if (!attn_sel(l, mi, d, p0, T, r0, wp, A, err, snap, ar.nsel, ckv, nullptr, nullptr, false, half)) return false;
+        if (!attn_sel(l, mi, d, p0, T, r0, wp, A, err, snap, ar.nsel, ckv, s, nullptr, false, half)) return false;
+        if (kv_side) {
+            if (graphs::t_mode != graphs::Mode::kFill) {
+                CK(cudaEventRecord(d.ol_done, s));
+                CK(cudaStreamWaitEvent(d.st, d.ol_done, 0));
+            }
+            s = d.st;   // sparse attention reads both the rotated Q and the completed KV / selections
+        }
         if (!trace_sub(l, half, ds4_trace::SubKv, s)) return false;   // (no compressor / indexer: the ring alone)
         if (l.mtp) {   // the block's rows (BF16), after the ring's in ext, as every query's selection
             ckv = d.ext + (size_t) g.win * HD;
@@ -31952,6 +31973,16 @@ struct Model::Impl {
         }
         finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
         if (ol) CK(cudaEventRecord(d.ol_q, s));   // (MAYA_DS4_ATTN_OL: q's norm done, the indexer's i_wq_b may read)
+        // The split's indexer and Q-B only read the normalized qr. Run the KV chain after any HC
+        // work already on st2. BF16 index projections need no per-stream gg::mv scratch (no allocation
+        // during capture). A folded rotation in kv_rows would depend on Q-B, so keep that case serial.
+        const bool kv_side = tp_balance && half && NHL > 0 && d.st2 && ds4_lane_pipe::kv_side(
+            tp_balance, mi, hruns, fin_fold && kv_one,
+            !l.ix_src || (l.i_wq_b.fmt == gg::kFmtBF16 && (!l.owns_k || l.i_wk.fmt == gg::kFmtBF16)));
+        if (kv_side && !dry) {
+            CK(cudaEventRecord(d.ol_go, s));
+            CK(cudaStreamWaitEvent(d.st2, d.ol_go, 0));
+        }
         if (NHL > 0) {
             x3::MvJob jb = job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ);
             if (!mv_n(d, &jb, 1, err, qr8 ? &qrp : nullptr)) return false;
@@ -31996,7 +32027,7 @@ struct Model::Impl {
             }
         } else if (half) {
             const AttnSeq state = wp.nrow ? attn_seq(L0, mi, wp.rseq[half->row]) : attn_bound(l);
-            if (!attn_core(l, mi, d, p0, T, 0, wp, state, err, half->snapshot, half)) return false;
+            if (!attn_core(l, mi, d, p0, T, 0, wp, state, err, half->snapshot, half, kv_side)) return false;
         } else if (wp.nrow == 0) {
             if (ol) {   // (MAYA_DS4_ATTN_OL: the KV / indexer chain on st2 beside the q side's GEMVs above)
                 int nsel[kWin];
@@ -32127,21 +32158,29 @@ struct Model::Impl {
                 return true;
             };
             if (sxm == 2 && !shared_go(d.sx)) return false;
-            // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
-            // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
-            // router made), and waits for the answer only before the experts' sum
+            // The split has one TP2 group with replicated gates and FFN inputs. Its mapped ring is
+            // portable. Move only the request (including lookahead and self-answer). Keep the lead's
+            // wait and sum below. Use the same producer on both workers even for a fully resident
+            // layer where the two members' n_vram bookkeeping can give different priors.
             const unsigned sq = half && half->row ? wp.seq_b[l.il] : wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0 && sq != 0;   // (sq 0: a host-free layer - no mailbox, no wait)
-            // (DS4_ROUTE_FUSE: a decoded token's lead with one layer of lookahead and a next layer to guess - the two
+            const bool publish = ds4_lane_pipe::publishes(
+                tp_balance, half != nullptr, mi, sq, !tp_balance || !half || prior_for(L0) == prior_for(member(L0, 1)));
+            // Eligibility lives on the lead, but the next gate and bias must belong to this GPU.
+            auto next_gate = [&](int a) -> const Layer* {
+                const Layer* next = ahead_layer(L0, a);
+                return next ? &member(*next, mi) : nullptr;
+            };
+            // (DS4_ROUTE_FUSE: a decoded token's publisher with one layer of lookahead and a next layer to guess - the two
             //  gates in one launch, the routing and the guesses in another; =2 a window's rows too; every other case as
             //  before)
             const bool rf_t = T == 1 || (route_fuse_win && T <= kWin);
-            const Layer* nx1 = route_fuse && rf_t && !l.mtp && lead && ahead_mode == 1 ? ahead_layer(L0, 1) : nullptr;
+            const Layer* nx1 = route_fuse && rf_t && !l.mtp && publish && ahead_mode == 1 ? next_gate(1) : nullptr;
             const int m1 = nx1 != nullptr ? std::max(1, std::min(kAhead1, nx1->k_exp + ahead_extra)) : 0;
             // (MAYA_MIXED_HELPER's lead: the request into this GPU's mirror, then copied out by DMA - a GPU's own
             //  stores into host memory crawl over a USB4 link)
-            Req* const preq = rh_mir() && lead ? rh_dreq : reqs + slot;
+            Req* const preq = rh_mir() && publish ? rh_dreq : reqs + slot;
             RoutePair rp;
             if (nx1 != nullptr) {
                 rp.logits = d.glog;
@@ -32183,8 +32222,8 @@ struct Model::Impl {
                 gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
                 // lookahead: the next layers' guesses (their gate on this FFN input), published below
                 int na[2] = {0, 0};
-                for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
-                    const Layer* nx = ahead_layer(L0, a);
+                for (int a = 1; publish && a <= std::min(2, ahead_mode); ++a) {
+                    const Layer* nx = next_gate(a);
                     if (nx == nullptr) break;
                     const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra))
                                          : std::min(kPicks, nx->k_exp);
@@ -32195,12 +32234,12 @@ struct Model::Impl {
                     na[a - 1] = m;
                 }
                 route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
-                              d.plan_ptr, lead ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
-                              na[0], na[1], lead && self_answer ? resps + slot : nullptr, d.cpu_any,
+                              d.plan_ptr, publish ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
+                              na[0], na[1], publish && self_answer ? resps + slot : nullptr, d.cpu_any,
                               lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
                               prior_for(l));
             }
-            if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
+            if (rh_mir() && publish && !rh_req_out(slot, T, s, err)) return false;
             if (!trace_post(ds4_trace::Experts)) return false;
             if (sxm != 2 && !shared_go(sxm == 1 ? d.sx : s)) return false;
             prof_mark(d, 2);

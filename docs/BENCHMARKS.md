@@ -207,6 +207,51 @@ bitwise equal ordinary logits and equal tokens in all exact passes. Repeat with 
 run a long mixed-width soak. Any unexpected fallback, hang, missing coverage
 or output drift needs investigation before interpreting throughput.
 
+### Balance routing and attention in split decode
+
+`TLLX_LIVE_tp_balance` in `DS4_LIVE_TUNE` selects two independent experiments
+between requests. The startup value is `MAYA_DS4_TP_BALANCE` (fallback
+`DS4_TP_BALANCE`, default **0**). Removing the live line restores the startup
+value on reload. Invalid values select 0. Only CUDA TP2 lane-pipeline posts
+use this setting. A change of live generation separates the graph buckets.
+
+| Mode | Work in each half |
+|---|---|
+| 0 | Rank 0 publishes the CPU request. Q-B and KV run in sequence. |
+| 1 | Rank 1 publishes the request, including lookahead with its own gate weights and the existing empty-answer shortcut. Both ranks still route locally. Different route priors keep publication on rank 0. |
+| 2 | Rank 0 runs the ring, KV and index selection on its existing second stream after Q normalization, alongside Q-B and rotation. Sparse attention waits for both. |
+| 3 | Both changes together. |
+
+Mode 2 requires heads on rank 0 and a single run in the half. It keeps the
+serial path when Q rotation is folded into KV or the index projections would
+need extra stream scratch (only BF16 projections are eligible). With overlap,
+the main stream's `attn_win` includes the exposed wait for the whole side
+chain. Its `attn_idx` and `attn_topk` marks close at the same join, so compare
+total `attn` across modes. Rank 1 keeps the original marks.
+
+In 43 six-row eager pairs on Dec 20, full stream times on ranks 0/1 averaged
+9.64/7.97 ms for projection, 8.80/7.73 for output, 3.99/3.95 for Engram and
+8.56/5.85 for routing. The trace includes launch gaps. It cannot isolate
+clock differences or the PCIe contribution. These are baseline observations.
+The changes aim for bitwise equality on the two V100s. They preserve the
+attention kernels, replicated router inputs, rank 0 CPU sum and TP order.
+
+**GPU verification pending.** Repeat the [split checks](#gpu-verification)
+with `MAYA_DS4_TP_BALANCE` exported as 0, 1, 2 and 3. Use startup settings
+for both checks because `--multi-check` bypasses the request reload. Keep
+`MAYA_DS4_MULTI_GRAPHS=1` for the replay checks. Include long contexts, ring
+wrap, forced rejections, mailbox reuse, self-answer on/off and pipelined
+refill. Require identical logits, taps and tokens with full split coverage.
+Reject hangs, unexpected fallbacks or drift.
+
+Then measure each candidate against 0 in warm ABAB blocks in one process,
+solo and paired, with `TLLX_LIVE_multi_graphs=0` and `TLLX_LIVE_gpu_trace=16`.
+Keep prompts, placement, routing and all other switches fixed. Warm the new
+graph buckets after each change. Group by mode and row count. Compare wall
+ms per round and rank 1 full `tp` (fourth field, includes the collective
+itself), alongside both ranks' `route`, `attn`, `wait` and accepted tokens.
+Confirm the winner with tracing off.
+
 ### Several conversations in one step (`DS4_MULTI_GRAPHS`, `DS4_MULTI_PIPE`)
 
 Off by default; all also live (`TLLX_LIVE_multi_graphs`, `TLLX_LIVE_multi_unsplit`, `TLLX_LIVE_multi_pipe`, read between

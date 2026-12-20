@@ -47,6 +47,44 @@ static void schedule(int layers) {
     REQUIRE(done[0] == layers - 1 && done[1] == layers - 1);
 }
 
+static void tp_balance() {
+    for (const char* v : {"", "0", "4", "-1", "12", "2x", " 3"}) REQUIRE(lp::balance_mode(v) == 0);
+    REQUIRE(lp::balance_mode(nullptr) == 0);
+    REQUIRE(lp::balance_mode("1") == 1 && lp::balance_mode("2 \r\n") == 2 && lp::balance_mode("3") == 3);
+    for (int mode = 0; mode <= 3; ++mode) {
+        for (bool split : {false, true}) for (bool same : {false, true}) {
+            unsigned next = 61;
+            int ring[64] = {};
+            auto post = [&](int layer, int side) {
+                const unsigned seq = layer % 11 == 0 ? 0 : next++;
+                const bool a = lp::publishes(mode, split, 0, seq, same);
+                const bool b = lp::publishes(mode, split, 1, seq, same);
+                REQUIRE(int(a) + int(b) == int(seq != 0));
+                if (seq) {
+                    REQUIRE(b == (split && same && (mode == 1 || mode == 3)));
+                    REQUIRE(!ring[seq % 64]);
+                    ring[seq % 64] = 2 * layer + side + 1;
+                }
+                return true;
+            };
+            unsigned consume = next;
+            auto finish = [&](int layer, int side) {
+                if (layer % 11 == 0) return true;
+                int& slot = ring[consume++ % 64];
+                REQUIRE(slot == 2 * layer + side + 1);
+                slot = 0;
+                return true;
+            };
+            REQUIRE(lp::run(40, post, finish));
+            REQUIRE(next == consume && next > 128);
+        }
+        for (int flags = 0; flags < 16; ++flags) {
+            const bool enabled = lp::kv_side(mode, flags & 1, flags & 2, flags & 4, flags & 8);
+            REQUIRE(enabled == (mode >= 2 && flags == 8));
+        }
+    }
+}
+
 static void graph_keys() {
     auto key = [](int split, int pa, int pb, bool mailbox = true) {
         lp::GraphKey k{6, split, 0, 0, 1, true, true, 12, {}};
@@ -368,6 +406,7 @@ int main() {
     trace_test();
     trace_parts_test();
     adaptive();
+    tp_balance();
     graph_keys();
     for (int n : {1, 2, 40, 64}) {
         graph_generations(n, 61);
