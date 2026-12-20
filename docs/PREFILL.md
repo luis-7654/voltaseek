@@ -157,3 +157,13 @@ reads the key rows it wrote, so `DS4_V7_WSYNC=1` uses warp barriers there and on
 (the query rows are shared). Softmax and phase 3 keep their block barriers, since their rows are shared. Same loads,
 MMAs and stores in the same order: bit-identical. Estimate (Astra, 20 Dec): 4-14 % of the sparse attention's
 ~260 ms a 2,663-token read, so 10-35 ms.
+
+## `DS4_PP_LASTPICK_SKIP` (live, default off)
+
+Window 16's profile (2,663 tokens, GPU0): the host thread spent 200 ms between the routing bounds' arrival and the
+experts' launch, and the device idled 170 ms there; GPU1 idled 0. Only member 0 runs `chunk_profile`, which on a run's
+last chunk (an agent read is one chunk) copies the last rows' picks with a synchronous `cudaMemcpy` for `warm_after`.
+On the lane's member that small copy waits behind the CPU lane's 53 MB input copy on the D2H engine, ~5 ms a layer.
+`warm_after` returns before reading them on two GPUs without `DS4_WARM_GB` (production), so the copy is dead there.
+`DS4_PP_LASTPICK_SKIP=1` leaves it out wherever `warm_after` would not read it (`warm_reads()`); the answers cannot
+change. Estimate: up to ~170 ms a 2,663-token read on GPU0's critical path.
