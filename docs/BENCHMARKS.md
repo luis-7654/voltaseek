@@ -314,7 +314,10 @@ the fraction where **every** slot reaches 200 tokens. A 50 tok/s floor requires
 shared output flush and resets when a slot joins or leaves. Discard partial
 intervals. Missing intervals provide no evidence of sustained throughput.
 The counters exclude the initial prompt wait and network delivery. They
-contain no request IDs, prompt text or generated text.
+contain no request IDs, prompt text or generated text. The existing
+`engine/tools/window/multiload.py merge` command adds `engine.slot_rates`
+grouped by active slots. Divide `all_ge_40` or `all_ge_50` by `windows` for the
+fraction of intervals passing the corresponding floor.
 
 ### Several conversations in one step (`DS4_MULTI_GRAPHS`, `DS4_MULTI_PIPE`)
 

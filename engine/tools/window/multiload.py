@@ -21,6 +21,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import secrets
 import statistics
 import subprocess
@@ -31,7 +32,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agentrun  # noqa: E402
 from oaclient import pct, r  # noqa: E402
-from enginelog import parse_requests  # noqa: E402
+from enginelog import lines, parse_requests  # noqa: E402
 
 
 def client_agentrun(cid, client, a, run, start, deadline, rows_out, tasks_out):
@@ -187,6 +188,33 @@ def cmd_run(a):
                        summary=summ, tasks=tasks, rows=rows), open(a.out, "w"), indent=1)
 
 
+def slot_rates(log_lines):
+    """Only complete, simultaneous decode windows. One slow slot fails the whole window."""
+    groups = {}
+    for line in log_lines:
+        if "ds4: slot_rates " not in line:
+            continue
+        match = re.search(r"ds4: slot_rates ms=5000((?: s[0-7]=[0-9]+){2,8})\s*$", line)
+        if not match:
+            raise ValueError("malformed slot_rates window")
+        fields = match[1].split()
+        counts = {field[:2]: int(field[3:]) for field in fields}
+        if len(counts) != len(fields):
+            raise ValueError("duplicate slot in slot_rates window")
+        key = ",".join(sorted(counts))
+        groups.setdefault(key, []).append(counts)
+    result = {}
+    for key, windows in groups.items():
+        per_slot = {}
+        for slot in windows[0]:
+            rates = [w[slot] / 5 for w in windows]
+            per_slot[slot] = dict(min=min(rates), p10=r(pct(rates, 10)), median=statistics.median(rates))
+        floors = [min(w.values()) for w in windows]
+        result[key] = dict(windows=len(windows), seconds=5 * len(windows), per_slot_tps=per_slot,
+                           all_ge_40=sum(x >= 200 for x in floors), all_ge_50=sum(x >= 250 for x in floors))
+    return result
+
+
 def cmd_merge(a):
     d = json.load(open(a.result))
     reqs = parse_requests(a.engine_log)
@@ -216,6 +244,9 @@ def cmd_merge(a):
                                       for k, v in sorted(by_run.items())},
                drafts_kept=r(sum(q.get("kept", 0) for q in reqs) / max(1, sum(q.get("offered", 0) for q in reqs)), 4)
                if any("offered" in q for q in reqs) else None)
+    windows = slot_rates(lines(a.engine_log))
+    if windows:
+        eng["slot_rates"] = windows
     d["engine"] = eng
     json.dump(d, open(a.out or a.result, "w"), indent=1)
     print(json.dumps(dict(label=d.get("label"), engine=eng)))
