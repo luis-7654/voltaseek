@@ -136,12 +136,10 @@ __device__ __forceinline__ float v2_reduce16(float (&x)[16], int lane) {
     return v + __shfl_xor_sync(0xffffffffu, v, 1);
 }
 
-__global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_kernel(const float* __restrict__ q,
-                                                                  const uint16_t* __restrict__ win,
-                                                                  const uint8_t* __restrict__ ckv,
-                                                                  const int* __restrict__ sel, int sel_stride,
-                                                                  AttnRows ar, int heads, int S, float scale,
-                                                                  float* __restrict__ part) {
+__device__ __forceinline__ void v2_attention(const float* __restrict__ q, const uint16_t* __restrict__ win,
+                                            const uint8_t* __restrict__ ckv, const int* __restrict__ sel,
+                                            int sel_stride, const AttnRows& ar, int heads, int S, float scale,
+                                            float* __restrict__ part) {
     pdl_wait();
     pdl_trigger();
     const int s = blockIdx.x, g = blockIdx.y, t = blockIdx.z, gN = gridDim.y;
@@ -282,6 +280,15 @@ __global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_kernel(const float* _
             po[kV2Heads * 512 + w * 4 + h] = M[h];
             po[kV2Heads * 512 + kV2Heads + w * 4 + h] = L[h];
         }
+}
+
+__global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_kernel(const float* __restrict__ q,
+                                                                  const uint16_t* __restrict__ win,
+                                                                  const uint8_t* __restrict__ ckv,
+                                                                  const int* __restrict__ sel, int sel_stride,
+                                                                  AttnRows ar, int heads, int S, float scale,
+                                                                  float* __restrict__ part) {
+    v2_attention(q, win, ckv, sel, sel_stride, ar, heads, S, scale, part);
 }
 
 // the splits of head blockIdx.x of query blockIdx.y merged: out = sum_s o_s e^(m_s - M) / (sum_s l_s e^(m_s - M) +

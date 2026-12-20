@@ -122,6 +122,10 @@ public:
     std::string cost_text() const;
     /// observe_cost() calls so far (the rounds measured since the policy began; reset_costs keeps the count).
     double rounds() const { return rounds_; }
+    // Let the joint DS4 planner use the same monotone costs and exploration schedule as plan().
+    int context_band() const { return band_; }
+    double plan_ms(int rows) const { return row_ms(rows); }
+    bool needs_probe(int rows) const { return unsure(std::clamp(rows, 1, max_t_)); }
 
 private:
     static int bucket(int match);

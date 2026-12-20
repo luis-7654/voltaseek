@@ -125,6 +125,8 @@ struct Stats {
     int64_t tokens = 0;
     int64_t lane_pipe_solo = 0;   // split single-request verification windows
     int64_t lane_pipe_pairs = 0;   // completed two-conversation windows using DS4_LANE_PIPE
+    int64_t multi_finish_steps = 0; // both ranks finished the two MoE halves on side streams
+    int64_t multi_pipe_attn_steps = 0; // triple splits that used a shared attention plan
     int64_t lane_graph_captures = 0, lane_graph_replays = 0;   // whole split windows, both ranks
     int64_t lane_graph_pairs = 0;   // replays with two independent conversations
     int64_t lane_graph_invalidations = 0, lane_graph_evictions = 0, lane_graph_fallbacks = 0;
@@ -377,6 +379,8 @@ public:
     /// its conversation's tokens; the conversation keeps y and the accepted drafts, and its drafter rings are seeded
     /// with them.  The bound conversation stays bound.
     bool step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
+    /// Whether the serving loop may balance three speculative windows before step_multi_spec.
+    bool balance_three() const;
     /// Pipelined decode (MAYA_DS4_PIPE=1) on a layer split: two of step_multi's steps in flight, each GPU taking them in
     /// turn, so the split's GPUs run at once.  pipe_ready(): the setting is on, the model is split across GPUs and every
     /// trunk layer is host-free on its GPU.  pipe_submit(slot, ...): one token into each of n distinct conversations

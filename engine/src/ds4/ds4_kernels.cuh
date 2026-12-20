@@ -330,6 +330,10 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr);
 struct AttnCkv {
     const void* ckv[kWin] = {};
 };
+// Multiple conversation bases with the same fixed number of v2 splits as each separate run.
+bool sparse_attn_v2_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
+                         const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
+                         cudaStream_t s, const AttnScratch& scr);
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
                       cudaStream_t s, bool one, const AttnScratch* scr);

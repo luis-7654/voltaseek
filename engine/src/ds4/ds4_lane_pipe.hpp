@@ -5,9 +5,9 @@
 #include <utility>
 #include <vector>
 
-// The same plan drives both TP workers. One ordered GPU stream per rank is
-// sufficient: the other executor is the existing host lane, not another GPU
-// stream spinning on a mailbox while its producer is starved.
+// The same plan drives both TP workers. The default uses one ordered GPU
+// stream per rank alongside the host lane. A side stream may consume only
+// published requests and must join before reusing its half.
 namespace ds4_lane_pipe {
 
 // TLLX_LIVE_tp_balance, also DS4_TP_BALANCE for standalone parity checks.
@@ -73,6 +73,23 @@ inline int cut_multi(int rows, const int* seq) {
     return best;
 }
 
+// With three nonempty runs the most even split always isolates a longest
+// run. If that run alone is in the middle, neither boundary can do so.
+// Swap just the launch descriptors and map verdicts back in request order.
+struct VerifyOrder {
+    bool swapped = false;
+    VerifyOrder(bool balance, int n, int* slots, const int** tokens, int* lengths) {
+        if (balance && n == 3 && lengths[1] > lengths[0] && lengths[1] > lengths[2]) {
+            std::swap(slots[0], slots[1]);
+            std::swap(tokens[0], tokens[1]);
+            std::swap(lengths[0], lengths[1]);
+            swapped = true;
+        }
+    }
+
+    int run(int i) const { return swapped && i < 2 ? 1 - i : i; }
+};
+
 // The second half's snapshot is the run index of its first row (a verify window's backups are kept per run, in
 // row order): 1 for two conversations, as before; a run's own index when the first half holds several.
 inline Half half(int rows, const int* seq, int split, int side) {
@@ -95,6 +112,26 @@ bool run(int layers, Post post, Finish finish) {
             if (!post(l, side)) return false;
         }
     return !layers || (finish(layers - 1, 0) && finish(layers - 1, 1));
+}
+
+// Two independent halves, one or more conversations per side. Start a combine after its own post.
+// The next post hands off after its attention reduction, so the previous
+// MoE reduction can overlap routing and experts without crossing another
+// collective. Both ranks still see exactly run()'s collective generations.
+// Join the residual before reusing the rows. The last B has no successor.
+template<class Launch, class Combine, class Reduce, class Join>
+bool run_overlapped(int layers, Launch launch, Combine combine, Reduce reduce, Join join) {
+    auto post = [&](int l, int b) {
+        const bool previous = l > 0 || b != 0;
+        if (!launch(l, b, previous)) return false;
+        if (previous && !reduce(b ? l : l - 1, 1 - b, true)) return false;
+        return combine(l, b);
+    };
+    auto finish = [&](int l, int b) {
+        if (b && l == layers - 1 && !reduce(l, b, false)) return false;
+        return join(l, b);
+    };
+    return run(layers, post, finish);
 }
 
 // Only the launch geometry belongs in the cache. Positions, current

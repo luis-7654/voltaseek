@@ -2775,6 +2775,13 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
 // ---------------------------------------------------------------- (w7sparse) the few-queries path in one pass
 #if !defined(MAYA_USE_HIP)
 #include "ds4_sparse_v2.cuh"
+
+// Pass cache addresses by value. Each query keeps its own selection and window offset.
+__global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_rows_kernel(
+    const float* __restrict__ q, const uint16_t* __restrict__ win, AttnCkv c, const int* __restrict__ sel,
+    int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
+    v2_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
+}
 #endif
 
 // ---------------------------------------------------------------- sparse attention on RDNA 3 / 4's matrix cores
@@ -5912,6 +5919,7 @@ static int v2_blocks() {
 }
 // its shared memory (37 KB a block, two a multiprocessor) as the carveout's preference, once a device (a hint; not
 // while a stream captures)
+template <bool Multi = false>
 static void v2_prep(cudaStream_t s) {
     static std::atomic<int> done[64];
     int dev = 0;
@@ -5921,8 +5929,12 @@ static void v2_prep(cudaStream_t s) {
         cudaGetLastError();
         return;
     }
-    (void) cudaFuncSetAttribute(sparse_v2_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                (int) cudaSharedmemCarveoutMaxShared);
+    if constexpr (Multi)
+        (void) cudaFuncSetAttribute(sparse_v2_rows_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    (int) cudaSharedmemCarveoutMaxShared);
+    else
+        (void) cudaFuncSetAttribute(sparse_v2_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    (int) cudaSharedmemCarveoutMaxShared);
     cudaGetLastError();
     std::fprintf(stderr, "ds4: CUDA%d sparse attention v2 (TLLX_LIVE_sparse_v2: one pass over the packed rows, %d blocks)\n",
                  dev, v2_blocks());
@@ -6057,6 +6069,24 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 
 // (DS4_MULTI_ATTN) sparse_attn's few-queries launches for rows of several conversations: the unpack with each row's own
 // cache, then the kernel sparse_attn takes for a run of one query or of a few - each block (head, row) as there
+bool sparse_attn_v2_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
+                         const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
+                         cudaStream_t s, const AttnScratch& scr) {
+#if !defined(MAYA_USE_HIP)
+    if (d != 512 || heads < 1 || heads % kV2Heads || a.gen || T < 1 || T > kWin || !scr.v2) return false;
+    const int S = v2_fixed_splits();
+    if (!S || v2_splits(T, heads, scr.v2_floats, v2_blocks(), S) != S) return false;
+    v2_prep<true>(s);
+    pdl_launch(sparse_v2_rows_kernel, dim3(S, heads / kV2Heads, T), kV2Threads, 0, s, q, win, c, sel, sel_stride,
+               a, heads, S, scale, scr.v2);
+    pdl_launch(sparse_v2_combine_kernel<false>, dim3(heads, T), kThreads, 0, s, (const float*) scr.v2, a, sink,
+               heads, S, out, Finish());
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
                       cudaStream_t s, bool one, const AttnScratch* scr) {

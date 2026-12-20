@@ -20,6 +20,11 @@ struct MaRun {
 
 struct MaPlan {
     int nrun = 0, T = 0, rows = 0;   // the runs, the step's rows, the shared buffer's rows in use
+    // The full verification window owns candidate counts, ring backups and compressor snapshots.
+    // Q, KV and the shared attention buffer start at zero even for the second half.
+    int first_row = 0, first_run = 0;
+    int original(int row) const { return first_row + row; }
+    int snapshot(int run_index) const { return first_run + run_index; }
     MaRun run[kMaRows];
     int row_run[kMaRows] = {};   // row t's run
     int pos[kMaRows] = {};       // row t's position: its run's p0 + its index in the run (attn_core's p0 + t)
@@ -68,6 +73,23 @@ inline bool ma_plan(const int* rseq, const int64_t* rpos, int T, int win, bool m
         t = u;
     }
     p.rows = e;
+    return true;
+}
+
+// Exactly three independent runs, cut at either boundary. Plan only the two-run half.
+// The same immutable layout serves both ranks and every layer of this step.
+inline bool ma_triple(const int* seq, const int64_t* pos, int rows, int cut, int win, MaPlan& p) {
+    if (rows < 3 || rows > kMaRows || cut <= 0 || cut >= rows || seq[cut] == seq[cut - 1]) return false;
+    const bool second = seq[0] == seq[cut - 1];
+    const int first = second ? cut : 0, n = second ? rows - cut : cut;
+    if (seq[first] == seq[first + n - 1]) return false;  // ordinary pair
+    if (!ma_plan(seq + first, pos + first, n, win, false, p) || p.nrun != 2) return false;
+    const int single = second ? seq[0] : seq[cut];
+    if (single == p.run[0].seq || single == p.run[1].seq) return false;
+    for (int t = second ? 0 : cut; t < (second ? cut : rows); ++t)
+        if (seq[t] != single) return false;
+    p.first_row = first;
+    p.first_run = second ? 1 : 0;
     return true;
 }
 
