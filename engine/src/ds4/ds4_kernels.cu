@@ -6244,12 +6244,15 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
     allreduce(x, n, a, mi, seq, cnt, s);
     return false;
 }
-void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s) {
+void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s, int max_blocks) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the collective's sequence and its slot)
     const int slot = (int) (seq % (unsigned) a.slots);
     if (a.nm == 2 && a.ar2 > 0 && a.pflags != nullptr) {   // (DS4_AR2: the put and the sums in one pipelined launch)
         const int n4 = n / 4;
-        const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));
+        // (max_blocks, DS4_AR_SLAB2_BLOCKS: fewer blocks - fewer SMs held while they wait for the other member; every
+        //  member the same grid, so the same ranges and flags; each value's sum the same __fadd_rn)
+        const int cap = max_blocks > 0 ? std::min(kAr2Blocks, max_blocks) : kAr2Blocks;
+        const int blocks = std::max(1, std::min(cap, cdiv(n4, kThreads)));
         if (a.ar2 == 2)
             raw_launch(ar2_kernel<true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
                        a.slots, seq, HcPost());   // (the kernel's defaulted tail, spelled out: a function pointer

@@ -167,3 +167,12 @@ On the lane's member that small copy waits behind the CPU lane's 53 MB input cop
 `warm_after` returns before reading them on two GPUs without `DS4_WARM_GB` (production), so the copy is dead there.
 `DS4_PP_LASTPICK_SKIP=1` leaves it out wherever `warm_after` would not read it (`warm_reads()`); the answers cannot
 change. Estimate: up to ~170 ms a 2,663-token read on GPU0's critical path.
+
+## Window 16 (20 Dec 2026): AR_SLAB2 loses, why, and `DS4_AR_SLAB2_BLOCKS`
+
+All four switches were bit-identical (664/664). `DS4_ATTN_W16 + DS4_INDEX_W16`: +0.8 % and +0.4 % (noise; output
+projections -6 ms). `DS4_AR_SLAB2`: -1.3 % and -2.7 %. Its profile shows why: GPU0's attention all-reduce + HC drops
+from 338 to 124 ms, but q grows from 51 to 220 ms and the sparse attention from 259 to 302 ms - the summing kernel's
+64 blocks sit on the SMs while they wait for the other GPU, and the next slab's GEMMs get the rest.
+`DS4_AR_SLAB2_BLOCKS=N` (live, 1-64, default 64) launches the slab sums in at most N blocks: each block sums a longer
+range with the same `__fadd_rn`, every member the same grid, so still bit-identical; fewer SMs held while waiting.

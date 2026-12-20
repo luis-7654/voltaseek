@@ -2661,6 +2661,7 @@ struct Model::Impl {
         bool index_w16 = false;     // DS4_INDEX_W16: DS4_OPT15_INDEX_W16 live (the indexer's i_wq_b decoded once a chunk)
         bool v7_wsync = false;      // DS4_V7_WSYNC: the prompt attention kernel's phase 1 synchronised by warps
         bool lp_skip = false;       // DS4_PP_LASTPICK_SKIP: no last_picks copy where warm_after never reads them
+        int ar_slab_blocks = 0;     // DS4_AR_SLAB2_BLOCKS: AR_SLAB2's summing kernel in at most this many blocks (0: 64)
     } w4;
     // (w4pre) a switch's value: the live-tune file's line (Model::live_knob's map), else the environment, else def
     double w4_knob(const char* name, double def) const {
@@ -2719,6 +2720,7 @@ struct Model::Impl {
         w.index_w16 = w4_knob("DS4_INDEX_W16", 0) != 0;
         w.v7_wsync = w4_knob("DS4_V7_WSYNC", 0) != 0;
         w.lp_skip = w4_knob("DS4_PP_LASTPICK_SKIP", 0) != 0;
+        w.ar_slab_blocks = std::max(0, std::min(64, (int) w4_knob("DS4_AR_SLAB2_BLOCKS", 0)));
         set_v7_wsync(w.v7_wsync);   // (before the run's devices start: every launch of this run alike)
         const std::string ls = w4_str("DS4_W4_LINK_GBS");
         for (size_t di = 0; di < 8; ++di) w.link_gbs[di] = di < link_meas.size() ? link_meas[di] / 1e9 : 0.0;
@@ -2754,7 +2756,8 @@ struct Model::Impl {
                                  "same MMAs in the same order)\n");
         if ((!w4_said || w4_gen != live_tune_gen) && w.ar_slab)
             std::fprintf(stderr, "ds4 w4: DS4_AR_SLAB2=1 - two members' attention all-reduce slab by slab beside the next "
-                                 "slab's compute (exact: the same element-wise sums)\n");
+                                 "slab's compute (exact: the same element-wise sums), at most %d blocks\n",
+                         w.ar_slab_blocks > 0 ? w.ar_slab_blocks : 64);
         if ((!w4_said || w4_gen != live_tune_gen) && w.pf_mb > 0)
             std::fprintf(stderr, "ds4 pf: DS4_PF_CACHE=%g MB max=%d min_rows=%g (0: 3 x DS4_FLOW_CPU_MAX_TOKS) min_t=%d "
                                  "recent=%g%s\n",
@@ -24734,7 +24737,7 @@ struct Model::Impl {
         chunk_allreduce_on(d, c, ab, mi, c.acc, n, s, c.ar_aux);
     }
     void chunk_allreduce_on(Dev& d, Chunk& c, const ArGroup& ab, int mi, float* buf, int n, cudaStream_t s,
-                            ArAux& aux) {
+                            ArAux& aux, int max_blocks = 0) {
         if (ab.nm > 1) dma_add(d.id, 3, (size_t) n * 4 * (size_t) (ab.nm - 1));   // DS4_DSTEST_DMA_TRACE: peer/AR of
 
         static const bool dma = [] {
@@ -24766,7 +24769,7 @@ struct Model::Impl {
             return;
         }
         if (dma && ab.nm > 2 && ab.sums != nullptr && ab.bflags != nullptr) allreduce_dma(buf, n, ab, mi, ++c.arb_seq, c.y, s, &aux);
-        else allreduce(buf, n, ab, mi, ++c.arb_seq, d.xcnt, s);
+        else allreduce(buf, n, ab, mi, ++c.arb_seq, d.xcnt, s, max_blocks);
     }
 
     int chunk_picks(Chunk& c, Layer& L0, Layer& l, int mi, int T) {
@@ -25197,7 +25200,8 @@ struct Model::Impl {
             if (slab_ar) {
                 CK(cudaEventRecord(c.ar_go, s));
                 CK(cudaStreamWaitEvent(c.ar_s, c.ar_go, 0));
-                chunk_allreduce_on(d, c, ab, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2);
+                chunk_allreduce_on(d, c, ab, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2,
+                                   slab2 ? w4.ar_slab_blocks : 0);
             }
         }
         if (slab_ar) {   // (the residual and the MoE after every slab's sum)
