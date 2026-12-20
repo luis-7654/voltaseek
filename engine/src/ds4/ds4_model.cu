@@ -1045,6 +1045,11 @@ struct Chunk {
     cudaStream_t lane_s = nullptr;
     cudaEvent_t lane_ev = nullptr, lane_go = nullptr, bounds_ev = nullptr;
     bool lane_pending = false;               // a lane copy queued this layer: the stream waits for it before reuse
+    // (DS4_FLOW_X_ROWS) a hybrid layer's x left on the device until the lane's rows are known (flow_x_rows), and the
+    // gather's room: kXRows rows of dim floats, made at the first use
+    bool xrows_pending = false;
+    float* xg = nullptr;
+    bool xg_failed = false;
     // (DS4_W4_LANE_EARLY) a CPU-lane slice's lane (chunk_cpu_layer's) on a thread of its own from the moment its inputs
     // are queued back (layer_chunk), joined where chunk_cpu_run computed it before: its outcome
     struct EarlyLane {
@@ -2662,6 +2667,7 @@ struct Model::Impl {
         bool v7_wsync = false;      // DS4_V7_WSYNC: the prompt attention kernel's phase 1 synchronised by warps
         bool lp_skip = false;       // DS4_PP_LASTPICK_SKIP: no last_picks copy where warm_after never reads them
         int ar_slab_blocks = 0;     // DS4_AR_SLAB2_BLOCKS: AR_SLAB2's summing kernel in at most this many blocks (0: 64)
+        bool x_rows = false;        // DS4_FLOW_X_ROWS: a hybrid layer's lane input only the rows its thin experts read
     } w4;
     // (w4pre) a switch's value: the live-tune file's line (Model::live_knob's map), else the environment, else def
     double w4_knob(const char* name, double def) const {
@@ -2721,6 +2727,7 @@ struct Model::Impl {
         w.v7_wsync = w4_knob("DS4_V7_WSYNC", 0) != 0;
         w.lp_skip = w4_knob("DS4_PP_LASTPICK_SKIP", 0) != 0;
         w.ar_slab_blocks = std::max(0, std::min(64, (int) w4_knob("DS4_AR_SLAB2_BLOCKS", 0)));
+        w.x_rows = w4_knob("DS4_FLOW_X_ROWS", 0) != 0;
         set_v7_wsync(w.v7_wsync);   // (before the run's devices start: every launch of this run alike)
         const std::string ls = w4_str("DS4_W4_LINK_GBS");
         for (size_t di = 0; di < 8; ++di) w.link_gbs[di] = di < link_meas.size() ? link_meas[di] / 1e9 : 0.0;
@@ -2748,6 +2755,10 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4 w4: DS4_ATTN_W16=%d DS4_INDEX_W16=%d - attention / indexer weights decoded to FP16 once "
                                  "a layer, not once a slab (the same values into the same GEMMs)\n",
                          (int) w.attn_w16, (int) w.index_w16);
+        if ((!w4_said || w4_gen != live_tune_gen) && w.x_rows)
+            std::fprintf(stderr, "ds4 w4: DS4_FLOW_X_ROWS=1 - a hybrid layer's CPU-lane input only the rows its thin "
+                                 "experts read (the same FP32 values)%s\n",
+                         w.lane_side ? "" : " - off: it needs DS4_W4_LANE_SIDE=1");
         if ((!w4_said || w4_gen != live_tune_gen) && w.lp_skip)
             std::fprintf(stderr, "ds4 w4: DS4_PP_LASTPICK_SKIP=1 - no synchronous last_picks copy a layer%s\n",
                          warm_reads() ? " (off here: warm_after reads them)" : "");
@@ -4358,6 +4369,13 @@ struct Model::Impl {
         //  stop before the copies they read and the staging they write are freed - DS4_PF_CACHE's reads among them)
         for (auto& c : chunks)
             if (c) c->io.reset();
+        for (auto& c : chunks)   // (DS4_FLOW_X_ROWS' gather room, made on first use)
+            if (c && c->xg != nullptr && c->dev >= 0 && (size_t) c->dev < devs.size() &&
+                cudaSetDevice(devs[(size_t) c->dev].id) == cudaSuccess) {
+                (void) cudaDeviceSynchronize();
+                (void) cudaFree(c->xg);
+                c->xg = nullptr;
+            }
         for (auto& c : chunks)   // (DS4_W4_SUM_ROWS' row ids and row flags, made on first use)
             if (c && (c->sum_idx_pin != nullptr || c->sum_idx_dev != nullptr || c->sum_has_dev != nullptr ||
                       c->sum_ev != nullptr) &&
@@ -10070,7 +10088,7 @@ struct Model::Impl {
     //  layer's k)
     bool chunk_cpu_moe(Chunk& c, const Layer& l, int T, const float* x, const int* ridx, const float* rw, float* out,
                        uint64_t& picks, std::string& err, const uint8_t* exp_mask = nullptr, int k_pick = 0,
-                       bool do_pump = true, std::vector<int>* rows_out = nullptr) {
+                       bool do_pump = true, std::vector<int>* rows_out = nullptr, const int* xmap = nullptr) {
         // (w4pre, DS4_W4_SUM_ROWS: rows_out - the rows with a pick here, ascending; out holds their sums alone, side
         //  by side in that order, each row's the same as it would be at its own place)
         if (rows_out != nullptr) rows_out->clear();
@@ -10163,16 +10181,27 @@ struct Model::Impl {
                 }
             std::memset(out, 0, rows_out->size() * (size_t) E * sizeof(float));
         }
+        std::atomic<bool> xmap_bad{false};   // (DS4_FLOW_X_ROWS: a row read that flow_x_rows did not copy)
         const int njq = (T + NH - 1) / NH;
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
                 const int t = j * NH + X;
                 if (t < T && cc_need[(size_t) t]) {
                     const int row = compact.empty() ? t : compact[(size_t) t];
-                    gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * E, E, xq + (size_t) row * xs);
+                    // (DS4_FLOW_X_ROWS: row t where flow_x_rows put it - a row it left out has no pick here)
+                    const int xr = xmap != nullptr ? xmap[(size_t) t] : t;
+                    if (xr < 0) {
+                        xmap_bad.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    gg::iq_cpu_quant(fm.gu_act, x + (size_t) xr * E, E, xq + (size_t) row * xs);
                 }
             };
         run_nodes(njq, f);
+        if (xmap_bad.load()) {
+            err = "DS4_FLOW_X_ROWS: a lane row was not copied (layer " + std::to_string(l.il) + ")";
+            return false;
+        }
         if (!pump()) return false;
         const float lim = g.lim;
         const Q4xLayer* q4l = (q4x_on && (size_t) l.il < q4x_L.size()) ? &q4x_L[(size_t) l.il] : nullptr;
@@ -10553,6 +10582,66 @@ struct Model::Impl {
         kick(s);
         return true;
     }
+    // (DS4_FLOW_X_ROWS) the lane's input rows of a hybrid layer: once ridx is back (lane_ev), the rows with a pick of
+    // a thin expert (mask) - chunk_cpu_moe's own terms (its KP picks, weight not 0) - gathered on the side stream
+    // into xg, kXRows a time, and copied to the front of cc_x; xmap[t] its place there (-1: not copied).  The same
+    // FP32 values the whole copy gave; lane_ev after the last copy, so the stream still waits for them before it
+    // writes x again.  No room for xg: the whole copy, as before (xmap empty)
+    static constexpr int kXRows = (int) (sizeof(Gather::src) / sizeof(int));
+    bool flow_x_rows(Dev& d, Chunk& c, const Layer& L0, const std::vector<uint8_t>& mask, int T, int k_pick,
+                     std::vector<int>& xmap, std::string& err) {
+        const int D = g.dim;
+        const cudaStream_t ls = c.lane_s;
+        CK(cudaEventSynchronize(c.lane_ev));   // (ridx and rw landed)
+        if (c.xg == nullptr && !c.xg_failed) {
+            const cudaError_t me = cudaMalloc((void**) &c.xg, (size_t) kXRows * D * sizeof(float));
+            if (me != cudaSuccess) {
+                c.xg = nullptr;
+                if (me != cudaErrorMemoryAllocation) {   // (an earlier error, not the room: the run fails as it would)
+                    err = std::string("DS4_FLOW_X_ROWS: ") + cudaGetErrorString(me);
+                    return false;
+                }
+                cudaGetLastError();
+                c.xg_failed = true;
+                std::fprintf(stderr, "ds4: DS4_FLOW_X_ROWS: no room for its %d rows on CUDA%d - the whole copy there\n",
+                             kXRows, d.id);
+            }
+        }
+        if (c.xg == nullptr) {
+            CK(cudaMemcpyAsync(c.cc_x, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, ls));
+            dma_add(d.id, 1, (size_t) T * D * 4);
+            CK(cudaEventRecord(c.lane_ev, ls));
+            kick(ls);
+            xmap.clear();
+            return true;
+        }
+        xmap.assign((size_t) T, -1);
+        std::vector<int> rows;
+        const int KP = k_pick > 0 ? std::min(k_pick, kPicks) : L0.k_exp;   // (chunk_cpu_moe's picks, its terms)
+        for (int t = 0; t < T; ++t)
+            for (int p = 0; p < KP; ++p) {
+                const int e = c.cc_ridx[(size_t) t * kPicks + p];
+                if (e >= 0 && e < L0.n_exp && c.cc_rw[(size_t) t * kPicks + p] != 0.0f && (size_t) e < mask.size() &&
+                    mask[(size_t) e]) {
+                    xmap[(size_t) t] = (int) rows.size();
+                    rows.push_back(t);
+                    break;
+                }
+            }
+        for (size_t r0 = 0; r0 < rows.size(); r0 += (size_t) kXRows) {
+            const int nr = (int) std::min(rows.size() - r0, (size_t) kXRows);
+            Gather gt{};
+            for (int i = 0; i < nr; ++i) gt.src[i] = rows[r0 + (size_t) i];
+            gather_rows(c.x, gt, nr, D, c.xg, ls);
+            CK(cudaGetLastError());
+            CK(cudaMemcpyAsync(c.cc_x + r0 * (size_t) D, c.xg, (size_t) nr * D * 4, cudaMemcpyDeviceToHost, ls));
+            dma_add(d.id, 1, (size_t) nr * D * 4);   // DS4_DSTEST_DMA_TRACE: CPU lane's input, D2H
+        }
+        CK(cudaEventRecord(c.lane_ev, ls));
+        kick(ls);
+        (void) err;
+        return true;
+    }
     bool flow_cpu_run(Dev& d, Chunk& c, Layer& L0, int mi, int k, int T, const std::vector<int>& b, bool xsum,
                       int k_pick, std::string& err) {
         if (DS4_OPT15(CHECK)) {
@@ -10569,6 +10658,8 @@ struct Model::Impl {
                          mi, L0.il, k, T, c.n_spec, count, (unsigned long long) hash);
         }
         if (mi != lane_mi(L0)) return flow_layer(d, c, L0, mi, k, T, b, err);
+        const bool xrp = c.xrows_pending;
+        c.xrows_pending = false;
         std::vector<uint8_t> mask;
         const int n_cpu = flow_cpu_mask(c, L0, mi, b, mask);
         if (n_cpu == 0) return flow_layer(d, c, L0, mi, k, T, b, err);
@@ -10579,6 +10670,8 @@ struct Model::Impl {
                   std::to_string(L0.il) + ")";
             return false;
         }
+        std::vector<int> xmap;   // (DS4_FLOW_X_ROWS: row t's place in cc_x; empty: every row at its own)
+        if (xrp && !flow_x_rows(d, c, L0, mask, T, k_pick, xmap, err)) return false;
         struct Lane {
             bool ok = false;
             uint64_t picks = 0;
@@ -10592,7 +10685,7 @@ struct Model::Impl {
                 if (c.lane_pending && cudaEventSynchronize(c.lane_ev) != cudaSuccess)
                     throw std::runtime_error("the CPU lane's inputs did not land");
                 ln.ok = chunk_cpu_moe(c, L0, T, c.cc_x, c.cc_ridx, c.cc_rw, c.cc_out, ln.picks, ln.err, mask.data(),
-                                      k_pick, false, sr ? &rows : nullptr);
+                                      k_pick, false, sr ? &rows : nullptr, xmap.empty() ? nullptr : xmap.data());
             } catch (const std::exception& ex) {
                 ln.ok = false;
                 ln.err = std::string("the prompt path's CPU-lane experts: ") + ex.what();
@@ -25311,8 +25404,13 @@ struct Model::Impl {
                 CK(cudaEventRecord(c.lane_go, s));
                 CK(cudaStreamWaitEvent(ls, c.lane_go, 0));
             }
-            CK(cudaMemcpyAsync(c.cc_x + (size_t) xw_off * D, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, ls));
-            dma_add(devs[(size_t) c.dev].id, 1, (size_t) T * D * 4);   // DS4_DSTEST_DMA_TRACE: CPU lane's input, D2H
+            // (DS4_FLOW_X_ROWS: a hybrid slice's x stays on the device - flow_x_rows copies the rows the lane reads
+            //  once the bounds and these picks are back; a CPU-lane slice's lane reads every row, as before)
+            c.xrows_pending = fcl && side && w4.x_rows && xw_off == 0;
+            if (!c.xrows_pending) {
+                CK(cudaMemcpyAsync(c.cc_x + (size_t) xw_off * D, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, ls));
+                dma_add(devs[(size_t) c.dev].id, 1, (size_t) T * D * 4);   // DS4_DSTEST_DMA_TRACE: CPU lane's input, D2H
+            }
             CK(cudaMemcpyAsync(c.cc_ridx + (size_t) xw_off * kPicks, c.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, ls));
             CK(cudaMemcpyAsync(c.cc_rw + (size_t) xw_off * kPicks, c.rw, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, ls));
             // (DS4_W4_BOUNDS_EV without the side stream: the host no longer waits for these copies with the stream,

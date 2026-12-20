@@ -176,3 +176,22 @@ from 338 to 124 ms, but q grows from 51 to 220 ms and the sparse attention from 
 64 blocks sit on the SMs while they wait for the other GPU, and the next slab's GEMMs get the rest.
 `DS4_AR_SLAB2_BLOCKS=N` (live, 1-64, default 64) launches the slab sums in at most N blocks: each block sums a longer
 range with the same `__fadd_rn`, every member the same grid, so still bit-identical; fewer SMs held while waiting.
+
+## Windows 18-21 (20 Dec 2026)
+
+`DS4_PP_LASTPICK_SKIP` +4.8 % / +3.3 % (GPU0's idle in the routing turn 157 → 0 ms) and `DS4_V7_WSYNC` +1.1 % /
++1.7 % (sparse attention 259 → 224 ms): both adopted. `DS4_AR_SLAB2` with 8 blocks -1.1 % / -1.1 %: off. A larger or
+less strict read-ahead cache (1024 MB, `DS4_PF_MIN_ROWS` 15 or 8) cut the waits for the stream by 20-30 % but left
+prefill unchanged; `DS4_PF_MIN_ROWS=60` lost 1.8 %. GPU0's "experts of 20 flow slices" stays at ~1,230 ms however
+little it waits for the link: on the lane's member `flow_cpu_run` joins the CPU lane of the thin experts at each
+layer's end (~1.1-1.2 s a 2,663-token read), so the lane, not the x8 link, sets that stage.
+
+## `DS4_FLOW_X_ROWS` (live, default off, needs `DS4_W4_LANE_SIDE=1`)
+
+A hybrid layer copied all T rows of x (54 MB at 2,663 rows) to the host for the lane, which reads only the rows with
+a thin expert's pick (about a fifth). With the switch the copy waits for the bounds and the picks: `flow_x_rows`
+takes the rows with a pick of a masked expert (`chunk_cpu_moe`'s own terms: its picks, weight not 0), gathers
+them on the side stream (`gather_rows`, FP32, 128 rows a time) and copies them to the front of `cc_x`; the lane reads
+row t at `xmap[t]`. The same FP32 values reach the same quantisation: bit-identical. `lane_ev` follows the last
+copy, so the stream still waits before it writes x again. Without room for the 2.6 MB gather buffer it falls back
+to the whole copy. CPU-lane slices (the YOCO tail) still copy every row. Estimate (Astra, 20 Dec): 30-90 ms a read.
