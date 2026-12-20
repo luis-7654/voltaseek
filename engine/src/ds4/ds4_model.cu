@@ -23244,7 +23244,7 @@ struct Model::Impl {
 
     bool draft(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, float temperature, float top_p,
                int top_k, float min_p, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min,
-               int min_n, const DraftTail& need_more = {}) {
+               int min_n, const DraftTail& need_more = {}, bool full = false) {
         if (part_link())
             return part_draft(y, out, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, conf_min,
                               cum_min, min_n);
@@ -23254,7 +23254,9 @@ struct Model::Impl {
         //  where it starts with the drafter's first draft: the argmax there too, so that choice hangs on no draw and
         //  the lookup works beside DS4_DSPARK_SAMPLE=1 as without it.  Which rounds those are follows from the tokens
         //  written so far alone, so every token is still the model's own draw)
-        drafts_q = temperature > 0.0f && sample_drafts && pen_n <= 0 && min_n <= 0;
+        // Full blocks never compete with a lookup. The target still applies its
+        // penalties and bias in verify(), independently of this proposal q.
+        drafts_q = temperature > 0.0f && (full || (sample_drafts && pen_n <= 0 && min_n <= 0));
         dq_temp = temperature;
         dq_top_p = top_p;
         dq_top_k = top_k;
@@ -23264,7 +23266,7 @@ struct Model::Impl {
         const int DB = g.d_block;
         // (DS4_DSPARK_CHAIN=2: the first block's KV rows kept for a second block - its members' buffers on the first
         //  such round; none to be had: no second block, said once)
-        const int chain = dspark_chain;
+        const int chain = full ? 0 : dspark_chain;
         const bool chain2 = chain >= 2 && DB > 0 && DB <= g.win && 2 * DB + 1 <= kWin && dchain_bufs();
         bool ok;
         dchain_bad.store(false, std::memory_order_release);
@@ -23706,11 +23708,11 @@ struct Model::Impl {
     // [y, noise x (block - 1)] at its own positions; the n blocks' rows through the DSpark blocks together - each
     // block's rows attending to its own conversation's drafter ring and to its own block (step_multi's rows, a run a
     // conversation) - and the trunk's head for all of them; then each conversation's markov chain and confidences, as
-    // draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself is not used here:
-    // one conversation drafts exactly as before.
-    bool can_draft_multi(const int* sv, int n) const {
+    // draft_() makes them for one. Adaptive windows use argmax. A full
+    // window can have just one drafter beside other non-drafting slots.
+    bool can_draft_multi(const int* sv, int n, bool full = false) const {
         const int T = g.d_block;
-        if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 ||
+        if (g.n_mtp == 0 || sqs.empty() || n < (full ? 1 : 2) || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 ||
             dump_d != nullptr || lend_broken)
             return false;
         for (int c = 0; c < n; ++c) {
@@ -23721,17 +23723,17 @@ struct Model::Impl {
         return true;
     }
     bool draft_multi(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                     std::vector<std::vector<float>>& conf, std::string& err) {
+                     std::vector<std::vector<float>>& conf, std::string& err, const FullDraft* full = nullptr) {
         out.assign((size_t) std::max(0, n), {});
         conf.assign((size_t) std::max(0, n), {});
-        if (!can_draft_multi(sv, n)) {
+        if (!can_draft_multi(sv, n, full != nullptr)) {
             err = "draft_multi: these conversations do not draft in one pass";
             return false;
         }
         const double t0 = now_ms();
         drafts_q = false;
         seq_park();   // (every conversation's position in sqs)
-        const bool ok = draft_multi_(sv, ys, n, out, conf, err);
+        const bool ok = draft_multi_(sv, ys, n, out, conf, err, full);
         seq_unpark();
         for (int c = 0; c < n && max_drafts > 0; ++c)
             if ((int) out[(size_t) c].size() > max_drafts) {
@@ -23743,7 +23745,7 @@ struct Model::Impl {
         return ok;
     }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                      std::vector<std::vector<float>>& conf, std::string& err) {
+                      std::vector<std::vector<float>>& conf, std::string& err, const FullDraft* full) {
         PriorScope ps(prior_now, route_prior);
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
@@ -23854,7 +23856,10 @@ struct Model::Impl {
         }
         // the drafter's final norm and the trunk's head for every row, on every member of the head group
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
-        const bool mk = mk_split;
+        // The sharded Markov head only computes argmax. Gather whole
+        // rows for a stochastic block, as in the single-user drafter.
+        const bool mk = mk_split && (!full || std::none_of(full, full + n,
+                                            [](const FullDraft& r) { return r.sampled(); }));
         for (int m = (int) hg.size() - 1; m >= 0; --m) {
             Dev& e = devs[(size_t) hg[(size_t) m]];
             cudaSetDevice(e.id);
@@ -23904,14 +23909,41 @@ struct Model::Impl {
             maya::kernels::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
-            for (int c = 0; c < n; ++c)
-                for (int i = 0; i < T; ++i) {
+            for (int c = 0; c < n; ++c) {
+                const bool sampled = full && full[c].sampled();
+                sp.greedy = !sampled;
+                sp.temperature = 0;
+                if (sampled) {
+                    const FullDraft& q = full[c];
+                    sp.temperature = q.temperature * (q_temp_scale > 0 ? q_temp_scale : 1.0f);
+                    sp.top_p = q.top_p;
+                    sp.top_k = q.top_k;
+                    sp.min_p = q.min_p;
+                    sp.seed = q.seed;
+                }
+                for (int i = 0; i < (full ? full[c].count : T); ++i) {
                     float* row = hd.logits + (size_t) (c * T + i) * V;
                     int* ic = d_ints + (size_t) c * W;
                     if (markov_q8) markov_add_q8(row, d_mk_embed, d_mk_head_q8, ic + i, V, R, hd.st);
                     else markov_add(row, d_mk_embed, d_mk_head, ic + i, V, R, hd.st);
-                    maya::kernels::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
+                    if (sampled) {
+                        sp.counter = full[c].counter + i;
+                        maya::kernels::sample_draft(row, 1, V, sp, d_specq + full[c].offset + i, ic + i + 1, hd.st);
+                    } else
+                        maya::kernels::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
                 }
+            }
+        }
+        if (full) {
+            // Fixed before sampling. No confidence head, host copy or second
+            // selection pass over the sampled proposals.
+            CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaStreamSynchronize(hd.st));
+            for (int c = 0; c < n; ++c) {
+                const int* ids = h_idx + (size_t) c * W + 1;
+                out[c].assign(ids, ids + full[c].count);
+            }
+            return true;
         }
         for (int c = 0; c < n; ++c)
             confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R, d_confv + (size_t) c * T,
@@ -32724,16 +32756,24 @@ struct Model::Impl {
         int seq = 0, r0 = 0, n = 0;
         int64_t p0 = 0;
         bool prepared = false;
+        int q_offset = -1;   // DSpark order, independent of the trunk's physical row
+        bool no_bonus = false;
         bool open = false;   // (its verdict not taken yet: verify_multi)
     };
     std::vector<MRun> mruns;
     int pair_picks[kWin];   // survives per-slot rollback, logprobs and drafter seeding
 
     bool prepare_verify_multi(int i, const std::vector<int>& drafts, float temp, float top_p, int top_k,
-                              float min_p, uint64_t seed, uint64_t counter, std::string& err) {
-        if (i < 0 || i >= (int) mruns.size() || !mruns[i].open ||
-            (int) drafts.size() != mruns[i].n - 1) { err = "invalid paired verify run"; return false; }
-        const MRun& r = mruns[i];
+                              float min_p, uint64_t seed, uint64_t counter, std::string& err, const FullDraft* full) {
+        if (i < 0 || i >= (int) mruns.size() || !mruns[i].open) { err = "invalid paired verify run"; return false; }
+        MRun& r = mruns[i];
+        if (full ? !full->matches(r.seq, r.n, (int) drafts.size(), kWin, temp, top_p, top_k, min_p, seed, counter)
+                 : (int) drafts.size() != r.n - 1) {
+            err = "draft and verification rows disagree";
+            return false;
+        }
+        r.q_offset = full && full->sampled() ? full->offset : -1;
+        r.no_bonus = full && full->no_bonus();
         Dev& hd = devs[head_dev];
         CK(cudaSetDevice(hd.id));
         maya::kernels::SamplerParams sp;
@@ -32747,7 +32787,7 @@ struct Model::Impl {
             sp.counter = counter;
         }
         sp.logit_bias = cur_bias;
-        const int base = r.r0, n = r.n - 1;
+        const int base = r.r0, n = (int) drafts.size();
         const float* lg = hd.logits + (size_t) base * g.vocab;
         int h = 0;
         const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &seq_tokens(r.seq), hd.st, base);
@@ -32758,8 +32798,12 @@ struct Model::Impl {
         else {
             std::copy(drafts.begin(), drafts.end(), h_idx + 32 + base);
             CK(cudaMemcpyAsync(d_ints + 32 + base, h_idx + 32 + base, n * sizeof(int), cudaMemcpyHostToDevice, hd.st));
-            maya::kernels::sample_verify_window(lg, n, g.vocab, sp, nullptr, 0, d_ints + 32 + base,
-                                                 d_ints + 16 + base, hd.st, hr, h);
+            const auto* q = r.q_offset < 0 ? nullptr : d_specq + r.q_offset;
+            if (r.no_bonus)
+                maya::kernels::sample_verify(lg, n, g.vocab, sp, q, d_ints + 32 + base, d_ints + 16 + base, hd.st, hr, h);
+            else
+                maya::kernels::sample_verify_window(lg, n, g.vocab, sp, q, q ? n : 0, d_ints + 32 + base,
+                                                    d_ints + 16 + base, hd.st, hr, h);
         }
         if (i + 1 == (int) mruns.size()) {
             const int rows = base + r.n;
@@ -33278,8 +33322,11 @@ struct Model::Impl {
             return false;
         }
         MRun& r = mruns[(size_t) i];
+        // The last physical row always provides next. Without a bonus
+        // it verifies the last draft instead of drawing an extra token.
         const int n = r.n - 1, V = g.vocab;
-        if ((int) drafts.size() < n) {
+        const int offered = n + int(r.no_bonus);
+        if ((int) drafts.size() < offered || ((r.q_offset >= 0 || r.no_bonus) && !r.prepared)) {
             err = "verify_multi: " + std::to_string(drafts.size()) + " drafts for a window of " + std::to_string(r.n);
             return false;
         }
@@ -33309,7 +33356,7 @@ struct Model::Impl {
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd, q.toks, r.p0);
             next = h_idx[m];
-        } else {   // (the drafter's argmax: q a point at each draft - verify()'s rule)
+        } else {   // Check prepared DSpark with its own q. Legacy argmax uses points.
             maya::kernels::SamplerParams sp;
             sp.greedy = false;
             sp.temperature = temperature;
@@ -33319,25 +33366,28 @@ struct Model::Impl {
             sp.seed = seed;
             sp.counter = counter;
             sp.logit_bias = cur_bias;
-            if (n > 0) {
-                for (int k = 0; k < n; ++k) {
-                    h_specq[(size_t) k].n = 1;
-                    h_specq[(size_t) k].ids[0] = drafts[(size_t) k];
-                    h_specq[(size_t) k].p[0] = 1.0;
-                    h_idx[k] = drafts[(size_t) k];
+            if (offered > 0) {
+                if (r.q_offset < 0) {
+                    for (int k = 0; k < offered; ++k) {
+                        h_specq[(size_t) k].n = 1;
+                        h_specq[(size_t) k].ids[0] = drafts[(size_t) k];
+                        h_specq[(size_t) k].p[0] = 1.0;
+                    }
+                    CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) offered * sizeof(maya::kernels::SpecList),
+                                       cudaMemcpyHostToDevice, hd.st));
                 }
-                CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) n * sizeof(maya::kernels::SpecList),
-                                   cudaMemcpyHostToDevice, hd.st));
-                CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
+                std::copy_n(drafts.begin(), offered, h_idx);
+                CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) offered * 4, cudaMemcpyHostToDevice, hd.st));
                 int h = 0;
-                const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
-                maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+                const int* hr = pen_rows(r.p0 + 1, offered, sp, h, &q.toks);
+                maya::kernels::sample_verify(lg, offered, V, sp, d_specq + std::max(0, r.q_offset),
+                                             d_ints + 32, d_ints + 16, hd.st, hr, h);
+                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) offered * 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
                 if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd, q.toks, r.p0);
             }
-            if (m < n) next = h_idx[m];
+            if (m < offered) next = h_idx[m];
             else {   // (every draft kept: the row after them, as sample_row's - its counter counter + n)
                 sp.counter = counter + (uint64_t) n;
                 int h = 0;
@@ -33379,12 +33429,13 @@ struct Model::Impl {
         }
         seq_unpark();
         if (!ok) return false;
-        accepted = m;
-        st.drafts_offered += n;
-        st.drafts_accepted += m;
-        for (int k = 0; k < n && k <= m && k < 8; ++k) {
+        accepted = m;   // prefix before next, including for a no-bonus run
+        const int kept = FullDraft::kept(r.no_bonus, r.n, m, next, drafts.data());
+        st.drafts_offered += offered;
+        st.drafts_accepted += kept;
+        for (int k = 0; k < offered && k <= kept && k < 8; ++k) {
             ++st.draft_reached[k];
-            if (k < m) ++st.draft_kept[k];
+            if (k < kept) ++st.draft_kept[k];
         }
         return true;
     }
@@ -34003,11 +34054,11 @@ void Model::set_images(std::vector<Image> images) {
 int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->g.d_block : 0; }
 bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
                   float mp, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min, int min_n,
-                  const DraftTail& need_more) {
+                  const DraftTail& need_more, bool full) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
     return pool_guard(p, p0, false, err, [&] {
-        return p.draft(y, d, c, err, t, tp, tk, mp, seed, counter, max_n, conf_min, cum_min, min_n, need_more);
+        return p.draft(y, d, c, err, t, tp, tk, mp, seed, counter, max_n, conf_min, cum_min, min_n, need_more, full);
     });
 }
 bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
@@ -34210,14 +34261,31 @@ void Model::pipe_tick() { p_->pipe_tick(); }
 int Model::pipe_sample(int slot, int row, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->pipe_sample(slot, row, t, tp, tk, mp, seed, counter);
 }
+int Model::draft_limit() const {
+    return p_->max_drafts > 0 ? std::min(p_->max_drafts, draft_block()) : draft_block();
+}
+bool Model::draft_full(const FullDraft* runs, const int* ys, int n, std::vector<std::vector<int>>& out,
+                       std::string& err) {
+    if (!runs || n < 1 || n > kWin) { err = "invalid full draft group"; return false; }
+    int slots[kWin];
+    for (int j = 0; j < n; ++j) {
+        if (runs[j].count < 1 || runs[j].count > draft_limit() || runs[j].offset != j * draft_block()) {
+            err = "invalid full draft layout";
+            return false;
+        }
+        slots[j] = runs[j].seq;
+    }
+    std::vector<std::vector<float>> unused;
+    return p_->draft_multi(slots, ys, n, out, unused, err, runs);
+}
 bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft_multi(seqs, n); }
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,
                         std::vector<std::vector<float>>& c, std::string& err) {
     return p_->draft_multi(seqs, ys, n, d, c, err);
 }
 bool Model::prepare_verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp,
-                                 uint64_t seed, uint64_t counter, std::string& err) {
-    return p_->prepare_verify_multi(i, d, t, tp, tk, mp, seed, counter, err);
+                                 uint64_t seed, uint64_t counter, std::string& err, const FullDraft* full) {
+    return p_->prepare_verify_multi(i, d, t, tp, tk, mp, seed, counter, err, full);
 }
 bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed,
                          uint64_t counter, int& accepted, int& next, std::string& err) {

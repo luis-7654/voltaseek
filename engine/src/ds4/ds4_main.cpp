@@ -696,7 +696,7 @@ struct SoloStats {
 bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
            int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr,
-           SoloStats::Phase* stats = nullptr, ds4_adaptive::Horizon* feedback = nullptr) {
+           SoloStats::Phase* stats = nullptr, ds4_adaptive::Horizon* feedback = nullptr, bool full = false) {
     out.clear();
     offered = accepted = 0;
     const double t0 = now_ms();
@@ -734,7 +734,30 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     RoundLog& rl = round_log();   // (DS4_ROUND_LOG, --spec-eval)
     const long long pos0 = rl.on() ? (long long) m.pos() : 0;
     if (rl.on()) rl.made = -1;
-    if (drafter) {
+    if (full && drafter) {
+        // Always use the entire available block. Never switch to a lookup
+        // or narrow the window in response to a sampled token.
+        std::vector<int> drafts;
+        std::vector<float> conf;
+        const double td = now_ms();
+        if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter,
+                     m.draft_limit(), 0, 0, 0, {}, true)) return false;
+        draft_ms = now_ms() - td;
+        made_count = (int) drafts.size();
+        offered = std::min({made_count, room - 1, m.verify_max() - 1});
+        if (offered > 0) {
+            drafts.resize(offered);
+            int next = -1;
+            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err))
+                return false;
+            if (rl.on()) rl.note(pos0, false, made_count, offered, accepted, conf);
+            counter += accepted + 1;
+            out.assign(drafts.begin(), drafts.begin() + accepted);
+            out.push_back(next);
+            return done(offered, accepted);
+        }
+        // At the context boundary a complete DSpark block cannot be built.
+    } else if (drafter) {
         std::vector<int> drafts;
         std::vector<float> conf;
         // (the lookup's proposal first: with one, the drafter makes its first row even past the cut - the lazy head
@@ -1258,6 +1281,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // (MAYA_MIXED_FRONT: the first layers here, the rest in a second engine - pictures and log-probabilities are not
     //  carried through it: the server is told there are none, and a request that asks is refused below)
     const bool mixed = m.pool_front();
+    const auto full_setting = [&] {
+        const char* v = ds4_env("DS4_DSPARK_FULL");
+        return !mixed && m.draft_block() > 0 &&
+               m.live_knob("MAYA_DS4_DSPARK_FULL", v && !std::strcmp(v, "1") ? 1 : 0) == 1;
+    };
     // (serve/mixed_gpus.py runs a request with pictures or log-probabilities on the AMD GPU alone, whose INFO lines
     //  these are - one that reaches this engine anyway is refused below)
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
@@ -2697,6 +2725,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         const double tr_parsed = now_ms();
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
+        const bool full = full_setting();
         if (dma_trace_on) m.dma_trace_reset();   // DS4_DSTEST_DMA_TRACE: the turn's counters start here
         if (dc != nullptr) {
             dc->sync(m.live_tune_gen());
@@ -2798,12 +2827,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 int off = 0, acc = 0;
                 // a round whose drafts were all below the confidence floor: the next one does without the drafter
                 // (a request's spec / dspark_conf keys over the engine's: the speed calibration measures both ways)
-                const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool;
+                const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && (full || !cool);
                 m.set_logprobs(r.logprobs, close_think ? r.think_end : -1);
                 if (lk != nullptr) lk->trust_req = r.trust;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : live_conf(m, conf_min), r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
-                           off, acc, err, r.cum, r.lookup == 0 ? nullptr : lk, dc, solo.phase(in_think), feedback.get(in_think))) {
+                           off, acc, err, r.cum, full || r.lookup == 0 ? nullptr : lk, full ? nullptr : dc,
+                           solo.phase(in_think), full ? nullptr : feedback.get(in_think), full)) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err + " - after " + std::to_string(produced) + " tokens, at position " +
                                 std::to_string(m.pos()) + " of a " + std::to_string(m.max_context()) +
@@ -2939,6 +2969,18 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // The loop runs on events (ds4_evt.hpp, rig's evt): the reader's lines, and the turns - a round of tokens or a
     // prompt's piece - each queueing the next as it ends; a line outranks a turn, and with nothing running it waits.
     if (multi) {
+        // One clock sample per physical multi-user step, independent of how
+        // many slots drafted. Shared elapsed times must not be added across slots.
+        struct StepStats {
+            long long rounds = 0, committed = 0, offered = 0, accepted = 0, sampled = 0, compact = 0;
+            double ms = 0, peak = 0;
+            void print(int slot, unsigned users, bool full) const {
+                if (!rounds) return;
+                std::fprintf(stderr, "ds4: multi_stats slot=%d users=%u full=%d rounds=%lld committed=%lld "
+                             "offered=%lld accepted=%lld sampled=%lld no_bonus=%lld total_ms=%.2f max_ms=%.2f\n",
+                             slot, users, int(full), rounds, committed, offered, accepted, sampled, compact, ms, peak);
+            }
+        };
         struct Act {
             Req r;
             Prompt P;
@@ -2946,6 +2988,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             double t1 = 0;
             maya::ds4::Stats sd;
             SoloStats solo;
+            StepStats steps[9];   // --parallel 1..8
             DraftFeedback feedback;
             ds4_fair::Phase phase[2];   // one request, answer and thinking calibrated independently
             long long planned = 0, probes = 0, planned_tokens = 0;
@@ -2969,6 +3012,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             maya::ds4::LogprobRow tok_lp;   // (logprobs=<k>: tok's row, and got's rows as got)
             std::vector<maya::ds4::LogprobRow> got_lp;
         };
+        bool full = false;
+        const char* multi_stats_env = ds4_env("DS4_MULTI_STATS");
+        const bool multi_stats = multi_stats_env && !std::strcmp(multi_stats_env, "1");
+        unsigned full_turn = 0;
         const int nseq = m.seq_count();
         const char* rates_env = ds4_env("DS4_SLOT_RATES");
         const bool slot_rates = rates_env && !std::strcmp(rates_env, "1");
@@ -3185,6 +3232,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         const auto finish_act = [&](Act& a) {
             const double t2 = now_ms();
+            if (multi_stats || full)
+                for (unsigned j = 1; j <= 8; ++j) a.steps[j].print(a.seq, j, full);
             if (a.planned)
                 std::fprintf(stderr, "ds4: draft_fair slot=%d rounds=%lld probes=%lld committed=%lld\n",
                              a.seq, a.planned, a.probes, a.planned_tokens);
@@ -3403,6 +3452,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             seq_used[(size_t) best] = ++use_clock;
             if (acts.empty()) {
                 m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
+                full = full_setting();
                 if (dc != nullptr) {
                     dc->sync(m.live_tune_gen());
                     dc->prune_live((int) m.live_knob("DS4_DRAFT_PRUNE", -1));
@@ -3560,6 +3610,108 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             a.sfx->append(t.data(), t.size());
             a.sfx->append(a.tok);
         };
+        struct StepClock {
+            double start, draft, verify, engram;
+            int64_t reads;
+            void finish(Act* const* group, int n, const maya::ds4::Stats& st) const {
+                const double elapsed = now_ms() - start;
+                for (int i = 0; i < n; ++i) {
+                    auto& x = group[i]->steps[n];
+                    ++x.rounds;
+                    x.committed += 1 + group[i]->got.size();   // next_tok already popped one
+                    x.ms += elapsed;
+                    x.peak = std::max(x.peak, elapsed);
+                }
+                if (elapsed >= 500)
+                    std::fprintf(stderr, "ds4: slow_multi users=%d step_ms=%.2f draft_ms=%.2f verify_ms=%.2f "
+                                 "engram_ms=%.2f eg_reads=%lld\n", n, elapsed, st.draft_ms - draft, st.verify_ms - verify,
+                                 st.engram_ms - engram, (long long)(st.eg_reads - reads));
+            }
+        };
+        const auto step_clock = [&] {
+            const auto& st = m.stats();
+            return StepClock{now_ms(), st.draft_ms, st.verify_ms, st.engram_ms, st.eg_reads};
+        };
+        // Full blocks have a separate path so that the adaptive scheduler,
+        // lookup and feedback never inspect a sampled proposal before verify.
+        const auto full_group = [&](Act* const* group, int n) -> bool {
+            using maya::ds4::FullDraft;
+            const auto timer = step_clock();
+            const int block = m.draft_block();
+            FullDraft run[8], active[8];
+            int slots[8], lengths[8], ys[8];
+            bool closing[8];
+            for (int i = 0; i < n; ++i) {
+                Act& a = *group[i];
+                const Req& r = a.r;
+                const int64_t left = m.max_context() - m.seq_pos(a.seq);
+                long long room = std::min<long long>(a.limit - a.produced, left);
+                closing[i] = close_think(a);
+                if (closing[i]) room = 1;
+                else if (a.in_think) room = r.soft_room(std::min(room, r.think_budget - a.produced), a.produced);
+                run[i] = {a.seq, r.temperature, r.top_p, r.min_p, r.top_k, r.seed, a.counter};
+                run[i].count = FullDraft::available(r.spec < 0 ? spec : r.spec != 0, block, m.draft_limit(), left, room);
+            }
+            if (!maya::ds4::draft_layout(run, n, block, m.verify_max(), full_turn++)) {
+                err = "full DSpark group exceeds verification window";
+                return false;
+            }
+            int nd = 0;
+            for (int i = 0; i < n; ++i) if (run[i].count) {
+                active[nd] = run[i];
+                ys[nd++] = group[i]->tok;
+            }
+            std::vector<std::vector<int>> proposed;
+            if (nd && !m.draft_full(active, ys, nd, proposed, err)) return false;
+            std::vector<int> drafts[8], inputs[8];
+            const int* ptr[8];
+            for (int i = 0, j = 0; i < n; ++i) {
+                if (run[i].count) drafts[i] = std::move(proposed[j++]);
+                if ((int) drafts[i].size() != run[i].count) { err = "short full DSpark block"; return false; }
+                slots[i] = run[i].seq;
+                lengths[i] = run[i].rows;
+                inputs[i].push_back(group[i]->tok);
+                inputs[i].insert(inputs[i].end(), drafts[i].begin(), drafts[i].begin() + (lengths[i] - 1));
+                ptr[i] = inputs[i].data();
+            }
+            ds4_lane_pipe::VerifyOrder order(n == 3 && m.balance_three(), n, slots, ptr, lengths);
+            if (!m.step_multi_spec(slots, ptr, lengths, n, err)) return false;
+            // Prepare in physical order for one D2H. VerifyOrder is a single
+            // swap, so it is also the inverse mapping back to request order.
+            for (int j = 0; j < n; ++j) {
+                const int i = order.run(j);
+                const FullDraft& d = run[i];
+                penalties(group[i]->r);
+                if (!m.prepare_verify_multi(j, drafts[i], d.temperature, d.top_p, d.top_k, d.min_p,
+                                            d.seed, d.counter, err, &d)) return false;
+            }
+            for (int i = 0; i < n; ++i) {
+                Act& a = *group[i];
+                const FullDraft& d = run[i];
+                penalties(a.r);
+                m.set_logprobs(a.r.logprobs, closing[i] ? a.r.think_end : -1);
+                int prefix = 0, next = -1;
+                if (!m.verify_multi(order.run(i), drafts[i], d.temperature, d.top_p, d.top_k, d.min_p,
+                                    d.seed, d.counter, prefix, next, err)) return false;
+                const int kept = d.kept(prefix, next, drafts[i].data());
+                a.counter += prefix + 1;
+                a.d_off += d.count;
+                a.d_acc += kept;
+                a.cool = false;
+                a.got.assign(drafts[i].begin(), drafts[i].begin() + prefix);
+                a.got.push_back(closing[i] ? a.r.think_end : next);
+                std::reverse(a.got.begin(), a.got.end());
+                if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
+                next_tok(a);
+                auto& stats = a.steps[n];
+                stats.offered += d.count;
+                stats.accepted += kept;
+                stats.sampled += d.sampled();
+                stats.compact += d.no_bonus();
+            }
+            timer.finish(group, n, m.stats());
+            return true;
+        };
         // each running request writes its next token; those whose next one the model must make go below (with
         // several running, a round's tokens all at once: every one then needs the model in the same step, so
         // their rounds go through it together)
@@ -3634,7 +3786,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             // pipelined rounds (MAYA_DS4_PIPE, above): this round's ready conversations submitted, the older group taken
             size_t in_air = 0;
             for (const PipeGroup& pg : pipe_q) in_air += pg.acts.size();
-            bool pipe_go = need.size() + in_air >= (size_t) pipe_min && m.pipe_ready();
+            bool pipe_go = !full && need.size() + in_air >= (size_t) pipe_min && m.pipe_ready();
             for (size_t i = 0; pipe_go && i < acts.size(); ++i) {
                 const Act& a = *acts[i];
                 if (!a.reading && !a.done && (a.r.logprobs >= 0 || !a.r.bias.empty())) pipe_go = false;
@@ -3680,7 +3832,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 // (the prompt lookup alone only: its history follows one request - DS4_LOOKUP_PER_SLOT: each request's
                 //  own history, so beside others too)
                 const bool per_slot = lookup_cfg().per_slot != 0;
-                Lookup* L = a.r.lookup == 0 || (acts.size() > 1 && !per_slot) ? nullptr : lk;
+                Lookup* L = full || a.r.lookup == 0 || (acts.size() > 1 && !per_slot) ? nullptr : lk;
                 if (lk && a.r.lookup != 0 && L == nullptr) ++a.lk_blocked;   // (DS4_LOOKUP_STATS)
                 if (L != nullptr && per_slot) {
                     lookup_own(a);
@@ -3695,12 +3847,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 penalties(a.r);
                 m.set_logprobs(a.r.logprobs, closing ? a.r.think_end : -1);
                 int off = 0, acc = 0;
-                const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
+                const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && (full || !a.cool);
                 if (L != nullptr) L->trust_req = a.r.trust;
                 const long long lw0 = L ? L->windows : 0, lo0 = L ? L->offered : 0, la0 = L ? L->accepted : 0;
                 const bool round_ok = round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : live_conf(m, conf_min), a.r.temperature,
                                             a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err,
-                                            a.r.cum, L, dc, a.solo.phase(a.in_think), a.feedback.get(a.in_think));
+                                            a.r.cum, L, full ? nullptr : dc, a.solo.phase(a.in_think),
+                                            full ? nullptr : a.feedback.get(a.in_think), full);
                 if (L != nullptr) {
                     a.lkt += L->tally() - lkt0;
                     if (L->bound != nullptr) {   // (DS4_LOOKUP_PER_SLOT: the shared drafter back for the next round)
@@ -3727,12 +3880,25 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
                     next_tok(a);
                 }
+            } else if (full && need.size() > 1) {
+                for (int start = 0, end = (int) need.size(); start < end; ) {
+                    const int n = maya::ds4::draft_group(end - start, m.draft_block(), m.verify_max());
+                    if (n < 1 || !full_group(need.data() + start, n)) {
+                        if (n < 1) err = "DSpark block exceeds the decode window";
+                        std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                        fault_why = err;
+                        for (Act* a : need) { a->finish = "cancel"; a->done = true; }
+                        break;
+                    }
+                    start += n;
+                }
             } else if (need.size() > 1) {   // several: a round of each through the model together
                 // each one's drafts (DSpark, a conversation at a time: its own drafter rings) while their confidence
                 // holds, its share of a window at most; then every one's token and drafts through the model at once
                 // (step_multi_spec) and each its verdict (verify_multi).  No drafts this round: a token of each.
                 // DS4_DRAFT_COST (DraftCost): the windows planned together instead, the rows in all a window at most
                 const int nn = (int) need.size(), share = m.verify_max() / nn;
+                const auto timer = multi_stats ? step_clock() : StepClock{};
                 const double t_step = now_ms();   // (DS4_DRAFT_COST: the step's time, its drafting included)
                 const auto cancel_all = [&] {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
@@ -4059,6 +4225,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                 a.lk_off += add;
                                 a.lk_acc += la;
                             }
+                            if (multi_stats) {
+                                a.steps[nn].offered += d.size();
+                                a.steps[nn].accepted += acc;
+                            }
                             a.counter += (unsigned long long) acc + 1;
                             a.d_off += (long long) d.size();
                             a.d_acc += acc;
@@ -4071,6 +4241,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             next_tok(a);
                         }
                 }
+                if (multi_stats && stepped) timer.finish(need.data(), nn, m.stats());
                 if (sp != nullptr && stepped) {   // (DS4_DRAFT_COST: the step's time by its rows in all)
                     int rows_all = 0;
                     for (const std::vector<int>& d : drafts) rows_all += 1 + (int) d.size();

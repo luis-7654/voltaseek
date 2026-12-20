@@ -269,6 +269,8 @@ Three-user costs and acceptance need their own measurements.
 |---|---|---|
 | `MAYA_DS4_MULTI_FINISH=1` | `TLLX_LIVE_multi_finish` | Eager CUDA TP2 split windows of two or three users with AR2. Each rank combines its own rows on a side stream. The next half's attention collective releases the previous MoE collective and residual while the main stream routes and runs experts. Join before reusing those rows and drain both halves before the head. |
 | `MAYA_DS4_MULTI_BALANCE=1` | `TLLX_LIVE_multi_balance` | With three users and `MULTI_PIPE=1`, put a strictly longest middle verification run first. For lengths 2, 5, 2 this gives 5 + 4 instead of 2 + 7. Only the launch descriptors move. Verify and apply feedback in request order. No change to draft lengths or sampling parameters. |
+| `MAYA_DS4_DSPARK_FULL=1` | `MAYA_DS4_DSPARK_FULL` | Full DSpark blocks throughout local serving, across phases and user counts. |
+| `MAYA_DS4_MULTI_STATS=1` | Startup only | Report physical multi-user rounds and slow steps on the adaptive control. Full mode includes this automatically. |
 | `MAYA_DS4_DRAFT_FAIR=1` | `MAYA_DS4_DRAFT_FAIR` | With `DS4_DRAFT_COST=1`, plan DSpark prefixes and suffix proposals jointly for two or three users in serve mode. |
 | `MAYA_DS4_MULTI_PIPE_ATTN=1` | `TLLX_LIVE_multi_pipe_attn` | Batch the two-run half of a three-user split with `DS4_MULTI_PIPE=1` and `DS4_MULTI_ATTN=1`. |
 | `MAYA_DS4_SPARSE_V2=1` | `TLLX_LIVE_sparse_v2` | Startup equivalent of the existing sparse v2 switch for standalone checks. Keep identical on both arms. With v2 use a fixed `DS4_SPARSE_V2_SPLITS` on both arms. |
@@ -282,6 +284,32 @@ Its counter is `multi_finish` on the existing `ds4: multi` line. The GPU trace
 shows `pair-finish` or `triple-finish`. Side-stream sections show only the time
 exposed at the join. Triple traces omit attention subparts because one half
 can contain two attention runs. Keep single-user measurements separate.
+
+**Full-block experiment.** Both switches default to off. In local `--serve`, full mode uses one
+DSpark block on every eligible step, including solo. It supersedes the confidence and cost cuts,
+adaptive widths, cooldown, second block, and lookup substitution or extension. Explicit `spec=0`,
+the configured draft maximum, remaining token and context limits, and thinking boundaries still
+apply. At positive temperature each run draws from its own distribution using its seed and token
+counter. Greedy requests use argmax. The target applies penalties and bias during verification.
+Sampling can change seeded output. Disable FLy to check exact verification.
+
+With a five-token drafter the trunk needs six rows per user including a bonus.
+Three users share 16 rows by rotating the bonus. Two runs use their last row
+to verify draft five. That verdict is their next token on both acceptance and
+rejection. Four to eight users run in bounded groups. The CPU test
+`ds4_full_draft_test` enumerates slot orders, truncations, rejections and hits.
+
+Compare `MAYA_DS4_DSPARK_FULL=0/1` in a warm ABAB on the same local server.
+Set `MAYA_DS4_MULTI_STATS=1` and `MAYA_DS4_SLOT_RATES=1` at startup.
+Check greedy outputs and top-five logprobs with FLy off, mixed temperatures,
+different seeds, penalties, context tails, cancellations and three-to-one transitions.
+For a separate correctness run set `DS4_OPT15_CHECK=1` to recheck prepared picks.
+Use the normal verifier for timings. Measure solo, pairs and triples separately.
+The `multi_stats` line counts the engine's committed work, possibly including EOS.
+Divide `total_ms` and `committed` by `rounds` for step time and yield. The elapsed
+time is shared by the slots. Use `slot_rates` for delivered tokens. The `slow_multi`
+line covers steps of at least 500 ms. Engram wait may overlap verification.
+Greater width may cost more than it saves, especially at low acceptance.
 
 Run the following on isolated hardware with fixed placement, a read-only
 profile, fixed sparse splits, FLy disabled and a timeout. Use the same flags
