@@ -13,6 +13,46 @@
 
 using namespace maya::ds4;
 
+static void check_solo() {
+    for (int mode : {1, 2}) {
+        assert(solo_qcal_mode(mode, true, true, 0.6f, 0) == mode);
+        assert(!solo_qcal_mode(mode, false, true, 0.6f, 0));
+        assert(!solo_qcal_mode(mode, true, false, 0.6f, 0));
+        assert(!solo_qcal_mode(mode, true, true, 0, 0));
+        assert(solo_qcal_mode(mode, true, true, 0.6f, 2) == 2);
+    }
+    assert(!solo_qcal_mode(3, true, true, 0.6f, 0));
+    SoloCopy copy;
+    maya::spec::SuffixDrafter source(3, 64, 256);
+    for (int i = 1; i <= 40; ++i) source.append(i);
+    for (int i = 1; i <= 12; ++i) source.append(i);
+    const std::vector<int> block{13, 14, 15, 16, 17};
+    auto d = block;
+    assert(append_full_suffix(source, d, 5, 16, 16, 17, 0, 10, &copy) == 10);
+    copy.observe(5, 10, 4);
+    assert(copy.limit == 10);
+    copy.observe(5, 10, 5);
+    assert(copy.limit == 2);
+    copy.observe(5, 2, 7);
+    assert(copy.limit == 4 && copy.cap(8, 5) == 2);
+    assert(solo_alternative(source, block, 16, 16, 256, 0).empty());
+    for (int mismatch = 0; mismatch < 5; ++mismatch) {
+        auto wrong = block;
+        wrong[mismatch] = 90;
+        const auto alt = solo_alternative(source, wrong, 16, 16, 256, 0);
+        assert(alt.size() == 9 && alt.front() == 13 && alt.back() == 21);
+        for (int kept = 0; kept <= 5; ++kept)
+            for (int other = 0; other <= 9; ++other) {
+                assert(prefer_alternative(wrong, kept, 13 + kept, alt, other) ==
+                       (kept == mismatch && other > kept));
+                assert(!prefer_alternative(wrong, kept, 99, alt, other));
+            }
+        assert(solo_alternative(source, wrong, mismatch + 2, 16, 256, 0).empty());
+        assert(solo_alternative(source, wrong, 16, 8 + mismatch, 256, 0).empty());
+        assert(solo_alternative(source, wrong, 16, 16, mismatch + 3, 0).empty());
+    }
+}
+
 static void check_suffix() {
     assert(valid_full_suffix(13, 8, 5, true, true, true, 5));
     assert(valid_full_suffix(13, 8, 5, false, false, false, 0));
@@ -221,6 +261,7 @@ static void check_budget() {
 }
 
 int main() {
+    check_solo();
     check_suffix();
     check_edit();
     check_verdicts();

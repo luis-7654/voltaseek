@@ -677,6 +677,7 @@ struct SoloStats {
         long long mixed_rounds = 0, mixed_reached = 0, mixed_off = 0, mixed_acc = 0;
         long long routed = 0, routed_ds_off = 0, routed_ds_acc = 0;
         long long cut_ext = 0, cut_ext_off = 0, cut_ext_acc = 0;
+        long long branches = 0, branch_wins = 0, branch_extra = 0;
         double round_ms = 0, draft_ms = 0;
 
         void print(long long rid, const char* phase) const {
@@ -689,6 +690,9 @@ struct SoloStats {
                          rid, phase, rounds, round_ms, offered, accepted, ds_calls, draft_ms, made, ds_off, ds_acc,
                          head_skips, chain_skips, mixed_rounds, mixed_reached, mixed_off, mixed_acc,
                          routed, routed_ds_off, routed_ds_acc, cut_ext, cut_ext_off, cut_ext_acc);
+            if (branches)
+                std::fprintf(stderr, "maya ds4 branches: rid=%lld phase=%s rounds=%lld wins=%lld extra=%lld\n",
+                             rid, phase, branches, branch_wins, branch_extra);
         }
     } think, other;
     Phase* phase(bool thinking) {
@@ -712,7 +716,8 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
            int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr,
            SoloStats::Phase* stats = nullptr, ds4_adaptive::Horizon* feedback = nullptr, bool full = false,
-           maya::ds4::QcalUse qcal = {}, maya::ds4::SoloVerify* solo_verify = nullptr) {
+           maya::ds4::QcalUse qcal = {}, maya::ds4::SoloVerify* solo_verify = nullptr,
+           maya::ds4::SoloCopy* copy = nullptr, int spare = -1, bool allow_suffix = true) {
     out.clear();
     offered = accepted = 0;
     const double t0 = now_ms();
@@ -775,20 +780,40 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             // An optional continuation only sees a complete DSpark prefix.
             const int ds_keep = offered;
             int ext = 0;
-            if (lk && m.can_extend_full())
+            if (lk && allow_suffix && m.can_extend_full()) {
+                const int max_extra = copy && !ds4_env("DS4_LOOKUP_EXTEND_MAX") ? 10 : lookup_cfg().ext_max;
                 ext = maya::ds4::append_full_suffix(lk->cur(), drafts, m.draft_block(), room, m.verify_max(),
-                                                    m.max_context() - m.pos(), lookup_cfg().ext_min, lookup_cfg().ext_max);
+                                                    m.max_context() - m.pos(), lookup_cfg().ext_min, max_extra, copy);
+            }
             offered += ext;
             int next = -1;
-            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err,
-                          ext, ext > 0))
+            std::vector<int> alternate;
+            if (spare >= 0 && !ext && lk && temperature <= 0 && m.can_branch(spare))
+                alternate = maya::ds4::solo_alternative(lk->cur(), drafts, room, m.verify_max(),
+                                                        m.max_context() - m.pos(), lookup_cfg().ext_min);
+            int primary = 0;
+            if (!alternate.empty()) {
+                if (!m.verify_branch(spare, tok, drafts, alternate, primary, accepted, next, err)) return false;
+                offered += (int) alternate.size();
+                if (stats) {
+                    ++stats->branches;
+                    stats->branch_wins += accepted > primary;
+                    stats->branch_extra += accepted - primary;
+                }
+                ++lk->windows;
+                lk->offered += (int) alternate.size();
+                lk->accepted += accepted - primary;
+                if (accepted > primary) drafts.swap(alternate);
+            } else if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err,
+                                 ext, ext > 0))
                 return false;
             if (qcal.cal)
                 for (const auto& row : m.qcal_last(-1)) qcal.cal->observe(row);
-            const int ds_acc = std::min(accepted, ds_keep);
+            const int ds_acc = alternate.empty() ? std::min(accepted, ds_keep) : primary;
             if (adaptive && ds_keep == cap)
-                solo_verify->observe(ds_keep, ds_acc, !ext && temperature <= 0 ? now_ms() - t0 : 0);
+                solo_verify->observe(ds_keep, ds_acc, !ext && alternate.empty() && temperature <= 0 ? now_ms() - t0 : 0);
             if (ext) {
+                if (copy) copy->observe(ds_keep, ext, accepted);
                 lk->record_extension(ext, ds_keep, accepted);
                 if (stats && temperature > 0) {
                     ++stats->mixed_rounds;
@@ -1327,6 +1352,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     };
     const auto full_setting = [&] {
         return !mixed && m.draft_block() > 0 && enabled("DS4_DSPARK_FULL");
+    };
+    maya::ds4::QcalBook solo_book;
+    const auto solo_trial = [&] {
+        const char* v = ds4_env("DS4_SOLO_QCAL");
+        return (int) m.live_knob("MAYA_DS4_SOLO_QCAL", v ? std::atoi(v) : 0);
+    };
+    const auto qcal_minimum = [&] {
+        const char* mn = ds4_env("DS4_DSPARK_QCAL_MIN");
+        return std::max(1.0, m.live_knob("MAYA_DS4_DSPARK_QCAL_MIN", mn ? std::atof(mn) : 64));
     };
     // (serve/mixed_gpus.py runs a request with pictures or log-probabilities on the AMD GPU alone, whose INFO lines
     //  these are - one that reaches this engine anyway is refused below)
@@ -2768,7 +2802,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const double tr_parsed = now_ms();
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
         const bool full = full_setting();
-        const bool full_suffix = full && enabled("DS4_FULL_SUFFIX");
+        const bool solo_copy = full && enabled("DS4_SOLO_COPY");
+        const bool full_suffix = solo_copy || (full && enabled("DS4_FULL_SUFFIX"));
+        maya::ds4::SoloCopy copy;
+        const int trial = full && m.can_extend_full() ? solo_trial() : 0;
+        const double trial_min = trial ? qcal_minimum() : 64;
         const bool solo_adapt = full && m.can_extend_full() && enabled("DS4_SOLO_VERIFY");
         maya::ds4::SoloVerify verify_phase[2];
         if (dma_trace_on) m.dma_trace_reset();   // DS4_DSTEST_DMA_TRACE: the turn's counters start here
@@ -2875,12 +2913,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && (full || !cool);
                 m.set_logprobs(r.logprobs, close_think ? r.think_end : -1);
                 if (lk != nullptr) lk->trust_req = r.trust;
+                const int mode = maya::ds4::solo_qcal_mode(trial, true, in_think, r.temperature, 0);
+                m.set_qcal(mode != 0);
+                maya::ds4::QcalUse qcal;
+                if (mode)
+                    qcal = {&solo_book.at(r.temperature, r.top_p, r.top_k, r.min_p, true), trial_min, mode == 1};
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : live_conf(m, conf_min), r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
                            off, acc, err, r.cum, r.lookup == 0 || (full && (!full_suffix || in_think)) ? nullptr : lk,
                            full ? nullptr : dc,
-                           solo.phase(in_think), full ? nullptr : feedback.get(in_think), full, {},
-                           solo_adapt ? &verify_phase[in_think] : nullptr)) {
+                           solo.phase(in_think), full ? nullptr : feedback.get(in_think), full, qcal,
+                           solo_adapt ? &verify_phase[in_think] : nullptr, solo_copy ? &copy : nullptr)) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err + " - after " + std::to_string(produced) + " tokens, at position " +
                                 std::to_string(m.pos()) + " of a " + std::to_string(m.max_context()) +
@@ -3041,6 +3084,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             StepStats steps[9];   // --parallel 1..8
             maya::ds4::VerifyHistory verification[2];
             maya::ds4::SoloVerify solo_verify[2];
+            maya::ds4::SoloCopy copy;
             DraftFeedback feedback;
             ds4_fair::Phase phase[2];   // one request, answer and thinking calibrated independently
             long long planned = 0, probes = 0, planned_tokens = 0;
@@ -3067,6 +3111,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         bool full = false;
         bool adapt_verify = false, hint_on_decode = false, full_suffix = false;
         bool solo_adapt = false;
+        bool solo_copy = false, solo_branch = false;
+        int trial = 0;
         // MAYA_DS4_VERIFY_COST=1 (with VERIFY_PREFIX): price layouts by measured round times
         // per slot count and pipeline split instead of the static seven-row intercept.
         bool measured_verify = false;
@@ -3504,7 +3550,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (acts.empty()) {
                 m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
                 full = full_setting();
-                full_suffix = full && enabled("DS4_FULL_SUFFIX");
+                solo_copy = full && enabled("DS4_SOLO_COPY");
+                solo_branch = full && enabled("DS4_SOLO_BRANCH");
+                full_suffix = solo_copy || (full && enabled("DS4_FULL_SUFFIX"));
+                trial = full && m.can_extend_full() ? solo_trial() : 0;
                 solo_adapt = full && m.can_extend_full() && enabled("DS4_SOLO_VERIFY");
                 decode_first = m.prompt_chunk() > 0 && enabled("DS4_DECODE_FIRST");
                 adapt_verify = full && enabled("DS4_VERIFY_PREFIX");
@@ -3513,8 +3562,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     const char* v = ds4_env("DS4_DSPARK_QCAL");
                     qcal_mode = full ? (int) m.live_knob("MAYA_DS4_DSPARK_QCAL", v ? std::atoi(v) : 0) : 0;
                     if (qcal_mode < 0 || qcal_mode > 2) qcal_mode = 0;
-                    const char* mn = ds4_env("DS4_DSPARK_QCAL_MIN");
-                    qcal_min = std::max(1.0, m.live_knob("MAYA_DS4_DSPARK_QCAL_MIN", mn ? std::atof(mn) : 64));
+                    qcal_min = qcal_minimum();
                     m.set_qcal(qcal_mode != 0);
                 }
                 {
@@ -3944,9 +3992,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 //  own history, so beside others too)
                 // Build this request's own history when it becomes solo.
                 // Never grow the window beside a waiting prefill or a peer.
-                const bool per_slot = full_suffix || lookup_cfg().per_slot != 0;
+                const bool per_slot = full_suffix || solo_branch || lookup_cfg().per_slot != 0;
                 const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && (full || !a.cool);
-                const bool allow_lookup = full ? full_suffix && try_spec && !a.in_think && acts.size() == 1 &&
+                int spare = -1;
+                if (solo_branch && try_spec && acts.size() == 1 && waiting.empty() && !a.in_think &&
+                    a.r.temperature <= 0 && a.r.lookup != 0 && lk && room > m.draft_block() + 1) {
+                    for (int s = 0; s < nseq; ++s) {
+                        if (s != a.seq && seq_rid[s] < 0 && held_of[s].empty() && m.can_branch(s)) {
+                            spare = s;
+                            break;
+                        }
+                    }
+                }
+                const bool allow_lookup = full ? (full_suffix || spare >= 0) && try_spec && !a.in_think && acts.size() == 1 &&
                                                     room > m.draft_block() + 1
                                                : acts.size() == 1 || per_slot;
                 Lookup* L = a.r.lookup != 0 && allow_lookup ? lk : nullptr;
@@ -3966,16 +4024,20 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 int off = 0, acc = 0;
                 if (L != nullptr) L->trust_req = a.r.trust;
                 const long long lw0 = L ? L->windows : 0, lo0 = L ? L->offered : 0, la0 = L ? L->accepted : 0;
+                const int mode = maya::ds4::solo_qcal_mode(trial, acts.size() == 1, a.in_think, a.r.temperature, qcal_mode);
+                maya::ds4::QcalUse qcal;
+                if (mode) {
+                    auto& book = qcal_mode ? qcal_book : solo_book;
+                    qcal = {&book.at(a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.in_think), qcal_min, mode == 1};
+                    m.set_qcal(true);
+                }
                 const bool round_ok = round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : live_conf(m, conf_min), a.r.temperature,
                                             a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err,
                                             a.r.cum, L, full ? nullptr : dc, a.solo.phase(a.in_think),
-                                            full ? nullptr : a.feedback.get(a.in_think), full,
-                                            qcal_mode && a.r.temperature > 0
-                                                ? maya::ds4::QcalUse{&qcal_book.at(a.r.temperature, a.r.top_p, a.r.top_k,
-                                                                                   a.r.min_p, a.in_think),
-                                                                     qcal_min, qcal_mode == 1}
-                                                : maya::ds4::QcalUse{},
-                                            solo_adapt && acts.size() == 1 ? &a.solo_verify[a.in_think] : nullptr);
+                                            full ? nullptr : a.feedback.get(a.in_think), full, qcal,
+                                            solo_adapt && acts.size() == 1 ? &a.solo_verify[a.in_think] : nullptr,
+                                            solo_copy ? &a.copy : nullptr, spare, full_suffix);
+                if (mode && !qcal_mode) m.set_qcal(false);
                 if (L != nullptr) {
                     a.lkt += L->tally() - lkt0;
                     if (L->bound != nullptr) {   // (DS4_LOOKUP_PER_SLOT: the shared drafter back for the next round)
