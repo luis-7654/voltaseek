@@ -270,9 +270,11 @@ public:
                int max_n = 0, float conf_min = 0.0f, float cum_min = 0.0f, int min_n = 0,
                const DraftTail& need_more = {}, bool full = false);
     /// point_tail gives the number of deterministic proposals appended
-    /// after a selected prefix of sampled drafts. Zero is the original API.
+    /// after a selected prefix of sampled drafts. With strict_suffix the prefix
+    /// can also be greedy and FLy may only examine the original prefix.
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
-                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, int point_tail = 0);
+                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, int point_tail = 0,
+                bool strict_suffix = false);
     /// A verify window's tokens at most (y and the drafts after it); verify() takes drafts from any source - those not
     /// the drafter's own draws as a point each (q 1)
     int verify_max() const;
@@ -289,6 +291,7 @@ public:
     bool can_sample_drafts(float temperature) const;
     /// Local sampler can verify point proposals after the full sampled prefix.
     bool can_extend_sampled() const;
+    bool can_extend_full() const;
 
     /// The parallel scheduler permits cross-chunk windows only while this prompt reads alone.
     void set_window_ok(bool ok);
