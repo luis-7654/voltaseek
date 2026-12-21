@@ -4955,6 +4955,66 @@ bool late_post(float* out, int T, int dim, const float* part, size_t stride, con
                flag, hp);
     return true;
 }
+// (DS4_MOE_DEFER) the MoE's tail where the CPU lane's answer joins a layer late: hc_post on the members' sum y (with this
+// layer's own answer, where it was waited for), plus the answer the layer before left out - on the residual streams it
+// would have reached, with the weights it would have there now: its layer's f_post through this layer's attention mix
+// (a_comb) and MoE mix (hp.comb).  The streams end as if the answer had been on time; only this layer's attention and
+// MoE read them without it.  save: this layer's f_post, kept for the answer it leaves to the next one
+__global__ void defer_post_kernel(float* y, int n4, const DeferPost a) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = blockIdx.y, i = threadIdx.x, hc = a.hp.hc;
+    __shared__ float m[8];
+    __shared__ int on[2];
+    if (i < hc) {
+        if (a.prev != nullptr) {
+            const float *w = a.w0 + (size_t) t * 8, *ac = a.a_comb + (size_t) t * 64, *fc = a.hp.comb + (size_t) t * 64;
+            float v = 0.0f;
+            for (int j = 0; j < hc; ++j) {
+                float u = 0.0f;
+                for (int q = 0; q < hc; ++q) u = __fmaf_rn(ac[q * hc + j], w[q], u);
+                v = __fmaf_rn(fc[j * hc + i], u, v);
+            }
+            m[i] = v;
+        }
+        if (a.save != nullptr && blockIdx.x == 0) a.save[(size_t) t * 8 + i] = a.hp.post[(size_t) t * 8 + i];
+    }
+    if (i == 0) {
+        on[0] = a.prev != nullptr ? a.prev_on[t] : 0;
+        on[1] = a.own != nullptr ? a.own_on[t] : 0;
+    }
+    __syncthreads();
+    const float4* o = reinterpret_cast<const float4*>(y) + (size_t) t * n4;
+    const float4* pv = reinterpret_cast<const float4*>(a.prev + (a.prev != nullptr ? (size_t) t * a.stride : 0));
+    const float4* ow = reinterpret_cast<const float4*>(a.own + (a.own != nullptr ? (size_t) t * a.stride : 0));
+    float* out = a.hp.out + (size_t) t * hc * a.hp.dim;
+    for (int q = blockIdx.x * blockDim.x + i; q < n4; q += gridDim.x * blockDim.x) {
+        float4 v = o[q];
+        if (on[1] != 0) {
+            const float4 b = ow[q];
+            v = make_float4(__fadd_rn(v.x, b.x), __fadd_rn(v.y, b.y), __fadd_rn(v.z, b.z), __fadd_rn(v.w, b.w));
+        }
+        hc_post4(v, t, 4 * q, a.hp);
+        if (on[0] != 0) {
+            const float4 b = pv[q];
+            for (int k = 0; k < hc; ++k) {
+                float4* oo = reinterpret_cast<float4*>(out + (size_t) k * a.hp.dim) + q;
+                const float4 c = *oo;
+                *oo = make_float4(__fmaf_rn(m[k], b.x, c.x), __fmaf_rn(m[k], b.y, c.y), __fmaf_rn(m[k], b.z, c.z),
+                                  __fmaf_rn(m[k], b.w, c.w));
+            }
+        }
+    }
+}
+bool defer_post(float* y, int T, const DeferPost& a, cudaStream_t s) {
+    const HcPost& hp = a.hp;
+    if (T < 1 || hp.dim % 4 != 0 || hp.hc < 1 || hp.hc > 8 || hp.res == nullptr || hp.out == nullptr ||
+        (a.prev != nullptr && (a.w0 == nullptr || a.a_comb == nullptr)))
+        return false;
+    graphs::Dyn dyn;   // (as late_post's: the answers' ring slots move with every window)
+    pdl_launch(defer_post_kernel, dim3(std::max(1, cdiv(hp.dim / 4, kThreads)), T), kThreads, 0, s, y, hp.dim / 4, a);
+    return true;
+}
 void add_part_rows(float* out, int T, int dim, const float* part, size_t stride, const int* flag, cudaStream_t s) {
     // (dim and stride multiples of 4, out and part 16-byte aligned: a decode row's [D] floats, Resp's part rows)
     // (as late_post's: part / flag are the answer's ring slot, a slot a window under graphs)

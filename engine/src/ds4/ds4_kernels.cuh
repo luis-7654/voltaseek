@@ -638,6 +638,18 @@ struct HcPost {
 /// it does not cover the case
 bool late_post(float* out, int T, int dim, const float* part, size_t stride, const int* flag, const HcPost& hp,
                cudaStream_t s);
+/// (DS4_MOE_DEFER) hc_post for a layer whose CPU-lane answer joins one layer late: prev / prev_on the answer the layer
+/// before left out (null: none), its f_post w0 and this layer's a_comb carry it to today's streams; own / own_on this
+/// layer's answer where it was waited for (null: left to the next layer, save takes f_post for it).  Rows stride apart.
+struct DeferPost {
+    HcPost hp;
+    const float *prev, *own;
+    const int *prev_on, *own_on;
+    size_t stride;
+    const float *w0, *a_comb;
+    float* save;
+};
+bool defer_post(float* y, int T, const DeferPost& a, cudaStream_t s);
 bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
                     const HcPost& hp);
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,

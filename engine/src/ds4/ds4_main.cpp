@@ -83,6 +83,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -6441,6 +6442,80 @@ int main(int argc, char** argv) {
         int k = 0;
         std::vector<float> lg;
         const int V = m.vocab();
+        // DS4_PPL_ARMS=a:b:... (with DS4_PPL_STEP=1 and DS4_LIVE_TUNE): the same sequences once per arm, each arm a file
+        // whose lines become the live-tune file before its pass.  The first is the reference: for the others the mean
+        // KL(first || arm), the total variation and how often the top token agrees, over the same rows
+        if (const char* av = ds4_env("DS4_PPL_ARMS"); av != nullptr && *av != 0) {
+            const char* live = ds4_env("DS4_LIVE_TUNE");
+            if (live == nullptr || !ppl_step) {
+                std::fprintf(stderr, "maya-ds4: DS4_PPL_ARMS needs DS4_LIVE_TUNE and DS4_PPL_STEP=1\n");
+                return 2;
+            }
+            std::vector<std::string> arms;
+            std::stringstream as(av);
+            for (std::string x; std::getline(as, x, ':');)
+                if (!x.empty()) arms.push_back(x);
+            std::vector<std::vector<int>> seqs;
+            while (std::getline(in, line))
+                if (auto q = parse_ids(line); q.size() >= 2) seqs.push_back(std::move(q));
+            std::vector<float> ref, row, lp((size_t) V);
+            for (size_t a = 0; a < arms.size(); ++a) {
+                {
+                    std::ifstream src(arms[a], std::ios::binary);
+                    if (!src) {
+                        std::fprintf(stderr, "maya-ds4: cannot read %s\n", arms[a].c_str());
+                        return 2;
+                    }
+                    std::ofstream dst(std::string(live) + ".arm", std::ios::binary | std::ios::trunc);
+                    dst << src.rdbuf() << "# arm " << a << " " << std::string(a, '#') << "\n";   // (never the same size)
+                }
+                std::rename((std::string(live) + ".arm").c_str(), live);
+                m.begin_request();
+                double an = 0, kl = 0, tv = 0, klw = 0;
+                long long rows = 0, same = 0;
+                size_t at = 0;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (const auto& seq : seqs) {
+                    m.reset();
+                    for (size_t i = 0; i + 1 < seq.size(); ++i, at += (size_t) V) {
+                        if (!(i == 0 ? m.feed(seq.data(), 1, 1, err) : m.step(seq[i], true, err)) || !m.logits(row) ||
+                            row.size() < (size_t) V) {
+                            std::fprintf(stderr, "maya-ds4: %s\n", err.empty() ? "no logits" : err.c_str());
+                            return 1;
+                        }
+                        const float mx = *std::max_element(row.begin(), row.begin() + V);
+                        double z = 0;
+                        for (int v = 0; v < V; ++v) z += std::exp((double) (row[(size_t) v] - mx));
+                        const double lz = (double) mx + std::log(z);
+                        for (int v = 0; v < V; ++v) lp[(size_t) v] = (float) ((double) row[(size_t) v] - lz);
+                        an -= (double) lp[(size_t) seq[i + 1]];
+                        ++rows;
+                        if (a == 0) {
+                            ref.insert(ref.end(), lp.begin(), lp.end());
+                            continue;
+                        }
+                        const float* r = ref.data() + at;
+                        double d = 0, t = 0;
+                        int rb = 0, ab = 0;
+                        for (int v = 0; v < V; ++v) {
+                            const double pr = std::exp((double) r[v]);
+                            d += pr * ((double) r[v] - (double) lp[(size_t) v]);
+                            t += std::fabs(pr - std::exp((double) lp[(size_t) v]));
+                            if (r[v] > r[rb]) rb = v;
+                            if (lp[(size_t) v] > lp[(size_t) ab]) ab = v;
+                        }
+                        kl += d, tv += 0.5 * t, same += rb == ab, klw = std::max(klw, d);
+                    }
+                }
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::printf("arm %zu %s: ppl %.4f nll %.5f KL %.5f max %.3f TV %.4f top1 %.2f%% rows %lld %.1f ms/token\n", a,
+                            arms[a].c_str(), std::exp(an / (double) rows), an / (double) rows, a ? kl / (double) rows : 0.0, klw,
+                            a ? tv / (double) rows : 0.0, a ? 100.0 * (double) same / (double) rows : 100.0, rows,
+                            1000.0 * sec / (double) rows);
+                std::fflush(stdout);
+            }
+            return 0;
+        }
         while (std::getline(in, line)) {
             const std::vector<int> seq = parse_ids(line);
             if (seq.size() < 2) continue;

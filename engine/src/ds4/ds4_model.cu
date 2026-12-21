@@ -757,6 +757,11 @@ struct Dev {
     cudaEvent_t dma_post[2] = {nullptr, nullptr}, dma_done[2] = {nullptr, nullptr};
     float* dma_part[2] = {nullptr, nullptr};
     int* dma_flag[2] = {nullptr, nullptr};
+    // (DS4_MOE_DEFER) the answer the last layer left out: its mailbox seq (0: none) and ring slot; the f_post rows it
+    // needs, a set for even and one for odd layers
+    unsigned df_sq = 0;
+    int df_slot = 0;
+    float* df_post = nullptr;
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
     // (MAYA_DS4_FRONT_SIDE) the next half's attention front beside the previous half: its stream (own mv scratch),
     // each side's end (fr -> st), hc_mix_split's counters for that stream, and the second half's own copy of the
@@ -2905,6 +2910,8 @@ struct Model::Impl {
     std::atomic<int> iq_every{0};
     std::atomic<double> settle_ms_live{-1.0};   // (DS4_SETTLE_MS from DS4_LIVE_TUNE; -1: the start's)
     std::atomic<int> late_part_live{-1};        // (DS4_MOE_LATE_PART from DS4_LIVE_TUNE; -1: the start's)
+    std::atomic<int> defer_live{-1};            // (TLLX_LIVE_moe_defer; -1: the start's)
+    std::atomic<bool> defer_said{false};
     int64_t live_tune_mtime = -1;
     int64_t live_tune_size = -1;
     float res_skip_w_live = [] {
@@ -3006,6 +3013,7 @@ struct Model::Impl {
         int iq_new = 0;
         double settle_new = -1.0;
         int late_part_new = -1;
+        int defer_new = -1;
         int fuse_new[4] = {-1, -1, -1, -1};   // (kv_one, fin_fold, ar_post, late_post_on)
         int keep_lend_new = -1;
         char line[256];
@@ -3151,6 +3159,8 @@ struct Model::Impl {
                 fuse_new[3] = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "DS4_MOE_LATE_PART") == 0 || std::strcmp(k, "MAYA_DS4_MOE_LATE_PART") == 0)
                 late_part_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_moe_defer") == 0)
+                defer_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_gpu_trace") == 0) trace_every = ds4_trace::interval(v);
             else if (std::strcmp(k, "TLLX_LIVE_moe_skinny") == 0)
                 skinny_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
@@ -3275,6 +3285,9 @@ struct Model::Impl {
         iq_every.store(iq_new, std::memory_order_relaxed);
         settle_ms_live.store(settle_new);
         late_part_live.store(late_part_new);
+        if (defer_live.load() != defer_new && (defer_new > 0 || defer_live.load() > 0))
+            std::fprintf(stderr, "ds4: TLLX_LIVE_moe_defer=%d\n", defer_new);
+        defer_live.store(defer_new);
         keep_lend_live.store(keep_lend_new);
         gg::iq::q6k_set(q6k_new);
         gg::iq::q6k_repack_set(q6r_new);   // (w3q6k; only matrices DS4_Q6K_REPACK=1 repacked at load read it)
@@ -6842,6 +6855,7 @@ struct Model::Impl {
                       dalloc(d, d.mix, W * 32, err) && dalloc(d, d.a_pre, W * 8, err) && dalloc(d, d.a_post, W * 8, err) &&
                       dalloc(d, d.a_comb, W * 64, err) && dalloc(d, d.f_pre, W * 8, err) &&
                       dalloc(d, d.f_post, W * 8, err) && dalloc(d, d.f_comb, W * 64, err) && dalloc(d, d.pre, W * 8, err) &&
+                      dalloc(d, d.df_post, 2 * W * 8, err) &&
                       dalloc(d, d.glog, W * 1024, err) && dalloc(d, d.glog_a, 2 * W * 1024, err) &&
                       dalloc(d, d.rw, W * kPicks, err) &&
                       dalloc(d, d.ridx, W * kPicks, err) && dalloc(d, d.moe_out, W * D, err) &&
@@ -24713,6 +24727,24 @@ struct Model::Impl {
         }();
         return on;
     }
+    // DS4_MOE_DEFER / TLLX_LIVE_moe_defer (CHANGES THE ANSWERS, off by default): a tensor-parallel group's decode windows
+    // do not wait for a layer's CPU-lane answer in that layer.  The next layer's MoE tail adds it to the residual streams
+    // it belongs to (defer_post), so the GPUs compute a whole layer while the lane works.  The last layer waits for its
+    // own.  1: every layer but the last, 2: also on time before a layer the DSpark drafter taps.  Whole windows (the
+    // pipeline's halves exist to hide the same wait).
+    int moe_defer() const {
+        const int lv = defer_live.load(std::memory_order_relaxed);
+        if (lv >= 0) return lv;
+        static const int on = [] {
+            const char* e = ds4_env("DS4_MOE_DEFER");
+            return e != nullptr ? std::max(0, std::min(2, std::atoi(e))) : 0;
+        }();
+        return on;
+    }
+    bool defer_layer(int il, int mode) const {
+        return mode > 0 && il + 1 < g.nl &&
+               (mode < 2 || std::find(g.d_targets.begin(), g.d_targets.end(), il + 1) == g.d_targets.end());
+    }
     static int ar2_decode() {   // (DS4_AR2_DECODE 0 / 1 / 2: see the groups' setup; another value -1, the load refuses)
         static const int v = [] {
             const char* e = ds4_env("DS4_AR2_DECODE");
@@ -29392,7 +29424,7 @@ struct Model::Impl {
 #else
         if (!lane_pipe || T < lane_min_rows || (!wp.nrow && !graphs_step) || !wp.par || !wp.async || wp.vl ||
             !pk.gguf || devs.size() != 2 || groups.size() != 1 || part_srv || part_link() || helper_n ||
-            rh_lead || lane_par || moe_late_part() || disk_skip_auto || !abl_on.empty() ||
+            rh_lead || lane_par || moe_late_part() || moe_defer() > 0 || disk_skip_auto || !abl_on.empty() ||
             dump_l || dump_h || dump_d || acc_dump || prof_on || topk_check || index_check)
             return 0;
         for (int il = 0; il < g.nl; ++il) {
@@ -32785,7 +32817,13 @@ struct Model::Impl {
             //  lane's picks and every member waits for the answer - the lane writes a part a member)
             const bool lane_m = lane_par && nm > 1 && lane_picks != nullptr;
             // (DS4_MOE_LATE_PART: the host's answer added after the all-reduce - a layer with a mailbox, a group)
-            const bool late = moe_late_part() && nm > 1 && sq != 0 && lane_picks == nullptr && !rh_lead;
+            // (DS4_MOE_DEFER: this layer's tail by defer_post - the answer before's rows added there, this one's left out)
+            const int dfm = nm > 1 && !half && !l.mtp && !hs && T <= kWin && lane_picks == nullptr && !rh_lead &&
+                                    (d.abl_r == nullptr || abl_on.empty())
+                                ? moe_defer()
+                                : 0;
+            const bool late = (moe_late_part() || dfm > 0) && nm > 1 && sq != 0 && lane_picks == nullptr && !rh_lead;
+            const bool hold = dfm > 0 && late && defer_layer(l.il, dfm);
             // (DS4_RHELPER_LATE: a single token's layer the helper answers goes the window's way too - its combine
             //  waits for the helper's sums after this GPU's own experts, not before them; the same sums, WinArgs'
             //  contract)
@@ -32944,6 +32982,42 @@ struct Model::Impl {
             }
             if (nm > 1) window_allreduce(d, d.moe_out, T * D, mi, ag, s);
             if (nm > 1) prof_mark(d, 11);   // (DS4_PROF: the MoE's all-reduce)
+            if (dfm > 0) {
+                if (l.il == 0) d.df_sq = 0;   // (a window that failed midway left its last one)
+                const bool own = late && !hold, prev = d.df_sq != 0;
+                // the lane answers in order: this layer's answer in means the one before is
+                if (own) wait_seq(&resps[slot].seq, sq, s);
+                else if (prev) wait_seq(&resps[d.df_slot].seq, d.df_sq, s);
+                prof_mark(d, 4);
+                DeferPost dp;
+                dp.hp.res = d.h;
+                dp.hp.post = d.f_post;
+                dp.hp.comb = d.f_comb;
+                dp.hp.dim = D;
+                dp.hp.hc = H;
+                dp.hp.out = d.h2;
+                dp.prev = prev ? resps[d.df_slot].part[0] : nullptr;
+                dp.prev_on = prev ? resps[d.df_slot].cpu : nullptr;
+                dp.own = own ? resps[slot].part[0] : nullptr;
+                dp.own_on = own ? resps[slot].cpu : nullptr;
+                dp.stride = kMaxDim;
+                dp.w0 = d.df_post + (size_t) ((l.il + 1) & 1) * kWin * 8;
+                dp.a_comb = d.a_comb;
+                dp.save = hold ? d.df_post + (size_t) (l.il & 1) * kWin * 8 : nullptr;
+                if (!defer_post(d.moe_out, T, dp, s)) {
+                    err = "MOE_DEFER: a layer's tail did not go in";
+                    return false;
+                }
+                d.df_sq = hold ? sq : 0;
+                d.df_slot = slot;
+                if (hold && mi == 0 && !defer_said.exchange(true))
+                    std::fprintf(stderr, "ds4: MOE_DEFER=%d: the CPU lane's answers join one layer late (windows of up to %d rows)\n",
+                                 dfm, kWin);
+                std::swap(d.h, d.h2);
+                if (!fuse) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+                prof_mark(d, 5);
+                return true;
+            }
             if (late) {   // (DS4_MOE_LATE_PART: every member, the answer's rows onto the group's sums)
                 // (DS4_ATTN_PF: the wait reads the next layer's weights ahead beside it - the same results)
                 const PfSet* ps = attn_pf != 0 && T <= kWin && (size_t) L0.il < pf_sets.size() &&
