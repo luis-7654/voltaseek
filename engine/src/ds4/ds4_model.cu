@@ -1695,6 +1695,9 @@ struct Model::Impl {
         return e != nullptr ? std::max(0, std::min(kPicks, std::atoi(e))) : 0;
     }();
     const int route_prior_from0 = route_prior_from;
+    // TLLX_LIVE_true_heat=1 (with a route prior): the expert exchange counts what the router asked for without the prior.
+    // Counting the biased picks keeps VRAM's experts hot by the prior alone, and an expert it displaced never shows up
+    std::atomic<bool> true_heat{false};
     struct PriorScope {   // prior_now = v for a scope, then back
         float& at;
         const float was;
@@ -3032,6 +3035,7 @@ struct Model::Impl {
         int late_part_new = -1;
         int defer_new = -1;
         int prior_from_new = route_prior_from0;
+        bool true_heat_new = false;
         int fuse_new[4] = {-1, -1, -1, -1};   // (kv_one, fin_fold, ar_post, late_post_on)
         int keep_lend_new = -1;
         char line[256];
@@ -3179,6 +3183,7 @@ struct Model::Impl {
                 fuse_new[3] = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "DS4_MOE_LATE_PART") == 0 || std::strcmp(k, "MAYA_DS4_MOE_LATE_PART") == 0)
                 late_part_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_true_heat") == 0) true_heat_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_moe_defer") == 0)
                 defer_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_gpu_trace") == 0) trace_every = ds4_trace::interval(v);
@@ -3316,6 +3321,8 @@ struct Model::Impl {
         if (prior_from_new != route_prior_from)
             std::fprintf(stderr, "ds4: DS4_ROUTE_PRIOR_FROM=%d\n", prior_from_new);
         route_prior_from = prior_from_new;
+        if (true_heat.exchange(true_heat_new) != true_heat_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_true_heat=%d\n", int(true_heat_new));
         keep_lend_live.store(keep_lend_new);
         gg::iq::q6k_set(q6k_new);
         gg::iq::q6k_repack_set(q6r_new);   // (w3q6k; only matrices DS4_Q6K_REPACK=1 repacked at load read it)
@@ -21846,7 +21853,14 @@ struct Model::Impl {
                 const bool dsk = dsk_rule && (!disk_skip_auto || aon);
                 const bool rsk = ram_skip_w > 0.0f && in_range;
                 int heavy = 0, cold = 0, heavy_cpu = 0;
+                const int asked = r.na[1] < 0 ? std::min(kPicks, -r.na[1]) : 0;   // (TLLX_LIVE_true_heat)
                 for (int t = 0; t < T; ++t) {
+                    for (int i = 0; i < asked; ++i) {
+                        const int e = r.ahead[t][kAhead1 + i];
+                        if (e < 0 || e >= l.n_exp) continue;
+                        l.heat[(size_t) e] += 1.0f;
+                        if (l.slot[(size_t) e] < 0) l.cpu_hits.push_back(e);
+                    }
                     float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights)
                     bool force_keep[kPicks] = {};
                     bool topp_drop[kPicks] = {};
@@ -21873,7 +21887,7 @@ struct Model::Impl {
                         const int e = r.ids[t][i];
                         if (e < 0 || e >= l.n_exp) continue;
                         ++pr[e];
-                        l.heat[(size_t) e] += 1.0f;
+                        if (asked == 0) l.heat[(size_t) e] += 1.0f;
                         if (fl != nullptr) {
                             ++st.ahead_picks;
                             st.ahead_hit_k += fl[e] & 1;
@@ -33217,6 +33231,11 @@ struct Model::Impl {
                                                                              // weights instead: the same hit rate)
                     route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, preq, (a - 1) * kAhead1, s);
                     na[a - 1] = m;
+                }
+                // (TLLX_LIVE_true_heat: this layer's own picks without the prior, in the second guess's room; na < 0)
+                if (publish && na[1] == 0 && !l.mtp && prior_for(l) > 0.0f && true_heat.load(std::memory_order_relaxed)) {
+                    route_ahead(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, preq, kAhead1, s);
+                    na[1] = -l.k_exp;
                 }
                 route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
                               d.plan_ptr, publish ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
