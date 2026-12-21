@@ -6,7 +6,7 @@ Times in UTC, 2026.
 covered one through sixteen columns. The bit-exact Q6_K_R candidates saved
 8.81% / 27.95% / 20.72% of isolated projection time for the solo / pair /
 balanced triple splits and 53.58% of sampled prompt unpacking time. Both
-remain off pending a full-engine comparison.
+were off until the full-engine comparison later that morning.
 
 ## Dec 15: getting it running
 
@@ -14,9 +14,16 @@ remain off pending a full-engine comparison.
 |---|---|
 | morning | DeepSeek-V4.1-Flash-1214 prepared on Project Maya, `UD-IQ1_M` download, Engram tables on SSD |
 | opt1–opt3 | Broadwell AVX2 IQ kernels (`IQ2_XS` 3.2× vs ggml), NUMA `q4x` cache, 2-bit `iq1x` kernel, Maya v1.2.17 |
-| first window | decode **20.4–22.7 tok/s**, 3.7K cold prefill 171 tok/s |
+| first window | Maya 1.2.17 `opt3` with a serial layer split and BF16 DSpark. Single-user decode **20.4–22.7 tok/s**, 3.7K cold prefill **171 tok/s** |
 | opt4/opt5 | TP2 instead of a serial layer split, `dspark-xs2` drafter, YOCO across TP, `performance` governor, live tuning → **32.3 tok/s** |
 | evening | public behind the API gateway |
+
+The [original README](https://github.com/luis-7654/voltaseek/blob/bc9c5dc5d901a6b0a82393fb3fd37be98bd64aaf/README.md)
+rounded this first window to 20–23 tok/s and called it “stock”. The local
+`opt3` build already contained Broadwell CPU changes. The [Dec 21 comparison](data/2026-12-21-q6k-production/)
+used the same server and model, with TP2, the XS2 drafter and different
+routing and prompt lengths. The historical rates reflect all of these differences.
+Only the same-process A/B isolates the two new switches.
 
 ## Dec 16: throughput
 
@@ -94,3 +101,20 @@ remain off pending a full-engine comparison.
   | #27 | Q6_K GEMV with cooperative 128-bit loads | `TLLX_LIVE_q6k_fast` | CPU probe passed, GPU window pending ([details](BENCHMARKS.md#q6_k-auf-volta-messen)) |
   | #28 | Night8 sub-warps, IQ2 signs, HC fusion in the split | `TLLX_LIVE_n8_pair`, `TLLX_LIVE_n8_sign`, `TLLX_LIVE_n8_hc` | no GPU measurement yet ([details](BENCHMARKS.md#night8-auf-sm_70--noch-ohne-gpu-messung)) |
   | #30 | Attention split in the GPU step trace | part of `TLLX_LIVE_gpu_trace` | runs in production ([details](BENCHMARKS.md#attention-unterabschnitte)) |
+
+## Dec 20
+
+* Benchmarked the previous two-slot service and the main build from #58.
+  [Data and measurement limits](data/2026-12-20-slots/README.md). Corrected
+  the Dec 17 overlap claim using the original completion order.
+* 21:00 UTC. Activated three slots on `93cb04c`, with split attention,
+  balancing, shared finish and per-slot draft planning. The production
+  Python probes reached 84.73 simultaneous tok/s and 59.90 solo. The
+  40–50 tok/s floor per user remains unmet. Left TP balance mode 2 off.
+
+## Dec 21
+
+* 08:10 UTC. Reopened production with both Q6_K_R switches on in `8a9a6fc`.
+  [Two-GPU results and rollbacks](data/2026-12-21-q6k-production/).
+  Solo and paired decode rounds were shorter in both repeats. Three-client
+  timing varied, and testing prefill on its own showed no consistent gain.

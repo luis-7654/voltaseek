@@ -2,6 +2,45 @@
 
 **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## Q6_K_R on the production engine, Dec 21
+
+[Results, sanitized data, both earlier attempts and recompute script](data/2026-12-21-q6k-production/).
+Two ABAB pairs on `8a9a6fc` kept full DSpark blocks enabled. The solo Python
+round fell from 78.31 to 70.08 ms. Two reasoning clients went from 122.33
+to 116.30 ms per shared round at 3.01 tokens each and 41.7% acceptance.
+Three clients went from 163.39 to 164.62 ms at 2.82 → 2.79 tokens each
+and 38.6% → 37.7% acceptance. The three-client result varied by run.
+
+The median first token on new 2,510-token prompts arrived after 2,565 → 2,209 ms.
+The first control read was unusually slow. When only the prefill switch varied,
+median latency went from 2,273 to 2,295 ms. Greedy checks with FLy off agreed
+across one to three clients after a restart of the previous binary. The first
+comparison against the long-running process had diverged with both switches off.
+
+## Full DSpark blocks, Dec 20
+
+[Raw data and recompute script](data/2026-12-20-dspark-full/README.md). `MAYA_DS4_DSPARK_FULL=1` makes every
+request draft the whole block (15 proposals, rotating bonus row at three slots). Two ABAB pairs on `660e176`:
+solo code 53.2 → 60.2 tok/s; two thinking agents 82.8 → 119.1 ms per round, 26.0 → 24.1 tok/s per slot; three
+thinking agents 98.3 → 158.4 ms, 20.0 → 18.4 tok/s. Tokens per round rise by 33-49 %, acceptance falls
+(57 → 39 %, 62 → 41 %). Output is identical between switch off and on at temperature 0.
+
+## Three slots and solo Python, Dec 20
+
+[Raw data, script and full results](data/2026-12-20-slots/README.md).
+On production build `93cb04c`, four 320-token solo Python responses
+averaged **64.56 ms per estimated round** (median 62.91, p90 70.83,
+bootstrap 95% 61.10–68.59), 3.867 tokens per round, 83.8% draft acceptance
+and 59.90 tok/s. Overlapping KV with Q-B gave 59.65 ms (58.33, 64.10,
+58.01–62.72) at 3.488 tokens per round, 83.2% acceptance and 58.47 tok/s.
+Leave the overlap option off. Draft yield moved even on control repeats.
+
+At three simultaneous Python requests the 512-token production checks gave
+143.52 ms per estimated round (145.07, 145.69, 140.15–145.69), 4.163 tokens
+per round, 92.0% acceptance and 84.73 tok/s total during the three full
+five-second intervals. The slot minimum was 23.2 tok/s. The three-slot
+configuration was enabled for capacity. Sustained 40–50 tok/s each remains open.
+
 ## Headline measure since 19 Dec 2026: milliseconds per round
 
 Reports lead with **ms per decode round** (median, p90, round-weighted mean with 95 % interval) per request kind, and
@@ -36,8 +75,8 @@ output. On a single V100, the [isolated benchmark](data/2026-12-21-q6k-paths/)
 reduced the sum of median projection times by 8.81% at 3+3 columns, 27.95% at
 6+6 and 20.72% at 6+10. Expanding four samples of 1,024 rows to FP16 took
 53.58% less time. All three runs matched the control bit for bit. These
-measurements cover synthetic inputs. Full decode rounds and prompt processing
-still need an engine A/B.
+measurements cover synthetic inputs. The [full-engine comparison](data/2026-12-21-q6k-production/)
+measured decode rounds and prompt processing separately.
 
 Both switches default to off and require weights repacked at load with
 `MAYA_DS4_Q6K_REPACK=1`. Set them independently in the environment or live-tune
@@ -118,10 +157,23 @@ interleaved with and without the switch, median of four each after warm-up, gree
 | One user, technical explanation | 38.8 | 38.4 (±0) |
 | One user, synthetic prompt | 54.3 | 63.8 (+17 %) |
 
-In production (from 21:26 UTC, two real coding agents, engine log): two answers decoding side by side for
-~200 s held **35.0 + 33.6 = 68.6 tok/s total** (7,689 and 6,652 tokens); per-round wall time in those runs
-49–55 ms, CPU share of expert calls ~10 %. Single answers right after the boot (expert cache still cold)
-37–66 tok/s.
+In production after 21:26 UTC two coding requests averaged **35.00** and **33.62 tok/s**
+over their respective lifetimes. An earlier version added the averages and described
+68.6 tok/s as sustained for about 200 s. The completion order rules that out.
+
+| Completion order | Prompt | Reused | Read ms | Output | Decode ms |
+|---|---:|---:|---:|---:|---:|
+| 7 | 2186 | 1528 | 2404 | 7689 | 219683 |
+| 13 | 9964 | 9875 | 836 | 140 | 2677 |
+| 14 | 10159 | 10104 | 698 | 3967 | 133538 |
+| 12 | 3155 | 3097 | 640 | 6652 | 197879 |
+
+Requests 13 and 14 continued the first conversation and finished before 12.
+Their combined reads and decode took 137,749 ms. That leaves **at most 60.13 s**
+of overlap between 7 and 12. The 76.3 tok/s resident benchmark above is a separate
+experiment. The old 49–55 ms figure also mixed per-request elapsed time with a
+global round counter that can count both participants in a shared step.
+Single answers after startup with cold expert caches ran at 37–66 tok/s.
 
 Outputs were token-identical in all 58 runs. Draft acceptance was identical between modes.
 These measurements used eager split windows and predate the graph experiment (#12). `min_rows` 3–5 gave similar results to 2, 6 was worse.
@@ -380,7 +432,7 @@ fraction of intervals passing the corresponding floor.
 
 ### Three-slot test sequence
 
-These are candidates awaiting GPU parity and timing. Use the same context
+The [Dec 20 measurements](data/2026-12-20-slots/README.md) cover the serving path. Standalone GPU parity remains open. Use the same context
 limit and weight placement wherever possible. Record any change in expert
 placement when adding a slot. Keep the two-slot control on the current
 production binary as well as a control with all new switches off on the new
