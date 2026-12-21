@@ -80,6 +80,31 @@ struct SoloReuse {
     std::array<ds4_lane_pipe::GraphKey, kRecent> recent{};
     unsigned next = 0;
 
+    static bool wide(const ds4_lane_pipe::GraphKey& key) {
+        return !key.multi && key.rows == 6 && key.split == 3;
+    }
+
+    // With HOT, even a half-empty cache can spend more time on a tail
+    // capture than it will ever recover. Let the first 3+3 fill normally.
+    bool capture(const ds4_lane_pipe::GraphKey& key, bool full, bool hot) {
+        return admit(key, full || (hot && !wide(key)));
+    }
+
+    // Prefer recycling a narrower solo split when the LRU would discard
+    // a recently used 3+3. Keep the existing LRU for ordinary/multi
+    // victims and after a phase change. Never reserve a slot permanently.
+    template <class Bucket>
+    static Bucket* victim(std::vector<Bucket>& pool, uint64_t clock, const Bucket* active) {
+        Bucket *old = nullptr, *tail = nullptr;
+        for (auto& b : pool) {
+            if (&b == active) continue;
+            if (!old || b.used < old->used) old = &b;
+            if (b.key.split && !b.key.multi && !wide(b.key) && (!tail || b.used < tail->used))
+                tail = &b;
+        }
+        return old && wide(old->key) && clock - old->used < kRecent ? tail : nullptr;
+    }
+
     // A tune reload changes every split key. Reclaim such a bucket before
     // evicting any graph from this generation, even a non-split one.
     template <class Bucket>

@@ -507,6 +507,14 @@ int main(int argc, char** argv) {
                         ++fails;
                     }
                     planar += y1.size();
+                    if (B == 3) {
+                        std::fill(y1.begin(), y1.end(), std::nanf(""));
+                        q6r_mv(jp, 2, false);
+                        if (std::memcmp(y0.data(), y1.data(), y0.size() * sizeof(float))) {
+                            std::printf("%s bias=%d: two-row planar triplet differs\n", sh.name, withb);
+                            ++fails;
+                        }
+                    }
                     if (q6r::can_qb8(sh.jobs, k, n, B)) {
                         std::fill(y1.begin(), y1.end(), std::nanf(""));
                         qb8_mv(jp);

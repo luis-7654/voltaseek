@@ -123,7 +123,7 @@ __host__ __device__ constexpr int q6r_pow2(int n) { return n <= 1 ? 1 : n <= 2 ?
 
 template <int NC, int R, bool TAIL, bool PLANES = false>
 __global__ void __launch_bounds__(kThreads) q6r_kernel(const Jobs J) {
-    static_assert(!PLANES || (R == 1 && !TAIL));
+    static_assert(!PLANES || (!TAIL && (R == 1 || (NC == 3 && R == 2))));
     pdl_wait();
     pdl_trigger();
     const MvJob& b = J.j[blockIdx.y];
@@ -226,14 +226,26 @@ __global__ void __launch_bounds__(kThreads) q6r_kernel(const Jobs J) {
 // K=1280: four independent sets of eight lanes. For each column, reproduce
 // the original 0/32 FMA chain, then the XOR-16 and XOR-8 sums locally.
 // Only XOR 4/2/1 need shuffles. The four rows read the same activation lanes.
-template <int NC>
+template <int NC, bool STAGE = false>
 __global__ void __launch_bounds__(128) q6r_qb8_kernel(const Jobs J) {
     pdl_wait();
     pdl_trigger();
     const MvJob& b = J.j[0];
     const int row = blockIdx.x * 16 + (threadIdx.x >> 3), lane = threadIdx.x & 7;
-    if (row >= b.n) return;   // whole warps only, n is a multiple of eight
     constexpr int K = 1280, G = 8;
+    // Three positions fit in 120 of 128 threads. Load all five sub-block
+    // groups once per CTA, then broadcast each operand to the 16 rows.
+    // A final half block still needs both warps in the producer phase.
+    static_assert(!STAGE || NC == 3);
+    constexpr int entries = STAGE ? NC * (K / 32) : 1;
+    __shared__ int4 low[entries], high[entries];
+    __shared__ float scale[entries];
+    if constexpr (STAGE) {
+        const int i = threadIdx.x;
+        if (i < entries) q6r_x<true>(b, i / 40, i % 40, 40, low[i], high[i], scale[i]);
+        __syncthreads();
+    }
+    if (row >= b.n) return;   // whole warps only, n is a multiple of eight
     const auto o = q6r::row_off(K, G, row & 7);
     const uint8_t* base = b.w + (size_t) (row & ~7) * q6r::row_bytes(K);
     const Q6rRow w{base + o.qa, base + o.qb, base + o.sc, base + o.d};
@@ -251,7 +263,14 @@ __global__ void __launch_bounds__(128) q6r_qb8_kernel(const Jobs J) {
         for (int c = 0; c < NC; ++c) {
             int4 xa, xb;
             float xd;
-            q6r_x<true>(b, c, kb, K / 32, xa, xb, xd);
+            if constexpr (STAGE) {
+                const int i = c * (K / 32) + kb;
+                xa = low[i];
+                xb = high[i];
+                xd = scale[i];
+            } else {
+                q6r_x<true>(b, c, kb, K / 32, xa, xb, xd);
+            }
             const float dot = q6r_dot(sub, xa, xb);
             const float v = __fmaf_rn(xd, dot, step == 1 ? acc[c] : 0.0f);
             if (step <= 1) acc[c] = v;
@@ -395,8 +414,13 @@ static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, 
     }
     const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
     if (planes) {
+        const bool triplet = max_c == 3 && q6r::triplet.on();
         if (q6r::qb8.on() && q6r::can_qb8(nj, J.j[0].k, max_n, max_c)) {
             const dim3 grid((unsigned) ((max_n + 15) / 16));
+            if (triplet) {
+                pdl_launch(q6r_qb8_kernel<3, true>, grid, 128, 0, s, J);
+                return true;
+            }
 #define QB8_(N) case N: pdl_launch(q6r_qb8_kernel<N>, grid, 128, 0, s, J); break
             switch (max_c) {
                 QB8_(1); QB8_(2); QB8_(3); QB8_(4); QB8_(5); QB8_(6); QB8_(7); QB8_(8);
@@ -404,6 +428,13 @@ static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, 
                 default: return false;
             }
 #undef QB8_
+            return true;
+        }
+        // Share every xq pair and scale between two rows without changing
+        // either row's lane ordering, including a partial last warp.
+        if (triplet) {
+            const dim3 g2((unsigned) ((max_n + 2 * kWarps - 1) / (2 * kWarps)), (unsigned) nj);
+            pdl_launch(q6r_kernel<3, 2, false, true>, g2, kThreads, 0, s, J);
             return true;
         }
         // All jobs have the same NC. Keep the production R=1 chain even

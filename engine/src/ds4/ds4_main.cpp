@@ -712,7 +712,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
            int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr,
            SoloStats::Phase* stats = nullptr, ds4_adaptive::Horizon* feedback = nullptr, bool full = false,
-           maya::ds4::QcalUse qcal = {}) {
+           maya::ds4::QcalUse qcal = {}, maya::ds4::SoloVerify* solo_verify = nullptr) {
     out.clear();
     offered = accepted = 0;
     const double t0 = now_ms();
@@ -751,8 +751,11 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     const long long pos0 = rl.on() ? (long long) m.pos() : 0;
     if (rl.on()) rl.made = -1;
     if (full && drafter) {
-        // Always use the entire available block. Never switch to a lookup
-        // or narrow the window in response to a sampled token.
+        // Commit to the prefix before drawing. The drafter still produces
+        // its full block. Short request tails cannot train this policy.
+        const bool adaptive = solo_verify && m.draft_limit() == 5 && m.draft_block() == 5 &&
+                              room >= 6 && m.verify_max() >= 6 && m.max_context() - m.pos() >= 6;
+        const int cap = adaptive ? solo_verify->choose(5, temperature <= 0) : m.verify_max() - 1;
         std::vector<int> drafts;
         std::vector<float> conf;
         const double td = now_ms();
@@ -766,7 +769,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
                      m.draft_limit(), 0, 0, 0, {}, true)) return false;
         draft_ms = now_ms() - td;
         made_count = (int) drafts.size();
-        offered = std::min({made_count, room - 1, m.verify_max() - 1});
+        offered = std::min({made_count, room - 1, cap});
         if (offered > 0) {
             drafts.resize(offered);
             // An optional continuation only sees a complete DSpark prefix.
@@ -783,6 +786,8 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             if (qcal.cal)
                 for (const auto& row : m.qcal_last(-1)) qcal.cal->observe(row);
             const int ds_acc = std::min(accepted, ds_keep);
+            if (adaptive && ds_keep == cap)
+                solo_verify->observe(ds_keep, ds_acc, !ext && temperature <= 0 ? now_ms() - t0 : 0);
             if (ext) {
                 lk->record_extension(ext, ds_keep, accepted);
                 if (stats && temperature > 0) {
@@ -2764,6 +2769,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
         const bool full = full_setting();
         const bool full_suffix = full && enabled("DS4_FULL_SUFFIX");
+        const bool solo_adapt = full && m.can_extend_full() && enabled("DS4_SOLO_VERIFY");
+        maya::ds4::SoloVerify verify_phase[2];
         if (dma_trace_on) m.dma_trace_reset();   // DS4_DSTEST_DMA_TRACE: the turn's counters start here
         if (dc != nullptr) {
             dc->sync(m.live_tune_gen());
@@ -2872,7 +2879,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                            r.min_p, r.seed, counter, got,
                            off, acc, err, r.cum, r.lookup == 0 || (full && (!full_suffix || in_think)) ? nullptr : lk,
                            full ? nullptr : dc,
-                           solo.phase(in_think), full ? nullptr : feedback.get(in_think), full)) {
+                           solo.phase(in_think), full ? nullptr : feedback.get(in_think), full, {},
+                           solo_adapt ? &verify_phase[in_think] : nullptr)) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err + " - after " + std::to_string(produced) + " tokens, at position " +
                                 std::to_string(m.pos()) + " of a " + std::to_string(m.max_context()) +
@@ -3032,6 +3040,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             SoloStats solo;
             StepStats steps[9];   // --parallel 1..8
             maya::ds4::VerifyHistory verification[2];
+            maya::ds4::SoloVerify solo_verify[2];
             DraftFeedback feedback;
             ds4_fair::Phase phase[2];   // one request, answer and thinking calibrated independently
             long long planned = 0, probes = 0, planned_tokens = 0;
@@ -3057,6 +3066,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         bool full = false;
         bool adapt_verify = false, hint_on_decode = false, full_suffix = false;
+        bool solo_adapt = false;
         // MAYA_DS4_VERIFY_COST=1 (with VERIFY_PREFIX): price layouts by measured round times
         // per slot count and pipeline split instead of the static seven-row intercept.
         bool measured_verify = false;
@@ -3495,6 +3505,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
                 full = full_setting();
                 full_suffix = full && enabled("DS4_FULL_SUFFIX");
+                solo_adapt = full && m.can_extend_full() && enabled("DS4_SOLO_VERIFY");
                 decode_first = m.prompt_chunk() > 0 && enabled("DS4_DECODE_FIRST");
                 adapt_verify = full && enabled("DS4_VERIFY_PREFIX");
                 measured_verify = adapt_verify && enabled("DS4_VERIFY_COST");
@@ -3963,7 +3974,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                 ? maya::ds4::QcalUse{&qcal_book.at(a.r.temperature, a.r.top_p, a.r.top_k,
                                                                                    a.r.min_p, a.in_think),
                                                                      qcal_min, qcal_mode == 1}
-                                                : maya::ds4::QcalUse{});
+                                                : maya::ds4::QcalUse{},
+                                            solo_adapt && acts.size() == 1 ? &a.solo_verify[a.in_think] : nullptr);
                 if (L != nullptr) {
                     a.lkt += L->tally() - lkt0;
                     if (L->bound != nullptr) {   // (DS4_LOOKUP_PER_SLOT: the shared drafter back for the next round)

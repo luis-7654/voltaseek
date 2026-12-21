@@ -56,6 +56,7 @@ struct Switch {
 inline Switch x_planes{"MAYA_DS4_Q6K_X_PLANES", "DS4_Q6K_X_PLANES"};
 inline Switch f16_warp{"MAYA_DS4_Q6K_F16_WARP", "DS4_Q6K_F16_WARP"};
 inline Switch qb8{"MAYA_DS4_Q6K_QB8", "DS4_Q6K_QB8"};
+inline Switch triplet{"MAYA_DS4_Q6K_TRIPLET", "DS4_Q6K_TRIPLET"};
 
 // Each 8-lane group owns a full Q-B row. The original 32-lane chains
 // have five groups of eight sub-blocks. Visit them in reduction order.

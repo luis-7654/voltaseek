@@ -98,6 +98,42 @@ struct VerifyHistory {
     }
 };
 
+// One request, one phase. Price a short window by its fraction of a
+// six-row round. Learn the ratio only on greedy runs: the latency of a
+// discarded sampled suffix must not influence the next draw. Limit the
+// widths so the graph pool can learn them. Require a margin to leave 3+3.
+struct SoloVerify {
+    VerifyHistory history;
+    double ms[6] = {};
+    unsigned seen[6] = {};
+
+    int choose(int available, bool greedy) const {
+        if (available != VerifyHistory::width || history.probe()) return available;
+        int best = 5;
+        double rate = history.expected(6) * 1.04;
+        for (int n : {3, 2}) {
+            double cost = (8.0 + n) / 13.0;
+            if (greedy && seen[5] >= 3 && seen[n] >= 3)
+                cost = std::clamp(ms[n] / ms[5], 0.55, 1.25);
+            const double score = history.expected(n + 1) / cost;
+            if (score > rate) best = n, rate = score;
+        }
+        return best;
+    }
+
+    void observe(int offered, int kept, double elapsed) {
+        if ((offered != 2 && offered != 3 && offered != 5) || kept < 0 || kept > offered) return;
+        history.observe(offered, kept);
+        if (!(elapsed > 0 && elapsed < 10000)) return;
+        auto& m = ms[offered];
+        // Ignore the first encounter (usually a new graph). Winsorize
+        // later stalls before folding them into the moving average.
+        if (++seen[offered] == 1) return;
+        if (seen[offered] == 2) m = elapsed;
+        else m += 0.2 * (std::clamp(elapsed, m * 0.7, m * 1.3) - m);
+    }
+};
+
 // Plan a prefix for the verifier *before* DSpark draws the complete block.
 // The product of predicted per-slot rates weights proportional changes equally.
 // Seven rows of fixed cost approximate the intercept/slope ratio of the two-

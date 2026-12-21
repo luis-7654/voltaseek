@@ -2270,6 +2270,7 @@ struct Model::Impl {
     int multi_graphs = ds4_multi_graphs::env_mode();
     ds4_multi_graphs::Seen multi_seen;
     bool solo_graph_reuse = lane_flag("DS4_SOLO_GRAPH_REUSE");
+    bool solo_graph_hot = lane_flag("DS4_SOLO_GRAPH_HOT");
     ds4_multi_graphs::SoloReuse solo_history;
     // DS4_MULTI_PIPE / TLLX_LIVE_multi_pipe=1 (off by default): a step of three or more conversations through the TP2
     // pipeline too, cut at the most even conversation boundary (ds4_lane_pipe::cut_multi); its split windows run
@@ -2978,6 +2979,7 @@ struct Model::Impl {
         bool sv2_new = lane_flag("DS4_SPARSE_V2");   // (w7sparse: TLLX_LIVE_sparse_v2)
         bool combine_new = lane_flag("DS4_LANE_COMBINE_SIDE");
         bool reuse_new = lane_flag("DS4_SOLO_GRAPH_REUSE");
+        bool hot_solo_new = lane_flag("DS4_SOLO_GRAPH_HOT");
         bool multi_finish_new = lane_flag("DS4_MULTI_FINISH");
         bool multi_balance_new = lane_flag("DS4_MULTI_BALANCE");
         bool pipe_attn_new = lane_flag("DS4_MULTI_PIPE_ATTN");
@@ -3153,6 +3155,8 @@ struct Model::Impl {
                 combine_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_solo_graph_reuse") == 0)
                 reuse_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_solo_graph_hot") == 0)
+                hot_solo_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_finish") == 0)
                 multi_finish_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_balance") == 0)
@@ -3222,6 +3226,7 @@ struct Model::Impl {
         const bool old_planes = q6r::x_planes.on(), old_warp = q6r::f16_warp.on(), old_qb8 = q6r::qb8.on();
         q6r::x_planes.live.store(iq_override("DS4_Q6K_X_PLANES"), std::memory_order_relaxed);
         q6r::qb8.live.store(iq_override("DS4_Q6K_QB8"), std::memory_order_relaxed);
+        q6r::triplet.live.store(iq_override("DS4_Q6K_TRIPLET"), std::memory_order_relaxed);
         if (old_qb8 != q6r::qb8.on())
             std::fprintf(stderr, "ds4: DS4_Q6K_QB8=%d\n", int(q6r::qb8.on()));
         q6r::f16_warp.live.store(iq_override("DS4_Q6K_F16_WARP"), std::memory_order_relaxed);
@@ -3388,6 +3393,7 @@ struct Model::Impl {
             if (solo_graph_reuse != reuse_new)
                 std::fprintf(stderr, "ds4: TLLX_LIVE_solo_graph_reuse=%d\n", int(reuse_new));
             solo_graph_reuse = reuse_new;
+            solo_graph_hot = hot_solo_new;
             solo_history.clear();   // the split key includes the live-tune generation
             const bool mp = mp_new >= 0 ? mp_new != 0 : multi_pipe_env();
             if (mp != multi_pipe) std::fprintf(stderr, "ds4: TLLX_LIVE_multi_pipe=%d\n", int(mp));
@@ -31123,15 +31129,19 @@ struct Model::Impl {
         if (!hit) {
             // A solo miss can run the same split eagerly. Keep pipefill on
             // hits, including after a skipped capture. Never change multi admission.
-            if (solo_graph_reuse && !wp.nrow && lane_pf_ok() && gwins.size() >= (size_t) wins_max()) {
-                GraphWin* spare = solo_history.spare(gwins, key.tune, lane_active);
-                if (spare && !spare->mem.empty()) {
-                    ++st.lane_graph_evictions;
-                    drop_graph(*spare);   // new_graph will use the empty bucket
-                }
-                if (!solo_history.admit(key, spare == nullptr)) {
+            if ((solo_graph_reuse || solo_graph_hot) && !wp.nrow && lane_pf_ok()) {
+                const bool full = gwins.size() >= (size_t) wins_max();
+                GraphWin* spare = full ? solo_history.spare(gwins, key.tune, lane_active) : nullptr;
+                if (!solo_history.capture(key, full && !spare, solo_graph_hot)) {
                     lane_skip = true;
                     return nullptr;
+                }
+                // LANE_HOT applies its own four-split quota in new_graph.
+                if (solo_graph_hot && full && !spare && !lane_hot)
+                    spare = solo_history.victim(gwins, graph_clock, lane_active);
+                if (spare && !spare->mem.empty()) {
+                    ++st.lane_graph_evictions;
+                    drop_graph(*spare);
                 }
             }
             if (wp.nrow && multi_graphs == ds4_multi_graphs::kSeen) {   // (DS4_MULTI_GRAPHS=2: a shape that came back,
