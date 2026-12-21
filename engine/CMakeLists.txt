@@ -1416,6 +1416,14 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       target_include_directories(ds4_q6k_bench PRIVATE src/ds4 include ${_maya_gpu_include_directories} third_party/ggml
                                                        ${CMAKE_CURRENT_BINARY_DIR}/generated)
       add_dependencies(ds4_q6k_bench maya_build_id)
+      # Time the full Q8 producer + Q6_K_R consumer and the prompt expansion.
+      add_executable(ds4_q6k_paths_bench EXCLUDE_FROM_ALL tests/q6k_paths_bench.cu tests/ds4_iq_bench.cu
+                     src/ds4/ds4_gguf.cu)
+      set_target_properties(ds4_q6k_paths_bench PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+      target_compile_definitions(ds4_q6k_paths_bench PRIVATE DS4_Q6_BENCH)
+      target_include_directories(ds4_q6k_paths_bench PRIVATE src/ds4 include ${_maya_gpu_include_directories}
+                                 third_party/ggml ${CMAKE_CURRENT_BINARY_DIR}/generated)
+      add_dependencies(ds4_q6k_paths_bench maya_build_id)
     endif()
     include(cmake/ds4_cpu.cmake)
     # the GGUF kernels (BF16 matrices, MXFP4 experts) against a double-precision reference, and the packed KV caches

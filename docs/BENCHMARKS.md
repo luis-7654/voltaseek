@@ -29,6 +29,34 @@ The round gets shorter in both pairs, and the tokens per round fall in both pair
 falls (42.0 → 39.2 and 43.3 → 38.5). With FLy approximate verify on, a changed summation order changes which drafts are
 kept; whether the acceptance loss is systematic is re-measured with fixed seeds and longer runs.
 
+## Dec 21 Q6_K_R decode and prefill on V100
+
+The Dec 20 split trace put much of the GPU time in attention projections and
+output. On a single V100, the [isolated benchmark](data/2026-12-21-q6k-paths/)
+reduced the sum of median projection times by 8.81% at 3+3 columns, 27.95% at
+6+6 and 20.72% at 6+10. Expanding four samples of 1,024 rows to FP16 took
+53.58% less time. All three runs matched the control bit for bit. These
+measurements cover synthetic inputs. Full decode rounds and prompt processing
+still need an engine A/B.
+
+Both switches default to off and require weights repacked at load with
+`MAYA_DS4_Q6K_REPACK=1`. Set them independently in the environment or live-tune
+file. The `MAYA_` spelling takes precedence over the short spelling in each.
+
+| Switch | Work affected |
+|---|---|
+| `MAYA_DS4_Q6K_X_PLANES=1` | Batched Q8 rounding writes two planes in the existing scratch. The one-row Q6_K_R GEMV reads contiguous halves for the exact column count. Mixed Q8_0 or low-bit formats, unequal widths and unbatched rounding keep the original layout. At widths 12 and 13 only K=1280 uses the new path. |
+| `MAYA_DS4_Q6K_F16_WARP=1` | A warp expands a block of 256 Q6_K_R weights. Groups of four lanes share the packed codes. The following prompt GEMM is unchanged. |
+
+For the [engine window](WINDOW.md), hold placement, full DSpark blocks,
+sampling, graph settings, input IDs and seeds fixed. Check off versus the
+previous build, then off versus each switch alone and both together. Compare
+greedy token IDs, solo and paired verification, and the same three-slot replay
+before timing. Warm graphs after each change. Run ABAB in one process with
+one, two and three slots. Report round times, accepted tokens, per-slot rates,
+warm and cold TTFT and prefill throughput. Use a separate trace for projection
+and output times. Set both keys to 0 to return to the original paths.
+
 ## Dec 17 production baseline (routing level L1)
 
 | Metric | Value | Source |

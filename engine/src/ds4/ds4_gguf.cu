@@ -383,6 +383,7 @@ __device__ __forceinline__ void q8_block(const uint8_t* __restrict__ p, float* w
 // ---- int8 activations (llama.cpp's MMVQ: its q8_1 blocks' rounding)
 // rows of k F32 values (row r at x + r ldx; k % 32 == 0) -> q[r][k] int8 and d[r][k / 32] = max|x| / 127 per 32
 // (a warp a 32-block: row r's block b)
+template <bool PLANES = false>
 __device__ __forceinline__ void q8_quant_block(const float* __restrict__ x, size_t ldx, int k, int8_t* __restrict__ q,
                                                float* __restrict__ d, int r, int b, int lane) {
     if (b * 32 >= k) return;
@@ -391,7 +392,8 @@ __device__ __forceinline__ void q8_quant_block(const float* __restrict__ x, size
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     const float sc = am / 127.0f;
-    q[(size_t) r * k + (size_t) b * 32 + lane] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+    const int at = PLANES ? q6r::x_index(k, b, lane) : b * 32 + lane;
+    q[(size_t) r * k + at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
     if (lane == 0) d[(size_t) r * (k / 32) + b] = sc;
 }
 __global__ void __launch_bounds__(kThreads) q8_quant_kernel(const float* __restrict__ x, size_t ldx, int k,
@@ -416,20 +418,23 @@ struct Q8Job {
 struct Q8Jobs {
     Q8Job j[x3::kMaxMvJobs];
 };
+template <bool PLANES>
 __global__ void __launch_bounds__(kThreads) q8_quant_jobs_kernel(const Q8Jobs J) {
     pdl_wait();
     pdl_trigger();
     const Q8Job& a = J.j[blockIdx.z];
     if ((int) blockIdx.y >= a.rows) return;
-    q8_quant_block(a.x, a.ldx, a.k, a.q, a.d, blockIdx.y, blockIdx.x * kWarps + (threadIdx.x >> 5), threadIdx.x & 31);
+    q8_quant_block<PLANES>(a.x, a.ldx, a.k, a.q, a.d, blockIdx.y, blockIdx.x * kWarps + (threadIdx.x >> 5), threadIdx.x & 31);
 }
-void q8_quant_jobs(const Q8Jobs& J, int n, cudaStream_t s) {
+void q8_quant_jobs(const Q8Jobs& J, int n, cudaStream_t s, bool planes = false) {
     int bx = 1, by = 1;
     for (int i = 0; i < n; ++i) {
         bx = std::max(bx, (J.j[i].k / 32 + kWarps - 1) / kWarps);
         by = std::max(by, J.j[i].rows);
     }
-    pdl_launch(q8_quant_jobs_kernel, dim3((unsigned) bx, (unsigned) by, (unsigned) n), kThreads, 0, s, J);
+    const dim3 grid((unsigned) bx, (unsigned) by, (unsigned) n);
+    if (planes) pdl_launch(q8_quant_jobs_kernel<true>, grid, kThreads, 0, s, J);
+    else pdl_launch(q8_quant_jobs_kernel<false>, grid, kThreads, 0, s, J);
 }
 // a mv call's int8 inputs: each job's rows rounded into its own scratch, in one launch before the GEMVs (batch) or a
 // launch at each job; share: a job whose input an earlier one's is (the same x, stride, rows and k - wq_a, wkv and the
@@ -454,8 +459,8 @@ struct Q8Round {
         rd = d;
         if (!batch) q8_quant(x, ldx, rows, k, q, d, s);
     }
-    void flush(cudaStream_t s) const {
-        if (batch && n > 0) q8_quant_jobs(J, n, s);
+    void flush(cudaStream_t s, bool planes = false) const {
+        if (batch && n > 0) q8_quant_jobs(J, n, s, planes);
     }
 };
 
@@ -2090,9 +2095,15 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
             vec[f] = vec[f] && xa && (f != 0 || (m.k % 8 == 0 && b.ld % 8 == 0 && ((uintptr_t) b.w & 15u) == 0));
         }
     }
-    QR.flush(s);
+    // Decide once for both the producer and every consumer. A Q8_0 job may
+    // share an input with Q6_K_R, so it disqualifies the whole batch.
+    bool planes = false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    planes = q6r::x_planes.on() && q6r::can_plane(QR.batch, nj[2], IJ, nij, iq::kQ6_KR);
+#endif
+    QR.flush(s, planes);
     for (int f = 0; f < 3; ++f) mv_set(f, J[f], nj[f], max_n[f], max_c[f], vec[f], s);
-    if (nij > 0 && !iq::mv(IJ, nij, s)) {
+    if (nij > 0 && !(planes ? iq::mv_q6r_planes(IJ, nij, s) : iq::mv(IJ, nij, s))) {
         fail("mv: a low-bit job not covered");
         return false;
     }

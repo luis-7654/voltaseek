@@ -16,8 +16,8 @@
 //     partial is the one warp_sum's tree holds at that lane, so the result is the same, with R NC - 1 shuffles in place
 //     of 5 R NC.
 // TLLX_LIVE_q6k_repack=0 (q6k_repack_set(0); DS4_Q6K_REPACK_FAST=0 at start): q6r_simple_kernel - mv_kernel's shape on
-// the repacked layout (a warp a row, warp_sum), the same bits, for the A/B of the kernel alone.  More than 8 columns
-// always take it.  TLLX_LIVE_q6k_repack_tail=0 (DS4_Q6K_REPACK_TAIL=0): K = 1280 takes the general kernel instead of TAIL
+// the repacked layout (a warp a row, warp_sum), the same bits, for the A/B of the kernel alone. More than 8 columns
+// use it unless X_PLANES selects the one-row kernel. TLLX_LIVE_q6k_repack_tail=0 (DS4_Q6K_REPACK_TAIL=0): K = 1280 takes the general kernel instead of TAIL
 // (q6k_repack_rows rows a warp, its second step on 8 of 32 lanes) - fewer registers, the same bits.
 #if !defined(MAYA_USE_HIP)
 static std::atomic<int> q6r_override{-1};
@@ -68,9 +68,17 @@ struct Q6rSub {
 struct Q6rRow {
     const uint8_t *qa, *qb, *sc, *d;
 };
+template <bool PLANES = false>
 __device__ __forceinline__ Q6rRow q6r_row(const MvJob& b, int r) {
-    const q6r::RowOff o = q6r::row_at(b.k, r, b.ld);
-    return Q6rRow{b.w + o.qa, b.w + o.qb, b.w + o.sc, b.w + o.d};
+    if constexpr (PLANES) {
+        const int group = q6r::group_rows(b.k), i = r & (group - 1);
+        const auto o = q6r::row_off(b.k, group, i);
+        const uint8_t* base = b.w + (size_t) (r - i) * b.ld;
+        return Q6rRow{base + o.qa, base + o.qb, base + o.sc, base + o.d};
+    } else {
+        const q6r::RowOff o = q6r::row_at(b.k, r, b.ld);
+        return Q6rRow{b.w + o.qa, b.w + o.qb, b.w + o.sc, b.w + o.d};
+    }
 }
 __device__ __forceinline__ void q6r_load(const Q6rRow& w, int kb, Q6rRaw& r) {
     r.a = __ldg(reinterpret_cast<const uint4*>(w.qa) + kb);
@@ -96,26 +104,36 @@ __device__ __forceinline__ float q6r_dot(const Q6rSub& s, const int4& xa, const 
     hi = __dp4a((int) s.q[7], xb.w, hi);
     return __fmul_rn(s.d4, (float) (s.s0 * lo + s.s1 * hi));
 }
+template <bool PLANES = false>
 __device__ __forceinline__ void q6r_x(const MvJob& b, int c, int kb, int nsb, int4& xa, int4& xb, float& xd) {
-    const int4* xp = reinterpret_cast<const int4*>(b.xq + (size_t) c * b.k + (size_t) kb * 32);
-    xa = __ldg(xp);
-    xb = __ldg(xp + 1);
-    xd = __ldg(b.xd + (size_t) c * nsb + kb);
+    if constexpr (PLANES) {
+        // At most 16 columns of two k/32-vector planes fit in a signed int.
+        const int4* xp = reinterpret_cast<const int4*>(b.xq) + (2 * c * nsb + kb);
+        xa = __ldg(xp);
+        xb = __ldg(xp + nsb);
+        xd = __ldg(b.xd + (c * nsb + kb));
+    } else {
+        const int4* xp = reinterpret_cast<const int4*>(b.xq + (size_t) c * b.k + (size_t) kb * 32);
+        xa = __ldg(xp);
+        xb = __ldg(xp + 1);
+        xd = __ldg(b.xd + (size_t) c * nsb + kb);
+    }
 }
 __host__ __device__ constexpr int q6r_pow2(int n) { return n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : n <= 8 ? 8 : 16; }
 
-template <int NC, int R, bool TAIL>
+template <int NC, int R, bool TAIL, bool PLANES = false>
 __global__ void __launch_bounds__(kThreads) q6r_kernel(const Jobs J) {
+    static_assert(!PLANES || (R == 1 && !TAIL));
     pdl_wait();
     pdl_trigger();
     const MvJob& b = J.j[blockIdx.y];
     const int lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R;
     if (row0 >= b.n) return;
-    const int nr = min(R, b.n - row0), nsb = b.k / 32, ncol = b.ncol;
+    const int nr = min(R, b.n - row0), nsb = b.k / 32, ncol = PLANES ? NC : b.ncol;
     Q6rRow w[R];
 #pragma unroll
-    for (int r = 0; r < R; ++r) w[r] = q6r_row(b, row0 + min(r, nr - 1));   // (rows past n: row n - 1 again, unused)
+    for (int r = 0; r < R; ++r) w[r] = q6r_row<PLANES>(b, row0 + min(r, nr - 1));   // (rows past n: row n - 1 again, unused)
     float acc[R][NC];
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -143,7 +161,7 @@ __global__ void __launch_bounds__(kThreads) q6r_kernel(const Jobs J) {
                 if (c < ncol) {
                     int4 xa, xb;
                     float xd;
-                    q6r_x(b, c, kb, nsb, xa, xb, xd);
+                    q6r_x<PLANES>(b, c, kb, nsb, xa, xb, xd);
 #pragma unroll
                     for (int r = 0; r < R; ++r) acc[r][c] = fmaf(xd, q6r_dot(s[r], xa, xb), acc[r][c]);
                 }
@@ -270,8 +288,40 @@ __global__ void __launch_bounds__(kThreads) q6r_f16_rows_kernel(const uint8_t* _
     }
 }
 
+// A warp expands one 256-value block. For each 32 values three lanes fetch
+// the three code pairs. The fourth reuses the last pair and gathers the
+// other two pairs' low bits. No runtime indexing into an eight-word array.
+__global__ void __launch_bounds__(160) q6r_f16_warp_kernel(const uint8_t* __restrict__ w, int k, int group,
+                                                           uint16_t* __restrict__ dst, int ldd) {
+    pdl_wait();
+    pdl_trigger();
+    const int r = blockIdx.x, q = blockIdx.y * blockDim.x + threadIdx.x;
+    if (q >= k / 8) return;   // whole warps only, k is a multiple of 256
+    const int kb = q >> 2, p = q & 3, i = r & (group - 1);
+    const auto o = q6r::row_off(k, group, i);
+    const uint8_t* base = w + (size_t) (r - i) * q6r::row_bytes(k);
+    const uint2* a = reinterpret_cast<const uint2*>(base + o.qa) + 2 * kb;
+    const uint2* b = reinterpret_cast<const uint2*>(base + o.qb) + kb;
+    const uint2 pair = __ldg(p < 2 ? a + p : b);
+    const uint32_t w0 = __shfl_sync(0xffffffffu, pair.x, 0, 4);
+    const uint32_t w1 = __shfl_sync(0xffffffffu, pair.y, 0, 4);
+    const uint32_t w2 = __shfl_sync(0xffffffffu, pair.x, 1, 4);
+    const uint32_t w3 = __shfl_sync(0xffffffffu, pair.y, 1, 4);
+    uint32_t lo, hi;
+    q6r::f16_words(p, pair.x, pair.y, w0, w1, w2, w3, lo, hi);
+    const int sc = (int8_t) base[o.sc + 2 * kb + (p >> 1)];
+    const float dl = __fmul_rn(h2f(base + o.d + (kb >> 3) * 2), (float) sc);
+    union { uint4 v; uint16_t h[8]; } out;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int v = (int) (int8_t) ((j < 4 ? lo : hi) >> (8 * (j & 3))) >> 2;
+        out.h[j] = __half_as_ushort(__float2half_rn(__fmul_rn(dl, (float) v)));
+    }
+    *reinterpret_cast<uint4*>(dst + (size_t) r * ldd + q * 8) = out.v;
+}
+
 // the repacked jobs (every job's w 16-byte aligned, rows whole groups from w: the loader's views)
-static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
+static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool planes = false) {
     for (int i = 0; i < nj; ++i) {
         const auto& b = J.j[i];
         if (((uintptr_t) b.w & 15) || b.k % 256 != 0 || b.ld != q6r::row_bytes(b.k) || b.ncol < 1 || b.ncol > 16 ||
@@ -279,6 +329,18 @@ static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) 
             return false;
     }
     const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
+    if (planes) {
+        // All jobs have the same NC. Keep the production R=1 chain even
+        // for K=1280 and for the wider half of a three-conversation split.
+#define Q6P_(N) case N: pdl_launch(q6r_kernel<N, 1, false, true>, g1, kThreads, 0, s, J); break
+        switch (max_c) {
+            Q6P_(1); Q6P_(2); Q6P_(3); Q6P_(4); Q6P_(5); Q6P_(6); Q6P_(7); Q6P_(8);
+            Q6P_(9); Q6P_(10); Q6P_(11); Q6P_(12); Q6P_(13); Q6P_(14); Q6P_(15); Q6P_(16);
+            default: return false;
+        }
+#undef Q6P_
+        return true;
+    }
     if (max_c > 8 || !q6r_fast()) {
 #define Q6S_(N) pdl_launch(q6r_simple_kernel<N>, g1, kThreads, 0, s, J)
         if (max_c <= 1) Q6S_(1);
