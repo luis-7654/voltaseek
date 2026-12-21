@@ -2285,6 +2285,7 @@ struct Model::Impl {
     bool multi_balance = lane_flag("DS4_MULTI_BALANCE");
     bool multi_pipe_attn = lane_flag("DS4_MULTI_PIPE_ATTN");
     bool multi_kv = lane_flag("DS4_MULTI_KV");
+    std::atomic<bool> numa_hq{lane_flag("DS4_NUMA_HQ")};
     bool multi_kv_side = lane_flag("DS4_MULTI_KV_SIDE");
     bool multi_moe_post = lane_flag("DS4_MULTI_MOE_POST");
     // MAYA_DS4_EG_JOINT: in an eager multi split the first half's Engram layer projects every row of the window (the
@@ -3219,6 +3220,7 @@ struct Model::Impl {
             return setting < 0 ? lane_flag(name) : setting == 1;
         };
         multi_kv = feature_on("DS4_MULTI_KV");
+        numa_hq.store(feature_on("DS4_NUMA_HQ"), std::memory_order_relaxed);
         multi_kv_side = feature_on("DS4_MULTI_KV_SIDE");
         multi_moe_post = feature_on("DS4_MULTI_MOE_POST");
         eg_joint = feature_on("DS4_EG_JOINT");
@@ -16618,9 +16620,8 @@ struct Model::Impl {
         for (int j = 0; j < ne; ++j) fc[j].gu.store(0, std::memory_order_relaxed), fc[j].q.store(0, std::memory_order_relaxed);
         std::function<void(int)> f[4];
         const int xq_n = xq_tickets ? nq : 0;   // (the rows' own tickets ahead of the wave, DS4_LANE_XQ)
-        static const bool numa_hq = lane_flag("DS4_NUMA_HQ");
         const int blocks = fm.d_blk > 0 && fm.d_blk_bytes && FF % fm.d_blk == 0 ? FF / fm.d_blk : 0;
-        const int writers = numa_hq && NH > 1 && blocks >= NH ? NH : 1;
+        const int writers = numa_hq.load(std::memory_order_relaxed) && NH > 1 && blocks >= NH ? NH : 1;
         const int tickets = xq_n + J0 + ne + J2;
         if (sample) sample->reserve_rows(NH, tickets);
         // Compile the ordinary path without per-ticket branches or clock reads.
@@ -23882,7 +23883,8 @@ struct Model::Impl {
         return true;
     }
     bool draft_multi(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                     std::vector<std::vector<float>>& conf, std::string& err, const FullDraft* full = nullptr) {
+                     std::vector<std::vector<float>>& conf, std::string& err, const FullDraft* full = nullptr,
+                     const TripleHead* packed = nullptr) {
         out.assign((size_t) std::max(0, n), {});
         conf.assign((size_t) std::max(0, n), {});
         if (!can_draft_multi(sv, n, full != nullptr)) {
@@ -23892,7 +23894,7 @@ struct Model::Impl {
         const double t0 = now_ms();
         drafts_q = false;
         seq_park();   // (every conversation's position in sqs)
-        const bool ok = draft_multi_(sv, ys, n, out, conf, err, full);
+        const bool ok = draft_multi_(sv, ys, n, out, conf, err, full, packed);
         seq_unpark();
         for (int c = 0; c < n && max_drafts > 0; ++c)
             if ((int) out[(size_t) c].size() > max_drafts) {
@@ -23904,7 +23906,8 @@ struct Model::Impl {
         return ok;
     }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                      std::vector<std::vector<float>>& conf, std::string& err, const FullDraft* full) {
+                      std::vector<std::vector<float>>& conf, std::string& err, const FullDraft* full,
+                      const TripleHead* packed) {
         PriorScope ps(prior_now, route_prior);
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
@@ -23978,9 +23981,20 @@ struct Model::Impl {
         }
         Dev& dl = devs[(size_t) cur];   // the last block's device: the drafts' rows
         cudaSetDevice(dl.id);
-        hc_pre_norm(dl.h, dl.pre, nullptr, D, H, NR, g.eps, dl.x, dl.st);   // (the confidence head reads it before the norm)
+        const int head_rows = packed ? packed->rows : NR;
+        if (packed) {
+            // Each hc_pre_norm block reads one row. Write the selected
+            // prefixes directly into the transfer buffer in draft order.
+            for (int c = 0; c < n; ++c) {
+                const size_t src = (size_t) c * T;
+                hc_pre_norm(dl.h + src * H * D, dl.pre + src * 8, nullptr, D, H, full[c].count, g.eps,
+                            dl.x + (size_t) packed->start[c] * D, dl.st);
+            }
+        } else {
+            hc_pre_norm(dl.h, dl.pre, nullptr, D, H, NR, g.eps, dl.x, dl.st);
+        }
         Dev& hd = devs[(size_t) head_dev];
-        const size_t nx = (size_t) NR * D * 4;
+        const size_t nx = (size_t) head_rows * D * 4;
         const bool xh = (decode_trim & 8) && dl.dhand != nullptr;
         unsigned xsq = 0;
         auto get_x = [&](Dev& e, float* dst) {
@@ -24031,10 +24045,11 @@ struct Model::Impl {
             Finish fn;
             fn.w = e.d_norm;
             fn.eps = g.eps;
-            finish(e.ao, NR, D, D, fn, e.st);
-            if (!head_share(e, m, e.ao, NR, err, !mk)) return false;
+            finish(e.ao, head_rows, D, D, fn, e.st);
+            if (!head_share(e, m, e.ao, head_rows, err, !mk)) return false;
         }
-        // each conversation's markov chain: its tokens at d_ints + c * (block + 1) (its y first), its rows c * block ..
+        // The token scratch and logical q rows retain their fixed stride.
+        // Only the logits and the temporary sharded argmax rows are packed.
         const int W = T + 1;
         for (int c = 0; c < n; ++c) h_idx[(size_t) c * W] = ys[c];
         if (mk) {   // (over the group, as draft_(): each member its rows of the bias, every member the global argmax)
@@ -24048,8 +24063,8 @@ struct Model::Impl {
                     CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) ys[c] * R, (size_t) R * 2, cudaMemcpyHostToDevice,
                                        e.st));
                 }
-                for (int i = 0; i < T; ++i) {
-                    const int r = c * T + i;
+                for (int i = 0; i < (packed ? full[c].count : T); ++i) {
+                    const int r = (packed ? packed->start[c] : c * T) + i;
                     for (int m = 0; m < nm; ++m) {
                         Dev& e = devs[(size_t) hg[(size_t) m]];
                         cudaSetDevice(e.id);
@@ -24081,7 +24096,8 @@ struct Model::Impl {
                     sp.seed = q.seed;
                 }
                 for (int i = 0; i < (full ? full[c].count : T); ++i) {
-                    float* row = hd.logits + (size_t) (c * T + i) * V;
+                    const int r = (packed ? packed->start[c] : c * T) + i;
+                    float* row = hd.logits + (size_t) r * V;
                     int* ic = d_ints + (size_t) c * W;
                     if (markov_q8) markov_add_q8(row, d_mk_embed, d_mk_head_q8, ic + i, V, R, hd.st);
                     else markov_add(row, d_mk_embed, d_mk_head, ic + i, V, R, hd.st);
@@ -34788,7 +34804,7 @@ int Model::draft_limit() const {
     return p_->max_drafts > 0 ? std::min(p_->max_drafts, draft_block()) : draft_block();
 }
 bool Model::draft_full(const FullDraft* runs, const int* ys, int n, std::vector<std::vector<int>>& out,
-                       std::string& err) {
+                       std::string& err, bool pack) {
     if (!runs || n < 1 || n > kWin) { err = "invalid full draft group"; return false; }
     int slots[kWin];
     for (int j = 0; j < n; ++j) {
@@ -34799,7 +34815,62 @@ bool Model::draft_full(const FullDraft* runs, const int* ys, int n, std::vector<
         slots[j] = runs[j].seq;
     }
     std::vector<std::vector<float>> unused;
-    return p_->draft_multi(slots, ys, n, out, unused, err, runs);
+    TripleHead layout;
+    if (pack) {
+        layout = TripleHead::plan(runs, n, draft_block());
+        if (!layout.rows) { err = "invalid triple head layout"; return false; }
+    }
+    return p_->draft_multi(slots, ys, n, out, unused, err, runs, pack ? &layout : nullptr);
+}
+// --multi-check: compare the logical prefix of each chain and the exact
+// proposal probabilities used to accept or reject it. A packed logit
+// index must never replace a logical q offset, even in a mixed group.
+bool Model::check_triple_head(const int* ys, std::string& err) {
+    using maya::kernels::SpecList;
+    if (!p_->d_specq || draft_block() != 5) { err = "missing DSpark buffers"; return false; }
+    auto& d = p_->devs[(size_t) p_->head_dev];
+    auto read_q = [&](SpecList* dst) {
+        CK(cudaSetDevice(d.id));
+        CK(cudaMemcpyAsync(dst, p_->d_specq, 15 * sizeof(SpecList), cudaMemcpyDeviceToHost, d.st));
+        CK(cudaMemsetAsync(p_->d_specq, 0, 15 * sizeof(SpecList), d.st));
+        CK(cudaStreamSynchronize(d.st));
+        return true;
+    };
+    const int widths[][3] = {{2, 2, 2}, {3, 2, 3}, {2, 5, 2}, {5, 4, 5}};
+    for (int mode = 0; mode < 3; ++mode) {
+        FullDraft runs[3];
+        for (int i = 0; i < 3; ++i) {
+            runs[i] = {i, mode == 0 || (mode == 2 && i == 1) ? 0.f : .85f, .95f, .01f,
+                       24 + i, 123u + i, (uint64_t(1) << 34) + i, 5};
+            runs[i].qs[1] = 0.9f;
+        }
+        std::vector<std::vector<int>> ref, test;
+        SpecList baseline[15], actual[15];
+        if (!draft_layout(runs, 3, 5, 16, 0) || !draft_full(runs, ys, 3, ref, err) || !read_q(baseline)) return false;
+        for (const auto& width : widths) {
+            for (int i = 0; i < 3; ++i) runs[i].count = width[i];
+            if (!draft_layout(runs, 3, 5, 16, 0) || !draft_full(runs, ys, 3, test, err, true) ||
+                !read_q(actual)) return false;
+            for (int i = 0; i < 3; ++i) {
+                if (ref[i].size() != 5 || (int) test[i].size() != width[i] ||
+                    !std::equal(test[i].begin(), test[i].end(), ref[i].begin())) {
+                    err = "draft token mismatch in slot " + std::to_string(i);
+                    return false;
+                }
+                for (int j = 0; j < width[i] && runs[i].sampled(); ++j) {
+                    const int r = runs[i].offset + j;
+                    const auto& a = baseline[r];
+                    const auto& b = actual[r];
+                    if (a.n <= 0 || a.n > 64 || a.n != b.n || !std::equal(a.ids, a.ids + a.n, b.ids) ||
+                        std::memcmp(a.p, b.p, a.n * sizeof(double))) {
+                        err = "proposal distribution mismatch at row " + std::to_string(r);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
 }
 bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft_multi(seqs, n); }
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,

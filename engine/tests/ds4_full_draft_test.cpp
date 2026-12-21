@@ -162,7 +162,36 @@ static void check_prefixes() {
     assert(tails[0].count == 1 && tails[1].count == 5 && tails[2].count == 5);
 }
 
+static void check_triple_head() {
+    FullDraft runs[3];
+    for (int code = 0; code < 64; ++code) {
+        int v = code;
+        for (int i = 0; i < 3; ++i, v /= 4) {
+            runs[i].seq = (i + 2) % 3;
+            runs[i].count = 2 + v % 4;
+        }
+        assert(draft_layout(runs, 3, 5, 16, code));
+        auto p = TripleHead::plan(runs, 3, 5);
+        assert(!TripleHead::plan(runs, 2, 5).rows && !TripleHead::plan(runs, 3, 4).rows);
+        if (code == 63) { assert(!p.rows); continue; }
+        int row = 0;
+        for (int i = 0; i < 3; ++i) {
+            assert(p.start[i] == row && runs[i].offset == i * 5);
+            row += runs[i].count;
+        }
+        assert(p.rows == row && row >= 6 && row < 15);
+    }
+    for (int count : {0, 1, 6}) {
+        runs[1].count = count;
+        assert(!TripleHead::plan(runs, 3, 5).rows);
+    }
+    runs[1].count = 2;
+    runs[2].offset = 7;
+    assert(!TripleHead::plan(runs, 3, 5).rows);
+}
+
 int main() {
+    check_triple_head();
     for (int n = 1; n <= 8; ++n) {
         for (int left = n; left;) {
             const int size = draft_group(left, 5, 16);

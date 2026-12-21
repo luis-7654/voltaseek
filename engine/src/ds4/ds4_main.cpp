@@ -3129,7 +3129,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         int trial = 0;
         // MAYA_DS4_VERIFY_COST=1 (with VERIFY_PREFIX): price layouts by measured round times
         // per slot count and pipeline split instead of the static seven-row intercept.
-        bool measured_verify = false;
+        bool measured_verify = false, triple_head = false;
         double verify_fair = 0.10;
         maya::ds4::VerifyCost verify_cost;
         long long verify_explored = 0, verify_planned = 0;
@@ -3572,6 +3572,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 decode_first = m.prompt_chunk() > 0 && enabled("DS4_DECODE_FIRST");
                 adapt_verify = full && enabled("DS4_VERIFY_PREFIX");
                 measured_verify = adapt_verify && enabled("DS4_VERIFY_COST");
+                triple_head = adapt_verify && enabled("DS4_TRIPLE_HEAD");
                 {
                     const char* v = ds4_env("DS4_DSPARK_QCAL");
                     qcal_mode = full ? (int) m.live_knob("MAYA_DS4_DSPARK_QCAL", v ? std::atoi(v) : 0) : 0;
@@ -3811,8 +3812,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 active[nd] = run[i];
                 ys[nd++] = group[i]->tok;
             }
-            // Only the verifier is shortened. The independent, complete
-            // drafter layout retains the original draws and q offsets.
+            // Choose the verification prefixes before any draft draw.
             const bool balance = n == 3 && m.balance_three();
             if (adapt_verify) {
                 const maya::ds4::VerifyHistory* history[8];
@@ -3826,8 +3826,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     maya::ds4::plan_verify(run, history, n, block, m.verify_max(), turn);
             }
             const maya::ds4::VerifySplit split = maya::ds4::verify_split(run, n, balance);
+            // Only trim the head for a planned triple, never for a tail
+            // or when a request skipped drafting. Keep all q offsets.
+            const bool pack = triple_head && nd == 3 && n == 3 && block == 5 &&
+                              active[0].count == 5 && active[1].count == 5 && active[2].count == 5 &&
+                              maya::ds4::TripleHead::plan(run, n, block).rows;
+            if (pack) std::copy_n(run, n, active);
             std::vector<std::vector<int>> proposed;
-            if (nd && !m.draft_full(active, ys, nd, proposed, err)) return false;
+            if (nd && !m.draft_full(active, ys, nd, proposed, err, pack)) return false;
             std::vector<int> drafts[8], inputs[8];
             const int* ptr[8];
             for (int i = 0, j = 0; i < n; ++i) {
@@ -5228,6 +5234,20 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
             alone[(size_t) i].push_back(tok);
         }
         ms_alone += now_ms() - t0;
+    }
+    const char* triple = ds4_env("DS4_TRIPLE_HEAD");
+    if (triple && !std::strcmp(triple, "1") && bench_rows < 0) {
+        if (N != 3 || m.draft_limit() != 5 || !m.has_drafter()) {
+            std::fprintf(stderr, "triple head check requires --parallel 3 and full DSpark\n");
+            return 2;
+        }
+        for (int i = 0; i < 3; ++i) if (!prompt(i)) return 1;
+        const int ys[] = {alone[0][0], alone[1][0], alone[2][0]};
+        if (!m.check_triple_head(ys, err)) {
+            std::fprintf(stderr, "triple head check failed: %s\n", err.c_str());
+            return 1;
+        }
+        std::puts("triple head check: greedy drafts, sampled drafts and proposal probabilities matched");
     }
     // Force both winners without relying on prompt repetition. Compare
     // the chosen history, the next step's logits and the drafter's seed.

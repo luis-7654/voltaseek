@@ -2,6 +2,31 @@
 
 **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## Three concurrent slots, Dec 21
+
+The target is 40–50 output tokens/s **on every slot at once**. Measure
+the slowest slot during shared decode and count complete five-second
+windows where all three reach 40 or 50. Report how many windows exist.
+Keep solo tails, first-token delay and pauses separate. A short screen
+can reject an experiment. Use the [paired set](WINDOW.md#paired-workloads-and-decode-rates)
+to confirm gains.
+
+`MAYA_DS4_TRIPLE_HEAD=1` (default off) only affects three full five-token
+DSpark blocks with `DSPARK_FULL` and `VERIFY_PREFIX` enabled. All 15 rows
+still pass through the drafter layers. The preselected prefixes alone
+go through its final norm, transfer, vocabulary projection and Markov
+chains. Token indices, sampler counters, q offsets and the main verifier
+keep their layout. With shorter prefixes the `predicted` counter now counts
+the draws actually made. For example, 2+3+2 needs seven projections and
+draws instead of fifteen. This is a work count, not a latency estimate.
+
+On an isolated engine use `MAYA_DS4_TRIPLE_HEAD=1` with `--multi-check
+--parallel 3 --dspark on` and a test prompt. It checks greedy, sampled
+and mixed tokens plus exact proposal IDs and probabilities at four prefix
+layouts. Compare C and C with only this switch changed. Check output and
+top-five parity with FLy off, then measure reasoning with production
+sampling. See [the recorded baseline](data/2026-12-21-verify-prefix/).
+
 ## Solo decode experiments, Dec 21
 
 The [configuration C traces](data/2026-12-21-profile-c/) motivated these
@@ -20,7 +45,7 @@ multi-token IQ1x gate/up jobs. GPU parity and throughput remain unmeasured.
 | `MAYA_DS4_SOLO_BRANCH` | Run greedy DSpark and a different request-local suffix in one batched trunk pass in parallel serving. Requires an empty, unreserved conversation, at least six matching committed tokens and no queued request. A successful full-block copy takes precedence. |
 | `MAYA_DS4_IQ1X_DIRECT` | Read Q8_K activations directly for one-token AVX2 IQ1x jobs. Live key `TLLX_LIVE_iq1x_direct`. |
 | `MAYA_DS4_IQ1X_PAIR` | Share Q8 packing and block sums between IQ1x gate and up for two or three tokens. Live key `TLLX_LIVE_iq1x_pair`. Leave off given the regression. |
-| `MAYA_DS4_NUMA_HQ` | On the IQ flow lane, quantize contiguous bands of the gate/up result on the corresponding socket pools. Split at independent block boundaries, then wait for every writer. The 2304-wide row splits into four and five Q8_K blocks on two sockets. Startup only. |
+| `MAYA_DS4_NUMA_HQ` | On the IQ flow lane, quantize contiguous bands of the gate/up result on the corresponding socket pools. Split at independent block boundaries, then wait for every writer. The 2304-wide row splits into four and five Q8_K blocks on two sockets. The same key works in the live-tune file between groups. |
 
 The four DSpark policies need local full-block serving with
 `MAYA_DS4_DSPARK_FULL=1`. Copy and branch also need a positive
