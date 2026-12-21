@@ -1,0 +1,37 @@
+{
+  "title": "Decode per user",
+  "kind": "2 \u00d7 V100",
+  "subtitle": "Same prompts, one engine box \u00b7 window 86 \u00b7 Dec 21",
+  "before": "a8b3e5f",
+  "after": "exchange, copy",
+  "unit": " tok/s",
+  "decimals": 1,
+  "lower_is_better": false,
+  "rows": [
+    [
+      "Solo code",
+      64.94498596476511,
+      69.4042025399832
+    ],
+    [
+      "Solo reasoning",
+      41.81245249439069,
+      42.406312752029365
+    ],
+    [
+      "Complete edits, solo",
+      92.94181716534938,
+      142.12840220082452
+    ],
+    [
+      "Two reasoning users, each",
+      27.916747773021818,
+      30.853778953571748
+    ],
+    [
+      "Three users, each",
+      21.913663104144632,
+      23.264787678529853
+    ]
+  ]
+}

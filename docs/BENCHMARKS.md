@@ -2,6 +2,25 @@
 
 **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## Expert exchange, solo copying and host tuning, Dec 21
+
+[Measurements and raw counters](data/2026-12-21-expert-exchange/). Live since 23:16 UTC.
+
+| Same prompts, tokens/s per user | Before | After |
+|---|---:|---:|
+| Solo code | 64.9 | 69.4 |
+| Solo reasoning | 41.8 | 42.4 |
+| Complete solo edits | 92.9 | 142.1 |
+| Two reasoning users | 27.9 | 30.9 |
+| Three users | 21.9 | 23.3 |
+
+Exchange (`DS4_SESSION_SWAP=1` without `--no-expert-cache`) lowers the share
+of experts on the CPU from 19–22 % to 14–18 %. It shortens a three-user round
+by 10.7 % and a solo round by 2.5–3 %. `MAYA_DS4_SOLO_COPY=1` only affects
+solo requests outside of reasoning. Moving cold experts out of the fast memory
+range saved another 4.6 % on the same answers. Under load from other
+containers, CPU priority cut a round from 596 to 165 ms.
+
 ## Three concurrent slots, Dec 21
 
 The target is 40–50 output tokens/s **on every slot at once**. Measure
