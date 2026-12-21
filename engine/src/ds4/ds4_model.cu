@@ -763,6 +763,7 @@ struct Dev {
     // needs, a set for even and one for odd layers
     unsigned df_sq = 0;
     int df_slot = 0;
+    bool df_flow = false;   // (... the second GPU computed a part of it, in the flow's own answer)
     float* df_post = nullptr;
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
     // (MAYA_DS4_FRONT_SIDE) the next half's attention front beside the previous half: its stream (own mv scratch),
@@ -1413,6 +1414,7 @@ struct WinPlan {
     bool eg_joint = false;       // (MAYA_DS4_EG_JOINT) the first half projects the window's Engram rows
     bool front_side = false;     // (MAYA_DS4_FRONT_SIDE) the next half's attention front beside the previous half
     bool flow = false;           // (DS4_DECODE_FLOW) the second GPU pulls some of the halves' CPU-lane experts
+    bool flow_late = false;      // (... with TLLX_LIVE_moe_defer) some of a whole window's, joined a layer late
     const MaPlan* paired_attn = nullptr;  // the two-run half of a triple, shared by both ranks
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
@@ -3706,6 +3708,11 @@ struct Model::Impl {
                                                           // soon), the streamed experts' weighted sum
         int* ids[kDflowRing] = {};                         // [kWin][kPicks]: the half's picks (d.ridx, likewise)
         int* row[kDflowRing] = {};                         // [kWin]: the rows the sum covers
+        // (the late flow, slot seq % kDflowRing) the window's plan and weights, which the next layer's routing writes over
+        // before the flow reads them, and the answer both GPUs add a layer later
+        unsigned long long* pl[kDflowRing] = {};
+        float* rw[kDflowRing] = {};
+        Resp* ans = nullptr;                               // host-mapped [kDflowRing]
         unsigned next = 0;                                // the ring index of the next half
     } dflow_b;
     const int dflow_slots = dflow_env("DS4_DECODE_FLOW", 0, 0, dflow::kMaxSlots);   // staging slots: the live cap's top
@@ -22113,8 +22120,8 @@ struct Model::Impl {
                   dalloc(d, f.h, P * (size_t) g.ff, err) && dalloc(d, f.part, P * D, err);
         for (int i = 0; ok && i < kDflowRing; ++i)
             ok = dalloc(d, f.x[i], W * D, err) && dalloc(d, f.out[i], W * D, err) && dalloc(d, f.ids[i], P, err) &&
-                 dalloc(d, f.row[i], W, err);
-        if (!ok) return false;
+                 dalloc(d, f.row[i], W, err) && dalloc(d, f.pl[i], P, err) && dalloc(d, f.rw[i], P, err);
+        if (!ok || !hmap(f.ans, (size_t) kDflowRing, err)) return false;
         CK(cudaStreamCreateWithFlags(&f.s, cudaStreamNonBlocking));
         for (int i = 0; i < kDflowRing; ++i) {
             CK(cudaEventCreateWithFlags(&f.go[i], cudaEventDisableTiming));
@@ -22250,6 +22257,73 @@ struct Model::Impl {
         for (int X = 0; X < NH; ++X)
             if (dflow_src[(size_t) s][(size_t) X] == 0 || dflow_host[(size_t) s][(size_t) X] != ram_part[(size_t) s][(size_t) X])
                 return false;
+        return true;
+    }
+    // (TLLX_LIVE_moe_defer with DS4_DECODE_FLOW) layer il's CPU-lane experts partly on the second GPU in a whole window:
+    // only a layer whose answer joins late, so a pull has the next layer's time
+    bool flow_late_layer(int il) const {
+        return wplan.flow_late && il < g.nl && dflow_layer[(size_t) il] != 0 && defer_layer(il, moe_defer());
+    }
+    // ... the second member, after the layer's routing: what the next layer writes over kept in slot sq's buffers, then on
+    // the flow's stream the pull, the streamed experts' weighted sum and the answer both members read in the next tail
+    bool flow_late_post(Dev& d, const Layer& l, unsigned sq, int n, cudaStream_t s, std::string& err) {
+        DflowBufs& f = dflow_b;
+        const int r = (int) (sq % (unsigned) kDflowRing), D = g.dim;
+        CK(cudaMemcpyAsync(f.x[r], d.x, (size_t) n * D * sizeof(float), cudaMemcpyDeviceToDevice, s));
+        CK(cudaMemcpyAsync(f.ids[r], d.ridx, (size_t) n * kPicks * sizeof(int), cudaMemcpyDeviceToDevice, s));
+        CK(cudaMemcpyAsync(f.pl[r], d.plan_ptr, (size_t) n * kPicks * sizeof(unsigned long long), cudaMemcpyDeviceToDevice, s));
+        CK(cudaMemcpyAsync(f.rw[r], d.rw, (size_t) n * kPicks * sizeof(float), cudaMemcpyDeviceToDevice, s));
+        CK(cudaEventRecord(f.go[r], s));
+        CK(cudaStreamWaitEvent(f.s, f.go[r], 0));
+        dflow::Fetch a{};
+        a.pull = dflow_pull + sq % kRing;
+        a.seq = sq;
+        a.plan = f.pl[r];
+        a.ids = f.ids[r];
+        a.T = n;
+        a.k = l.k_exp;
+        a.flags = f.flags;
+        a.slots = f.slots;
+        a.stride = f.stride;
+        a.n_slots = dflow_slots;
+        a.m = dflow_mats[(size_t) l.il];
+        a.plan2 = f.plan;
+        a.row = f.row[r];
+        dflow::fetch(a, dflow_blocks, f.s);
+        gf::MoeWin mw;
+        mw.plan_ptr = f.plan;
+        mw.T = n;
+        mw.k = l.k_exp;
+        mw.grp_ptr = f.grp_ptr;
+        mw.grp_start = f.grp_start;
+        mw.grp_ent = f.grp_ent;
+        mw.n_groups = f.n_groups;
+        gf::moe_win_group(mw, f.s);
+        x3::WinArgs wa;   // (whole experts: no shared expert, no other part, no wait)
+        wa.grp_ptr = f.grp_ptr;
+        wa.grp_start = f.grp_start;
+        wa.grp_ent = f.grp_ent;
+        wa.n_groups = f.n_groups;
+        wa.plan_ptr = f.plan;
+        wa.plan_w = f.rw[r];
+        wa.x = f.x[r];
+        wa.x_stride = (size_t) D;
+        wa.h = f.h;
+        wa.part = f.part;
+        wa.out = f.out[r];
+        wa.out_stride = (size_t) D;
+        wa.lay = l.lay;
+        wa.T = n;
+        wa.k = l.k_exp;
+        wa.n_embd = D;
+        wa.n_ff = g.ff;
+        wa.limit = g.lim;
+        if (!gg::win_experts(wa, f.s)) {
+            err = "decode flow: win_experts failed";
+            return false;
+        }
+        Resp& q = f.ans[r];
+        dflow::answer(f.out[r], f.row[r], n, D, q.part[0], (size_t) kMaxDim, q.cpu, &q.seq, sq, f.s);
         return true;
     }
     // (serve_lane) request seq, whose second GPU waits for its pull: the experts it takes leave picks (sorted by expert)
@@ -29806,6 +29880,10 @@ struct Model::Impl {
         // (the flow's sum joins the second member's combine, which nothing else may feed)
         wp.flow = wp.lane_cut && dflow_ready && dflow_cap.load(std::memory_order_relaxed) > 0 && !moe_late_part() &&
                   lane_picks == nullptr && !rh_mir();
+        wp.flow_late = !wp.lane_cut && moe_defer() > 0 && (graphs_step || wp.nrow > 0) && par && wp.async && !wp.vl &&
+                       T >= 2 && dflow_ready &&
+                       dflow_cap.load(std::memory_order_relaxed) > 0 && groups.size() == 1 && lane_picks == nullptr &&
+                       !rh_mir() && !rh_lead && abl_on.empty();
         wp.paired_attn = nullptr;
         // Triple splits are always eager. The two-run side can share launches but
         // never change the v2 reduction tree. Adaptive v2 stays on attn_core.
@@ -29843,7 +29921,7 @@ struct Model::Impl {
             if (wp.async && !host_free(l) && !away(il)) {
                 // (MAYA_DS4_HALF_SHARE_STATS: a split window's requests tagged -2 / -1, first / second half)
                 const bool hs_tag = half_share_stats && wp.lane_cut;
-                const bool fl = wp.flow && dflow_layer[(size_t) il] != 0;   // (run_lane_pipe asks the same)
+                const bool fl = (wp.flow && dflow_layer[(size_t) il] != 0) || flow_late_layer(il);   // (run_lane_pipe, layer())
                 wp.seq[il] = reserve_lane(il, hs_tag ? -2 : lane_pipe == 2 ? cut : 0, fl);
                 if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il, hs_tag ? -1 : 0, fl);
             }
@@ -30354,7 +30432,7 @@ struct Model::Impl {
     }
     bool graphs_want(int64_t p0, int T) {
         if (graphs_max_win() > 0 && graphs_win_n >= (unsigned) graphs_max_win()) return false;   // (the same-state
-        return graphs_armed && graphs_step && wplan.nrow == 0 && wplan.vl == 0 && wplan.async &&               //  gate's toggle:
+        return graphs_armed && graphs_step && wplan.nrow == 0 && wplan.vl == 0 && wplan.async && !wplan.flow_late &&   //  gate's:
                p0 >= kGraphFirstPos && T <= kWin && graphs_gate();   //  graphs for the first N decode windows)
     }
     // (MAYA_DS4_GRAPHS_MAX_WIN=N, a test toggle: graphs for the process's first N decode-step windows, then eager -
@@ -33253,12 +33331,16 @@ struct Model::Impl {
             const bool lane_m = lane_par && nm > 1 && lane_picks != nullptr;
             // (DS4_MOE_LATE_PART: the host's answer added after the all-reduce - a layer with a mailbox, a group)
             // (DS4_MOE_DEFER: this layer's tail by defer_post - the answer before's rows added there, this one's left out)
+            // (decode windows alone: a prompt's own windows keep their answers on time)
             const int dfm = nm > 1 && !half && !l.mtp && T <= kWin && lane_picks == nullptr && !rh_lead &&
+                                    (graphs_step || wp.nrow > 0) &&
                                     (d.abl_r == nullptr || abl_on.empty())
                                 ? moe_defer()
                                 : 0;
             const bool late = (moe_late_part() || dfm > 0) && nm > 1 && sq != 0 && lane_picks == nullptr && !rh_lead;
             const bool hold = dfm > 0 && late && defer_layer(l.il, dfm);
+            const bool fl_now = hold && flow_late_layer(l.il);
+            if (fl_now && mi == 1 && !flow_late_post(d, L0, sq, T, s, err)) return false;
             // (DS4_RHELPER_LATE: a single token's layer the helper answers goes the window's way too - its combine
             //  waits for the helper's sums after this GPU's own experts, not before them; the same sums, WinArgs'
             //  contract)
@@ -33418,14 +33500,18 @@ struct Model::Impl {
             if (nm > 1) window_allreduce(d, d.moe_out, T * D, mi, ag, s);
             if (nm > 1) prof_mark(d, 11);   // (DS4_PROF: the MoE's all-reduce)
             if (dfm > 0) {
-                if (l.il == 0) d.df_sq = 0;   // (a window that failed midway left its last one)
+                if (l.il == 0) d.df_sq = 0, d.df_flow = false;   // (a window that failed midway left its last one)
                 const bool own = late && !hold, prev = d.df_sq != 0;
                 // the lane answers in order: this layer's answer in means the one before is
                 if (own) wait_seq(&resps[slot].seq, sq, s);
                 else if (prev) wait_seq(&resps[d.df_slot].seq, d.df_sq, s);
+                const Resp* fa = prev && d.df_flow ? dflow_b.ans + d.df_sq % (unsigned) kDflowRing : nullptr;
+                if (fa != nullptr) wait_seq(&fa->seq, d.df_sq, s);   // (the second GPU's part of the answer before)
                 prof_mark(d, 4);
                 if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));   // (f_post / f_comb from the side stream)
                 DeferPost dp;
+                dp.prev2 = fa != nullptr ? fa->part[0] : nullptr;
+                dp.prev2_on = fa != nullptr ? fa->cpu : nullptr;
                 dp.hp.res = d.h;
                 dp.hp.post = d.f_post;
                 dp.hp.comb = d.f_comb;
@@ -33445,6 +33531,7 @@ struct Model::Impl {
                     return false;
                 }
                 d.df_sq = hold ? sq : 0;
+                d.df_flow = fl_now;
                 d.df_slot = slot;
                 if (hold && mi == 0 && !defer_said.exchange(true))
                     std::fprintf(stderr, "ds4: MOE_DEFER=%d: the CPU lane's answers join one layer late (windows of up to %d rows)\n",

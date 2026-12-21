@@ -71,6 +71,11 @@ the CPU lane. Greedy text can part from a run without the flow, as after
 [a change of placement](BUGS.md#greedy-divergence). Compare answers and
 top-five log-probabilities, not text equality.
 
+With `TLLX_LIVE_moe_defer` the window runs whole and a layer's CPU-lane
+answer joins one layer late. GPU 1 then takes its experts from every such
+layer, and both GPUs add its part in the next layer's tail out of
+host-mapped memory. A pull has the next layer's time.
+
 `ds4_dflow_test` checks the split and the bookkeeping without a GPU: every
 CPU-lane pick ends up in exactly one place. `ds4_gguf_test --flow` needs a
 V100. It pulls random IQ1_S to IQ2_S experts out of two pinned parts while

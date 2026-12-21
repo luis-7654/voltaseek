@@ -4981,9 +4981,9 @@ __global__ void defer_post_kernel(float* y, int n4, const DeferPost a) {
     pdl_trigger();
     const int t = blockIdx.y, i = threadIdx.x, hc = a.hp.hc;
     __shared__ float m[8];
-    __shared__ int on[2];
+    __shared__ int on[3];
     if (i < hc) {
-        if (a.prev != nullptr) {
+        if (a.prev != nullptr || a.prev2 != nullptr) {
             const float *w = a.w0 + (size_t) t * 8, *ac = a.a_comb + (size_t) t * 64, *fc = a.hp.comb + (size_t) t * 64;
             float v = 0.0f;
             for (int j = 0; j < hc; ++j) {
@@ -4998,10 +4998,12 @@ __global__ void defer_post_kernel(float* y, int n4, const DeferPost a) {
     if (i == 0) {
         on[0] = a.prev != nullptr ? a.prev_on[t] : 0;
         on[1] = a.own != nullptr ? a.own_on[t] : 0;
+        on[2] = a.prev2 != nullptr ? a.prev2_on[t] : 0;
     }
     __syncthreads();
     const float4* o = reinterpret_cast<const float4*>(y) + (size_t) t * n4;
     const float4* pv = reinterpret_cast<const float4*>(a.prev + (a.prev != nullptr ? (size_t) t * a.stride : 0));
+    const float4* pw = reinterpret_cast<const float4*>(a.prev2 + (a.prev2 != nullptr ? (size_t) t * a.stride : 0));
     const float4* ow = reinterpret_cast<const float4*>(a.own + (a.own != nullptr ? (size_t) t * a.stride : 0));
     float* out = a.hp.out + (size_t) t * hc * a.hp.dim;
     for (int q = blockIdx.x * blockDim.x + i; q < n4; q += gridDim.x * blockDim.x) {
@@ -5011,8 +5013,12 @@ __global__ void defer_post_kernel(float* y, int n4, const DeferPost a) {
             v = make_float4(__fadd_rn(v.x, b.x), __fadd_rn(v.y, b.y), __fadd_rn(v.z, b.z), __fadd_rn(v.w, b.w));
         }
         hc_post4(v, t, 4 * q, a.hp);
-        if (on[0] != 0) {
-            const float4 b = pv[q];
+        if (on[0] != 0 || on[2] != 0) {
+            float4 b = on[0] != 0 ? pv[q] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (on[2] != 0) {
+                const float4 c = pw[q];
+                b = make_float4(__fadd_rn(b.x, c.x), __fadd_rn(b.y, c.y), __fadd_rn(b.z, c.z), __fadd_rn(b.w, c.w));
+            }
             for (int k = 0; k < hc; ++k) {
                 float4* oo = reinterpret_cast<float4*>(out + (size_t) k * a.hp.dim) + q;
                 const float4 c = *oo;
@@ -5025,7 +5031,7 @@ __global__ void defer_post_kernel(float* y, int n4, const DeferPost a) {
 bool defer_post(float* y, int T, const DeferPost& a, cudaStream_t s) {
     const HcPost& hp = a.hp;
     if (T < 1 || hp.dim % 4 != 0 || hp.hc < 1 || hp.hc > 8 || hp.res == nullptr || hp.out == nullptr ||
-        (a.prev != nullptr && (a.w0 == nullptr || a.a_comb == nullptr)))
+        ((a.prev != nullptr || a.prev2 != nullptr) && (a.w0 == nullptr || a.a_comb == nullptr)))
         return false;
     graphs::Dyn dyn;   // (as late_post's: the answers' ring slots move with every window)
     pdl_launch(defer_post_kernel, dim3(std::max(1, cdiv(hp.dim / 4, kThreads)), T), kThreads, 0, s, y, hp.dim / 4, a);

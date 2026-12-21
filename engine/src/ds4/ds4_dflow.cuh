@@ -100,6 +100,31 @@ __global__ void __launch_bounds__(256) flow_copy_kernel(const Fetch a) {
     }
 }
 
+/// (the late flow, ds4_model.cu) the streamed experts' sum out[T][dim] and its rows into a host-mapped answer both GPUs
+/// read a layer later: the rows that have one, then their flags, then - in a launch of its own, so every store before
+/// it is done - seq
+__global__ void __launch_bounds__(256) flow_answer_kernel(const float* out, const int* row, int dim, float* part,
+                                                          size_t stride, int* cpu) {
+    const int t = blockIdx.y, i = threadIdx.x;
+    if (i == 0 && blockIdx.x == 0) *(volatile int*) (cpu + t) = row[t];
+    if (row[t] == 0) return;
+    const float4* s = (const float4*) (out + (size_t) t * dim);
+    float4* o = (float4*) (part + (size_t) t * stride);
+    for (int q = blockIdx.x * blockDim.x + i; q < dim / 4; q += gridDim.x * blockDim.x) o[q] = s[q];
+    __threadfence_system();
+}
+__global__ void flow_seq_kernel(unsigned* p, unsigned seq) {
+    __threadfence_system();
+    *(volatile unsigned*) p = seq;
+    __threadfence_system();
+}
+inline void answer(const float* out, const int* row, int T, int dim, float* part, size_t stride, int* cpu,
+                   unsigned* p, unsigned seq, cudaStream_t s) {
+    raw_launch(flow_answer_kernel, dim3((unsigned) std::max(1, (dim / 4 + 255) / 256), (unsigned) T), dim3(256), (size_t) 0,
+               s, out, row, dim, part, stride, cpu);
+    raw_launch(flow_seq_kernel, dim3(1), dim3(1), (size_t) 0, s, p, seq);
+}
+
 /// The half's pull: its plan and rows once the host's part is there, then its experts in the slots
 inline void fetch(const Fetch& a, int blocks, cudaStream_t s) {
     raw_launch(flow_plan_kernel, dim3(1), dim3((unsigned) kEnt), (size_t) 0, s, a);
