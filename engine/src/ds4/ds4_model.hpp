@@ -257,6 +257,8 @@ public:
     const std::vector<LogprobRow>& logprobs() const;
     /// The last feed's logit rows on the host (rows x vocab floats).
     bool logits(std::vector<float>& out);
+    /// T known tokens (1 .. 16) as one decode window, as verify() runs one, all of them kept: logits() then holds T rows.
+    bool window(const int* tokens, int T, std::string& err);
 
     /// The DSpark drafter (speculative decoding): its block size (0: not loaded), drafts for the positions after `y`
     /// (y: the token at pos(), not fed yet) with their confidences, and the verification of [y, drafts]: how many of the

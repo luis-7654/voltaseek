@@ -466,12 +466,14 @@ struct Resp {
 /// count given (n unsigned on the device): each kept pick adds one to count[expert] - the expert profile's routes of a
 /// layer the host never sees (every expert in VRAM: no request, issue #501); the picks themselves unchanged.
 /// prior > 0 (DS4_ROUTE_PRIOR, changes the answers): an expert vram[] holds gains prior on its selection score; the
-/// weights stay the unbiased scores' (route_pair's RoutePair::prior the same).
+/// weights stay the unbiased scores' (route_pair's RoutePair::prior the same).  prior_from = m: the row's first m picks
+/// are the router's own, the prior counts from pick m on (0: for every pick).
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
                    unsigned vl = 0, int na0 = 0, int na1 = 0, Resp* resp = nullptr, int* cpu_any = nullptr,
-                   const unsigned* host_done = nullptr, unsigned* count = nullptr, float prior = 0.0f);
+                   const unsigned* host_done = nullptr, unsigned* count = nullptr, float prior = 0.0f,
+                   int prior_from = 0);
 /// Lookahead: the m picks a later layer will likely make (its gate's logits on this layer's FFN input, the routing's
 /// score + bias, the m best of n) into req->ahead[t][off ..) for the T tokens - before route_publish, which publishes them.
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s);
@@ -505,6 +507,7 @@ struct RoutePair {
     int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
     unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
     float prior = 0.0f;   // (DS4_ROUTE_PRIOR: route_publish's prior; 0 = none)
+    int prior_from = 0;   // (DS4_ROUTE_PRIOR_FROM: route_publish's prior_from)
 };
 bool route_pair(const RoutePair& a, cudaStream_t s);
 void set_resident_skip(float w, int k);

@@ -1688,6 +1688,13 @@ struct Model::Impl {
     // step_runs() or the drafter run, 0 otherwise - a prompt's windows (feed_windows) and its chunks route as before
     float route_prior = 0.0f;
     float prior_now = 0.0f;
+    // DS4_ROUTE_PRIOR_FROM=m (live too, 0): a row's m best experts are the router's own picks, wherever they live; the
+    // prior only decides between the lighter ones after them
+    int route_prior_from = [] {
+        const char* e = ds4_env("DS4_ROUTE_PRIOR_FROM");
+        return e != nullptr ? std::max(0, std::min(kPicks, std::atoi(e))) : 0;
+    }();
+    const int route_prior_from0 = route_prior_from;
     struct PriorScope {   // prior_now = v for a scope, then back
         float& at;
         const float was;
@@ -3024,6 +3031,7 @@ struct Model::Impl {
         double settle_new = -1.0;
         int late_part_new = -1;
         int defer_new = -1;
+        int prior_from_new = route_prior_from0;
         int fuse_new[4] = {-1, -1, -1, -1};   // (kv_one, fin_fold, ar_post, late_post_on)
         int keep_lend_new = -1;
         char line[256];
@@ -3065,6 +3073,8 @@ struct Model::Impl {
                 expert_rows_new = std::strncmp(v, "1", 1) == 0 && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
             else if (std::strcmp(k, "MAYA_IQ_MV_ROWS") == 0) rpw_new = std::atoi(v);
             else if (std::strcmp(k, "DS4_ROUTE_PRIOR") == 0) route_prior = std::max(0.0f, (float) std::atof(v));
+            else if (std::strcmp(k, "DS4_ROUTE_PRIOR_FROM") == 0 || std::strcmp(k, "MAYA_DS4_ROUTE_PRIOR_FROM") == 0)
+                prior_from_new = std::max(0, std::min(kPicks, std::atoi(v)));
             else if (std::strcmp(k, "MAYA_DS4_RAM_SKIP_W") == 0) ram_skip_w = std::max(0.0f, (float) std::atof(v));
             else if (std::strcmp(k, "MAYA_DS4_SKIP_KEEP_MIN") == 0) skip_keep_min = std::max(0, std::atoi(v));
             else if (std::strcmp(k, "MAYA_DS4_SKIP_TOPP") == 0) skip_topp = std::max(0.0f, std::min(1.0f, (float) std::atof(v)));
@@ -3303,6 +3313,9 @@ struct Model::Impl {
         if (defer_live.load() != defer_new && (defer_new > 0 || defer_live.load() > 0))
             std::fprintf(stderr, "ds4: TLLX_LIVE_moe_defer=%d\n", defer_new);
         defer_live.store(defer_new);
+        if (prior_from_new != route_prior_from)
+            std::fprintf(stderr, "ds4: DS4_ROUTE_PRIOR_FROM=%d\n", prior_from_new);
+        route_prior_from = prior_from_new;
         keep_lend_live.store(keep_lend_new);
         gg::iq::q6k_set(q6k_new);
         gg::iq::q6k_repack_set(q6r_new);   // (w3q6k; only matrices DS4_Q6K_REPACK=1 repacked at load read it)
@@ -24792,6 +24805,23 @@ struct Model::Impl {
         return true;
     }
 
+    // (DS4_PPL_ARMS) T known tokens as one decode window: verify()'s forward with every row kept, their logits for
+    // logits().  No drafter, nothing rolled back
+    bool window(const int* tk, int T, std::string& err) {
+        if (part_link() || part_srv) {
+            err = "a scoring window on a pool";
+            return false;
+        }
+        spec_win = graphs_step = true;
+        bool ok;
+        {
+            PriorScope ps(prior_now, route_prior);
+            ok = forward(tk, T, T, err, 0);
+        }
+        spec_win = graphs_step = false;
+        return ok;
+    }
+
     // DS4_FLY_WINDOW=1|2 (opt-in, CHANGES THE ANSWERS; 0 = the exact rule untouched): approximate speculative
     // verification after FLy (arXiv:2511.22972, ds4_fly.hpp).  A verify window's first mismatch is deferred - the
     // draft kept - when the next w drafts match their picks and the draft passes the target's guard on its row
@@ -33144,6 +33174,7 @@ struct Model::Impl {
                 rp.route_scale = g.route_scale;
                 rp.vram = rh_vtab(l);
                 rp.prior = prior_for(l);
+                rp.prior_from = route_prior_from;
                 rp.x = d.x;
                 rp.dim = D;
                 rp.idx = d.ridx;
@@ -33191,7 +33222,7 @@ struct Model::Impl {
                               d.plan_ptr, publish ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
                               na[0], na[1], publish && self_answer ? resps + slot : nullptr, d.cpu_any,
                               lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
-                              prior_for(l));
+                              prior_for(l), route_prior_from);
             }
             if (rh_mir() && publish && !rh_req_out(slot, T, s, err)) return false;
             if (!trace_post(ds4_trace::Experts)) return false;
@@ -33203,7 +33234,7 @@ struct Model::Impl {
             const bool lane_m = lane_par && nm > 1 && lane_picks != nullptr;
             // (DS4_MOE_LATE_PART: the host's answer added after the all-reduce - a layer with a mailbox, a group)
             // (DS4_MOE_DEFER: this layer's tail by defer_post - the answer before's rows added there, this one's left out)
-            const int dfm = nm > 1 && !half && !l.mtp && !hs && T <= kWin && lane_picks == nullptr && !rh_lead &&
+            const int dfm = nm > 1 && !half && !l.mtp && T <= kWin && lane_picks == nullptr && !rh_lead &&
                                     (d.abl_r == nullptr || abl_on.empty())
                                 ? moe_defer()
                                 : 0;
@@ -33374,6 +33405,7 @@ struct Model::Impl {
                 if (own) wait_seq(&resps[slot].seq, sq, s);
                 else if (prev) wait_seq(&resps[d.df_slot].seq, d.df_sq, s);
                 prof_mark(d, 4);
+                if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));   // (f_post / f_comb from the side stream)
                 DeferPost dp;
                 dp.hp.res = d.h;
                 dp.hp.post = d.f_post;
@@ -35035,6 +35067,7 @@ void Model::set_logprobs(int k, int force) {
 }
 const std::vector<LogprobRow>& Model::logprobs() const { return p_->lp_rows; }
 bool Model::logits(std::vector<float>& out) { return p_->logits(out); }
+bool Model::window(const int* tokens, int T, std::string& err) { return p_->window(tokens, T, err); }
 int Model::image_token() const { return p_->img_tok; }
 int Model::dim() const { return p_->g.dim; }
 bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<uint16_t>& span, std::string& err) {
