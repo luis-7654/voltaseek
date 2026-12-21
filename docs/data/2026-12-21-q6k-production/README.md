@@ -118,7 +118,11 @@ actual read and reuse counts when comparing first-token times.
 ## Calculation
 
 Run `python3 -B report.py` from this directory. Rebuild the decode and latency
-charts with `python3 -B chart.py` and `python3 -B first_token.py`.
+charts with `python3 -B chart.py` and `python3 -B first_token.py`. Run
+`python3 -B maya_comparison.py` to regenerate the root README chart using the
+[Dec 15 Maya measurements](../../HISTORY.md#dec-15-getting-it-running) and
+the two Voltaseek runs with both switches on. The tick on Maya’s decode bar
+marks the low end of the recorded range.
 
 Multi-user round time and
 per-user rates use only steps with every requested slot active. Each slot

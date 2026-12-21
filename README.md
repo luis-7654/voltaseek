@@ -17,10 +17,12 @@ A [Project Maya](https://github.com/mw00/project-maya) fork tuned for Volta GPUs
 
 Same [HPE DL380 Gen9](docs/HARDWARE.md), same DeepSeek V4.1 Flash 1214 weights (`UD-IQ1_M`).
 
-| Tokens per second | [Maya 1.2.17 · Dec 15](docs/HISTORY.md#dec-15-getting-it-running) | [Voltaseek · Dec 21](docs/data/2026-12-21-q6k-production/) |
-|:---|---:|---:|
-| Single-user decode | 20.4–22.7 | **62.7** |
-| Cold prefill | 171 | **1,144** |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/data/2026-12-21-q6k-production/maya-dark.svg">
+  <img src="docs/data/2026-12-21-q6k-production/maya-light.svg" width="680" alt="Maya and Voltaseek in tokens per second. Single-user decode measured 20.4–22.7 and 62.7. Cold prefill measured 171 and 1,144.">
+</picture>
+
+[Maya 1.2.17 · Dec 15](docs/HISTORY.md#dec-15-getting-it-running) · [Voltaseek · Dec 21](docs/data/2026-12-21-q6k-production/)
 
 These December 2026 measurements used different workloads and routing settings.
 The early Maya build already included local CPU optimizations. Voltaseek decoded Python
