@@ -1,0 +1,27 @@
+{
+  "title": "Extra switches beyond C",
+  "kind": "2 × V100",
+  "subtitle": "Two runs per setting · mean request rates · window 67 · Dec 21",
+  "before": "C · eight switches on",
+  "after": "D · 14 switches on",
+  "unit": " tok/s",
+  "decimals": 2,
+  "lower_is_better": false,
+  "rows": [
+    [
+      "Solo Python",
+      51.965,
+      54.205
+    ],
+    [
+      "2 thinking clients",
+      24.25,
+      23.1675
+    ],
+    [
+      "3 thinking clients",
+      17.878333333333334,
+      18.606666666666666
+    ]
+  ]
+}

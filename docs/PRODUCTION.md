@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **21 December 2026, after the Q6_K_R window (08:10 UTC)**, and how to build the engine binary. Keys,
+What the production box runs, read on **21 December 2026, after the adaptive verification rollout (17:27 UTC)**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -17,9 +17,9 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:main-8a9a6fc1f9fd`, image ID `sha256:51aeaf9ab4131db72479b7f018c15b927238263c6f80daf6e70155b8c0cd4751`. Only the engine binary changed relative to `main-660e1767e490`. |
-| Binary | `/opt/maya/build/maya-ds4`, SHA256 `9e55328efb37f88e4f7bd50501149ba10be716a83159cf120055c8c2c2628a2c`, build ID `ee53614-sf3` |
-| Source | [8a9a6fc](https://github.com/luis-7654/voltaseek/commit/8a9a6fc1f9fde6deb2df510e617d48ad46f1c678), [production build](https://github.com/luis-7654/voltaseek/actions/runs/50750430342) |
+| Image | `tllx-ds4-bridge:main-a8b3e5fd023b`, image ID `sha256:cacb1f7af88ce3d6c0d62fc34485b9eed7ec068f56b210748a73286ac16fb998`. Updated the engine and Python bridge together. |
+| Binary | `/opt/maya/build/maya-ds4`, SHA256 `d8422b587f1c74868620e5dacf139d0403b9ae60b0071f7dc9f90e83cd695f3f`, build ID `ee53614-sf3` |
+| Source | [a8b3e5f](https://github.com/luis-7654/voltaseek/commit/a8b3e5fd023bd586021246c15d21f4fa7cae81fc) has the same tree as the [production build of 5d55b10](https://github.com/luis-7654/voltaseek/actions/runs/50823986522). |
 | Concurrent slots | Three in the engine, bridge, readiness check, backend and Console worker. The launch file is mounted read-only. |
 | Container cpuset | `0-12,14-26,28-40,42-54` (52 logical CPUs; 13, 27, 41, 55 stay free for the host's ZFS ARC threads) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
@@ -239,7 +239,22 @@ TLLX_LIVE_multi_pipe_attn=1
 TLLX_LIVE_multi_balance=1
 MAYA_DS4_Q6K_X_PLANES=1
 MAYA_DS4_Q6K_F16_WARP=1
+MAYA_DS4_Q6K_QB8=1
+MAYA_DS4_QB_REUSE=1
+MAYA_DS4_MULTI_KV=1
+MAYA_DS4_MULTI_KV_SIDE=1
+MAYA_DS4_MULTI_MOE_POST=1
+MAYA_DS4_EG_HINT_DECODE=1
+MAYA_DS4_PROMPT_SPARSE_ROWS=1
+MAYA_DS4_VERIFY_PREFIX=1
 ```
+
+The final eight entries select [configuration C](data/2026-12-21-verify-prefix/).
+DSpark draws a full block. During shared decode the engine adapts how much
+of each block to verify. Solo keeps the original width. Bridge preflight
+reuse and the extra switches in D stay off. Restore the earlier live settings
+between request groups to disable these eight. A full rollback also restores
+the previous image `main-8a9a6fc1f9fd` and its matching configuration.
 
 After the [Dec 21 comparison](data/2026-12-21-q6k-production/), production runs with both Q6_K_R switches enabled.
 Set either live key to `0` to restore its original path. Full DSpark and the cache identity are unchanged.

@@ -19,7 +19,30 @@ How a change gets from an idea to production on the dl380 box. Agreed with Luis 
    with the parity probe and the quality harness before it is adopted (the rule: within the difference between two
    restarts of the unchanged engine, with FLy approximate verify off).
 
-## The headline number: milliseconds per round
+## Paired workloads and decode rates
+
+From Dec 21, use **the same 20–30 distinct prompts per configuration** for
+performance comparisons. Keep a prompt ID across runs. Vary tasks within the
+set and report solo Python, complete edits and reasoning separately. Include
+solo reasoning. Split all results by concurrent client count and by cold or
+reused prefix. Match input, sampling settings, seeds, token limits, warm-up
+and starting cache state. Record any mismatch. Give edit requests enough
+tokens to reach the change and finish, then report exact completion.
+
+For each paired workload report elapsed **ms per round**, **accepted draft
+tokens per round** and **actual output tokens/s per client**. Also show
+verified rows and total emitted tokens per round. Corrections and bonus
+tokens contribute to output even when a proposal fails. Use the engine's
+round counters when available. Mark estimates separately. Keep the ratio
+accepted/offered distinct from accepted/round when verifier width changes.
+
+Compare complete request rates and time with all slots active separately.
+Record output fingerprints, first-token delay and gaps for existing streams
+when another request arrives. Keep short rollout checks separate from the
+performance set. Resample paired prompts for uncertainty, preserving all
+concurrent clients in a group.
+
+## Milliseconds per round
 
 tok/s is not a stable measure of the engine: between runs of the same build it moved by about ±20 % on 19 Dec 2026,
 because the draft acceptance moved (0.53–0.83 per run). Every report therefore shows, per request kind
@@ -39,7 +62,9 @@ difference B − A in ms and % and whether the two 95 % intervals overlap. The r
 - it is larger than the interval of the other arm, or the GPU step trace (`TLLX_LIVE_gpu_trace=N`) shows the
   section it targets moving by more than its own run-to-run spread.
 
-Compare tok/s between runs only at the same tokens per round; `roundstat.py` shows both so this can be checked.
+For a kernel comparison, match tokens per round. When testing a change in
+verification width, report how both round time and tokens per round change.
+For different output fingerprints, flag the changed draft workload.
 
 ## A window, step by step
 

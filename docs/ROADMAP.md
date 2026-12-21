@@ -24,13 +24,21 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 
 ## Status (Dec 21, 2026)
 
-The [production A/B](data/2026-12-21-q6k-production/) on `8a9a6fc` measured
-70.08 ms per solo code round and 116.30 / 164.62 ms per shared reasoning round
-with two / three clients. Production has three 262144-token slots and both
-Q6_K_R overrides enabled for this trial. Prioritize a longer three-client
-test with matched prompt reuse and draft acceptance, then repeat the isolated
-prefill test on warm agent turns. Cold 2,510-token reads alone do not measure
-the warm target. The two-client and three-client throughput goals remain open.
+Production uses [configuration C](data/2026-12-21-verify-prefix/) on `a8b3e5f`
+with three 262144-token slots and both [morning Q6_K_R overrides](data/2026-12-21-q6k-production/).
+On short reasoning requests with two / three clients the shared round took
+97.3 / 125.2 ms. During simultaneous decode each client received 24.54 /
+17.69 tok/s. Solo Python averaged 51.97 tok/s on a different continuation
+from the morning. The short trials leave the throughput targets open.
+
+1. Measure late arrivals and existing streams together. Nine of 90 shared
+   rounds took 47% of shared decode time during release. Correlate Engram
+   waits with I/O latency. Isolate decode priority before reconsidering it.
+2. Use [20–30 paired prompts](WINDOW.md#paired-workloads-and-decode-rates)
+   per setting, including solo reasoning, complete edits, and long agent
+   turns with matched cache reuse. Check where the solo responses diverge.
+3. Measure bridge preflight reuse separately on warm agent turns. The
+   earlier cold reads alone do not measure the warm target.
 
 ## Status (Dec 19, 2026)
 
