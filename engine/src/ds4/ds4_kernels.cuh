@@ -58,7 +58,7 @@ struct Finish {
     uint16_t* dst = nullptr;
     long long dst_stride = 0;
     int dst_f16 = 0;
-    int pad1_ = 0;
+    int q8_planes = 0;   // Q6_K_R: store the two 16-byte halves in separate planes
     uint8_t* pdst = nullptr;
     long long pdst_stride = 0;
     // (DS4_DECODE_TRIM 2) non-null: the values written to x also rounded to int8 as gguf mv rounds a Q8_0 job's input
@@ -290,6 +290,8 @@ void cand_blocks(const float* score, long long stride, int T, const Rows& r, int
 struct AttnScratch {
     uint16_t* rows = nullptr;   // [max_t * cap][512] BF16
     int max_t = 0, cap = 0;     // queries, rows a query (at least the sel_stride)
+    float* v2 = nullptr;        // (DS4_SPARSE_V2_SPLITS) sparse v2's partials for the fixed split count at kWin queries
+    size_t v2_floats = 0;
 };
 constexpr int kAttnScratchT = 7;   // (the staged kernel wins from 8 queries: V100, Sun)
 // heads_per_block kAttnWmma (a prompt chunk's queries): on RDNA 3/4 (gfx11/gfx12), 16 heads a block on matrix cores - the
@@ -305,6 +307,8 @@ struct AttnRows {
     int gen = 0, t0 = 0, win = 0, R = 0, kcap = 0;
     long long p0 = 0, lo = 0;
 };
+/// (DS4_V7_WSYNC, live) the prompt's tensor-core attention (sparse_attn_v7_kernel) with phase 1 synchronised by warps
+void set_v7_wsync(bool on);
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
@@ -326,6 +330,10 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr);
 struct AttnCkv {
     const void* ckv[kWin] = {};
 };
+// Multiple conversation bases with the same fixed number of v2 splits as each separate run.
+bool sparse_attn_v2_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
+                         const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
+                         cudaStream_t s, const AttnScratch& scr);
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
                       cudaStream_t s, bool one, const AttnScratch* scr);
@@ -357,6 +365,9 @@ struct RingRuns {
 };
 void ring_to_ext_runs(const RingRuns& r, uint16_t* ext, int n, int d, cudaStream_t s);
 void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cudaStream_t s);
+/// Fuse the three KV launches for disjoint, consecutive trunk runs. No launch
+/// on an unsupported layout. The drafter uses a different ring origin.
+bool kv_rows_runs(const RingRuns& r, int n, int d, float* x, const Finish& f, cudaStream_t s);
 /// (DS4_MULTI_ATTN) finish over the rows of several conversations: vector v is row v / f.vpp's, which takes the rope
 /// position pos[row] (f.pos and f.pos_step not read) and with f.dst writes to f.dst + (dst[row] f.vpp + v % f.vpp)
 /// f.dst_stride - each vector finish's own code.  No pdst, no q8 (false, nothing launched; also more than kWin rows)
@@ -629,7 +640,8 @@ bool late_post(float* out, int T, int dim, const float* part, size_t stride, con
                cudaStream_t s);
 bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
                     const HcPost& hp);
-void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s);
+void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
+               int max_blocks = 0);
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
 constexpr int kPeerArBlocks = 64, kPeerArFlagStride = 32;
 // The piece ring (DS4_HIP_PEER_AR=piece, and where two full rows do not fit): floats a peer slot holds - 1 MiB - so a

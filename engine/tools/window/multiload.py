@@ -21,6 +21,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import secrets
 import statistics
 import subprocess
@@ -31,7 +32,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agentrun  # noqa: E402
 from oaclient import pct, r  # noqa: E402
-from enginelog import parse_requests  # noqa: E402
+from enginelog import lines, parse_requests  # noqa: E402
 
 
 def client_agentrun(cid, client, a, run, start, deadline, rows_out, tasks_out):
@@ -187,6 +188,63 @@ def cmd_run(a):
                        summary=summ, tasks=tasks, rows=rows), open(a.out, "w"), indent=1)
 
 
+def slot_rates(log_lines):
+    """Only complete, simultaneous decode windows. One slow slot fails the whole window."""
+    groups = {}
+    for line in log_lines:
+        if "ds4: slot_rates " not in line:
+            continue
+        match = re.search(r"ds4: slot_rates ms=5000((?: s[0-7]=[0-9]+){2,8})\s*$", line)
+        if not match:
+            raise ValueError("malformed slot_rates window")
+        fields = match[1].split()
+        counts = {field[:2]: int(field[3:]) for field in fields}
+        if len(counts) != len(fields):
+            raise ValueError("duplicate slot in slot_rates window")
+        key = ",".join(sorted(counts))
+        groups.setdefault(key, []).append(counts)
+    result = {}
+    for key, windows in groups.items():
+        per_slot = {}
+        for slot in windows[0]:
+            rates = [w[slot] / 5 for w in windows]
+            per_slot[slot] = dict(min=min(rates), p10=r(pct(rates, 10)), median=statistics.median(rates))
+        floors = [min(w.values()) for w in windows]
+        result[key] = dict(windows=len(windows), seconds=5 * len(windows), per_slot_tps=per_slot,
+                           all_ge_40=sum(x >= 200 for x in floors), all_ge_50=sum(x >= 250 for x in floors))
+    return result
+
+
+def coverage(log_lines):
+    """Request summaries can overlap. Never sum their shared pipe3 counters."""
+    fair = {}
+    triples = complete = 0
+    for line in log_lines:
+        if "ds4: draft_fair " in line:
+            m = re.search(r"ds4: draft_fair slot=([0-7]) rounds=(\d+) probes=(\d+) committed=(\d+)\s*$", line)
+            if not m:
+                raise ValueError("malformed draft_fair counters")
+            slot, rounds, probes, committed = map(int, m.groups())
+            if not rounds or probes > rounds or committed < rounds:
+                raise ValueError("inconsistent draft_fair counters")
+            d = fair.setdefault(f"s{slot}", dict(rounds=0, probes=0, committed=0))
+            d["rounds"] += rounds
+            d["probes"] += probes
+            d["committed"] += committed
+        elif "ds4: multi " in line and "pipe_attn=" in line:
+            m = re.search(r"\bpipe3=(\d+) .*\bpipe_attn=(\d+)\s*$", line)
+            if not m or int(m[2]) > int(m[1]):
+                raise ValueError("invalid multi attention counters")
+            if int(m[1]):
+                triples += 1
+                complete += int(m[1]) == int(m[2])
+    for d in fair.values():
+        d["tokens_per_round"] = round(d["committed"] / d["rounds"], 3)
+    if not fair and not triples:
+        return {}
+    return dict(draft_fair=fair, requests_with_triples=triples, requests_with_full_pipe_attn=complete)
+
+
 def cmd_merge(a):
     d = json.load(open(a.result))
     reqs = parse_requests(a.engine_log)
@@ -216,6 +274,10 @@ def cmd_merge(a):
                                       for k, v in sorted(by_run.items())},
                drafts_kept=r(sum(q.get("kept", 0) for q in reqs) / max(1, sum(q.get("offered", 0) for q in reqs)), 4)
                if any("offered" in q for q in reqs) else None)
+    windows = slot_rates(lines(a.engine_log))
+    if windows:
+        eng["slot_rates"] = windows
+    eng.update(coverage(lines(a.engine_log)))
     d["engine"] = eng
     json.dump(d, open(a.out or a.result, "w"), indent=1)
     print(json.dumps(dict(label=d.get("label"), engine=eng)))

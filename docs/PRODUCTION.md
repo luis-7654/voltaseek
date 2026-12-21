@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **19 December 2026, ~20:00 UTC**, and how to build the engine binary. Keys,
+What the production box runs, read on **21 December 2026, after the adaptive verification rollout (17:27 UTC)**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -17,12 +17,13 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:main-1b46355` (image id `sha256:8c0ac35accf0e0d51790296e5536ce2e1088f979cf74d45142614d5ed4873d7c`, the `cl3` image with only the binary replaced), production since 19 Dec 2026, 19:32 UTC |
-| Binary | `/opt/maya/build/maya-ds4`, sha256 **`77f35eb8eaf33ff423818025a76a52eb32babc7224bf0462b159c46e72263d5b`**, `maya-ds4 1.2.17 (build ee53614-sf3)`, the `prod-sm70` artifact of `1b46355` (tree identical to `main` at `58217a4`) |
-| Source of that binary | `main` (`58217a4`). Its output is bit-identical to the previous production binary `9b37ff05…` (`cl3`, built on the box): 667 of 667 parity tokens, max Δlogprob 0 (window 4, 19 Dec 2026, 19:36 UTC). New switches on `main` are off unless listed below |
+| Image | `tllx-ds4-bridge:main-a8b3e5fd023b`, image ID `sha256:cacb1f7af88ce3d6c0d62fc34485b9eed7ec068f56b210748a73286ac16fb998`. Updated the engine and Python bridge together. |
+| Binary | `/opt/maya/build/maya-ds4`, SHA256 `d8422b587f1c74868620e5dacf139d0403b9ae60b0071f7dc9f90e83cd695f3f`, build ID `ee53614-sf3` |
+| Source | [a8b3e5f](https://github.com/luis-7654/voltaseek/commit/a8b3e5fd023bd586021246c15d21f4fa7cae81fc) has the same tree as the [production build of 5d55b10](https://github.com/luis-7654/voltaseek/actions/runs/50823986522). |
+| Concurrent slots | Three in the engine, bridge, readiness check, backend and Console worker. The launch file is mounted read-only. |
 | Container cpuset | `0-12,14-26,28-40,42-54` (52 logical CPUs; 13, 27, 41, 55 stay free for the host's ZFS ARC threads) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
-| Command line | `maya-ds4 --serve --pack /data/UD-IQ1_M/maya-ds4 --gpus 0,1 --tp 2 --cpu-threads 38 --mmap-experts off --dspark on --dspark-conf 0.30 --vision on --max-context 262144 --parallel 2 --serve --layer-split auto --profile-readonly --no-expert-cache` (started by the image's `serve.py`) |
+| Command line | `maya-ds4 --serve --pack /data/UD-IQ1_M/maya-ds4 --gpus 0,1 --tp 2 --cpu-threads 38 --mmap-experts off --dspark on --dspark-conf 0.30 --vision on --max-context 262144 --parallel 3 --serve --layer-split auto --profile-readonly --no-expert-cache` (started by the image's `serve.py`) |
 | Model | unsloth DeepSeek-V4.1-Flash `UD-IQ1_M` GGUF, packed for maya-ds4 (`tools/ds4/pack_gguf.py`), Engram table mounted read-only |
 
 The host pins CPUs with a minutely timer (`homelab-cpu-pinning`): the engine gets the cpuset above, the four spare CPUs
@@ -93,6 +94,7 @@ DS4_SESSION_SWAP_MS=40
 DS4_SESSION_SWAP_PREFILL=0
 DS4_SESSION_SWAP_RATIO=1.30
 DS4_SOLO_STATS=1
+DS4_SPARSE_V2_SPLITS=16
 DS4_SPEC_Q=0.98
 DS4_STREAM_WIN=0
 DS4_TP_SHARES=3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3
@@ -106,6 +108,7 @@ MAYA_DS4_CPU_LANE_CPUS=0,14,1,15,2,16,3,17,4,18,5,19,6,20,7,21,8,22,9,23,10,24,1
 MAYA_DS4_DRAFT_COST=1
 MAYA_DS4_DRAFT_SPREAD=1
 MAYA_DS4_DSPARK_CUM=0.35
+MAYA_DS4_DSPARK_FULL=1
 MAYA_DS4_EG_RANDOM=1
 MAYA_DS4_EXPERT_PROFILE=/data/UD-IQ1_M/maya-ds4/slots/expert-profile.bin
 MAYA_DS4_FLOW_DOWN_PART=1
@@ -122,6 +125,7 @@ MAYA_DS4_LANE_LPT=1
 MAYA_DS4_LANE_PIPE_GRAPHS=1
 MAYA_DS4_LANE_WAVE=1
 MAYA_DS4_LANE_XQ=1
+MAYA_DS4_MULTI_STATS=1
 MAYA_DS4_PREFILL_CHUNK=8704
 MAYA_DS4_PREFIX_EPOCH=ds4-1214-UD-IQ1_M-sf3-ee53614-v1
 MAYA_DS4_PREFIX_KEEP=32
@@ -146,6 +150,7 @@ MAYA_DS4_SKIP_TOPP=0
 MAYA_DS4_SLOT_CAP=24
 MAYA_DS4_SLOT_KEEP=1
 MAYA_DS4_SLOT_RAM_GB=2
+MAYA_DS4_SLOT_RATES=1
 MAYA_DS4_STATIC_FIRST=1
 MAYA_DS4_TP_GGUF_UNEVEN=1
 MAYA_DS4_YOCO_TP=1
@@ -159,15 +164,15 @@ MAYA_SAVINGS_PATH=off
 MAYA_UPDATE_CHECK=0
 MAYA_VRAM_LATE_MB=128
 TLLX_BRIDGE_FAULT_RECOVER_S=30
-TLLX_BRIDGE_SLOTS=2
+TLLX_BRIDGE_SLOTS=3
 TLLX_PREWARM=1
 ```
 
 ### Live-tune file
 
-`DS4_LIVE_TUNE` points at this file; the engine re-reads it within about two seconds of a change, between requests.
-A key in this file overrides the same key from the environment (deleting a line does **not** restore the environment
-value; write the value explicitly). Content verbatim:
+`DS4_LIVE_TUNE` is read between requests. These are its active entries on
+21 December. The [Q6_K_R comparison](data/2026-12-21-q6k-production/) used FLy 0 for
+the greedy response checks and the production value of 1 for timing.
 
 ```sh
 DS4_ENGRAM_PREFETCH=1
@@ -183,14 +188,11 @@ DS4_SESSION_SWAP_INFLIGHT=2
 DS4_SESSION_SWAP_BURST=4
 DS4_SESSION_SWAP_MS=40
 MAYA_DS4_SKIP_TOPP=0
-# 16.12.2026 16:05 UTC: DraftCost-Reset nach Kaltstart (opt14c)
-# 16.12.2026 opt14i (Luis): Billing-Zeile und Effort sollen den Cache nicht brechen
 MAYA_DS4_STRIP_BILLING=1
 MAYA_DS4_EFFORT_AFTER_SYSTEM=1
 DS4_ROUTE_PRIOR=0.40
 MAYA_DS4_RAM_SKIP_W=0.22
 DS4_DSPARK_CHAIN=0
-DS4_DSPARK_CONF=0.30
 DS4_SETTLE_MS=150
 DS4_CHUNK_CPU_MAX=160
 DS4_PROMPT_SKIP_LIGHT=0
@@ -203,14 +205,59 @@ DS4_PROMPT_ROUTE_PRIOR=0.25
 DS4_PROMPT_PICK_LEN=64
 DS4_IQ_STATS_EVERY=0
 MAYA_DS4_RESTORE_SHARED_ONLY=1
-# 19.12.2026 15:40 UTC claude24 Fenster 1: bitgleich, Indexer -0,19 ms / Combine -0,27 ms je Schritt
 TLLX_LIVE_index_tile128=1
 TLLX_LIVE_n8_hc=1
-# 19.12.2026 17:25 UTC claude24 Fenster 2: Q6_K-Repack eine Zeile/Warp ohne Tail (bitgleich), Sparse-Attention v2 (FP32-Reihenfolge, Freigabe Luis)
 TLLX_LIVE_q6k_repack_rows=1
 TLLX_LIVE_q6k_repack_tail=0
 TLLX_LIVE_sparse_v2=1
+TLLX_LIVE_lane_pipefill=1
+DS4_DSPARK_CONF=0.20
+MAYA_DS4_PREFIX_PIN_CACHE=1
+MAYA_REUSE_DIFF_TEXT=1
+DS4_W4_RING_VAR=1
+DS4_W4_TAIL_RING=1
+DS4_W4_LANE_SIDE=1
+DS4_W4_BOUNDS_EV=1
+DS4_W4_SUM_ROWS=1
+DS4_VA_MB=256
+DS4_PF_CACHE=512
+DS4_PF_RECENT=0.7
+TLLX_LIVE_shared_side=1
+DS4_EG_LATE_TP1CH=1
+DS4_PP_LASTPICK_SKIP=1
+DS4_V7_WSYNC=1
+DS4_FLOW_X_ROWS=1
+TLLX_LIVE_multi_graphs=0
+DS4_W4_SPLIT=1
+DS4_W4_SPLIT_CCL=1
+TLLX_LIVE_gpu_trace=0
+TLLX_LIVE_host_timing=0
+MAYA_DS4_DRAFT_FAIR=1
+TLLX_LIVE_multi_finish=1
+TLLX_LIVE_multi_pipe=1
+TLLX_LIVE_multi_pipe_attn=1
+TLLX_LIVE_multi_balance=1
+MAYA_DS4_Q6K_X_PLANES=1
+MAYA_DS4_Q6K_F16_WARP=1
+MAYA_DS4_Q6K_QB8=1
+MAYA_DS4_QB_REUSE=1
+MAYA_DS4_MULTI_KV=1
+MAYA_DS4_MULTI_KV_SIDE=1
+MAYA_DS4_MULTI_MOE_POST=1
+MAYA_DS4_EG_HINT_DECODE=1
+MAYA_DS4_PROMPT_SPARSE_ROWS=1
+MAYA_DS4_VERIFY_PREFIX=1
 ```
+
+The final eight entries select [configuration C](data/2026-12-21-verify-prefix/).
+DSpark draws a full block. During shared decode the engine adapts how much
+of each block to verify. Solo keeps the original width. Bridge preflight
+reuse and the extra switches in D stay off. Restore the earlier live settings
+between request groups to disable these eight. A full rollback also restores
+the previous image `main-8a9a6fc1f9fd` and its matching configuration.
+
+After the [Dec 21 comparison](data/2026-12-21-q6k-production/), production runs with both Q6_K_R switches enabled.
+Set either live key to `0` to restore its original path. Full DSpark and the cache identity are unchanged.
 
 Live since 19 Dec 2026 (see [the windows' results](results/2026-12-19-claude24/README.md)):
 `TLLX_LIVE_index_tile128=1` (indexer −0.19 ms a step) and `TLLX_LIVE_n8_hc=1` (combine −0.27 ms a step) since 15:40 UTC,
@@ -221,30 +268,30 @@ same size as between two restarts of the unchanged engine, which was the accepta
 check later saw the draft acceptance fall from 74.5 to 63.0 % in the run with sparse v2 on; that is open and is
 re-measured with fixed seeds in the next window (docs/WINDOW.md).
 
-## The source in this repository vs. the running binary
+The shared expert runs with mode 1. The response DMA experiment remains off.
 
-`engine/` on `main` is the production line (`cl3`) merged with the experiment branches, so it contains everything the running binary
-contains plus:
+- `TLLX_LIVE_shared_side=1|2` (live-tune file): a decode layer's shared expert (w1 / w3, swiglu, w2) runs on its own
+  low-priority stream per GPU beside the routing and the routed experts, joined into the layer's stream before the first
+  kernel that adds its output (`moe_down`, `win_experts`' combine, or the end of a split window's post, whose combine is
+  a later launch). `1` starts it where it ran before (after the routing's publish), `2` right after the FFN's norm
+  (beside the router's GEMV too). The stream and its own GEMV scratch (~6 MB a GPU) are made the first time the switch
+  is on. The same kernels on the same inputs into the same buffers; a graph fill journals the launches and leaves the
+  fork / join to the captured graph; the decode graphs re-capture on the live-tune generation.
+- `DS4_LANE_RESP_DMA=1` (start): in a split window (`run_lane_pipe`), right after the lead's post of a half, a copy
+  stream waits for the post's end and the CPU lane's answer, then copies the answer's rows and flags from the
+  host-mapped mailbox into GPU memory while the other half computes; that half's combine waits for the copy and reads
+  it there instead of over PCIe. The same floats in the same order. Eager split windows only (a whole-window capture or
+  fill keeps the mapped reads), and only answers of the plain kind (no helper, no lane picks, no late part). ~0.6 MB a
+  GPU.
 
-- **the `cl3` additions, default off unless the environment or live-tune file above turns them on**: runtime kernel plugins (`TLLX_LIVE_plugin`, `src/ds4/ds4_plugin*`,
-  `tools/ds4/plugin/`), live prompt / GEMV knobs, the bit-exact Q6_K repack (`DS4_Q6K_REPACK`, `TLLX_LIVE_q6k_repack`),
-  prefill switches (`DS4_W4_*`), the restore ladder (`DS4_LADDER`, `DS4_RESTORE_NEAR`) and the decode sparse attention
-  v2 (`TLLX_LIVE_sparse_v2`). The running binary `9b37ff05…` is built from exactly this `cl3` tree;
-- **features from `main` that production does not build, all default off**: the adaptive TP2 policies
-  (`src/ds4/ds4_adaptive.hpp`: `DS4_LANE_SESSION`, `DS4_LANE_BALANCE`, `DS4_LANE_GRAPH_HOT`, `DS4_DRAFT_FEEDBACK`;
-  only on the serving path and only with those switches), the recode plan (`MAYA_DS4_Q4X_PLAN=gain`,
-  `src/ds4/ds4_recode_plan.hpp`), the `iq1_lut` gate/up recode (`MAYA_DS4_IQ1_LUT`), the lane census
-  (`DS4_LANE_CENSUS`) and the lane bench's CPU mode. With the environment and live-tune file above none of them is
-  active. One visible difference: a `ds4: split rid=...` counter line per request in the engine log;
-- the Intel (SYCL) build path of `main` (not used on this box) and a guard that keeps the CUDA-only runtime plugins out
-  of the HIP and SYCL builds.
+## Source and deployment
 
-Files of `engine/src/ds4/` that differ from the running binary's source (everything else is identical):
-`ds4_model.cu`, `ds4_main.cpp`, `ds4_model.hpp`, `ds4_iq.cu`, `ds4_lane_bench.hpp`, `ds4_lane_census.hpp`
-(main-only features and the plugin guard), the `cl3` files listed above, and `ds4_adaptive.hpp` / `ds4_recode_plan.hpp`
-(main only). A binary built from this branch therefore does not have the sha256 above. With the same environment and live-tune
-file it should run the same kernels (every difference is behind a switch that is off there); that is a reading of the
-code, not a measurement. A GPU parity window has to confirm it before such a binary replaces the running one.
+The production binary came from the pinned main commit above. The source files
+left in the parent image can be older. Compare the running executable's SHA256
+to the artifact before benchmarking. Keep the existing slot volume and expert
+profile. The three-slot boot moves 61 expert slots per GPU out of VRAM compared
+with the two-slot control. See the [measurements and parity limits](data/2026-12-20-slots/README.md).
+The independent solo graph admission experiment is outside the production binary.
 
 ## Building the binary
 
@@ -256,7 +303,7 @@ cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 \
   -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13 -DCMAKE_CXX_COMPILER=/usr/bin/g++-13 \
   -DCMAKE_C_FLAGS="-march=broadwell -mtune=broadwell" -DCMAKE_CXX_FLAGS="-march=broadwell -mtune=broadwell" \
-  -DMAYA_GGML_DIR=/path/to/llama.cpp -DMAYA_BUILD_TESTS=OFF
+  -DMAYA_GGML_DIR=/path/to/llama.cpp -DMAYA_BUILD_TESTS=OFF -DMAYA_PORTABLE=ON
 cmake --build build --target maya-ds4 -j4
 sha256sum build/maya-ds4
 ```

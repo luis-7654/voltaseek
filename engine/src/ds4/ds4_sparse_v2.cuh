@@ -136,12 +136,10 @@ __device__ __forceinline__ float v2_reduce16(float (&x)[16], int lane) {
     return v + __shfl_xor_sync(0xffffffffu, v, 1);
 }
 
-__global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_kernel(const float* __restrict__ q,
-                                                                  const uint16_t* __restrict__ win,
-                                                                  const uint8_t* __restrict__ ckv,
-                                                                  const int* __restrict__ sel, int sel_stride,
-                                                                  AttnRows ar, int heads, int S, float scale,
-                                                                  float* __restrict__ part) {
+__device__ __forceinline__ void v2_attention(const float* __restrict__ q, const uint16_t* __restrict__ win,
+                                            const uint8_t* __restrict__ ckv, const int* __restrict__ sel,
+                                            int sel_stride, const AttnRows& ar, int heads, int S, float scale,
+                                            float* __restrict__ part) {
     pdl_wait();
     pdl_trigger();
     const int s = blockIdx.x, g = blockIdx.y, t = blockIdx.z, gN = gridDim.y;
@@ -284,6 +282,15 @@ __global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_kernel(const float* _
         }
 }
 
+__global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_kernel(const float* __restrict__ q,
+                                                                  const uint16_t* __restrict__ win,
+                                                                  const uint8_t* __restrict__ ckv,
+                                                                  const int* __restrict__ sel, int sel_stride,
+                                                                  AttnRows ar, int heads, int S, float scale,
+                                                                  float* __restrict__ part) {
+    v2_attention(q, win, ckv, sel, sel_stride, ar, heads, S, scale, part);
+}
+
 // the splits of head blockIdx.x of query blockIdx.y merged: out = sum_s o_s e^(m_s - M) / (sum_s l_s e^(m_s - M) +
 // e^(sink - M)), M the largest m_s (-1e30 with no rows: as sparse_attn_kernel's start).  kThreads threads, a thread
 // output values 2 c, 2 c + 1 as sparse_attn_kernel; kFin: then finish_vec on the vector (DS4_FIN_FOLD)
@@ -325,10 +332,13 @@ __global__ void __launch_bounds__(kThreads) sparse_v2_combine_kernel(const float
 
 // host: the splits a query takes (0: this path cannot run - the scratch too small), for T queries of `heads`
 // heads with a scratch of `floats` floats; target ~`blocks` blocks (DS4_SPARSE_V2_BLOCKS, default 240)
-static inline int v2_splits(int T, int heads, size_t floats, int blocks) {
+// fixed > 0 (DS4_SPARSE_V2_SPLITS): every query takes that many splits whatever T is, so a token's attention does not
+// depend on how many queries share its window (T follows the drafts, and the drafts follow timing: with the adaptive
+// count the same prompt gave other logits from run to run, window 5 of 19 Dec 2026)
+static inline int v2_splits(int T, int heads, size_t floats, int blocks, int fixed = 0) {
     const int gT = (heads / kV2Heads) * T;
     if (gT <= 0) return 0;
-    int S = (blocks + gT - 1) / gT;
+    int S = fixed > 0 ? fixed : (blocks + gT - 1) / gT;
     S = S < 1 ? 1 : S > kV2MaxSplits ? kV2MaxSplits : S;
     const size_t cap = floats / ((size_t) kV2Slot * (size_t) gT);
     if ((size_t) S > cap) S = (int) cap;

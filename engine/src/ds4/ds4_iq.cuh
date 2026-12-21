@@ -199,6 +199,9 @@ struct MvJob {
 };
 static_assert(sizeof(MvJob) == 80, "MvJob must have no implicit trailing padding bytes");
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
+/// Same sums, Q6_K_R only. xq is [ncol][2][k/32][16] as written by the
+/// batched quantizer. Never pass these inputs to the regular mv fallback.
+bool mv_q6r_planes(const MvJob* jobs, int n, cudaStream_t s);
 /// H jobs alike but for their offsets, in one launch (a 3D matrix's heads): job h = b with w + h w_stride (bytes),
 /// xq + h xq_stride, xd + h xd_stride, y + h y_stride; each row's sums as mv's.  false: a type or size mv refuses.
 bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t xd_stride, size_t y_stride,

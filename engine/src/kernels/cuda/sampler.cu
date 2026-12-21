@@ -180,11 +180,11 @@ constexpr uint64_t kSpecDraftKey = 0x5bd1e9955bd1e995ull, kSpecAcceptKey = 0x9e3
 // one block of 1024 threads per row (the launches below): the bound keeps every mode at 64 registers a thread, so a
 // block fits the 64K-register file - unbounded, sm_75 (Turing) compiled the draft mode to 68 and its launch failed
 // ("too many resources requested for launch") wherever the NextN block sat on a Turing card
-template <int MODE>
+template <int MODE, bool TARGET = false>
 __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
                                const int* __restrict__ history, int history_len, const SamplerParams p,
                                int* __restrict__ out, SpecList* __restrict__ ql, const int* __restrict__ draft,
-                               int q_rows = 0) {
+                               int q_rows = 0, SpecList* __restrict__ tl = nullptr) {
     const int t = blockIdx.x;
     if (t >= n_tokens) return;
     const float* l = logits + (size_t) t * n_vocab;
@@ -470,6 +470,13 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
             // The suffix comes from deterministic lookup or argmax.
             // Never read a stale draft distribution past the sampled prefix.
             const SpecList* q = MODE == 3 && t >= q_rows ? nullptr : ql + t;
+            // (optional) the target's kept list for this row, for the proposal
+            // calibration on the host. Written only, never read here.
+            if constexpr (TARGET) {   // (a separate instantiation: the plain kernels compile as before)
+                SpecList* pt = tl + t;
+                pt->n = n_keep;
+                for (int i = 0; i < n_keep; ++i) { pt->ids[i] = sel_ids[i]; pt->p[i] = w[i]; }
+            }
             const int d = draft[t];
             const int qn = q ? (q->n < KMAX ? q->n : KMAX) : 0;
             auto qof = [&](int id) -> double {
@@ -575,19 +582,25 @@ void sample_draft(const float* logits, int n_tokens, int n_vocab, const SamplerP
 }
 
 void sample_verify(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, const SpecList* q,
-                   const int* draft, int* out, void* stream, const int* history, int history_len) {
+                   const int* draft, int* out, void* stream, const int* history, int history_len, SpecList* target) {
     if (n_tokens <= 0) return;
     const bool pen = p.penalty_last_n > 0 && history != nullptr && history_len > 0;
     spec_check("sample_verify", n_tokens, n_vocab, p, pen);
     const unsigned shmem = pen ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0;   // the penalty bitmap
-    sampler_kernel<2><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
-        logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
-        draft);
+    if (target)
+        sampler_kernel<2, true><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+            logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
+            draft, 0, target);
+    else
+        sampler_kernel<2><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+            logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
+            draft);
     spec_launched("sample_verify", stream);
 }
 
 void sample_verify_window(const float* logits, int n_drafts, int n_vocab, const SamplerParams& p, const SpecList* q,
-                          int q_rows, const int* draft, int* out, void* stream, const int* history, int history_len) {
+                          int q_rows, const int* draft, int* out, void* stream, const int* history, int history_len,
+                          SpecList* target) {
     if (n_drafts < 0 || q_rows < 0 || q_rows > n_drafts || (q_rows && !q) || (n_drafts && !draft)) {
         std::fprintf(stderr, "sample_verify_window: invalid draft or distribution prefix\n");
         std::exit(1);
@@ -596,9 +609,14 @@ void sample_verify_window(const float* logits, int n_drafts, int n_vocab, const 
     const bool pen = p.penalty_last_n > 0 && history != nullptr && history_len > 0;
     spec_check("sample_verify_window", rows, n_vocab, p, pen);
     const unsigned shmem = pen ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0;
-    sampler_kernel<3><<<(unsigned) rows, 1024, shmem, (cudaStream_t) stream>>>(
-        logits, n_vocab, rows, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
-        draft, q_rows);
+    if (target)
+        sampler_kernel<3, true><<<(unsigned) rows, 1024, shmem, (cudaStream_t) stream>>>(
+            logits, n_vocab, rows, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
+            draft, q_rows, target);
+    else
+        sampler_kernel<3><<<(unsigned) rows, 1024, shmem, (cudaStream_t) stream>>>(
+            logits, n_vocab, rows, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
+            draft, q_rows);
     spec_launched("sample_verify_window", stream);
 }
 

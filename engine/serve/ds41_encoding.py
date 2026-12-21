@@ -733,6 +733,7 @@ def render_message(
     reasoning_effort: Union[str, int, None] = None,
     effort_after_system: bool = False,
     effort_message: Optional[int] = None,
+    last_user_idx: Optional[int] = None,
 ) -> str:
     """
     Render a single message at the given index into its V4.1 encoded string form.
@@ -745,7 +746,8 @@ def render_message(
     assert thinking_mode in ["chat", "thinking"], f"Invalid thinking_mode `{thinking_mode}`"
 
     msg = messages[index]
-    last_user_idx = find_last_user_index(messages)
+    if last_user_idx is None:
+        last_user_idx = find_last_user_index(messages)
 
     role = msg.get("role")
     content = msg.get("content")
@@ -939,6 +941,7 @@ def _encode_messages_text(
     reasoning_effort: Union[str, int, None] = None,
     effort_after_system: bool = False,
     effort_message: Optional[int] = None,
+    reuse_last_user: bool = False,
 ) -> str:
     """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
     context = context if context else []
@@ -963,6 +966,9 @@ def _encode_messages_text(
     # (TLLX: the messages joined once - `prompt +=` joined the whole prompt again for every message, its text and
     #  its special spans, quadratic in a long conversation; _join_prompts over the parts gives the same text and spans)
     parts = [prompt]
+    # Tool-result-only turns do not count as a new user turn. In an agent run the
+    # backwards scan can cross nearly the entire same history for every message.
+    last_user = find_last_user_index(full_messages) if reuse_last_user and num_to_render else None
     for idx in range(num_to_render):
         parts.append(render_message(
             idx + context_len,
@@ -972,6 +978,7 @@ def _encode_messages_text(
             reasoning_effort=reasoning_effort,
             effort_after_system=effort_after_system,
             effort_message=effort_message,
+            last_user_idx=last_user,
         ))
 
     return _join_prompts(parts)
@@ -987,6 +994,7 @@ def encode_messages(
     effort_after_system: bool = False,
     return_multi_modal_data: bool = False,
     effort_message: Optional[int] = None,
+    reuse_last_user: bool = False,
 ) -> Any:
     """Encode text or multimodal messages into the DeepSeek-V4.1 prompt format.
 
@@ -1012,6 +1020,7 @@ def encode_messages(
         reasoning_effort=reasoning_effort,
         effort_after_system=effort_after_system,
         effort_message=effort_message,
+        reuse_last_user=reuse_last_user,
     )
     if return_multi_modal_data:
         return prompt, {"images": images}

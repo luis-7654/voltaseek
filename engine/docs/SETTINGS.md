@@ -856,6 +856,12 @@ Engram layer waits for its own. The layers before an Engram layer run while its 
 rows arrive behind the layers in between. The same rows go in, so the answers are bit for bit the same; it pays where
 the rows come from the SSD. Off (the default): unchanged.
 
+`DS4_EG_LATE` does not apply when the tensor-parallel pair shares one Engram prefetch (`DS4_ENGRAM_PREFETCH=1` on
+two GPUs), and `DS4_EG_LATE0` needs a prompt of two chunks or more. `DS4_EG_LATE_TP1CH=1` (live, default 0) gives that
+case the same table-by-table wait for a prompt of one chunk: both GPUs start layer 0 while the reader reads the
+tables, the first Engram layer's table first. Same rows, same order of the computation: bit for bit the same answers.
+With `DS4_TURN_TRACE` the `ds4 trace run` line also shows the run's Engram waits (the lead GPU's) and the switch.
+
 
 ## Drafting with DFlash2
 
@@ -1579,6 +1585,17 @@ difference fails the start); `ds4_gguf_test --trims` checks every mode.
 | `MAYA_DS4_Q8_SHARE` | on | `0`: each job rounds its own input, even one another job of the call reads (the same bits either way); both `0`: as before |
 | `MAYA_DS4_Q8_CHECK` | off | `1`: the batched, shared rounding checked against the per-job one on every GPU at load |
 
+### Repacked Q6_K on CUDA
+
+These settings also work in the live-tune file for matrices loaded with
+`MAYA_DS4_Q6K_REPACK=1`. A live value of `0` disables the path. Removing the
+key restores its environment value. See the [V100 tests](../../docs/data/2026-12-21-q6k-paths/).
+
+| Setting | Default | Effect of `1` |
+| --- | --- | --- |
+| `MAYA_DS4_Q6K_X_PLANES` | off | Use two Q8 input planes and one output row per warp for eligible repacked batches. This overrides the fast, rows and tail choices for these batches. Requires batched Q8 rounding. |
+| `MAYA_DS4_Q6K_F16_WARP` | off | Expand one block of 256 repacked weights per warp for FP16 prompt GEMMs. |
+
 ## DeepSeek: Q8_0 GEMVs on the tensor cores
 
 A GGUF pack's Q8_0 matrices (the attention's projections, the shared expert, the output head) are read by `q8_mv`, one
@@ -1635,6 +1652,7 @@ compares every byte - a difference fails the start, so the answers are the same.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_HC_FUSE` | off (0) | `1`: a decoded token's HC split and norm in one launch, the attention input rounded to int8 there (a GGUF; an EXL3 pack's input stays F32); `2`: a verify window's rows too, and on a GGUF the FFN input rounded for the shared expert (the same bits, checked at load) |
+| `MAYA_DS4_TP_BALANCE` | off (0) | CUDA TP2 split decode only. `1` moves CPU request publication to rank 1 when route priors agree. `2` overlaps eligible KV and index work with Q-B on rank 0. `3` enables both. The CPU sum stays on rank 0. Startup fallback `DS4_TP_BALANCE`, live override `TLLX_LIVE_tp_balance` in `DS4_LIVE_TUNE` between requests. [Limits, trace interpretation and parity checks](../../docs/BENCHMARKS.md#balance-routing-and-attention-in-split-decode). |
 | `MAYA_DS4_ROUTE_FUSE` | off (0) | `1`: a decoded token's router stage on a group's lead in two launches instead of four; `2`: a verify window's rows too (the same bits, checked at load; one layer of lookahead, `DS4_AHEAD` 1, the default) |
 | `MAYA_DS4_HC_MSN` | off (0) | `1` (with `MAYA_DS4_HC_FUSE=2`): a decode window's HC mix and its HC split and pre-norm - the attention's and the FFN's, after their `hc_post` - in one launch each instead of two (1024-thread blocks: the norm block runs the split's own code, each other block four mix blocks side by side). The same bits; compared at load (1, 3 and 16 rows) against the separate launches, a difference fails the start |
 | `DS4_ROUTE_WARP` | off (0) | `1`: the fused routing's two top-k selections (`route_pair_kernel`) by one warp each instead of the whole block's barrier rounds - the same rule (the largest score, then the lowest index), so the same picks |
@@ -1643,6 +1661,13 @@ compares every byte - a difference fails the start, so the answers are the same.
 | `MAYA_DS4_KV_ONE` | off (0) | `1`: a decode window's attention core copies the ring's rows out, finishes the window's new KV rows (norm, rotation, rounding) and writes them back into the ring in one launch instead of three - the same bits (not a DSpark block, which keeps its ring as it was) |
 | `MAYA_DS4_FIN_FOLD` | off (0) | `1`: the attention output's finish (its inverse rotation) in the few-queries sparse attention kernel, each block its own head's vector after its output; with `MAYA_DS4_KV_ONE=1` also q's rotation, in extra blocks of that launch - two launches fewer a layer, the same functions on the same vectors, so the same bits |
 | `MAYA_DS4_GRAPHS` | off (0) | `1`: a decode step's whole window - every kernel, copy and event of the layer chain, one conversation a window, the async decode path - captured into a CUDA graph and replayed as a single launch, the per-launch host cost (and its sensitivity to a busy host) gone. One GPU or the threads form (`--threads`, `--tp 2`): a member's thread captures its own device's stream, its own journal, its own graph of the window, the members' hand-offs and all-reduces flag spins the kernels resolve at execution; a DSpark drafter is fine - the trunk's step and verify windows are the drafter's own (its draft chain stays eager, its per-position host syncs). Each graphs window runs ONE traversal, in capture mode: the host path runs once (as the eager path's does), every launch recorded; a bucket holds one window shape, and its execs replay re-fed from that traversal's journal (a dynamic site - a position, a ring slot, a sequence, a row count - re-fed with the window's own values; a static site's shape must hold), while a shape the bucket will not hold promotes the traversal's own capture as the bucket's next first run. The same kernels in the same order with the same values: the outputs are the eager path's, bit for bit. Anything that refuses - a capture error, a journal that cannot hold, a node that will not match - disarms graphs for the run (one line on stderr, the window running its own capture's graph first) and decode runs as before; the shapes this cut does not cover (a prompt, `--parallel`'s multi-conversation windows, HIP) run as before whether it is set or not. `MAYA_DS4_GRAPHS_DEBUG=1`: the match's, the fill's and every window's findings on stderr; `MAYA_DS4_GRAPHS_FUSE=N` (a test hook): a static site's shape bent from the Nth refill on, to prove the refusal-disarm machinery live. VRAM: a graphs run needs ~500-700 MiB of free VRAM beyond its usual reserve to instantiate; with `--reserve-mib` too low the instantiate runs out of memory and graphs disarm to eager (correct, just slower) - so give it a reserve with that much room (the `vram-late.txt` late-check usually adds a little on its own) |
+| `MAYA_DS4_MULTI_FINISH` | off (0) | Overlap the two ranks' combine, MoE reduction and residual with the next half in eager two- and three-user TP2 decode. Requires `DS4_LANE_PIPE=1`, `DS4_MULTI_GRAPHS=0`, AR2 and for triples `DS4_MULTI_PIPE=1`. Live override `TLLX_LIVE_multi_finish`. [Verification](../../docs/BENCHMARKS.md#split-decode-for-two-and-three-users). |
+| `MAYA_DS4_MULTI_BALANCE` | off (0) | With `DS4_MULTI_PIPE=1`, balance a three-user verification step by putting a strictly longest middle run first. Live override `TLLX_LIVE_multi_balance`. |
+| `MAYA_DS4_DRAFT_FAIR` | off (0) | With `DS4_DRAFT_COST=1`, jointly price DSpark and lookup prefixes in two- and three-user serve steps, favoring the slowest slot near peak predicted throughput. Same key in live tune. [Checks](../../docs/BENCHMARKS.md#three-slot-test-sequence). |
+| `MAYA_DS4_MULTI_PIPE_ATTN` | off (0) | With `DS4_MULTI_PIPE=1` and multi attention enabled, share attention launches in a triple's two-run half. V2 requires fixed `DS4_SPARSE_V2_SPLITS`. Live override `TLLX_LIVE_multi_pipe_attn`. |
+| `MAYA_DS4_SPARSE_V2` | off (0) | Startup value for the existing `TLLX_LIVE_sparse_v2` switch. Use the same setting and fixed split count in standalone parity checks and serve measurements. |
+| `MAYA_DS4_SLOT_RATES` | off (0) | Log emitted token counts per slot in complete five-second intervals of concurrent decode in `--serve --parallel N`. [Interpretation](../../docs/BENCHMARKS.md#split-decode-for-two-and-three-users). |
+| `MAYA_DS4_LANE_COMBINE_SIDE` | off (0) | `1` starts the TP2 split decode lead's mailbox wait and combine on a separate CUDA stream after each post. The main stream joins before the MoE all-reduce. `DS4_LANE_COMBINE_SIDE` is the startup alias. `TLLX_LIVE_lane_combine_side=0` or `1` in `DS4_LIVE_TUNE` overrides it between requests. With `DS4_LANE_RESP_DMA=1` the combine follows the copy on the same stream. [Parity and timing](../../docs/BENCHMARKS.md#cpu-antwort-im-split-decode-parallel-addieren). |
 | `MAYA_DS4_LANE_PIPE_GRAPHS` | off (0) | `1` enables CUDA graph reuse for TP2 `DS4_LANE_PIPE=1` posts, including paired windows. Requires `MAYA_DS4_GRAPHS=1` and `DS4_COPY_IDLE=0`. Mailbox joins stay eager. See the [verification procedure](../../docs/BENCHMARKS.md#split-cuda-graphs-on-two-v100s). |
 | `MAYA_DS4_GRAPHS_DEBUG` | off | `1`: the graphs' bring-up findings on stderr - every window's launches, the refill's refusals with their kernels named, a capture that did not take and why |
 | `MAYA_DS4_GRAPHS_FUSE` | off | `N`: from the Nth bucket-hit window on, a static site's grid is bent (compared only, never fed) - the bucket must refuse, re-capture, and the disarm must come within the recap budget with decode continuing eager and correct |

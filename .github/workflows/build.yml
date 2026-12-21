@@ -29,7 +29,8 @@ jobs:
         working-directory: engine
         run: |
           python -m pip install "jinja2>=3.1.6,<4"
-          python -m unittest serve.test_prefix_tiers serve.test_ds4_restore_points
+          python -m unittest serve.test_prefix_tiers serve.test_ds4_restore_points serve.test_prefix_pin_cache serve.test_ds4_reuse_check
+          python -m unittest serve.test_ds4_preflight serve.test_ds41_conformance serve.test_ds4_reply_reuse
           d=$(mktemp -d)
           g++ -std=c++17 -Isrc/ds4 tests/test_prefix_disk.cpp -o "$d/check"
           cd "$d"
@@ -41,6 +42,10 @@ jobs:
           /tmp/check-moe
       - name: Test resident benchmark driver
         run: python engine/tools/ds4/test_lane_bench.py
+      - name: Test concurrent slot rates and counter collection
+        run: |
+          python engine/tools/window/test_slot_rates.py
+          python engine/tools/window/test_probe_slots.py
       - name: Test lane profile export
         run: python engine/tools/ds4/test_lane_profile.py
       - name: Test DSpark expert overlays
@@ -130,6 +135,27 @@ jobs:
             -DMAYA_NATIVE_EXPERTS=ON -DMAYA_BUILD_TESTS=OFF -DMAYA_PORTABLE=ON \
             -DMAYA_GGML_DIR=/tmp/llama.cpp \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+      - name: Build the Q6_K_R and attention parity and timing probes
+        env:
+          CCACHE_DIR: /root/.cache/ccache
+        run: |
+          python3 engine/tools/ds4/mk_bench_iq.py engine/src/ds4/ds4_iq.cu /tmp/ds4_iq_bench.cu
+          cmp /tmp/ds4_iq_bench.cu engine/tests/ds4_iq_bench.cu
+          cmake --build build --target ds4_q6k_paths_bench ds4_multi_attn_test -j 2
+          cd build
+          sha256sum ds4_q6k_paths_bench > ds4_q6k_paths_bench.sha256
+          sha256sum ds4_multi_attn_test > ds4_multi_attn_test.sha256
+      - name: Keep the V100 probe
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ds4-q6k-paths-sm70
+          path: |
+            build/ds4_q6k_paths_bench
+            build/ds4_q6k_paths_bench.sha256
+            build/ds4_multi_attn_test
+            build/ds4_multi_attn_test.sha256
+          retention-days: 14
       - name: Build maya-ds4
         env:
           CCACHE_DIR: /root/.cache/ccache

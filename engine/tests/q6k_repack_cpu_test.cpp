@@ -3,7 +3,7 @@
 // (mv_kernel / mv_rows_kernel / q6_warp_kernel: decode<kQ6_K>'s word tricks, sub_dot<kQ6_K>, the lane chains of fmaf,
 // warp_sum's xor tree 16..1, y = alpha v + bias) and the new one (ds4_q6k_repack.hpp's planes and q6r_words, dp4a
 // on 4 q, d / 4, R rows a warp, the TAIL hand-off of K = 1280, the joint reduce-scatter) - for the five decode shapes
-// and B = 1..8, R = 1 / 2 / 4, the plain repacked kernel and the FP16 rows.  dp4a is emulated exactly (int8 x int8
+// and B = 1..8, R = 1 / 2 / 4, the plain repacked kernel, planes B = 1..16 and the FP16 rows. dp4a is emulated exactly (int8 x int8
 // sums in int32), F32 products and sums are single roundings (build with -ffp-contract=off; fmaf: std::fma).
 // Build: g++ -O2 -std=c++20 -ffp-contract=off -I src/ds4 tests/q6k_repack_cpu_test.cpp -o q6k_repack_cpu_test
 #include "ds4_q6k_repack.hpp"
@@ -102,12 +102,13 @@ struct Job {
     float* y;           // [ncol][n]
     const float* bias;
     float alpha;
+    bool planes = false;
 };
 static void xwords(const Job& b, int c, int kb, int* xa, int* xb, float& xd) {
-    const int8_t* p = b.xq + (size_t) c * b.k + (size_t) kb * 32;
+    const int8_t* p = b.xq + (size_t) c * b.k + (size_t) kb * (b.planes ? 16 : 32);
     for (int t = 0; t < 4; ++t) {
         std::memcpy(&xa[t], p + 4 * t, 4);
-        std::memcpy(&xb[t], p + 16 + 4 * t, 4);
+        std::memcpy(&xb[t], p + (b.planes ? b.k / 2 : 16) + 4 * t, 4);
     }
     xd = b.xd[(size_t) c * (b.k / 32) + kb];
 }
@@ -168,6 +169,57 @@ static float q6r_dot(const RSub& s, const int* xa, const int* xb) {
     return s.d4 * (float) (s.s0 * lo + s.s1 * hi);
 }
 static int pow2(int n) { return n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : n <= 8 ? 8 : 16; }
+
+// Emulate the K=1280 four-row warp, including the two partial scatters
+// above eight columns. old_mv independently reads the original GGUF bytes.
+static void qb8_mv(const Job& b) {
+    for (int base = 0; base < b.n; base += 4) {
+        float acc[32][16] = {};
+        for (int lane = 0; lane < 32; ++lane) {
+            float odd[16] = {};
+            for (int step = 0; step < 5; ++step) {
+                const int kb = q6r::qb8_block(step, lane);
+                RSub sub;
+                q6r_load_dec(b, base + lane / 8, kb, sub);
+                for (int c = 0; c < b.ncol; ++c) {
+                    int xa[4], xb[4];
+                    float xd;
+                    xwords(b, c, kb, xa, xb, xd);
+                    float& a = acc[lane][c];
+                    const float v = std::fma(xd, q6r_dot(sub, xa, xb), step == 1 ? a : 0.0f);
+                    if (step <= 1) a = v;
+                    if (step == 2) a += v;
+                    if (step == 3) odd[c] = v;
+                    if (step == 4) a += odd[c] + v;
+                }
+            }
+        }
+        for (int first = 0; first < b.ncol; first += 8) {
+            const int width = std::min(8, b.ncol - first), count = pow2(width);
+            float v[32][8] = {};
+            for (int lane = 0; lane < 32; ++lane)
+                std::copy_n(acc[lane] + first, width, v[lane]);
+            for (int st = 0; st < 3; ++st) {
+                const int mask = 4 >> st, half = count >> (st + 1);
+                float next[32][8] = {};
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int peer = lane ^ mask;
+                    for (int i = 0; i < std::max(1, half); ++i) {
+                        const int keep = (lane & mask) ? i + half : i;
+                        const int sent = (peer & mask) ? i : i + half;
+                        next[lane][i] = v[lane][keep] + v[peer][sent];
+                    }
+                }
+                std::memcpy(v, next, sizeof(v));
+            }
+            for (int lane = 0; lane < 32; ++lane) {
+                const int row = base + lane / 8, col = (lane & 7) * count / 8;
+                if ((lane & (8 / count - 1)) == 0 && col < width)
+                    b.y[(first + col) * b.n + row] = epilogue(b, v[lane][0], row);
+            }
+        }
+    }
+}
 
 // q6r_kernel<NC, R, TAIL> for one warp (rows row0 .. row0 + R), lane by lane
 static void q6r_warp(const Job& b, int NC, int R, bool TAIL, int row0) {
@@ -312,8 +364,70 @@ static void new_f16(const uint8_t* w, int k, int n, std::vector<uint16_t>& out) 
         }
 }
 
+static bool warp_f16(const uint8_t* w, int k, int n, const std::vector<uint16_t>& ref) {
+    const int group = q6r::group_rows(k), ldd = k + 8;
+    std::vector<uint16_t> out((size_t) n * ldd, 0x5a5a);
+    for (int r = 0; r < n; ++r) {
+        const int i = r & (group - 1);
+        const auto o = q6r::row_off(k, group, i);
+        const uint8_t* base = w + (size_t) (r - i) * q6r::row_bytes(k);
+        for (int kb = 0; kb < k / 32; ++kb) {
+            uint32_t word[4][2];
+            for (int p = 0; p < 4; ++p) {
+                const uint8_t* pair = base + (p < 2 ? o.qa + kb * 16 + p * 8 : o.qb + kb * 8);
+                word[p][0] = rd32(pair);
+                word[p][1] = rd32(pair + 4);
+            }
+            for (int p = 0; p < 4; ++p) {
+                uint32_t lo, hi;
+                q6r::f16_words(p, word[p][0], word[p][1], word[0][0], word[0][1], word[1][0], word[1][1], lo, hi);
+                const int sc = (int8_t) base[o.sc + 2 * kb + (p >> 1)];
+                const uint8_t* d = base + o.d + (kb >> 3) * 2;
+                const float dl = h2f((uint16_t) (d[0] | d[1] << 8)) * (float) sc;
+                for (int j = 0; j < 8; ++j) {
+                    const int value = (int) (int8_t) ((j < 4 ? lo : hi) >> (8 * (j & 3))) >> 2;
+                    out[(size_t) r * ldd + kb * 32 + p * 8 + j] = f2h_rn(dl * (float) value);
+                }
+            }
+        }
+        if (std::memcmp(&out[(size_t) r * ldd], &ref[(size_t) r * k], k * sizeof(uint16_t))) return false;
+        for (int j = k; j < ldd; ++j) if (out[(size_t) r * ldd + j] != 0x5a5a) return false;
+    }
+    return true;
+}
+
+static bool dispatch_check() {
+    struct Input { int type = 114, k = 5120, ncol = 6; } jobs[8];
+    auto ok = [&](int n) { return q6r::can_plane(true, 0, jobs, n, 114); };
+    if (!ok(1) || !ok(8) || ok(0) || ok(9) || q6r::can_plane(false, 0, jobs, 1, 114) ||
+        q6r::can_plane(true, 1, jobs, 1, 114)) return false;
+    jobs[1].type = 14;
+    if (ok(2)) return false;
+    jobs[1] = {114, 4096, 5};
+    if (ok(2)) return false;
+    jobs[1] = {114, 4096, 6};
+    if (!ok(2)) return false;
+    jobs[0].k = 4095;
+    if (ok(1)) return false;
+    jobs[0] = {114, 5120, 17};
+    if (ok(1)) return false;
+    jobs[0].ncol = 0;
+    if (ok(1)) return false;
+    for (int width = 1; width <= 16; ++width) {
+        jobs[0] = {114, 1280, width};
+        jobs[1] = {114, 4096, width};
+        if (!ok(1) || ok(2) != (width != 12 && width != 13)) return false;
+        if (!q6r::can_qb8(1, 1280, 16384, width) || q6r::can_qb8(2, 1280, 16384, width) ||
+            q6r::can_qb8(1, 4096, 16384, width) || q6r::can_qb8(1, 1280, 70, width)) return false;
+    }
+    if (q6r::can_qb8(1, 1280, 0, 1) || q6r::can_qb8(1, 1280, 8, 0) || q6r::can_qb8(1, 1280, 8, 17)) return false;
+    return true;
+}
+
 int main(int argc, char** argv) {
-    const bool full = argc > 1 && std::strcmp(argv[1], "--full") == 0;   // (all rows of every shape: slow)
+    if (!dispatch_check()) return 1;
+    const bool full_qb = argc > 1 && std::strcmp(argv[1], "--full-qb") == 0;
+    const bool full = full_qb || (argc > 1 && std::strcmp(argv[1], "--full") == 0);
     std::mt19937_64 rng(20261219);
     struct Shape {
         const char* name;
@@ -327,10 +441,11 @@ int main(int argc, char** argv) {
                             // (not decode shapes: the general path's part step - 24 of 32 lanes - and the 16-tail, R = 2)
                             {"k768", 768, 1, {64}},
                             {"k1536", 1536, 1, {64}}};
-    long long checked = 0;
+    long long checked = 0, planar = 0, halves = 0, qb8 = 0;
     int fails = 0;
     for (const Shape& sh : shapes) {
         const int k = sh.k, nsb = k / 32;
+        if (full_qb && k != 1280) continue;
         const int fails0 = fails;
         const size_t ld = q6r::row_bytes(k);
         const int G = q6r::group_rows(k);
@@ -352,7 +467,7 @@ int main(int argc, char** argv) {
             back = wr;
             q6r::repack_matrix(back.data(), n, k, true);
             if (back != w) { std::printf("%s job %d: round trip differs\n", sh.name, j); ++fails; }
-            for (int B = 1; B <= 8; ++B) {
+            for (int B = 1; B <= 16; ++B) {
                 std::vector<int8_t> xq((size_t) B * k);
                 std::vector<float> xd((size_t) B * nsb), bias(n);
                 for (auto& v : xq) v = (int8_t) rng();   // (-128 .. 127: past q8_quant's +-127)
@@ -360,6 +475,14 @@ int main(int argc, char** argv) {
                 std::uniform_real_distribution<float> U(-3.0f, 3.0f);
                 for (auto& v : xd) v = std::ldexp(U(rng), -(int) (rng() % 12));
                 for (auto& v : bias) v = U(rng);
+                std::vector<int8_t> xp(xq.size());
+                std::vector<bool> written(k, false);
+                for (int h = 0; h < k; ++h) {
+                    const int pos = q6r::x_index(k, h / 32, h % 32);
+                    if (pos < 0 || pos >= k || written[pos]) return 2;
+                    written[pos] = true;
+                    for (int c = 0; c < B; ++c) xp[c * k + pos] = xq[c * k + h];
+                }
                 for (int withb = 0; withb < 2; ++withb) {
                     const float alpha = withb ? 0.70710677f : 1.0f;
                     std::vector<float> y0((size_t) B * n), y1((size_t) B * n), y2((size_t) B * n);
@@ -373,6 +496,27 @@ int main(int argc, char** argv) {
                         std::printf("%s B=%d: simple differs\n", sh.name, B);
                         ++fails;
                     }
+                    Job jp = jn;
+                    jp.xq = xp.data();
+                    jp.planes = true;
+                    std::fill(y1.begin(), y1.end(), std::nanf(""));
+                    jp.y = y1.data();
+                    q6r_mv(jp, 1, false);
+                    if (std::memcmp(y0.data(), y1.data(), y0.size() * 4)) {
+                        std::printf("%s B=%d bias=%d: activation planes differ\n", sh.name, B, withb);
+                        ++fails;
+                    }
+                    planar += y1.size();
+                    if (q6r::can_qb8(sh.jobs, k, n, B)) {
+                        std::fill(y1.begin(), y1.end(), std::nanf(""));
+                        qb8_mv(jp);
+                        if (std::memcmp(y0.data(), y1.data(), y0.size() * sizeof(float))) {
+                            std::printf("%s B=%d bias=%d: eight-lane Q-B differs\n", sh.name, B, withb);
+                            ++fails;
+                        }
+                        qb8 += y1.size();
+                    }
+                    if (B > 8) continue;
                     // (a shape with a tail: TAIL (R fixed), then DS4_Q6K_REPACK_TAIL=0's general path, R = 1 / 2 / 4)
                     const bool tshape = (k / 32) % 32 == 8 || (k / 32) % 32 == 16;
                     for (int mode = 0; mode < (tshape ? 2 : 1); ++mode)
@@ -392,11 +536,16 @@ int main(int argc, char** argv) {
                         }
                 }
             }
-            if (j == 0) {   // FP16 rows (the prompt path) on 2 G rows
+            if (j == 0) {
                 std::vector<uint16_t> f0, f1;
-                old_f16(w.data(), k, G * 2, f0);
-                new_f16(wr.data(), k, G * 2, f1);
-                if (f0 != f1) { std::printf("%s: f16 rows differ\n", sh.name); ++fails; }
+                const int rows = std::min(n, 64);
+                old_f16(w.data(), k, rows, f0);
+                new_f16(wr.data(), k, rows, f1);
+                if (f0 != f1 || !warp_f16(wr.data(), k, rows, f0)) {
+                    std::printf("%s: f16 rows differ\n", sh.name);
+                    ++fails;
+                }
+                halves += f0.size();
             }
         }
         const bool tsh = nsb % 32 == 8 || nsb % 32 == 16;
@@ -405,6 +554,8 @@ int main(int argc, char** argv) {
                     fails > fails0 ? "FAIL" : "bit-identical (GEMV B=1..8 x bias/alpha, simple, f16 rows, round trip, ",
                     fails > fails0 ? "" : tsh ? "TAIL R=32/tail + tail off R=1/2/4)" : "R=1/2/4)");
     }
-    std::printf("%lld outputs compared, %d failures\n", checked, fails);
+    std::printf("%lld legacy, %lld plane outputs, %lld eight-lane Q-B (B=1..16), %lld FP16 weights compared, %d failures\n",
+                checked, planar, qb8, halves, fails);
+    if (full_qb && qb8 != 16384LL * 2 * (16 * 17 / 2)) return 2;
     return fails ? 1 : 0;
 }

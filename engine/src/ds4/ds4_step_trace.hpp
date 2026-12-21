@@ -8,6 +8,39 @@
 
 namespace ds4_trace {
 
+// Fixed wall-clock windows between output flushes, with one counter per
+// decoding slot. Start a fresh interval on membership changes. A long pause
+// must leave empty windows, never smear the next burst over the gap.
+struct SlotWindows {
+    using Counts = std::array<long long, 8>;   // --parallel 1..8, zero means idle
+    static constexpr int ms = 5000;
+    Counts last{}, base{};
+    double until = 0;
+
+    template<class Emit>
+    void sample(double now, const Counts& current, Emit emit) {
+        while (until && now >= until) {
+            Counts tokens{};
+            for (size_t i = 0; i < last.size(); ++i)
+                tokens[i] = last[i] ? last[i] - base[i] : -1;
+            emit(tokens);
+            base = last;
+            until += ms;
+        }
+        bool changed = false;
+        int active = 0;
+        for (size_t i = 0; i < last.size(); ++i) {
+            if (current[i]) ++active;
+            if (!!current[i] != !!last[i] || current[i] < last[i]) changed = true;
+        }
+        if (changed) {
+            base = current;
+            until = active > 1 ? now + ms : 0;
+        }
+        last = current;
+    }
+};
+
 inline unsigned interval(const char* v) {
     if (!v || *v < '0' || *v > '9') return 0;
     char* end;
@@ -17,6 +50,19 @@ inline unsigned interval(const char* v) {
 }
 
 enum Mark { Post, ArBegin, ArEnd, Route, Experts, Posted, Finish, Ready, Combined, Reduced, Done, Width };
+enum WaitKind : unsigned char { NoWait, InlineWait, SideWait, SplitWait, SplitLocal };
+// Project overlapping work onto the main stream. Each mark before its
+// join is hidden. Leave out-of-order marks after the join detectable.
+inline double finish_time(WaitKind kind, Mark mark, double finish, double stamp) {
+    if (mark == Ready && (kind == NoWait || kind == SplitLocal)) return finish;
+    if (mark == Ready && kind == SideWait) return std::max(finish, stamp);
+    if ((kind == SplitWait || kind == SplitLocal) && mark >= Ready && mark <= Reduced)
+        return std::max(finish, stamp);
+    return stamp;
+}
+inline double ready_time(WaitKind kind, double finish, double ready) {
+    return finish_time(kind, Ready, finish, ready);
+}
 enum Section { Embed, Attention, Routing, Vram, Wait, Combine, Tp, Residual, Head, Gap, Outside, Count };
 constexpr const char* names[] = {"embed", "attn", "route", "experts", "wait", "combine", "tp",
                                  "residual", "head", "gap", "outside"};

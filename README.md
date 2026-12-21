@@ -2,136 +2,67 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <img alt="voltaseek" src="assets/logo-light.svg" width="420">
+  <img src="assets/logo-light.svg" alt="voltaseek" width="310">
 </picture>
 
-**DeepSeek-V4.1-Flash — a ~750B-parameter MoE — running at interactive speed on ~$1.5k of used 2016-era server hardware.**
+**DeepSeek V4.1 Flash on two 16 GB Tesla V100s**
 
-Two Tesla V100 16 GB · two Xeon E5-2680 v4 (Broadwell) · 160 GB DDR4 · one HPE DL380 Gen9
+A [Project Maya](https://github.com/mw00/project-maya) fork tuned for Volta GPUs and Broadwell Xeons.
+
+[Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Build](#build) · [Production setup](docs/PRODUCTION.md)
 
 </div>
 
----
+## Maya vs. Voltaseek
+
+Same [HPE DL380 Gen9](docs/HARDWARE.md), same DeepSeek V4.1 Flash 1214 weights (`UD-IQ1_M`).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
-  <img alt="December 17 baseline vs. goal. Decode one user: stock engine 20–23 tok/s, voltaseek 42–45, goal 75–90. Decode two users total: voltaseek 69–76 tok/s (69 sustained with two real coding agents, 76 in the warm benchmark), goal 2 × 45. Prefill on an agent turn with a cache hit: ~720 tok/s, goal at least 1,000. Long read of ~180K tokens: ~1,000 tok/s, goal at least 1,500." src="assets/speed-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/data/2026-12-21-q6k-production/maya-dark.svg">
+  <img src="docs/data/2026-12-21-q6k-production/maya-light.svg" width="680" alt="Maya and Voltaseek in tokens per second. Single-user decode measured 20.4–22.7 and 62.7. Cold prefill measured 171 and 1,144.">
 </picture>
 
-The chart shows the Dec 17 baseline and goals. [Dec 18 measurements and CSVs](docs/results/2026-12-18/README.md) cover 20 warm blocks, 12 fixed-token traces and 24 greedy checks. At 8k the fixed XS2 controls reached **46.41 and 50.91 tok/s** solo. The combined policy reached **53.05 tok/s** across two warm requests versus **41.96** for the warm control, including prompt reads. Repeat this pair comparison before rollout.
+[Maya 1.2.17 · Dec 15](docs/HISTORY.md#dec-15-getting-it-running) · [Voltaseek · Dec 21 morning](docs/data/2026-12-21-q6k-production/)
 
-## Current speed vs. goal
+These December 2026 measurements used different workloads and routing settings.
+The early Maya build already included local CPU optimizations. Voltaseek decoded Python
+code in the solo test. The cold prompts were about 3,700 tokens for Maya and 2,510 for Voltaseek.
 
-Updated with every production change. Engine-side medians from the warm agent benchmark (`agent_bench.py`, greedy,
-fixed seeds, three repeats after a discarded warm-up) on the production box. Single user unless stated.
+The [adaptive verification results](docs/data/2026-12-21-verify-prefix/) explain how
+draft acceptance affected solo speed. The [latest GPU and CPU profile](docs/data/2026-12-21-profile-c/)
+covers Python and reasoning with one to three clients.
 
-| | Now | Goal | Range of earlier warm runs |
-|---|---|---|---|
-| Decode, thinking | **43.5 tok/s** | 75–90 tok/s | 44.3–49.1 |
-| Decode, code answers | **60.0 tok/s** | 75–90 tok/s | 61.4–63.8 |
-| Decode, edits (high draft acceptance) | **105 tok/s** | — | 106–108 |
-| Decode step (round) / [CPU lane](docs/BENCHMARKS.md#ein-token-auf-broadwell-19122026) | **86 ms / 40 ms** | — | 82–93 ms / 39–43 ms |
-| Prefill | **859 tok/s** | ≥ 1,000 tok/s | 840–856 |
-| Decode, two users total | 69–76 tok/s | 2 × 45 tok/s | Dec 17 |
+## How it works
 
-"Now" = production with `MAYA_DS4_IQ1_PF=1`, measured warm on Dec 19, 08:28–08:34 UTC. The range comes from two warm
-runs of the previous build on two different restarts the same night. Expert placement changes with every restart and
-moves these numbers by up to ±10 %, so a single run cannot show a 4 % CPU-lane gain. In one process, `iq1_pf` cut lane
-time by 4.1 % ([details](docs/BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026)).
+The quantized model occupies about 140 GB. Each V100 handles part of every layer
+and keeps frequently used experts in VRAM. Two Xeon E5-2680 v4 CPUs run the other
+experts from system RAM while the GPUs work. A 2-bit DSpark model proposes several
+tokens for the main model to verify in one round.
 
-**Since Dec 19, 10:20 UTC** production also carries a GPU step trace and a live draft switch (both off). The trace shows
-where a step goes: attention 44 %, VRAM experts 21 %, routing/combine/TP 27 %, waiting for the CPU lane under 4 %. The
-lane is no longer the bottleneck; next are faster V100 kernels for attention, MoE and the all-reduce
-([details](docs/BENCHMARKS.md#production-ab-on-the-broadwell-box-dec-19-2026)).
-
-**Since Dec 19, 17:23 UTC** production runs `cl3-9b37ff057a4a`, built from `main`'s engine tree: the bit-exact
-Q6_K repack and a fixed prompt ring (`DS4_Q6K_REPACK=1`, `DS4_RING_MB=26,392`), live since 15:40 / 17:25 UTC the
-indexer's 128-key tiles, the Night8 HC combine, the one-row-per-warp Q6_K GEMV (all bit-identical) and sparse attention
-v2 (FP32 reorder, not bit-identical). GPU step 65.3 → 59.8 ms, attention 32.2 → 25.2 ms. **The headline measure is now
-ms per decode round** (tok/s moves ±20 % with the draft acceptance alone): thinking 79.2 → 77.1 ms mean per round at
-3.0 tokens per round. How changes are measured and rolled out: [WINDOW.md](docs/WINDOW.md) ·
-[window results](docs/results/2026-12-19-claude24/README.md) · [exact production configuration and build](docs/PRODUCTION.md).
-
-**Where help counts now** · faster V100 (sm_70) kernels for attention, VRAM experts and the all-reduce ([Phase 4](docs/ROADMAP.md#phase-4-gpu-side-and-drafting-current-priority-since-dec-19)). The CPU-lane project ([#13](https://github.com/luis-7654/voltaseek/issues/13)) is parked: since the decode pipeline the lane is no longer on the critical path.
-
-The model is ~140 GB at ~1.7 bits/weight (unsloth `UD-IQ1_M`). Only 32 GB fit in VRAM, so most experts live in system RAM and are computed by a **CPU expert lane** on two 2016 Xeons, while the GPUs run attention, the shared expert and the hottest ~10 % of routed experts. Since Dec 17 a decode pipeline overlaps the two: the lane runs while the GPUs work, so the GPU side sets the step today. Everything else in this repo is about making that split fast: kernels, placement, overlap, speculative decoding, caching for agent workloads, and correctness under two concurrent users.
-
-voltaseek is a fork of [Project Maya](https://github.com/mw00/project-maya) (v1.2.17) specialised for one model on one kind of box. It serves real traffic: Claude Code, agents, long contexts, two users at once.
-
-## Where the time goes
-
-**Today (Dec 19, GPU step trace on production, 6 warm replays).** A decode step takes 84 ms and yields 3.77 tokens.
-The host waits 61 ms of it for the GPUs, 17 ms go to dispatch, 4 ms to the drafter. Of the GPUs' 58 ms sync time:
-
-| Section | ms a step | Share |
-|---|---|---|
-| Attention (projections, indexer, top-k, sparse attention) | 25.7 | 44 % |
-| Experts in VRAM | 12.2 | 21 % |
-| Routing + combine + TP all-reduce + residual | 16.9 | 29 % |
-| **Waiting for the CPU lane** | **2.1** | **3.6 %** |
-| Head, gaps | 1.3 | 2 % |
-
-The CPU lane still needs ~36 ms a step, but the pipeline hides it behind the GPU work. The lever is the GPU side
-(Phase 4). Once it drops under ~40 ms, the lane sets the step again.
-[Data](docs/data/2026-12-19-gpu-trace/README.md) · [roadmap](docs/ROADMAP.md).
-
-**Before the pipeline (Dec 17, historical).** The chart below is the state that the lane work of Dec 17–19 was based on.
-It no longer describes production.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/decode-step-dark.svg">
-  <img alt="One decode step before the decode pipeline: 28 ms GPU work, 27 ms GPUs idle waiting for the CPU lane, 4.5 ms drafter, 2.5 ms other; target 36 ms" src="assets/decode-step-light.svg">
-</picture>
-
-Back then a decode step produced ~2.7 tokens and the GPUs sat idle for almost half of every step, waiting for the CPU lane, which computes only ~11 % of the expert calls but on 2016-era cores. That was the main lever until the pipeline went live the same evening. The lane is bound by unpacking the 1–2-bit IQ weights (~17 GB/s per socket), not by DDR4 (~55 GB/s), so faster kernels and cheaper-to-decode formats for hot experts are where the time is. The engine already overlaps GPU and CPU inside each layer, but the GPU has too little of its own work there to hide the lane; beyond a shorter lane, the TP2 pipeline overlaps work on two halves of each step. See [the split graph design](docs/ARCHITECTURE.md#split-windows-and-graphs).
-
-## How far this hardware can go
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/ceiling-dark.svg">
-  <img alt="Single-user decode: 43 tok/s in the Dec 17 baseline, 53 with a shorter CPU lane, 69 with GPU and CPU pipelined over two halves of each step, 87 with a leaner GPU path, 100 with better drafting, physical limit 190 (unreachable)" src="assets/ceiling-light.svg">
-</picture>
-
-This projection is from Dec 17 and assumed the lane would be shortened first. The pipeline came first and moved the bottleneck to the GPUs, so the GPU-side stages now come before the lane (see the [roadmap](docs/ROADMAP.md#decode-where-the-speed-has-to-come-from)). The full derivation (HBM at 1,078 GB/s per GPU after a memory overclock, ~55 GB/s per NUMA node, PCIe x8/x16 latencies, 80 all-reduces per step) is in [docs/CEILING.md](docs/CEILING.md).
-
-## What is in here
-
-| | |
-|---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the engine runs the model: TP2 across two V100s, CPU expert lane, VRAM expert cache, YOCO prefill, DSpark drafting, restore points, two-user scheduling |
-| [docs/HARDWARE.md](docs/HARDWARE.md) | The box: NUMA, PCIe topology, HBM overclock, memory layout |
-| [docs/CEILING.md](docs/CEILING.md) | What the hardware can do in theory and in practice |
-| [docs/V100-GUIDE.md](docs/V100-GUIDE.md) | What the GV100 does with this workload: architecture, roofline at 877/1053 MHz, per-section optimisation guide with estimates, how to measure on V100 |
-| [docs/2026-12-19-attention-v100.md](docs/2026-12-19-attention-v100.md) | Decode attention on V100 (Dec 19): kernels, data traffic, roofline and three test proposals |
-| [docs/BUGS.md](docs/BUGS.md) | Correctness bugs found on the way (including ones that affect upstream) |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Targets for production traffic and the plan to reach them |
-| [docs/HISTORY.md](docs/HISTORY.md) | Optimisation history, what worked and what didn't |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Numbers, profiles and how they were measured |
-| [engine/](engine) | The engine (`engine/src/ds4`) and server (`engine/serve`) |
-
-## Contributing
-
-Open tasks with their issue, whether they need the GPU box, and who has them: [docs/ROADMAP.md#open-tasks](docs/ROADMAP.md#open-tasks). CPU-lane work is testable without GPUs (label `cpu-only`); the maintainer times it on the real box. Rules: [CONTRIBUTING.md](CONTRIBUTING.md).
+The [Python server](engine/serve/) exposes OpenAI chat completions and Anthropic
+messages. The [inference engine](engine/src/ds4/) runs in C++ and CUDA.
 
 ## Build
 
-```bash
-cd engine
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 \
-      -DMAYA_NATIVE_EXPERTS=ON -DMAYA_BUILD_TESTS=OFF \
-      -DMAYA_GGML_DIR=/path/to/llama.cpp   # commit pinned in engine/setup.py (LLAMA_CPP_COMMIT)
-cmake --build build --target maya-ds4
+Use CUDA 12.x, GCC 13, CMake and Ninja. Set `MAYA_GGML_DIR` to a llama.cpp checkout
+at the revision pinned in [`engine/setup.py`](engine/setup.py) as `LLAMA_CPP_COMMIT`.
+
+```sh
+cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 \
+  -DMAYA_PORTABLE=ON -DMAYA_BUILD_TESTS=OFF \
+  -DMAYA_GGML_DIR=/path/to/llama.cpp
+cmake --build build --target maya-ds4 -j4
 ```
 
-Volta (sm_70) needs CUDA 12.x. CI builds `maya-ds4` for sm_70 on every push ([.github/workflows/build.yml](.github/workflows/build.yml)). Running it needs the model files and the packing steps from Project Maya ([engine/docs/maya/README.md](engine/docs/maya/README.md)).
+To serve the model, prepare the [GGUF pack](engine/tools/ds4/pack_gguf.py) and
+[DSpark drafter](engine/tools/ds4/drafter_from_gguf.py). The [production recipe](docs/PRODUCTION.md#building-the-binary)
+includes the compiler flags for Broadwell.
 
-This fork targets `maya-ds4`. The upstream setup menus and model guides still describe other engines. The GLM/Qwen, Inkling, Hy4 and MiniMax CUDA launchers have been retired. Use the explicit DeepSeek build above.
+This fork targets `maya-ds4`. The upstream setup menus and guides still mention
+the retired GLM/Qwen, Inkling, Hy4 and MiniMax launchers. Use the explicit
+DeepSeek build above.
 
-## Status
+---
 
-Production (Dec 19) uses fixed placement, XS2, IQ1x, selective IQ2, the TP2 pipeline, eight shared CUDA graph buckets, persistent shared starts with learned reminders and `iq1_pf` for one-token IQ1_S rows. Main includes additional default-off experiments. Session migration and restore consistency need [further investigation](docs/BUGS.md#greedy-divergence).
-
-## License
-
-MIT, as Project Maya ([LICENSE](LICENSE)). The DeepSeek weights have their own license ([engine/LICENSE.deepseek-v41](engine/LICENSE.deepseek-v41)).
+[Contributing](CONTRIBUTING.md) · [Roadmap](docs/ROADMAP.md) · [MIT license](LICENSE) · [Notices](NOTICE) · [Model license](engine/LICENSE.deepseek-v41) · [Engine licenses](engine/LICENSES.md)

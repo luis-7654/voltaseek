@@ -14,12 +14,15 @@
 #include "ds4_model.hpp"
 #include "ds4_iq_stats.hpp"
 #include "ds4_lane_pipe.hpp"
+#include "ds4_multi_graphs.hpp"
 #include "ds4_adaptive.hpp"
 #include "ds4_borrow.hpp"
 #include "ds4_cache_swap.hpp"
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
 #include "ds4_fly.hpp"
+#include "ds4_qcal.hpp"
+#include "ds4_full_suffix.hpp"
 #include "ds4_step_trace.cuh"
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #if !defined(MAYA_USE_HIP)
@@ -47,6 +50,7 @@
 #include "ds4_marks.hpp"
 #include "ds4_markov_q8.hpp"
 #include "ds4_multi_attn.hpp"
+#include "ds4_prompt_rows.hpp"
 #include "ds4_os.hpp"
 #include "ds4_copy_cache.hpp"
 #include "ds4_load_guard.hpp"
@@ -742,7 +746,26 @@ struct Dev {
     // (MAYA_DS4_ATTN_OL) the attention's KV / indexer chain on st2 beside its q side: the attention's inputs done
     // (st -> st2), q's norm done (st -> st2, before the indexer's i_wq_b) and the chain's end (st2 -> st)
     cudaEvent_t ol_go = nullptr, ol_q = nullptr, ol_done = nullptr;
+    // (TLLX_LIVE_shared_side) the shared expert on its own stream beside the routing and the routed experts: the
+    // stream (made the first time the switch is on, with its own mv scratch), its go (st -> sx) and its done (sx -> st)
+    cudaStream_t sx = nullptr;
+    cudaEvent_t sx_go = nullptr, sx_done = nullptr;
+    // Split decode: fork after a post, join before its reduction. DS4_LANE_RESP_DMA stages the answer
+    // here, DS4_LANE_COMBINE_SIDE runs the combine here too (with or without staging).
+    cudaStream_t dma_st = nullptr;
+    cudaEvent_t dma_post[2] = {nullptr, nullptr}, dma_done[2] = {nullptr, nullptr};
+    float* dma_part[2] = {nullptr, nullptr};
+    int* dma_flag[2] = {nullptr, nullptr};
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
+    // (MAYA_DS4_FRONT_SIDE) the next half's attention front beside the previous half: its stream (own mv scratch),
+    // each side's end (fr -> st), hc_mix_split's counters for that stream, and the second half's own copy of the
+    // front's outputs (the first half keeps the ordinary buffers; FrontSet swaps them in for the whole post)
+    cudaStream_t fr_st = nullptr;
+    cudaEvent_t fr_done[2] = {nullptr, nullptr};
+    unsigned* fr_cnt = nullptr;
+    float *fx_x = nullptr, *fx_qr = nullptr, *fx_kvr = nullptr, *fx_ckr = nullptr, *fx_cgr = nullptr,
+          *fx_mix = nullptr, *fx_a_pre = nullptr, *fx_a_post = nullptr, *fx_a_comb = nullptr, *fx_qrd8 = nullptr;
+    int8_t* fx_qrq8 = nullptr;
     // (DS4_ATTN_PF) wait_seq_pf's stop word and sink (2 words), its launches' count (each launch's token) and its read
     // ahead's blocks
     unsigned* pf_stop = nullptr;
@@ -964,7 +987,54 @@ struct Chunk {
         // rpad: where the ring's head was when this item wrapped to 0 (its claim also covers [rpad, end)), else -1
         size_t roff = 0, rlen = 0;
         int64_t rpad = -1;
+        int pfs = -1;   // (DS4_PF_CACHE: its blob already in the cache's slot pfs - copied from there, VRAM to VRAM)
     };
+    // (DS4_PF_CACHE, needs the byte ring's tail: DS4_W4_RING_VAR=1 DS4_W4_TAIL_RING=1) the end of the run's ring
+    // region kept as a cache of a flow slice's likely streamed experts: while the device runs the slice before it and
+    // the slice's own attention - its copy engine idle once that slice's own items are all out - the readers copy them
+    // into a pinned staging of their own and the copy stream lands them in cache slots, exactly as flow_copy lands an
+    // item in the ring.  When the slice routes, an item whose expert landed there is copied VRAM to VRAM into its ring
+    // region instead of being read and copied over PCIe: the same items, the same ring regions, the same batches and
+    // bytes - the sums bit for bit as without it.  An expert the routing did not pick, or picked thin (the CPU lane's),
+    // is a read for nothing; one not landed in time is read as ever
+    struct PfSlot {
+        int il = -1, e = -1, mi = 0;
+        int state = 0;        // 0 free, 1 queued, 2 being read into staging, 3 landed (its copy queued), 4 an item's
+        bool stale = false;   // (being read when its slice routed: freed once the read is done, never copied)
+    };
+    static constexpr int kPfStage = 2;
+    bool pf = false;
+    uint8_t* pf_base = nullptr;
+    size_t pf_stride = 0;
+    int pf_n = 0, pf_il = -1;
+    std::vector<PfSlot> pf_slot;
+    std::vector<int> pf_of;          // expert -> its slot for the slice planned (pf_il), -1 none
+    std::deque<int> pf_q;            // slots queued for a read, likeliest first
+    uint8_t* pf_stage = nullptr;     // kPfStage pinned slots of stage_stride (made at the first use)
+    int pf_sslot[kPfStage] = {-1, -1};
+    bool pf_sdma[kPfStage] = {false, false};
+    std::atomic<int> pf_left[kPfStage] = {};
+    std::atomic<bool> pf_bad[kPfStage] = {};
+    cudaEvent_t pf_sev[kPfStage] = {nullptr, nullptr};
+    uint64_t pf_issued = 0, pf_landed = 0, pf_hit = 0, pf_late = 0, pf_unused = 0;
+    // (DS4_PF_RECENT) each layer's picks a row by expert over the device's last flow slices (an average that halves
+    // the older ones each slice), and whether the layer has one yet - kept across runs: an agent's turns route alike
+    std::vector<float> pf_hist;
+    std::vector<char> pf_hist_on;
+    // (DS4_VA_MB, needs the byte ring's tail like DS4_PF_CACHE) a flow slice's VRAM experts computed ahead: while the
+    // host waits for a batch of streamed experts, the VRAM share flow_layer runs after that batch is computed now, its
+    // pieces' outputs (y) kept in this stash instead of the scratch, and added into acc (moe_combine) where the share
+    // would have run - the same pieces, the same kernels, the same adds in the same order: bit for bit the same sums
+    struct VaRec {
+        int a = 0, nrows = 0;
+        float* y = nullptr;
+    };
+    float* va_base = nullptr;
+    size_t va_bytes = 0, va_off = 0;
+    bool va_on = false;                 // (this run: the stash laid out)
+    size_t rr_spec = 0;                 // (the byte ring's bytes before DS4_VA_MB / DS4_PF_CACHE took theirs: spec_room's)
+    std::vector<VaRec>* va_rec = nullptr;   // (run_set: record its pieces here, no adds)
+    uint64_t va_shares = 0, va_rows = 0;
     // (w4pre) the byte ring (DS4_W4_RING_VAR, per run): every item takes align256(its part's bytes) of [rr_base,
     // rr_base + rr_bytes) at push, in order, wrapping to 0 - so a layer whose parts are smaller than the device's widest
     // (an uneven split's 3/9 member on layers 0-19) holds more of them.  The ring's events are per item, item i at
@@ -986,10 +1056,28 @@ struct Chunk {
     cudaStream_t lane_s = nullptr;
     cudaEvent_t lane_ev = nullptr, lane_go = nullptr, bounds_ev = nullptr;
     bool lane_pending = false;               // a lane copy queued this layer: the stream waits for it before reuse
+    // (DS4_FLOW_X_ROWS) a hybrid layer's x left on the device until the lane's rows are known (flow_x_rows), and the
+    // gather's room: kXRows rows of dim floats, made at the first use
+    bool xrows_pending = false;
+    float* xg = nullptr;
+    bool xg_failed = false;
+    // (DS4_W4_LANE_EARLY) a CPU-lane slice's lane (chunk_cpu_layer's) on a thread of its own from the moment its inputs
+    // are queued back (layer_chunk), joined where chunk_cpu_run computed it before: its outcome
+    struct EarlyLane {
+        std::thread th;
+        std::atomic<bool> done{false};
+        bool on = false, ok = false, sr = false;
+        uint64_t picks = 0;
+        double ms = 0;
+        std::string err;
+        std::vector<int> rows;
+    };
+    std::unique_ptr<EarlyLane> early;
     // (DS4_W4_SUM_ROWS) the CPU lane's sum sent up only for its rows with picks: their row ids (host, device)
     int* sum_idx_pin = nullptr;
     int* sum_idx_dev = nullptr;
     int sum_idx_cap = 0;
+    unsigned char* sum_has_dev = nullptr;   // (DS4_W4_SUM_ROWS: [sum_idx_cap] a row has a lane sum - the rest get +0.0f)
     cudaEvent_t sum_ev = nullptr;
     bool flow = false;
     uint8_t* down = nullptr;                 // (DS4_FLOW_TP, an uneven group's member: one expert's whole down, DMA'd in
@@ -1021,6 +1109,8 @@ struct Chunk {
     int cc_cap = 0;
     uint64_t cc_layers = 0, cc_picks = 0;
     double cc_ms = 0;
+    uint64_t cc_early = 0;                   // (DS4_W4_LANE_EARLY) slices whose lane started early
+    double cc_wait_ms = 0;                   // (chunk_cpu_layer's slices) the host's time in chunk_cpu_run's lane
     uint64_t it_file = 0, it_ram = 0, it_spec = 0, it_spec_unused = 0;
     uint64_t io_d0 = 0, io_b0 = 0;           // io's unbuffered / buffered bytes when the run started
     uint64_t it_helper = 0, io_h0 = 0;       // (DS4_FLOW_HELPER) items out of the helper's pool; io's bytes of
@@ -1311,6 +1401,10 @@ struct WinPlan {
     int64_t rpos[kWin] = {};
     unsigned seq[kMaxL] = {}, seq_b[kMaxL] = {};
     int lane_cut = 0;   // DS4_LANE_PIPE: first row of the second half, 0 for normal windows
+    bool multi_finish = false;   // eager split, one decision for both workers before dispatch
+    bool eg_joint = false;       // (MAYA_DS4_EG_JOINT) the first half projects the window's Engram rows
+    bool front_side = false;     // (MAYA_DS4_FRONT_SIDE) the next half's attention front beside the previous half
+    const MaPlan* paired_attn = nullptr;  // the two-run half of a triple, shared by both ranks
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
 
@@ -1321,6 +1415,19 @@ namespace {
 struct BcPack64 {
     int v[64];
 };
+// (DS4_W4_SUM_ROWS) the rows idx names marked in has
+__global__ void w4_mark_rows(unsigned char* __restrict__ has, const int* __restrict__ idx, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) has[idx[i]] = 1;
+}
+// (DS4_W4_SUM_ROWS) the rows without a lane sum: acc + zero (zero = 0.0f, an argument the compiler cannot fold) -
+// exactly what the whole copy's zero rows made of them (a -0.0f becomes +0.0f, every other value stays)
+__global__ void w4_zero_add_rows(float* __restrict__ acc, const unsigned char* __restrict__ has, int dim, float zero) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (e >= dim || has[r]) return;
+    float* a = acc + (size_t) r * dim + e;
+    *a = *a + zero;
+}
 // (w4pre, DS4_W4_SUM_ROWS) acc[idx[r]] += y[r] for the rows of y: one block row a row, one thread a value
 __global__ void w4_add_rows_idx(float* __restrict__ acc, const float* __restrict__ y, const int* __restrict__ idx, int dim) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
@@ -1593,6 +1700,30 @@ struct Model::Impl {
     // checks it is its own)
     maya::kernels::SpecList* d_specq = nullptr;
     std::vector<maya::kernels::SpecList> h_specq = std::vector<maya::kernels::SpecList>(kWin);
+    // MAYA_DS4_DSPARK_QCAL (ds4_qcal.hpp): each verified sampled row's target list on the head device, both lists'
+    // pinned copies (read after the verify's own sync), the scale each solo proposal row was drawn at, the scales
+    // asked for the next solo block (0: the request's default), and the overlaps of the last verified rows
+    bool qcal_on = false;
+    maya::kernels::SpecList* d_specp = nullptr;
+    maya::kernels::SpecList* h_specp = nullptr;
+    maya::kernels::SpecList* h_specq_cal = nullptr;
+    float dq_scale[kWin] = {};
+    float solo_qs[kWin] = {};
+    std::vector<maya::ds4::QcalRow> qcal_solo;
+    float q_default() const { return q_temp_scale > 0.0f ? q_temp_scale : 1.0f; }
+    // the overlaps of rows [0, qcal_rows(prefix, q_rows)) of a verified run: its pinned lists at p_base / q_base
+    void qcal_collect(int prefix, int q_rows, int p_base, int q_base, const float* s0,
+                      std::vector<maya::ds4::QcalRow>& out) const {
+        out.clear();
+        if (h_specp == nullptr || h_specq_cal == nullptr) return;
+        const int rows = maya::ds4::qcal_rows(prefix, q_rows);
+        for (int t = 0; t < rows && p_base + t < kWin && q_base + t < kWin; ++t) {
+            maya::ds4::QcalRow row;
+            row.pos = t;
+            if (maya::ds4::qcal_alpha(h_specp[p_base + t], h_specq_cal[q_base + t], (double) s0[t], row.alpha))
+                out.push_back(row);
+        }
+    }
     bool drafts_q = false;
     int dq_count = 0;   // actual returned prefix, including any second DSpark block
     bool verify_fused = prompt_env_f("DS4_VERIFY_FUSED", 0.f) != 0;
@@ -1866,6 +1997,7 @@ struct Model::Impl {
     // pause after it, and put into the row cache before the next run starts - where that chunk's own reads find them:
     // the same bytes, read earlier.  DS4_PROMPT_EG_AHEAD=0: none.
     struct EgAhead {
+        double submitted = -1, issue_ms = 0;         // first-piece hint beside a decoding peer
         int seq = -1, k = -1;                         // (the plan's conversation and chunk, where it starts)
         int64_t at = -1;
         bool staged = false;
@@ -2129,6 +2261,50 @@ struct Model::Impl {
     int lane_pf_bad[2] = {0, 0};         // [rank] a post refused: the rest of that rank's posts eager
     long lane_pf_launched[2] = {0, 0};   // [rank] graphs launched this window
     int graph_wins_live = 0;             // (w9host) TLLX_LIVE_graph_wins=N: the graph buckets (8 .. 64; 0: the start's)
+    // TP2 split posts only. Bit 0 moves publication to rank 1, bit 1 overlaps KV with Q-B on rank 0.
+    const int tp_balance_start = ds4_lane_pipe::balance_mode(ds4_env("DS4_TP_BALANCE"));
+    int tp_balance = tp_balance_start;
+    // DS4_MULTI_GRAPHS / TLLX_LIVE_multi_graphs=0|1|2 (ds4_multi_graphs.hpp): a multi step's split windows - 1 (the
+    // default, as before) captures every new shape, 0 runs them eager, 2 replays resident multi buckets and captures a
+    // shape once it recurred, never in place of a solo bucket.  The same launches whichever way: the same output
+    int multi_graphs = ds4_multi_graphs::env_mode();
+    ds4_multi_graphs::Seen multi_seen;
+    bool solo_graph_reuse = lane_flag("DS4_SOLO_GRAPH_REUSE");
+    ds4_multi_graphs::SoloReuse solo_history;
+    // DS4_MULTI_PIPE / TLLX_LIVE_multi_pipe=1 (off by default): a step of three or more conversations through the TP2
+    // pipeline too, cut at the most even conversation boundary (ds4_lane_pipe::cut_multi); its split windows run
+    // eager (the graph key names two conversations at most).  Off: such a step runs unsplit, as before
+    static bool multi_pipe_env() {
+        const char* v = ds4_env("DS4_MULTI_PIPE");
+        return v != nullptr && std::atoi(v) != 0;
+    }
+    bool multi_pipe = multi_pipe_env();
+    bool multi_balance = lane_flag("DS4_MULTI_BALANCE");
+    bool multi_pipe_attn = lane_flag("DS4_MULTI_PIPE_ATTN");
+    bool multi_kv = lane_flag("DS4_MULTI_KV");
+    bool multi_kv_side = lane_flag("DS4_MULTI_KV_SIDE");
+    bool multi_moe_post = lane_flag("DS4_MULTI_MOE_POST");
+    // MAYA_DS4_EG_JOINT: in an eager multi split the first half's Engram layer projects every row of the window (the
+    // rows depend on token ids only); the second half gates with its rows. One weight read and two copies per layer
+    bool eg_joint = lane_flag("DS4_EG_JOINT");
+    // MAYA_DS4_HALF_SHARE_STATS=1 (start): count the experts both halves of a split window route to in the same layer,
+    // in VRAM and on the CPU lane - the reads a cross-half grouping could save at most (serve_lane, every 1024 pairs)
+    const bool half_share_stats = lane_flag("DS4_HALF_SHARE_STATS");
+    // MAYA_DS4_FRONT_SIDE: in an eager multi split with multi-finish, the next half's attention front (Engram gate,
+    // HC mix and split, pre-norm, Q-A/KV projection) runs on a side stream as soon as its rows are final, beside the
+    // previous half's routing and experts, into that half's own buffers (run_lane_pipe's front, FrontSet)
+    bool front_side = lane_flag("DS4_FRONT_SIDE");
+    bool qb_reuse = lane_flag("DS4_QB_REUSE");
+    bool prompt_sparse_rows = lane_flag("DS4_PROMPT_SPARSE_ROWS");
+    MaPlan paired_plan;
+    // DS4_MULTI_UNSPLIT / TLLX_LIVE_multi_unsplit=1 (off by default): every multi step runs unsplit, as before the TP2
+    // pipeline - its rows' dense weights and shared experts once, its attention in one launch (DS4_MULTI_ATTN), the
+    // CPU lane not hidden; the pipeline keeps solo windows.  For the A/B against the pipelined pairs
+    static bool multi_unsplit_env() {
+        const char* v = ds4_env("DS4_MULTI_UNSPLIT");
+        return v != nullptr && std::atoi(v) != 0;
+    }
+    bool multi_unsplit = multi_unsplit_env();
     // (w9host) TLLX_LIVE_head_poll_us=N (1 .. 2000; 0 off): the decode window's head wait - ~50-65 ms a round on the
     // serve thread - polls the head stream every N us asleep in between, instead of cudaStreamSynchronize, which
     // with the runtime's default (auto: spin while contexts <= CPUs) keeps a logical CPU busy for the whole wait.  The
@@ -2500,6 +2676,13 @@ struct Model::Impl {
     bool window_ok = true;   // serial CLI/serve; the parallel scheduler opts in only for solo runs
     int eg_prefetch_on = prompt_env_i("DS4_ENGRAM_PREFETCH");
     int eg_late0 = prompt_env_i("DS4_EG_LATE0");
+    // DS4_EG_LATE_TP1CH=1 (TTFT; live, default 0): DS4_EG_LATE's table-by-table wait also for a run of one chunk whose
+    // Engram rows the shared tensor-parallel prefetch reads (production: TP2 with DS4_ENGRAM_PREFETCH=1, where
+    // DS4_EG_LATE does not apply and DS4_EG_LATE0 needs two chunks) - layer 0 and layers 1-13 run while the tables are
+    // read, instead of both GPUs waiting for every row before layer 0 (a new text's rows come from the SSD).  The reader
+    // still reads the tables in order and each Engram layer waits for its own table's rows: the same bytes in, the same
+    // bits out
+    int eg_late_tp1ch = prompt_env_i("DS4_EG_LATE_TP1CH");
     int eg_hint = prompt_env_i("DS4_ENGRAM_HINT");
     int eg_prio = prompt_env_i("DS4_EG_PRIO");
     int xw_chunks = prompt_env_i("DS4_FLOW_LM_CHUNKS");
@@ -2526,6 +2709,7 @@ struct Model::Impl {
         bool lane_side = false;     // DS4_W4_LANE_SIDE: the CPU lane's inputs read back on a side stream
         bool bounds_ev = false;     // DS4_W4_BOUNDS_EV: the host waits for the bounds alone, not the shared expert
         bool sum_rows = false;      // DS4_W4_SUM_ROWS: the CPU lane's sum sent up for its rows with picks only
+        bool lane_early = false;    // DS4_W4_LANE_EARLY: a CPU-lane slice's lane starts as its inputs are queued back
         int lane_mi = 0;            // DS4_W4_LANE_MEMBER: the group member whose host thread runs the CPU lane
         int split = 0;              // DS4_W4_SPLIT: 0 off, 1 thin experts to the links by cost, 2 both directions
         bool split_ccl = false;     // DS4_W4_SPLIT_CCL: DS4_CHUNK_CPU_MAX's slices hybrid too (the split decides)
@@ -2534,6 +2718,19 @@ struct Model::Impl {
         double item_us = 60.0;      // DS4_W4_ITEM_US: a streamed item's fixed cost (its read, DMA and launch)
         int split_rows = 48;        // DS4_W4_SPLIT_ROWS: mode 2 moves experts of at most this many rows to the lane
         double link_gbs[8] = {};    // DS4_W4_LINK_GBS (a,b,...; GB/s a device), else each device's measured link
+        double pf_mb = 0;           // DS4_PF_CACHE: MB of the byte ring's tail kept as the read-ahead cache (0: off)
+        int pf_max = 0;             // DS4_PF_MAX: at most this many experts read ahead a slice (0: what the cache holds)
+        double pf_min_rows = 0;     // DS4_PF_MIN_ROWS: expected rows an expert needs (0: 3 x DS4_FLOW_CPU_MAX_TOKS)
+        int pf_min_t = 512;         // DS4_PF_MIN_T: slices of fewer rows read nothing ahead
+        double pf_recent = 0;       // DS4_PF_RECENT: weight of the last slices' own routing in the guess (0: profile)
+        double va_mb = 0;           // DS4_VA_MB: MB of the byte ring's tail kept for VRAM experts computed ahead (0: off)
+        bool ar_slab = false;       // DS4_AR_SLAB2: two members' attention sums slab by slab on ar_s (as three or more)
+        bool attn_w16 = false;      // DS4_ATTN_W16: DS4_OPT15_ATTN_W16 live (a layer's attention weights decoded once)
+        bool index_w16 = false;     // DS4_INDEX_W16: DS4_OPT15_INDEX_W16 live (the indexer's i_wq_b decoded once a chunk)
+        bool v7_wsync = false;      // DS4_V7_WSYNC: the prompt attention kernel's phase 1 synchronised by warps
+        bool lp_skip = false;       // DS4_PP_LASTPICK_SKIP: no last_picks copy where warm_after never reads them
+        int ar_slab_blocks = 0;     // DS4_AR_SLAB2_BLOCKS: AR_SLAB2's summing kernel in at most this many blocks (0: 64)
+        bool x_rows = false;        // DS4_FLOW_X_ROWS: a hybrid layer's lane input only the rows its thin experts read
     } w4;
     // (w4pre) a switch's value: the live-tune file's line (Model::live_knob's map), else the environment, else def
     double w4_knob(const char* name, double def) const {
@@ -2572,6 +2769,7 @@ struct Model::Impl {
         w.lane_side = w4_knob("DS4_W4_LANE_SIDE", 0) != 0;
         w.bounds_ev = w4_knob("DS4_W4_BOUNDS_EV", 0) != 0;
         w.sum_rows = w4_knob("DS4_W4_SUM_ROWS", 0) != 0;
+        w.lane_early = w4_knob("DS4_W4_LANE_EARLY", 0) != 0;
         w.lane_mi = std::max(0, std::min(7, (int) w4_knob("DS4_W4_LANE_MEMBER", 0)));
         if (xw_chunks > 0) w.lane_mi = 0;   // (XW's lane inputs come from the first member's windows)
         w.split = std::max(0, std::min(2, (int) w4_knob("DS4_W4_SPLIT", 0)));
@@ -2580,6 +2778,20 @@ struct Model::Impl {
         w.row_us = std::max(0.0, w4_knob("DS4_W4_CPU_ROW_US", 35.0));
         w.item_us = std::max(0.0, w4_knob("DS4_W4_ITEM_US", 60.0));
         w.split_rows = std::max(1, (int) w4_knob("DS4_W4_SPLIT_ROWS", 48));
+        w.pf_mb = std::max(0.0, w4_knob("DS4_PF_CACHE", 0));
+        w.pf_max = std::max(0, (int) w4_knob("DS4_PF_MAX", 0));
+        w.pf_min_rows = std::max(0.0, w4_knob("DS4_PF_MIN_ROWS", 0));
+        w.pf_min_t = std::max(1, (int) w4_knob("DS4_PF_MIN_T", 512));
+        w.pf_recent = std::max(0.0, std::min(1.0, w4_knob("DS4_PF_RECENT", 0)));
+        w.va_mb = std::max(0.0, w4_knob("DS4_VA_MB", 0));
+        w.ar_slab = w4_knob("DS4_AR_SLAB2", 0) != 0;
+        w.attn_w16 = w4_knob("DS4_ATTN_W16", 0) != 0;
+        w.index_w16 = w4_knob("DS4_INDEX_W16", 0) != 0;
+        w.v7_wsync = w4_knob("DS4_V7_WSYNC", 0) != 0;
+        w.lp_skip = w4_knob("DS4_PP_LASTPICK_SKIP", 0) != 0;
+        w.ar_slab_blocks = std::max(0, std::min(64, (int) w4_knob("DS4_AR_SLAB2_BLOCKS", 0)));
+        w.x_rows = w4_knob("DS4_FLOW_X_ROWS", 0) != 0;
+        set_v7_wsync(w.v7_wsync);   // (before the run's devices start: every launch of this run alike)
         const std::string ls = w4_str("DS4_W4_LINK_GBS");
         for (size_t di = 0; di < 8; ++di) w.link_gbs[di] = di < link_meas.size() ? link_meas[di] / 1e9 : 0.0;
         {
@@ -2598,10 +2810,33 @@ struct Model::Impl {
         if (!w4_said || w4_gen != live_tune_gen)
             std::fprintf(stderr, "ds4 w4: ring_var=%d tail=%d (%g MB) tp_prefetch=%d spec_max=%d lane_side=%d bounds_ev=%d "
                                  "sum_rows=%d lane_member=%d split=%d split_ccl=%d cpu=%g GB/s row=%g us item=%g us "
-                                 "split_rows=%d links=%g,%g GB/s\n",
+                                 "split_rows=%d links=%g,%g GB/s lane_early=%d\n",
                          (int) w.rv, (int) w.tail, w.tail_mb, (int) w.tp_prefetch, w.spec_max, (int) w.lane_side,
                          (int) w.bounds_ev, (int) w.sum_rows, w.lane_mi, w.split, (int) w.split_ccl, w.cpu_gbs, w.row_us,
-                         w.item_us, w.split_rows, w.link_gbs[0], w.link_gbs[1]);
+                         w.item_us, w.split_rows, w.link_gbs[0], w.link_gbs[1], (int) w.lane_early);
+        if ((!w4_said || w4_gen != live_tune_gen) && (w.attn_w16 || w.index_w16))
+            std::fprintf(stderr, "ds4 w4: DS4_ATTN_W16=%d DS4_INDEX_W16=%d - attention / indexer weights decoded to FP16 once "
+                                 "a layer, not once a slab (the same values into the same GEMMs)\n",
+                         (int) w.attn_w16, (int) w.index_w16);
+        if ((!w4_said || w4_gen != live_tune_gen) && w.x_rows)
+            std::fprintf(stderr, "ds4 w4: DS4_FLOW_X_ROWS=1 - a hybrid layer's CPU-lane input only the rows its thin "
+                                 "experts read (the same FP32 values)%s\n",
+                         w.lane_side ? "" : " - off: it needs DS4_W4_LANE_SIDE=1");
+        if ((!w4_said || w4_gen != live_tune_gen) && w.lp_skip)
+            std::fprintf(stderr, "ds4 w4: DS4_PP_LASTPICK_SKIP=1 - no synchronous last_picks copy a layer%s\n",
+                         warm_reads() ? " (off here: warm_after reads them)" : "");
+        if ((!w4_said || w4_gen != live_tune_gen) && w.v7_wsync)
+            std::fprintf(stderr, "ds4 w4: DS4_V7_WSYNC=1 - the prompt attention's score phase synchronised by warps (the "
+                                 "same MMAs in the same order)\n");
+        if ((!w4_said || w4_gen != live_tune_gen) && w.ar_slab)
+            std::fprintf(stderr, "ds4 w4: DS4_AR_SLAB2=1 - two members' attention all-reduce slab by slab beside the next "
+                                 "slab's compute (exact: the same element-wise sums), at most %d blocks\n",
+                         w.ar_slab_blocks > 0 ? w.ar_slab_blocks : 64);
+        if ((!w4_said || w4_gen != live_tune_gen) && w.pf_mb > 0)
+            std::fprintf(stderr, "ds4 pf: DS4_PF_CACHE=%g MB max=%d min_rows=%g (0: 3 x DS4_FLOW_CPU_MAX_TOKS) min_t=%d "
+                                 "recent=%g%s\n",
+                         w.pf_mb, w.pf_max, w.pf_min_rows, w.pf_min_t, w.pf_recent,
+                         w.rv && w.tail ? "" : " - off: it needs DS4_W4_RING_VAR=1 and DS4_W4_TAIL_RING=1");
         w4_said = true;
         w4_gen = live_tune_gen;
         w4 = w;
@@ -2613,13 +2848,42 @@ struct Model::Impl {
     bool cc_run_said = false;
     std::atomic<bool> cc_said{false};
     std::atomic<bool> fc_said{false};   // (DS4_FLOW_CPU_MAX_TOKS' first hybrid layer)
+    std::atomic<bool> le_said{false};   // (DS4_W4_LANE_EARLY's first early lane)
     std::atomic<bool> ps_said{false}, pt_said{false};   // (DS4_PROMPT_SINGLETON_TOKS' / DS4_PROMPT_TOPK's first use)
     std::atomic<bool> chain_said{false};   // (DS4_DSPARK_CHAIN's first chained round)
     std::atomic<bool> chain2_said{false};  // (DS4_DSPARK_CHAIN=2's)
     ds4_trace::Trace gpu_trace;
     bool moe_skinny = false;
     bool index_tile128 = false;
-    bool sparse_v2 = false;    // (w7sparse) TLLX_LIVE_sparse_v2: the decode sparse attention's one-pass kernels
+    bool sparse_v2 = lane_flag("DS4_SPARSE_V2");  // also available in --multi-check before the first live reload
+    // TLLX_LIVE_shared_side=0|1|2 (off by default): a decode layer's shared expert on its own stream (Dev::sx) beside
+    // the routing and the routed experts - 1 from where it runs now, 2 from the FFN's norm on; the same bits (layer())
+    int shared_side = 0;
+    // DS4_LANE_RESP_DMA=1 (the start's; off by default): a split window's CPU-lane answer copied into GPU memory by the
+    // lead while the other half computes, the combine reading it there (run_lane_pipe); the same bits
+    bool resp_dma = false;
+    bool lane_combine_side = lane_flag("DS4_LANE_COMBINE_SIDE");
+    bool multi_finish = lane_flag("DS4_MULTI_FINISH");
+
+    // On the device's current context. Only DMA needs extra storage. A failed live enable
+    // leaves no partial set of events for the next request to reuse.
+    static void drop_response_stream(Dev& d) {
+        for (auto& e : d.dma_post) if (e) { cudaEventDestroy(e); e = nullptr; }
+        for (auto& e : d.dma_done) if (e) { cudaEventDestroy(e); e = nullptr; }
+        if (d.dma_st) { cudaStreamDestroy(d.dma_st); d.dma_st = nullptr; }
+    }
+    static bool response_stream(Dev& d) {
+        if (d.dma_st) return true;
+        if (cudaStreamCreateWithFlags(&d.dma_st, cudaStreamNonBlocking) != cudaSuccess) return false;
+        for (int h = 0; h < 2; ++h) {
+            if (cudaEventCreateWithFlags(&d.dma_post[h], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&d.dma_done[h], cudaEventDisableTiming) != cudaSuccess) {
+                drop_response_stream(d);
+                return false;
+            }
+        }
+        return true;
+    }
     int lane_workers_live = 0; // (w10lane) TLLX_LIVE_lane_workers: workers a lane pool takes tickets with (0: all)
     int reader_free_live = 0;  // (w10lane) TLLX_LIVE_reader_free: the prompt readers on CPUs no lane worker takes
     // (w10lane) TLLX_LIVE_lane_small=<gu>,<down>[,<ne>] (0: the lane_rows choice)
@@ -2648,6 +2912,48 @@ struct Model::Impl {
         const float f = (float) std::atof(v);
         return std::isfinite(f) ? f : dflt;
     }
+    // (TLLX_LIVE_shared_side) every device's side stream, its events and its mv scratch, made the first time the switch
+    // is on (between requests: no window runs) - false, said once, when one would not come (the switch stays off)
+    bool shared_side_streams() {
+        if (!pk.gguf) {
+            std::fprintf(stderr, "ds4: TLLX_LIVE_shared_side: GGUF weights only - stays off\n");
+            return false;
+        }
+        int cur = 0;
+        (void) cudaGetDevice(&cur);
+        bool ok = true;
+        for (Dev& d : devs) {
+            if (d.sx != nullptr) continue;
+            if (cudaSetDevice(d.id) != cudaSuccess) {
+                ok = false;
+                break;
+            }
+            // (the lowest priority: the routing, the publish and the routed experts on st keep the SMs first)
+            int least = 0, greatest = 0;
+            if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess) {
+                (void) cudaGetLastError();
+                least = 0;
+            }
+            cudaStream_t sx = nullptr;
+            cudaEvent_t go = nullptr, done = nullptr;
+            if (cudaStreamCreateWithPriority(&sx, cudaStreamNonBlocking, least) != cudaSuccess ||
+                cudaEventCreateWithFlags(&go, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&done, cudaEventDisableTiming) != cudaSuccess || !gg::prepare(sx)) {
+                (void) cudaGetLastError();
+                if (go) cudaEventDestroy(go);
+                if (done) cudaEventDestroy(done);
+                if (sx) cudaStreamDestroy(sx);
+                ok = false;
+                break;
+            }
+            d.sx = sx;
+            d.sx_go = go;
+            d.sx_done = done;
+        }
+        (void) cudaSetDevice(cur);
+        if (!ok) std::fprintf(stderr, "ds4: TLLX_LIVE_shared_side: a device's side stream would not come - stays off\n");
+        return ok;
+    }
     void live_tune_reload() {
         const char* path = ds4_env("DS4_LIVE_TUNE");
         if (path == nullptr || path[0] == '\0') return;
@@ -2669,9 +2975,19 @@ struct Model::Impl {
         unsigned trace_every = 0;
         bool skinny_new = false;
         bool tile_new = false;
-        bool sv2_new = false;   // (w7sparse: TLLX_LIVE_sparse_v2)
+        bool sv2_new = lane_flag("DS4_SPARSE_V2");   // (w7sparse: TLLX_LIVE_sparse_v2)
+        bool combine_new = lane_flag("DS4_LANE_COMBINE_SIDE");
+        bool reuse_new = lane_flag("DS4_SOLO_GRAPH_REUSE");
+        bool multi_finish_new = lane_flag("DS4_MULTI_FINISH");
+        bool multi_balance_new = lane_flag("DS4_MULTI_BALANCE");
+        bool pipe_attn_new = lane_flag("DS4_MULTI_PIPE_ATTN");
+        int sx_new = 0;         // (TLLX_LIVE_shared_side)
         int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
+        int balance_new = tp_balance_start;
+        int mg_new = -1;          // (TLLX_LIVE_multi_graphs; -1: DS4_MULTI_GRAPHS)
+        int mp_new = -1;          // (TLLX_LIVE_multi_pipe; -1: DS4_MULTI_PIPE)
+        int mu_new = -1;          // (TLLX_LIVE_multi_unsplit; -1: DS4_MULTI_UNSPLIT)
         unsigned ht_new = 0;      // (w9host: TLLX_LIVE_host_timing)
         int poll_new = 0;         // (w9host: TLLX_LIVE_head_poll_us)
         int steal_new = 0, lane_workers_new = 0;   // (w10lane: TLLX_LIVE_lane_steal, TLLX_LIVE_lane_workers)
@@ -2781,6 +3097,8 @@ struct Model::Impl {
                 eg_prefetch_on = std::atoi(v);
             else if (std::strcmp(k, "DS4_EG_LATE0") == 0 || std::strcmp(k, "MAYA_DS4_EG_LATE0") == 0)
                 eg_late0 = std::atoi(v);
+            else if (std::strcmp(k, "DS4_EG_LATE_TP1CH") == 0 || std::strcmp(k, "MAYA_DS4_EG_LATE_TP1CH") == 0)
+                eg_late_tp1ch = std::atoi(v);
             else if (std::strcmp(k, "DS4_ENGRAM_HINT") == 0 || std::strcmp(k, "MAYA_DS4_ENGRAM_HINT") == 0)
                 eg_hint = std::atoi(v);
             else if (std::strcmp(k, "DS4_EG_PRIO") == 0 || std::strcmp(k, "MAYA_DS4_EG_PRIO") == 0)
@@ -2831,12 +3149,31 @@ struct Model::Impl {
                 tile_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
             else if (std::strcmp(k, "TLLX_LIVE_sparse_v2") == 0)
                 sv2_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
+            else if (std::strcmp(k, "TLLX_LIVE_lane_combine_side") == 0)
+                combine_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_solo_graph_reuse") == 0)
+                reuse_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_multi_finish") == 0)
+                multi_finish_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_multi_balance") == 0)
+                multi_balance_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_multi_pipe_attn") == 0)
+                pipe_attn_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_shared_side") == 0)
+                sx_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_pipefill") == 0)
                 pf_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_graph_wins") == 0) {
                 const int n = std::atoi(v);
                 wins_new = n > 0 ? std::max(8, std::min(64, n)) : 0;
             } else if (std::strcmp(k, "TLLX_LIVE_host_timing") == 0) ht_new = ds4_trace::interval(v);
+            else if (std::strcmp(k, "TLLX_LIVE_tp_balance") == 0)
+                balance_new = ds4_lane_pipe::balance_mode(v);
+            else if (std::strcmp(k, "TLLX_LIVE_multi_graphs") == 0) mg_new = ds4_multi_graphs::parse(v);
+            else if (std::strcmp(k, "TLLX_LIVE_multi_pipe") == 0)
+                mp_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_multi_unsplit") == 0)
+                mu_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_head_poll_us") == 0) poll_new = std::max(0, std::min(2000, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_steal") == 0)   // (w10lane: 0 off, k >= 1 while k left)
                 steal_new = std::max(0, std::min(4096, std::atoi(v)));
@@ -2871,6 +3208,26 @@ struct Model::Impl {
             return it->second == "1" ? 1 : 0;
         };
         gg::iq_cpu_switches(iq_override("DS4_IQ1_LUT"), iq_override("DS4_IQ2_FAST"));
+        const auto feature_on = [&](const char* name) {
+            const int setting = iq_override(name);
+            return setting < 0 ? lane_flag(name) : setting == 1;
+        };
+        multi_kv = feature_on("DS4_MULTI_KV");
+        multi_kv_side = feature_on("DS4_MULTI_KV_SIDE");
+        multi_moe_post = feature_on("DS4_MULTI_MOE_POST");
+        eg_joint = feature_on("DS4_EG_JOINT");
+        front_side = feature_on("DS4_FRONT_SIDE");
+        qb_reuse = feature_on("DS4_QB_REUSE");
+        prompt_sparse_rows = feature_on("DS4_PROMPT_SPARSE_ROWS");
+        const bool old_planes = q6r::x_planes.on(), old_warp = q6r::f16_warp.on(), old_qb8 = q6r::qb8.on();
+        q6r::x_planes.live.store(iq_override("DS4_Q6K_X_PLANES"), std::memory_order_relaxed);
+        q6r::qb8.live.store(iq_override("DS4_Q6K_QB8"), std::memory_order_relaxed);
+        if (old_qb8 != q6r::qb8.on())
+            std::fprintf(stderr, "ds4: DS4_Q6K_QB8=%d\n", int(q6r::qb8.on()));
+        q6r::f16_warp.live.store(iq_override("DS4_Q6K_F16_WARP"), std::memory_order_relaxed);
+        if (old_planes != q6r::x_planes.on() || old_warp != q6r::f16_warp.on())
+            std::fprintf(stderr, "ds4: DS4_Q6K_X_PLANES=%d DS4_Q6K_F16_WARP=%d\n",
+                         int(q6r::x_planes.on()), int(q6r::f16_warp.on()));
         if (o.adaptive_serve) {
             auto toggle = [&](const char* name) {
                 const int v = iq_override(name);
@@ -2969,6 +3326,41 @@ struct Model::Impl {
         }
         if (sparse_v2 != sv2_new) std::fprintf(stderr, "ds4: TLLX_LIVE_sparse_v2=%d\n", int(sv2_new));
         sparse_v2 = sv2_new;       // (w7sparse; the decode graphs recapture by live_tune_gen)
+        if (combine_new && pk.gguf && devs.size() == 2 && groups.size() == 1) {
+            Dev& lead = devs[(size_t) groups[0].mem[0]];
+            if (!lead.dma_st) {
+                int cur = 0;
+                if (cudaGetDevice(&cur) != cudaSuccess || cudaSetDevice(lead.id) != cudaSuccess ||
+                    !response_stream(lead)) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "ds4: no response stream, TLLX_LIVE_lane_combine_side stays off\n");
+                    combine_new = false;
+                }
+                (void) cudaSetDevice(cur);
+            }
+        }
+        if (lane_combine_side != combine_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_lane_combine_side=%d\n", int(combine_new));
+        lane_combine_side = combine_new;
+        if (multi_finish_new && pk.gguf && devs.size() == 2 && groups.size() == 1) {
+            int cur = 0;
+            const bool saved = cudaGetDevice(&cur) == cudaSuccess;
+            multi_finish_new = saved;
+            for (Dev& d : devs)
+                if (multi_finish_new && !d.dma_st && (cudaSetDevice(d.id) != cudaSuccess || !response_stream(d)))
+                    multi_finish_new = false;
+            if (saved && cudaSetDevice(cur) != cudaSuccess) multi_finish_new = false;
+            if (!multi_finish_new) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "ds4: multi response streams unavailable, TLLX_LIVE_multi_finish stays off\n");
+            }
+        }
+        if (multi_finish != multi_finish_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_multi_finish=%d\n", int(multi_finish_new));
+        multi_finish = multi_finish_new;
+        if (sx_new > 0 && !shared_side_streams()) sx_new = 0;   // (said there)
+        if (shared_side != sx_new) std::fprintf(stderr, "ds4: TLLX_LIVE_shared_side=%d\n", sx_new);
+        shared_side = sx_new;      // (the decode graphs recapture by live_tune_gen)
         {   // (w9host; between requests: no window runs)
             const bool pf = pf_new >= 0 ? pf_new != 0 : lane_pf_env();
             if (pf != lane_pf) std::fprintf(stderr, "ds4: TLLX_LIVE_lane_pipefill=%d\n", int(pf));
@@ -2985,6 +3377,30 @@ struct Model::Impl {
             ht_every = ht_new;
             if (poll_new != head_poll_us) std::fprintf(stderr, "ds4: TLLX_LIVE_head_poll_us=%d\n", poll_new);
             head_poll_us = poll_new;
+            if (tp_balance != balance_new) std::fprintf(stderr, "ds4: TLLX_LIVE_tp_balance=%d\n", balance_new);
+            tp_balance = balance_new;   // live_tune_gen separates split graphs with different dependencies and publishers
+            const int mg = mg_new >= 0 ? mg_new : ds4_multi_graphs::env_mode();
+            if (mg != multi_graphs) {
+                std::fprintf(stderr, "ds4: TLLX_LIVE_multi_graphs=%d\n", mg);
+                multi_seen.clear();
+            }
+            multi_graphs = mg;
+            if (solo_graph_reuse != reuse_new)
+                std::fprintf(stderr, "ds4: TLLX_LIVE_solo_graph_reuse=%d\n", int(reuse_new));
+            solo_graph_reuse = reuse_new;
+            solo_history.clear();   // the split key includes the live-tune generation
+            const bool mp = mp_new >= 0 ? mp_new != 0 : multi_pipe_env();
+            if (mp != multi_pipe) std::fprintf(stderr, "ds4: TLLX_LIVE_multi_pipe=%d\n", int(mp));
+            multi_pipe = mp;
+            if (multi_balance != multi_balance_new)
+                std::fprintf(stderr, "ds4: TLLX_LIVE_multi_balance=%d\n", int(multi_balance_new));
+            multi_balance = multi_balance_new;
+            if (multi_pipe_attn != pipe_attn_new)
+                std::fprintf(stderr, "ds4: TLLX_LIVE_multi_pipe_attn=%d\n", int(pipe_attn_new));
+            multi_pipe_attn = pipe_attn_new;
+            const bool mu = mu_new >= 0 ? mu_new != 0 : multi_unsplit_env();
+            if (mu != multi_unsplit) std::fprintf(stderr, "ds4: TLLX_LIVE_multi_unsplit=%d\n", int(mu));
+            multi_unsplit = mu;
         }
         n8_hc = hc_new;
         n8_pair = pair_new;
@@ -3834,9 +4250,22 @@ struct Model::Impl {
     // ... and a run of chunks' (prof_chunk): a layer's start, after its attention, after the routing and the shared
     // expert, after its experts (the streamed ones' waits for their reads in it); printed after the run
     bool prof_chunk = false;
-    double cprof_ms[8] = {};   // (4, 5: the attention's projections, its compression and indexer; 6, 7: its q, its
+    bool pp_prof = false;   // (DS4_PP_PROF: prof_chunk for this run without DS4_PROF)
+    // (DS4_PP_PROF, a live switch: the same marks for prompt runs alone, without DS4_PROF's decode tax; three more
+    //  stages there - 8: a flow slice's experts (the streamed ones' waits in it), 9: a CPU-lane slice's experts
+    //  (DS4_CHUNK_CPU_MAX: the lane's wait in it), 10: the GPU idle while the host waits for the routing and queues
+    //  the experts - so 3 is then the post alone: the CPU lane's sum, the all-reduce and the residual)
+    double cprof_ms[12] = {};   // (4, 5: the attention's projections, its compression and indexer; 6, 7: its q, its
                                // sparse attention - 1 then its output's projections)
-    double hprof_ms[8] = {}, hprof_last = 0;   // (the host's time between the same marks: one GPU)
+    double hprof_ms[12] = {}, hprof_last = 0;   // (the host's time between the same marks: one GPU)
+    double cprof_dev_ms[2][12] = {};            // (DS4_PP_PROF: CUDA0's and CUDA1's apart)
+    int cprof_layers[2][3] = {};                // (DS4_PP_PROF: a device's flow / CPU-lane / other slices)
+    // (DS4_PP_PROF: each device's host thread in the routing turn - the wait for the bounds, the stream's pumping
+    //  inside it, its longest single pump, and from the bounds to the experts' first launch)
+    double pp_host_ms[2][8] = {};   // ([4] [5] [6]: a hybrid layer's flow_layer on the host, the wait for the lane
+                                    //  after it, the lane's own time - the lane's member alone)
+    bool pp_slab_used[2] = {};                  // (DS4_PP_PROF: DS4_AR_SLAB2 took the slab path on that device)
+    std::atomic<bool> ar_slab_said{false};      // (DS4_AR_SLAB2: a group with unequal slabs reported once)
     // (a decode window is every T now - the verify windows too: under DSpark the T==1-only gate profiled
     //  the drafter's rare resting steps alone, and its between-layers sums ran to the whole request's wall clock; the
     //  rows a window the counter, the six segments read per window and per row)
@@ -3967,8 +4396,11 @@ struct Model::Impl {
         if (sample_ok) {
             if (any) {
                 double* total = chunk_sample ? cprof_ms : st.prof_ms;
-                const int stages = chunk_sample ? 8 : 12;   // (12: 0-5 the six, 8-10 the attention's detail)
+                const int stages = 12;   // (decode: 0-5 the six, 8-10 the attention's detail; prompt: DS4_PP_PROF's 8-10)
                 for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
+                if (chunk_sample)
+                    for (int dv = 0; dv < 2; ++dv)
+                        for (int i = 0; i < 12; ++i) cprof_dev_ms[dv][i] += dev_ms[dv][i];
                 if (!chunk_sample) {
                     for (int dv = 0; dv < 2; ++dv)
                         for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
@@ -4101,9 +4533,31 @@ struct Model::Impl {
         for (std::thread& t : cache_ths)
             if (t.joinable()) t.join();
         if (ram_th.joinable()) ram_th.join();
-        if (store)   // (the RAM store goes after this body: a run's copies still queued out of its slots end first)
-            for (auto& c : chunks)
-                if (c) c->io.reset();
+        // (the RAM store goes after this body: a run's copies still queued out of its slots end first; and the readers
+        //  stop before the copies they read and the staging they write are freed - DS4_PF_CACHE's reads among them)
+        for (auto& c : chunks)
+            if (c) c->io.reset();
+        for (auto& c : chunks)   // (DS4_FLOW_X_ROWS' gather room, made on first use)
+            if (c && c->xg != nullptr && c->dev >= 0 && (size_t) c->dev < devs.size() &&
+                cudaSetDevice(devs[(size_t) c->dev].id) == cudaSuccess) {
+                (void) cudaDeviceSynchronize();
+                (void) cudaFree(c->xg);
+                c->xg = nullptr;
+            }
+        for (auto& c : chunks)   // (DS4_W4_SUM_ROWS' row ids and row flags, made on first use)
+            if (c && (c->sum_idx_pin != nullptr || c->sum_idx_dev != nullptr || c->sum_has_dev != nullptr ||
+                      c->sum_ev != nullptr) &&
+                c->dev >= 0 && (size_t) c->dev < devs.size() && cudaSetDevice(devs[(size_t) c->dev].id) == cudaSuccess) {
+                (void) cudaDeviceSynchronize();
+                if (c->sum_ev != nullptr) (void) cudaEventDestroy(c->sum_ev);
+                if (c->sum_idx_dev != nullptr) (void) cudaFree(c->sum_idx_dev);
+                if (c->sum_has_dev != nullptr) (void) cudaFree(c->sum_has_dev);
+                if (c->sum_idx_pin != nullptr) (void) cudaFreeHost(c->sum_idx_pin);
+                c->sum_ev = nullptr;
+                c->sum_idx_dev = nullptr;
+                c->sum_has_dev = nullptr;
+                c->sum_idx_pin = nullptr;
+            }
         for (size_t i = 0; i < ram_chunks.size(); ++i) {
             if (i < zc_chunk.size() && zc_chunk[i]) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
@@ -4124,6 +4578,7 @@ struct Model::Impl {
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             for (void* p : d.allocs) cudaFree(p);
+            drop_response_stream(d);
             if (d.st) cudaStreamDestroy(d.st);
             if (d.ev) cudaEventDestroy(d.ev);
         }
@@ -5411,8 +5866,8 @@ struct Model::Impl {
         }
         if (const char* v = ds4_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
         devs.resize(ids.size());
+        prof_pool.resize((size_t) ndev);   // (DS4_PP_PROF, live: the prompt runs' marks need it without DS4_PROF too)
         if (prof_on) {
-            prof_pool.resize((size_t) ndev);
             // the tax of a mark a stage a layer a window a GPU: the records are stream ops the launch queue carries
             // beside the kernels, and a record a stage stops the queue folding - measured on a TP pair (v1.1.93,
             // dualcard L40S, L0 vs L0N): C8 128.6 vs 169.5 tok/s (-24%), one stream 73.3 vs 93.0 (-21%)
@@ -6387,11 +6842,41 @@ struct Model::Impl {
             d.attn_scr.max_t = kAttnScratchT;
             d.attn_scr.cap = (int) topk_stride();
             if (!dalloc(d, d.attn_scr.rows, (size_t) kAttnScratchT * topk_stride() * g.hd, err)) return false;
+            if (const char* e = std::getenv("DS4_SPARSE_V2_SPLITS")) {   // (sparse v2's fixed split count: its own
+                const int S = std::atoi(e);                               //  partials, S splits at kWin queries - the
+                if (S >= 1 && S <= 64) {                                  //  shared scratch holds only ~3 there)
+                    const size_t slot = 16 * 512 + 2 * 16;                // (kV2Slot: o[16][512], m[16], l[16])
+                    d.attn_scr.v2_floats = (size_t) S * (size_t) ((g.heads + 15) / 16) * kWin * slot;
+                    if (!dalloc(d, d.attn_scr.v2, d.attn_scr.v2_floats, err)) return false;
+                }
+            }
             d.tks.T = (int) kTksRows, d.tks.P = (int) tks_p(), d.tks.K = g.ix_topk;
             if ((decode_trim & 1) && !(dalloc(d, d.shq8, (size_t) kWin * g.ff, err) &&
                                        dalloc(d, d.shd8, (size_t) kWin * g.ff / 32, err)))
                 return false;
             if (!dalloc(d, d.pub_cnt, 1, err)) return false;   // (DS4_PUB_FOLD's count: zeroed)
+            {   // (DS4_LANE_RESP_DMA=1: a split window's CPU-lane answers copied in on their own stream - run_lane_pipe)
+                const char* e = ds4_env("DS4_LANE_RESP_DMA");
+                resp_dma = e != nullptr && std::atoi(e) != 0 && pk.gguf;
+                if (resp_dma || ((multi_finish || (lane_combine_side && !d.mi)) &&
+                                 pk.gguf && devs.size() == 2 && groups.size() == 1)) {
+                    CK(cudaSetDevice(d.id));
+                    if (!response_stream(d)) {
+                        err = "split decode response stream";
+                        return false;
+                    }
+                }
+                if (resp_dma) {
+                    for (int h = 0; h < 2; ++h) {
+                        if (!(dalloc(d, d.dma_part[h], (size_t) kWin * D, err) && dalloc(d, d.dma_flag[h], kWin, err)))
+                            return false;
+                    }
+                    if (di == 0)
+                        std::fprintf(stderr, "ds4: DS4_LANE_RESP_DMA=1: a split window's CPU-lane answers copied into "
+                                             "the lead GPU's memory beside the other half (%zu KB a device)\n",
+                                     (size_t) 2 * kWin * (D * 4 + 4) / 1024);
+                }
+            }
             if ((decode_trim & 2) && !(dalloc(d, d.qrq8, (size_t) kWin * g.q_lora, err) &&
                                        dalloc(d, d.qrd8, (size_t) kWin * g.q_lora / 32, err)))
                 return false;
@@ -6416,6 +6901,9 @@ struct Model::Impl {
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
             if (g.n_mtp > 0 && (int) di == head_dev && !dalloc(d, d_confv, kWin, err)) return false;
             if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
+                return false;
+            if (spec_bufs() && (int) di == head_dev &&
+                (!dalloc(d, d_specp, kWin, err) || !halloc(h_specp, kWin, err) || !halloc(h_specq_cal, kWin, err)))
                 return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
@@ -8717,6 +9205,22 @@ struct Model::Impl {
             it.roff = c.rr_head;
             c.rr_head += sz;
         }
+        if (c.pf && c.pf_il == l.il && (size_t) e < c.pf_of.size() && c.pf_of[(size_t) e] >= 0) {   // (DS4_PF_CACHE)
+            const int q = c.pf_of[(size_t) e];
+            Chunk::PfSlot& ps = c.pf_slot[(size_t) q];
+            c.pf_of[(size_t) e] = -1;
+            if (ps.state == 3 && ps.il == l.il && ps.e == e && ps.mi == mi) {
+                ps.state = 4;   // (the item's until its copy out is queued)
+                it.pfs = q;
+                it.left.store(0, std::memory_order_relaxed);
+                ++c.pf_hit;
+                ++c.it_ram;
+                return;
+            }
+            ++c.pf_late;   // (not landed yet: read as ever; its own read finishes for nothing)
+            if (ps.state == 1) ps.state = 0;
+            else if (ps.state == 2) ps.stale = true;
+        }
         const bool in_ram = !l.ram.empty() && l.ram[(size_t) e] >= 0;
         if (in_ram && ram_pinned) {   // (DMA'd from where it lies)
             const uint8_t* p = ram_slots[(size_t) l.ram[(size_t) e]];
@@ -8962,7 +9466,8 @@ struct Model::Impl {
     int spec_room(const Chunk& c, const Layer& l) const {
         if (!c.rv) return c.S + c.ring_n;
         const size_t u = align256(unit(member(l, flow_mi(c, l))));
-        return c.S + (int) std::min<size_t>(1u << 20, u > 0 ? c.rr_bytes / u : 0);
+        const size_t rb = c.rr_spec > c.rr_bytes ? c.rr_spec : c.rr_bytes;
+        return c.S + (int) std::min<size_t>(1u << 20, u > 0 ? rb / u : 0);
     }
     void flow_rest(Chunk& c, int k, int il, const std::vector<int>& b, int T) {
         const Layer& l = L[(size_t) il];
@@ -8973,6 +9478,21 @@ struct Model::Impl {
             if (b[(size_t) v + 1] == b[(size_t) v]) ++c.it_spec_unused;
         }
         const bool fcl = flow_cpu_layer(c, l, T);
+        if (c.pf && w4.pf_recent > 0 && T >= w4.pf_min_t) {   // (DS4_PF_RECENT: this slice's picks a row, by expert)
+            const size_t ne = (size_t) g.n_exp, ho = (size_t) il * ne;
+            if (c.pf_hist.size() < (size_t) g.nl * ne) {
+                c.pf_hist.assign((size_t) g.nl * ne, 0.0f);
+                c.pf_hist_on.assign((size_t) g.nl, 0);
+            }
+            const bool had = c.pf_hist_on[(size_t) il] != 0;
+            for (int e : l.host_list) {
+                const int v = vs[e];
+                const float r = (float) (b[(size_t) v + 1] - b[(size_t) v]) / (float) T;
+                float& h = c.pf_hist[ho + (size_t) e];
+                h = had ? 0.5f * h + 0.5f * r : r;
+            }
+            c.pf_hist_on[(size_t) il] = 1;
+        }
         std::vector<uint8_t> cpu;   // (w4pre: the lane's set, DS4_W4_SPLIT's or the thin ones)
         if (fcl && w4.split > 0) w4_cpu_set(c, l, mi, b, cpu);
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
@@ -9296,8 +9816,16 @@ struct Model::Impl {
                 ++c.chk_n;
             }
             // (staging holds the member's gate / up rows only - a read's and, since #377, a copy's)
-            if (it.cps >= 0 ? !flow_copy_parts(l, it.cps, rdst, c.cs)
-                            : !flow_copy(l, it.mi, it.src, false, rdst, c.down, c.cs, it.dpart)) {
+            if (it.pfs >= 0) {   // (DS4_PF_CACHE: landed in the cache - the same bytes, VRAM to VRAM)
+                if (cudaMemcpyAsync(rdst, c.pf_base + (size_t) it.pfs * c.pf_stride, unit(member(l, it.mi)),
+                                    cudaMemcpyDeviceToDevice, c.cs) != cudaSuccess) {
+                    err = std::string("the read-ahead cache's copy: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                c.pf_slot[(size_t) it.pfs].state = 0;   // (free: a later read into it is queued after this copy)
+                it.pfs = -1;
+            } else if (it.cps >= 0 ? !flow_copy_parts(l, it.cps, rdst, c.cs)
+                                   : !flow_copy(l, it.mi, it.src, false, rdst, c.down, c.cs, it.dpart)) {
                 const cudaError_t e = cudaGetLastError();   // (none: the uneven split's member without its down scratch)
                 err = "the flow's copy of layer " + std::to_string(it.il) + " expert " + std::to_string(it.e) + ": " +
                       (e != cudaSuccess ? cudaGetErrorString(e) : "no down scratch for the uneven split's member");
@@ -9307,6 +9835,229 @@ struct Model::Impl {
             if (it.stage >= 0) CK(cudaEventRecord(c.stage_ev[(size_t) it.stage], c.cs));
             c.stream_bytes += (double) unit(member(l, it.mi));
             ++c.n_dma;
+        }
+        if (c.pf && !pf_pump(c, err)) return false;
+        return true;
+    }
+    // (DS4_PF_CACHE) the cache's state at a run's start: its reads of the run before done (their staging is read
+    // again), every slot free
+    bool pf_reset(Chunk& c, std::string& err) {
+        for (int s = 0; s < Chunk::kPfStage; ++s) {
+            if (c.pf_sslot[s] >= 0 && !c.pf_sdma[s])
+                while (c.pf_left[s].load(std::memory_order_acquire) != 0) c.io->wait_any(50);
+            if (c.pf_sdma[s] && c.pf_sev[s] != nullptr) CK(cudaEventSynchronize(c.pf_sev[s]));
+            c.pf_sslot[s] = -1;
+            c.pf_sdma[s] = false;
+        }
+        c.pf_il = -1;
+        c.pf_q.clear();
+        c.pf_issued = c.pf_landed = c.pf_hit = c.pf_late = c.pf_unused = 0;
+        c.va_shares = c.va_rows = 0;
+        c.va_rec = nullptr;
+        if (!c.pf) return true;
+        c.pf_slot.assign((size_t) c.pf_n, Chunk::PfSlot{});
+        int ne = 0;
+        for (const Layer& l : L) ne = std::max(ne, l.n_exp);
+        c.pf_of.assign((size_t) ne, -1);
+        if (c.pf_stage == nullptr || c.pf_sev[0] == nullptr || c.pf_sev[1] == nullptr) {   // (pf_alloc made them)
+            err = "DS4_PF_CACHE: the read-ahead's staging is missing on CUDA" + std::to_string(devs[(size_t) c.dev].id);
+            return false;
+        }
+        return true;
+    }
+    // (DS4_PF_CACHE) the cache's pinned staging and its events, made once - on the main thread (w4_ring_plan, before
+    // the devices start: halloc's bookkeeping is the process's); false: the cache stays off this run
+    bool pf_alloc(Chunk& c, int dev_id) {
+        if (c.pf_stage != nullptr && c.pf_sev[0] != nullptr && c.pf_sev[1] != nullptr) return true;
+        int cur = 0;
+        cudaGetDevice(&cur);
+        std::string err;
+        bool ok = c.pf_stage != nullptr || halloc(c.pf_stage, (size_t) Chunk::kPfStage * c.stage_stride, err);
+        if (ok && cudaSetDevice(dev_id) == cudaSuccess) {
+            for (int s = 0; s < Chunk::kPfStage && ok; ++s)
+                if (c.pf_sev[s] == nullptr && cudaEventCreateWithFlags(&c.pf_sev[s], cudaEventDisableTiming) != cudaSuccess) {
+                    c.pf_sev[s] = nullptr;
+                    ok = false;
+                }
+        } else {
+            ok = false;
+        }
+        if (!ok) {
+            cudaGetLastError();
+            std::fprintf(stderr, "ds4 pf: CUDA%d: the read-ahead's staging could not be made (%s) - DS4_PF_CACHE off\n",
+                         dev_id, err.empty() ? "an event" : err.c_str());
+        }
+        cudaSetDevice(cur);
+        return ok;
+    }
+    // (DS4_PF_CACHE) the cache's reads still running: done before the run ends (their sources and staging outlive them)
+    void pf_drain(Chunk& c) {
+        if (c.io == nullptr) return;
+        for (int s = 0; s < Chunk::kPfStage; ++s)
+            while (c.pf_sslot[s] >= 0 && !c.pf_sdma[s] && c.pf_left[s].load(std::memory_order_acquire) != 0)
+                c.io->wait_any(50);
+    }
+    // (DS4_PF_CACHE) the likely streamed experts of the device's next flow slice (chunk k, layer il, T rows), queued
+    // for the cache: those the profile expects on at least DS4_PF_MIN_ROWS of its rows (the routing's picks a row, by
+    // the slice's top-k), most rows first, at most DS4_PF_MAX and what the cache's free slots hold.  Only where the
+    // prompt path copies them out of RAM through staging (copy_mode, not pinned in place).  The slice before's slots
+    // no item took are free again; its reads still running finish for nothing
+    void pf_plan(Chunk& c, int k, int il, int T) {
+        (void) k;
+        for (int q = 0; q < c.pf_n; ++q) {
+            Chunk::PfSlot& ps = c.pf_slot[(size_t) q];
+            if (ps.state == 3 || ps.state == 1) {
+                if (ps.state == 3) ++c.pf_unused;
+                ps.state = 0;
+            } else if (ps.state == 2) {
+                ps.stale = true;
+            }
+        }
+        c.pf_q.clear();
+        std::fill(c.pf_of.begin(), c.pf_of.end(), -1);
+        c.pf_il = il;
+        if (il < 0) return;   // (no slice after this one)
+        Layer& L0 = L[(size_t) il];
+        if (T < w4.pf_min_t || !copy_mode || cp_dma || L0.host_list.empty() || L0.ram.empty()) return;
+        const int mi = flow_mi(c, L0);
+        const int* vs = member(L0, mi).vs_pin;
+        const uint32_t* pr = (o.expert_cache ? prof : prof_load).data() + (size_t) il * g.n_exp;
+        double sum = 0;
+        for (int e = 0; e < L0.n_exp; ++e) sum += pr[e];
+        if (!(sum > 0)) return;
+        const bool reduced = pp_run.prompt_topk > 0 && pp_run.prompt_topk < L0.k_exp && !L0.mtp &&
+                             il >= pp_run.prompt_topk_from && il <= pp_run.prompt_topk_to;
+        const double picks = (double) (reduced ? pp_run.prompt_topk : L0.k_exp) * T;
+        const double min_rows = w4.pf_min_rows > 0 ? w4.pf_min_rows : 3.0 * std::max(1, pp_run.flow_cpu_max_toks);
+        // (DS4_PF_RECENT: the last slices' own picks a row, where the layer has them, blended in)
+        const size_t ho = (size_t) il * (size_t) g.n_exp;
+        const bool recent = w4.pf_recent > 0 && ho + (size_t) L0.n_exp <= c.pf_hist.size() &&
+                            (size_t) il < c.pf_hist_on.size() && c.pf_hist_on[(size_t) il];
+        std::vector<std::pair<double, int>> cand;
+        for (int e : L0.host_list) {
+            if (vs[e] < L0.pv_n || L0.ram[(size_t) e] < 0) continue;   // (in VRAM, or not a RAM copy)
+            double rows = picks * pr[e] / sum;
+            if (recent) rows = (1.0 - w4.pf_recent) * rows + w4.pf_recent * (double) T * c.pf_hist[ho + (size_t) e];
+            if (rows >= min_rows) cand.push_back({rows, e});
+        }
+        std::stable_sort(cand.begin(), cand.end(),
+                         [](const std::pair<double, int>& a, const std::pair<double, int>& b) { return a.first > b.first; });
+        size_t cap = w4.pf_max > 0 ? (size_t) w4.pf_max : cand.size();
+        size_t j = 0;
+        for (int q = 0; q < c.pf_n && j < cand.size() && j < cap; ++q) {
+            Chunk::PfSlot& ps = c.pf_slot[(size_t) q];
+            if (ps.state != 0) continue;
+            ps.il = il;
+            ps.e = cand[j].second;
+            ps.mi = mi;
+            ps.state = 1;
+            ps.stale = false;
+            c.pf_of[(size_t) ps.e] = q;
+            c.pf_q.push_back(q);
+            ++j;
+        }
+    }
+    // (DS4_PF_CACHE) the cache's reads and copies, from flow_pump: a staging slot read is copied into its cache slot
+    // once the device's own items are all out on the copy stream (the link is the slice's own first); a free staging
+    // slot takes the next queued expert once the device's own items are all read
+    bool pf_pump(Chunk& c, std::string& err) {
+        const size_t end = c.base + c.items.size();
+        for (int s = 0; s < Chunk::kPfStage; ++s) {
+            const int q = c.pf_sslot[s];
+            if (q < 0) continue;
+            Chunk::PfSlot& ps = c.pf_slot[(size_t) q];
+            if (c.pf_sdma[s]) {   // (its copy out of staging done: the staging slot free)
+                const cudaError_t e = cudaEventQuery(c.pf_sev[s]);
+                if (e == cudaErrorNotReady) continue;
+                CK(e);
+                c.pf_sdma[s] = false;
+                c.pf_sslot[s] = -1;
+                continue;
+            }
+            if (c.pf_left[s].load(std::memory_order_acquire) != 0) continue;
+            if (ps.stale || c.pf_bad[s].load(std::memory_order_acquire) || ps.state != 2) {
+                if (ps.state == 2) ps.state = 0;
+                ps.stale = false;
+                c.pf_sslot[s] = -1;
+                continue;
+            }
+            if (c.n_dma < end) continue;   // (the device's own items first)
+            const Layer& l = L[(size_t) ps.il];
+            const uint8_t* src[3];
+            const uint8_t* sb = c.pf_stage + (size_t) s * c.stage_stride;
+            for (int r = 0; r < 3; ++r) {
+                src[r] = sb;
+                sb += flow_region(r);
+            }
+            const bool dpart = down_part && l.nm > 1 && down_part_copy_env() && down_part_copy_ok(l, ps.mi);
+            if (!flow_copy(l, ps.mi, src, false, c.pf_base + (size_t) q * c.pf_stride, c.down, c.cs, dpart)) {
+                const cudaError_t e = cudaGetLastError();
+                err = std::string("the read-ahead cache's copy in: ") + (e != cudaSuccess ? cudaGetErrorString(e) : "failed");
+                return false;
+            }
+            CK(cudaEventRecord(c.pf_sev[s], c.cs));
+            kick(c.cs);
+            c.pf_sdma[s] = true;
+            ps.state = 3;
+            ++c.pf_landed;
+        }
+        if (c.n_read < end) return true;   // (the device's own reads first)
+        IoQueue::Job jobs[3 * kMaxNH];
+        for (int s = 0; s < Chunk::kPfStage && !c.pf_q.empty(); ++s) {
+            if (c.pf_sslot[s] >= 0) continue;
+            int q = -1;
+            while (!c.pf_q.empty() && q < 0) {
+                const int x = c.pf_q.front();
+                c.pf_q.pop_front();
+                if (c.pf_slot[(size_t) x].state == 1) q = x;
+            }
+            if (q < 0) break;
+            Chunk::PfSlot& ps = c.pf_slot[(size_t) q];
+            const Layer& l = L[(size_t) ps.il];
+            const int cs = l.ram[(size_t) ps.e];
+            uint8_t* sb = c.pf_stage + (size_t) s * c.stage_stride;
+            const bool dpart = down_part && l.nm > 1 && down_part_copy_env() && down_part_copy_ok(l, ps.mi);
+            int nj = 0;
+            for (int r = 0; r < 3; ++r) {   // (flow_pump's copy of a RAM item, into the cache's staging)
+                const size_t rb = mx_row_b(l, r);
+                const int per = mx_n(r) / NH;
+                const int lo0 = (int) (mx_read_off(l, ps.mi, r) / rb);
+                const int hi0 = lo0 + (int) (mx_read_len(l, ps.mi, r) / rb);
+                const bool cut = r == 2 && dpart;
+                size_t cpitch = 0, coff = 0, clen = 0;
+                if (cut) down_cut(l, ps.mi, cpitch, coff, clen);
+                for (int X = 0; X < NH; ++X) {
+                    const int lo = std::max(X * per, lo0), hi = std::min((X + 1) * per, hi0);
+                    if (lo >= hi) continue;
+                    IoQueue::Job& j = jobs[nj++];
+                    j = IoQueue::Job{};
+                    j.len = (size_t) (hi - lo) * rb;
+                    j.dst = sb + (size_t) (lo - lo0) * rb;
+                    j.left = &c.pf_left[s];
+                    j.bad = &c.pf_bad[s];
+                    j.mem = ram_part[(size_t) cs][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r] +
+                            (size_t) (lo - X * per) * rb;
+                    if (cut) {
+                        j.cpitch = cpitch;
+                        j.coff = coff;
+                        j.clen = clen;
+                        j.crows = (size_t) (hi - lo);
+                        j.len = j.crows * clen;
+                        j.dst = sb + (size_t) (lo - lo0) * clen;
+                    }
+                }
+                sb += flow_region(r);
+            }
+            if (nj == 0) {
+                ps.state = 0;
+                continue;
+            }
+            c.pf_bad[s].store(false, std::memory_order_relaxed);
+            c.pf_left[s].store(nj, std::memory_order_relaxed);
+            c.pf_sslot[s] = q;
+            ps.state = 2;
+            c.io->push(jobs, nj);
+            ++c.pf_issued;
         }
         return true;
     }
@@ -9331,12 +10082,81 @@ struct Model::Impl {
         flow_rest(c, k, L0.il, b, T);
         const size_t lb = c.spec_begin, le = c.base + c.items.size(), n_lay = le - lb;
         int k2 = 0, il2 = 0;
-        if (flow_next(c, k, L0.il, k2, il2)) flow_spec(c, k2, il2, fl_rows(c, k2, il2));
+        if (flow_next(c, k, L0.il, k2, il2)) {
+            flow_spec(c, k2, il2, fl_rows(c, k2, il2));
+            if (c.pf) pf_plan(c, k2, il2, fl_rows(c, k2, il2));   // (DS4_PF_CACHE)
+        } else if (c.pf) {
+            pf_plan(c, k, -1, 0);   // (no slice after this one: nothing more to read ahead)
+            pf_drain(c);            // (its reads still running end here, within the run)
+        }
         const size_t R = (size_t) c.ring_n;
         // (w4pre, the byte ring: the layer's own parts packed side by side, s_l apart; the batches as before)
         const size_t s_l = c.rv ? align256(unit(vx)) : c.ring_stride;
         const size_t bmax = std::max<size_t>(1, R / 2);
         int v_done = 0;
+        // (DS4_VA_MB) the layer's VRAM shares, [v0, v1) each, as the loop below runs them: one after each batch, the
+        // rest after the last - fixed by the stream alone; va_next: the first share not computed ahead yet
+        struct VaShare {
+            int v0 = 0, v1 = 0;
+            bool ahead = false;
+            std::vector<Chunk::VaRec> rec;
+        };
+        std::vector<VaShare> va_sh;
+        size_t va_next = 0, va_cur = 0;
+        const bool va = c.va_on && c.rv && rh_vt == nullptr && !c.xw.piece && c.n_comp == lb;
+        if (va) {
+            c.va_off = 0;
+            size_t i = c.n_comp;
+            int vd = 0;
+            while (i < le) {
+                const size_t i1 = std::min({le, i + bmax, (i / R + 1) * R});
+                const int vt = (int) ((int64_t) L0.pv_n * (int64_t) (i1 - lb) / (int64_t) std::max<size_t>(1, n_lay));
+                va_sh.push_back({vd, vt, false, {}});
+                vd = vt;
+                i = i1;
+            }
+            va_sh.push_back({vd, L0.pv_n, false, {}});
+        }
+        // a share's pieces: computed ahead into the stash (when it holds them), or added now - in place
+        const auto va_ahead = [&]() -> bool {
+            while (va_next < va_sh.size() && va_sh[va_next].v1 <= va_sh[va_next].v0) ++va_next;
+            if (va_next >= va_sh.size()) return true;
+            VaShare& sh = va_sh[va_next];
+            const size_t rows = (size_t) (b[(size_t) sh.v1] - b[(size_t) sh.v0]);
+            // (each piece's room rounded up: at most one piece a slot, C rows a piece)
+            const size_t need = rows * (size_t) g.dim * sizeof(float) +
+                                ((size_t) (sh.v1 - sh.v0) + 2) * 256;
+            if (c.va_off + need > c.va_bytes) return true;   // (no room: it runs in place)
+            c.va_rec = &sh.rec;
+            const bool ok = run_vram(d, c, L0, vx, vx, b.data(), sh.v0, sh.v1, T, err);
+            c.va_rec = nullptr;
+            if (!ok) return false;
+            sh.ahead = true;
+            ++c.va_shares;
+            c.va_rows += rows;
+            ++va_next;
+            kick(s);
+            return true;
+        };
+        const auto va_run = [&](int v0, int v1) -> bool {
+            if (va && va_cur < va_sh.size() && va_sh[va_cur].v0 == v0 && va_sh[va_cur].v1 == v1) {
+                VaShare& sh = va_sh[va_cur++];
+                if (sh.ahead) {
+                    for (const Chunk::VaRec& r : sh.rec) {
+                        if (c.acc64 != nullptr && chunk_par())
+                            moe_combine_x(c.acc64, r.y, c.pos, c.rw, T, vx.k_exp, r.a, r.a + r.nrows, g.dim, s);
+                        else
+                            moe_combine(c.acc, r.y, c.pos, c.rw, T, vx.k_exp, r.a, r.a + r.nrows, g.dim, s);
+                    }
+                    return true;
+                }
+                if (va_next < va_cur) va_next = va_cur;   // (never ahead of one run in place)
+            } else if (va) {   // (the schedule is the loop's own: out of step, a share computed ahead would be lost)
+                err = "DS4_VA_MB: the VRAM shares are out of step (layer " + std::to_string(L0.il) + ")";
+                return false;
+            }
+            return run_vram(d, c, L0, vx, vx, b.data(), v0, v1, T, err);
+        };
         while (c.n_comp < le) {
             // a batch's bounds are fixed by the stream alone (bmax items, never across the ring's end), never by what
             // has landed: the experts' outputs are summed batch after batch (the VRAM ones' shares between them), so
@@ -9344,6 +10164,7 @@ struct Model::Impl {
             const size_t i0 = c.n_comp, i1 = std::min({le, i0 + bmax, (i0 / R + 1) * R});
             if (!flow_pump(c, err)) return false;
             if (c.n_dma < i1) {   // not all of the batch landed: wait for a read, or for a staging slot's copy
+                if (va && !va_ahead()) return false;   // (DS4_VA_MB: the device works on a later VRAM share meanwhile)
                 const double tw = now_ms();
                 kick(s);
                 if (c.n_read > c.n_dma) c.io->wait_any(500);
@@ -9409,13 +10230,11 @@ struct Model::Impl {
             c.n_comp = i1;
             if (!flow_pump(c, err)) return false;
             const int v_to = (int) ((int64_t) L0.pv_n * (int64_t) (c.n_comp - lb) / (int64_t) std::max<size_t>(1, n_lay));
-            if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, v_to, T, err)
-                        : run_vram(d, c, L0, vx, vx, b.data(), v_done, v_to, T, err)))
+            if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, v_to, T, err) : va_run(v_done, v_to)))
                 return false;
             v_done = v_to;
         }
-        if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, L0.pv_n, T, err)
-                    : run_vram(d, c, L0, vx, vx, b.data(), v_done, L0.pv_n, T, err)))
+        if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, L0.pv_n, T, err) : va_run(v_done, L0.pv_n)))
             return false;
         while (c.base < c.n_comp && c.items.size() > 4096) {   // (done with: read, copied and used)
             flow_unpin(c.items.front());
@@ -9437,6 +10256,7 @@ struct Model::Impl {
     std::vector<uint8_t> cc_xq, cc_hq;
     std::vector<float> cc_hd, cc_yd;
     std::vector<int> cc_tok, cc_off, cc_tcnt, cc_tlist;
+    PromptRows cc_sparse;   // under cc_mu like the other CPU slice scratch
     std::vector<char> cc_need;
     std::vector<float> cc_w;
     // (DS4_FLOW_CPU_MAX_TOKS, flow_cpu_run: exp_mask - the experts to take, mask[e] != 0, in place of every one at a
@@ -9445,7 +10265,7 @@ struct Model::Impl {
     //  layer's k)
     bool chunk_cpu_moe(Chunk& c, const Layer& l, int T, const float* x, const int* ridx, const float* rw, float* out,
                        uint64_t& picks, std::string& err, const uint8_t* exp_mask = nullptr, int k_pick = 0,
-                       bool do_pump = true, std::vector<int>* rows_out = nullptr) {
+                       bool do_pump = true, std::vector<int>* rows_out = nullptr, const int* xmap = nullptr) {
         // (w4pre, DS4_W4_SUM_ROWS: rows_out - the rows with a pick here, ascending; out holds their sums alone, side
         //  by side in that order, each row's the same as it would be at its own place)
         if (rows_out != nullptr) rows_out->clear();
@@ -9508,26 +10328,8 @@ struct Model::Impl {
         const int SB = std::max(kCcSlots, gg::kMxCpuMaxN);
         // XW's thin experts touch at most n_exp * MAX_TOKS rows (3840 at 10). Do not grow
         // the quantized scratch to a whole window when most of its rows have no CPU pick.
-        std::vector<int> compact;
-        int quant_rows = T;
-        if (c.xw.piece && exp_mask) {
-            compact.assign((size_t) T, -1);
-            quant_rows = 0;
-            for (int t : cc_tok)
-                if (compact[(size_t) t] < 0) compact[(size_t) t] = quant_rows++;
-        }
-        cc_xq.resize((size_t) quant_rows * xs + 64);
-        cc_hq.resize((size_t) SB * hs + 64);
-        cc_hd.resize((size_t) SB * FF);
-        cc_yd.resize((size_t) SB * E);
-        uint8_t* const xq = (uint8_t*) (((uintptr_t) cc_xq.data() + 63) & ~(uintptr_t) 63);
-        uint8_t* const hq = (uint8_t*) (((uintptr_t) cc_hq.data() + 63) & ~(uintptr_t) 63);
-        float* const hd = cc_hd.data();
-        float* const yd = cc_yd.data();
-        std::function<void(int)> f[kMaxNH];
-        // each row's input quantized once (the rows with a pick here), over the nodes' pools all
         cc_need.assign((size_t) T, 0);
-        for (int j = 0; j < np; ++j) cc_need[(size_t) cc_tok[(size_t) j]] = 1;
+        for (int t : cc_tok) cc_need[(size_t) t] = 1;
         std::vector<int> orow;   // (w4pre, rows_out: row t's place in out)
         if (rows_out != nullptr) {
             orow.assign((size_t) T, -1);
@@ -9538,16 +10340,50 @@ struct Model::Impl {
                 }
             std::memset(out, 0, rows_out->size() * (size_t) E * sizeof(float));
         }
-        const int njq = (T + NH - 1) / NH;
+        const bool selected = prompt_sparse_rows && rows_out && exp_mask;
+        std::vector<int> xw_rows;
+        int quant_rows = selected ? (int) rows_out->size() : T;
+        if (!selected && c.xw.piece && exp_mask) {
+            xw_rows.assign((size_t) T, -1);
+            quant_rows = 0;
+            for (int t : cc_tok)
+                if (xw_rows[(size_t) t] < 0) xw_rows[(size_t) t] = quant_rows++;
+        }
+        const auto& compact = selected ? orow : xw_rows;
+        cc_xq.resize((size_t) quant_rows * xs + 64);
+        cc_hq.resize((size_t) SB * hs + 64);
+        cc_hd.resize((size_t) SB * FF);
+        cc_yd.resize((size_t) SB * E);
+        uint8_t* const xq = (uint8_t*) (((uintptr_t) cc_xq.data() + 63) & ~(uintptr_t) 63);
+        uint8_t* const hq = (uint8_t*) (((uintptr_t) cc_hq.data() + 63) & ~(uintptr_t) 63);
+        float* const hd = cc_hd.data();
+        float* const yd = cc_yd.data();
+        std::function<void(int)> f[kMaxNH];
+        // each row's input quantized once (the rows with a pick here), over the nodes' pools all
+        std::atomic<bool> xmap_bad{false};   // (DS4_FLOW_X_ROWS: a row read that flow_x_rows did not copy)
+        const int quant_jobs = selected ? quant_rows : T;
+        const int njq = (quant_jobs + NH - 1) / NH;
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
-                const int t = j * NH + X;
-                if (t < T && cc_need[(size_t) t]) {
+                const int index = j * NH + X;
+                if (index >= quant_jobs) return;
+                const int t = selected ? (*rows_out)[index] : index;
+                if (cc_need[(size_t) t]) {
                     const int row = compact.empty() ? t : compact[(size_t) t];
-                    gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * E, E, xq + (size_t) row * xs);
+                    // (DS4_FLOW_X_ROWS: row t where flow_x_rows put it - a row it left out has no pick here)
+                    const int xr = xmap != nullptr ? xmap[(size_t) t] : t;
+                    if (xr < 0) {
+                        xmap_bad.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    gg::iq_cpu_quant(fm.gu_act, x + (size_t) xr * E, E, xq + (size_t) row * xs);
                 }
             };
         run_nodes(njq, f);
+        if (xmap_bad.load()) {
+            err = "DS4_FLOW_X_ROWS: a lane row was not copied (layer " + std::to_string(l.il) + ")";
+            return false;
+        }
         if (!pump()) return false;
         const float lim = g.lim;
         const Q4xLayer* q4l = (q4x_on && (size_t) l.il < q4x_L.size()) ? &q4x_L[(size_t) l.il] : nullptr;
@@ -9645,28 +10481,36 @@ struct Model::Impl {
             sto.clear();
             if (!pump()) return false;
             // out[t] += w y for the batch's picks of row t, in their order (a row a job: no two jobs write one row)
-            cc_tcnt.assign((size_t) T + 1, 0);
-            for (int j = jb0; j < jb0 + ns; ++j) ++cc_tcnt[(size_t) cc_tok[(size_t) j] + 1];
-            for (int t = 0; t < T; ++t) cc_tcnt[(size_t) t + 1] += cc_tcnt[(size_t) t];
-            cc_tlist.resize((size_t) ns);
-            {
+            const bool sparse = prompt_sparse_rows && ns < T / 2;
+            if (sparse) {
+                cc_sparse.group(T, cc_tok.data() + jb0, ns);
+            } else {
+                cc_tcnt.assign((size_t) T + 1, 0);
+                for (int j = jb0; j < jb0 + ns; ++j) ++cc_tcnt[(size_t) cc_tok[(size_t) j] + 1];
+                for (int t = 0; t < T; ++t) cc_tcnt[(size_t) t + 1] += cc_tcnt[(size_t) t];
+                cc_tlist.resize((size_t) ns);
                 std::vector<int> fill(cc_tcnt.begin(), cc_tcnt.end() - 1);
                 for (int j = jb0; j < jb0 + ns; ++j) cc_tlist[(size_t) fill[(size_t) cc_tok[(size_t) j]]++] = j;
             }
+            const int jobs = sparse ? (int) cc_sparse.rows.size() : T;
             for (int X = 0; X < NH; ++X)
                 f[X] = [&, X](int j) {
-                    const int t = j * NH + X;
-                    if (t >= T) return;
+                    const int index = j * NH + X;
+                    if (index >= jobs) return;
+                    const int t = sparse ? cc_sparse.rows[index] : index;
                     if (!orow.empty() && orow[(size_t) t] < 0) return;   // (w4pre: no pick of this row here)
                     float* o = out + (size_t) (orow.empty() ? t : orow[(size_t) t]) * E;
-                    for (int q = cc_tcnt[(size_t) t]; q < cc_tcnt[(size_t) t + 1]; ++q) {
-                        const int pj = cc_tlist[(size_t) q];
+                    const auto add_pick = [&](int pj) {
                         const float w = cc_w[(size_t) pj];
                         const float* y = yd + (size_t) (pj - jb0) * E;
                         for (int i = 0; i < E; ++i) o[i] += w * y[i];
-                    }
+                    };
+                    if (sparse) {
+                        for (int q = cc_sparse.head[t]; q >= 0; q = cc_sparse.next[q]) add_pick(jb0 + q);
+                    } else
+                        for (int q = cc_tcnt[t]; q < cc_tcnt[t + 1]; ++q) add_pick(cc_tlist[q]);
                 };
-            run_nodes(njq, f);
+            run_nodes((jobs + NH - 1) / NH, f);
             a = b;
         }
         picks = (uint64_t) np;
@@ -9715,6 +10559,62 @@ struct Model::Impl {
     // experts launched first, then (the first member alone - it adds the whole experts' sums, the others none, and
     // the group's all-reduce adds the members) the streamed ones on the CPU lane meanwhile, their sum sent up and
     // added into acc (acc64 with DS4_LANE_PARITY's exact sum: moe_x_finish adds it after)
+    // (w4pre) the streamed experts by member mi's own slots - a mask, not L0's slots, which are member 0's (empty for
+    // member 0: L0's own)
+    std::vector<uint8_t> lane_own(const Layer& L0, int mi) const {
+        std::vector<uint8_t> own;
+        if (mi != 0) {
+            own.assign((size_t) L0.n_exp, 0);
+            const Layer& x = member(L0, mi);
+            for (int e = 0; e < L0.n_exp; ++e) own[(size_t) e] = x.vs_pin[e] >= L0.pv_n ? 1 : 0;
+        }
+        return own;
+    }
+    // (w4pre, DS4_W4_LANE_EARLY) chunk_cpu_run's lane (chunk_cpu_moe on the inputs read back into c.cc_*, member mi's
+    // own experts, k_pick picks a row, the rows' form sr) on a thread of its own, from now: it waits for lane_ev, then
+    // computes without pumping the stream (that thread's: layer_chunk's, and chunk_cpu_run's while it waits).  No
+    // thread to be had, or no room: chunk_cpu_run computes it as before
+    void lane_early_start(Chunk& c, Layer& L0, int mi, int T, int k_pick, bool sr) {
+        if (T > c.cc_cap || c.cc_out == nullptr || c.cc_x == nullptr) return;
+        if (c.early == nullptr) c.early = std::make_unique<Chunk::EarlyLane>();
+        Chunk::EarlyLane& e = *c.early;
+        if (e.th.joinable()) e.th.join();
+        e.on = false;
+        e.ok = false;
+        e.sr = sr;
+        e.picks = 0;
+        e.ms = 0;
+        e.err.clear();
+        e.rows.clear();
+        e.done.store(false, std::memory_order_relaxed);
+        std::vector<uint8_t> own = lane_own(L0, mi);
+        const int dev_id = devs[(size_t) c.dev].id;
+        try {
+            e.th = std::thread([this, &c, &L0, T, k_pick, sr, dev_id, own = std::move(own)]() {
+                Chunk::EarlyLane& x = *c.early;
+                const double t0 = now_ms();
+                try {
+                    cudaSetDevice(dev_id);
+                    if (cudaEventSynchronize(c.lane_ev) != cudaSuccess)
+                        throw std::runtime_error("the CPU lane's inputs did not land");
+                    x.ok = chunk_cpu_moe(c, L0, T, c.cc_x, c.cc_ridx, c.cc_rw, c.cc_out, x.picks, x.err,
+                                         own.empty() ? nullptr : own.data(), k_pick, false, sr ? &x.rows : nullptr);
+                } catch (const std::exception& ex) {
+                    x.ok = false;
+                    x.err = std::string("DS4_W4_LANE_EARLY: the prompt path's CPU-lane slice: ") + ex.what();
+                }
+                x.ms = now_ms() - t0;
+                x.done.store(true, std::memory_order_release);
+            });
+            e.on = true;
+        } catch (const std::system_error&) {
+            e.on = false;   // (chunk_cpu_run: as before)
+            return;
+        }
+        if (!le_said.exchange(true))
+            std::fprintf(stderr, "ds4: prompt chunks: DS4_W4_LANE_EARLY: a CPU-lane slice's lane starts as its inputs are "
+                                 "queued back (first: layer %d, %d rows)\n", L0.il, T);
+    }
     bool chunk_cpu_run(Dev& d, Chunk& c, Layer& L0, int mi, int T, const std::vector<int>& b, bool xsum,
                        std::string& err, int k_pick = 0) {
         cudaStream_t s = d.st;
@@ -9733,25 +10633,48 @@ struct Model::Impl {
                          pp_run.chunk_cpu_max, L0.il, T);
         const double t0 = now_ms();
         uint64_t picks = 0;
-        if (c.lane_pending) CK(cudaEventSynchronize(c.lane_ev));   // (w4pre, DS4_W4_LANE_SIDE: the inputs landed)
-        // (w4pre: the streamed experts by this member's own slots - a mask, not L0's slots, which are member 0's)
-        std::vector<uint8_t> own;
-        if (mi != 0) {
-            own.assign((size_t) L0.n_exp, 0);
-            const Layer& x = member(L0, mi);
-            for (int e = 0; e < L0.n_exp; ++e) own[(size_t) e] = x.vs_pin[e] >= L0.pv_n ? 1 : 0;
-        }
         std::vector<int> rows;
         const bool sr = w4.sum_rows && !xsum;
-        if (!chunk_cpu_moe(c, L0, T, c.cc_x, c.cc_ridx, c.cc_rw, c.cc_out, picks, err, own.empty() ? nullptr : own.data(),
-                           k_pick, true, sr ? &rows : nullptr))
+        Chunk::EarlyLane* el = c.early != nullptr && c.early->on ? c.early.get() : nullptr;
+        if (el != nullptr && el->sr != sr) {   // (never: the same terms decided both)
+            if (el->th.joinable()) el->th.join();
+            el->on = false;
+            err = "DS4_W4_LANE_EARLY: the early lane's row form differs from the slice's (layer " + std::to_string(L0.il) +
+                  ")";
             return false;
-        c.cc_ms += now_ms() - t0;
+        }
+        if (el != nullptr) {   // (w4pre, DS4_W4_LANE_EARLY: its thread's outcome; the stream's copies pumped meanwhile)
+            while (!el->done.load(std::memory_order_acquire)) {
+                if (!flow_pump(c, err)) return false;   // (layer_chunk's EarlyJoin joins the thread)
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            el->th.join();
+            el->on = false;
+            if (!el->ok) {
+                err = el->err.empty() ? "DS4_W4_LANE_EARLY: the CPU lane failed (layer " + std::to_string(L0.il) + ")"
+                                      : el->err;
+                return false;
+            }
+            picks = el->picks;
+            rows.swap(el->rows);
+            c.cc_ms += el->ms;
+            ++c.cc_early;
+            c.cc_wait_ms += now_ms() - t0;
+        } else {
+            if (c.lane_pending) CK(cudaEventSynchronize(c.lane_ev));   // (w4pre, DS4_W4_LANE_SIDE: the inputs landed)
+            // (w4pre: the streamed experts by this member's own slots - a mask, not L0's slots, which are member 0's)
+            const std::vector<uint8_t> own = lane_own(L0, mi);
+            if (!chunk_cpu_moe(c, L0, T, c.cc_x, c.cc_ridx, c.cc_rw, c.cc_out, picks, err,
+                               own.empty() ? nullptr : own.data(), k_pick, true, sr ? &rows : nullptr))
+                return false;
+            c.cc_ms += now_ms() - t0;
+            c.cc_wait_ms += now_ms() - t0;
+        }
         ++c.cc_layers;
         c.cc_picks += picks;
         st.cpu_experts += (int64_t) picks;
         if (picks == 0) return true;
-        if (sr) return w4_sum_rows(d, c, rows, err);   // (w4pre, DS4_W4_SUM_ROWS: the rows with picks alone)
+        if (sr) return w4_sum_rows(d, c, rows, T, err);   // (w4pre, DS4_W4_SUM_ROWS: the rows with picks alone)
         // (c.y: the VRAM sets' scratch before it on the stream, the all-reduce's after)
         for (int r = 0; r < T; r += c.C) {
             const size_t off = (size_t) r * g.dim, n = (size_t) std::min(T - r, c.C) * g.dim;
@@ -9791,26 +10714,32 @@ struct Model::Impl {
     }
     // (w4pre, DS4_W4_SUM_ROWS) the CPU lane's sums of its rows with picks (cc_out, side by side in rows' order) added
     // into acc at their rows: one copy of them and of their row ids, one scatter-add - each row's adds the ones the
-    // whole copy made (a row without picks added 0.0f there: unchanged, but a -0.0f in acc stayed -0.0f here)
-    bool w4_sum_rows(Dev& d, Chunk& c, const std::vector<int>& rows, std::string& err) {
+    // whole copy made; the rows without picks get + 0.0f on the device, as the whole copy's zero rows gave them (a
+    // -0.0f in acc becomes +0.0f there too): bit-identical to the whole copy, without its T x dim floats over the link
+    bool w4_sum_rows(Dev& d, Chunk& c, const std::vector<int>& rows, int T, std::string& err) {
         cudaStream_t s = d.st;
         const int D = g.dim, n = (int) rows.size();
         if (n == 0) return true;
-        if (c.sum_idx_cap < n) {
+        if (c.sum_idx_cap < std::max(n, T)) {
             if (c.sum_idx_pin != nullptr) {
                 CK(cudaStreamSynchronize(s));
                 cudaFreeHost(c.sum_idx_pin);
                 cudaFree(c.sum_idx_dev);
+                if (c.sum_has_dev != nullptr) cudaFree(c.sum_has_dev);
                 c.sum_idx_pin = nullptr;
                 c.sum_idx_dev = nullptr;
+                c.sum_has_dev = nullptr;
             }
-            const int cap = std::max(n, std::max(c.cc_cap, 4096));
+            const int cap = std::max(std::max(n, T), std::max(c.cc_cap, 4096));
             if (cudaMallocHost((void**) &c.sum_idx_pin, (size_t) cap * 4) != cudaSuccess ||
-                cudaMalloc((void**) &c.sum_idx_dev, (size_t) cap * 4) != cudaSuccess) {
+                cudaMalloc((void**) &c.sum_idx_dev, (size_t) cap * 4) != cudaSuccess ||
+                cudaMalloc((void**) &c.sum_has_dev, (size_t) cap) != cudaSuccess) {
                 cudaGetLastError();
                 if (c.sum_idx_pin != nullptr) cudaFreeHost(c.sum_idx_pin);
+                if (c.sum_idx_dev != nullptr) cudaFree(c.sum_idx_dev);
                 c.sum_idx_pin = nullptr;
                 c.sum_idx_dev = nullptr;
+                c.sum_has_dev = nullptr;
                 c.sum_idx_cap = 0;
                 err = "DS4_W4_SUM_ROWS: no room for the CPU lane's row ids";
                 return false;
@@ -9823,6 +10752,15 @@ struct Model::Impl {
         std::memcpy(c.sum_idx_pin, rows.data(), (size_t) n * 4);
         CK(cudaMemcpyAsync(c.sum_idx_dev, c.sum_idx_pin, (size_t) n * 4, cudaMemcpyHostToDevice, s));
         CK(cudaEventRecord(c.sum_ev, s));
+        if (T > c.sum_idx_cap) {
+            err = "DS4_W4_SUM_ROWS: " + std::to_string(T) + " rows past the row flags' room";
+            return false;
+        }
+        CK(cudaMemsetAsync(c.sum_has_dev, 0, (size_t) T, s));
+        w4_mark_rows<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(c.sum_has_dev, c.sum_idx_dev, n);
+        CK(cudaGetLastError());
+        w4_zero_add_rows<<<dim3((unsigned) ((D + 255) / 256), (unsigned) T), 256, 0, s>>>(c.acc, c.sum_has_dev, D, 0.0f);
+        CK(cudaGetLastError());
         const int strip = std::max(1, c.C);
         for (int r0 = 0; r0 < n; r0 += strip) {
             const int nr = std::min(strip, n - r0);
@@ -9832,6 +10770,66 @@ struct Model::Impl {
             CK(cudaGetLastError());
         }
         kick(s);
+        return true;
+    }
+    // (DS4_FLOW_X_ROWS) the lane's input rows of a hybrid layer: once ridx is back (lane_ev), the rows with a pick of
+    // a thin expert (mask) - chunk_cpu_moe's own terms (its KP picks, weight not 0) - gathered on the side stream
+    // into xg, kXRows a time, and copied to the front of cc_x; xmap[t] its place there (-1: not copied).  The same
+    // FP32 values the whole copy gave; lane_ev after the last copy, so the stream still waits for them before it
+    // writes x again.  No room for xg: the whole copy, as before (xmap empty)
+    static constexpr int kXRows = (int) (sizeof(Gather::src) / sizeof(int));
+    bool flow_x_rows(Dev& d, Chunk& c, const Layer& L0, const std::vector<uint8_t>& mask, int T, int k_pick,
+                     std::vector<int>& xmap, std::string& err) {
+        const int D = g.dim;
+        const cudaStream_t ls = c.lane_s;
+        CK(cudaEventSynchronize(c.lane_ev));   // (ridx and rw landed)
+        if (c.xg == nullptr && !c.xg_failed) {
+            const cudaError_t me = cudaMalloc((void**) &c.xg, (size_t) kXRows * D * sizeof(float));
+            if (me != cudaSuccess) {
+                c.xg = nullptr;
+                if (me != cudaErrorMemoryAllocation) {   // (an earlier error, not the room: the run fails as it would)
+                    err = std::string("DS4_FLOW_X_ROWS: ") + cudaGetErrorString(me);
+                    return false;
+                }
+                cudaGetLastError();
+                c.xg_failed = true;
+                std::fprintf(stderr, "ds4: DS4_FLOW_X_ROWS: no room for its %d rows on CUDA%d - the whole copy there\n",
+                             kXRows, d.id);
+            }
+        }
+        if (c.xg == nullptr) {
+            CK(cudaMemcpyAsync(c.cc_x, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, ls));
+            dma_add(d.id, 1, (size_t) T * D * 4);
+            CK(cudaEventRecord(c.lane_ev, ls));
+            kick(ls);
+            xmap.clear();
+            return true;
+        }
+        xmap.assign((size_t) T, -1);
+        std::vector<int> rows;
+        const int KP = k_pick > 0 ? std::min(k_pick, kPicks) : L0.k_exp;   // (chunk_cpu_moe's picks, its terms)
+        for (int t = 0; t < T; ++t)
+            for (int p = 0; p < KP; ++p) {
+                const int e = c.cc_ridx[(size_t) t * kPicks + p];
+                if (e >= 0 && e < L0.n_exp && c.cc_rw[(size_t) t * kPicks + p] != 0.0f && (size_t) e < mask.size() &&
+                    mask[(size_t) e]) {
+                    xmap[(size_t) t] = (int) rows.size();
+                    rows.push_back(t);
+                    break;
+                }
+            }
+        for (size_t r0 = 0; r0 < rows.size(); r0 += (size_t) kXRows) {
+            const int nr = (int) std::min(rows.size() - r0, (size_t) kXRows);
+            Gather gt{};
+            for (int i = 0; i < nr; ++i) gt.src[i] = rows[r0 + (size_t) i];
+            gather_rows(c.x, gt, nr, D, c.xg, ls);
+            CK(cudaGetLastError());
+            CK(cudaMemcpyAsync(c.cc_x + r0 * (size_t) D, c.xg, (size_t) nr * D * 4, cudaMemcpyDeviceToHost, ls));
+            dma_add(d.id, 1, (size_t) nr * D * 4);   // DS4_DSTEST_DMA_TRACE: CPU lane's input, D2H
+        }
+        CK(cudaEventRecord(c.lane_ev, ls));
+        kick(ls);
+        (void) err;
         return true;
     }
     bool flow_cpu_run(Dev& d, Chunk& c, Layer& L0, int mi, int k, int T, const std::vector<int>& b, bool xsum,
@@ -9850,6 +10848,8 @@ struct Model::Impl {
                          mi, L0.il, k, T, c.n_spec, count, (unsigned long long) hash);
         }
         if (mi != lane_mi(L0)) return flow_layer(d, c, L0, mi, k, T, b, err);
+        const bool xrp = c.xrows_pending;
+        c.xrows_pending = false;
         std::vector<uint8_t> mask;
         const int n_cpu = flow_cpu_mask(c, L0, mi, b, mask);
         if (n_cpu == 0) return flow_layer(d, c, L0, mi, k, T, b, err);
@@ -9860,6 +10860,8 @@ struct Model::Impl {
                   std::to_string(L0.il) + ")";
             return false;
         }
+        std::vector<int> xmap;   // (DS4_FLOW_X_ROWS: row t's place in cc_x; empty: every row at its own)
+        if (xrp && !flow_x_rows(d, c, L0, mask, T, k_pick, xmap, err)) return false;
         struct Lane {
             bool ok = false;
             uint64_t picks = 0;
@@ -9873,7 +10875,7 @@ struct Model::Impl {
                 if (c.lane_pending && cudaEventSynchronize(c.lane_ev) != cudaSuccess)
                     throw std::runtime_error("the CPU lane's inputs did not land");
                 ln.ok = chunk_cpu_moe(c, L0, T, c.cc_x, c.cc_ridx, c.cc_rw, c.cc_out, ln.picks, ln.err, mask.data(),
-                                      k_pick, false, sr ? &rows : nullptr);
+                                      k_pick, false, sr ? &rows : nullptr, xmap.empty() ? nullptr : xmap.data());
             } catch (const std::exception& ex) {
                 ln.ok = false;
                 ln.err = std::string("the prompt path's CPU-lane experts: ") + ex.what();
@@ -9881,6 +10883,7 @@ struct Model::Impl {
             ln.ms = now_ms() - t0;
         };
         bool ok = true;
+        double tf1 = now_ms(), pp_fl = 0;
         {
             std::thread th;
             struct Join {   // (every way out: the lane's thread joined before its state goes)
@@ -9894,7 +10897,15 @@ struct Model::Impl {
             } catch (const std::system_error&) {
                 lane();   // (no thread: the lane first, then the flow - the same sums)
             }
+            const double tf0 = now_ms();
             ok = flow_layer(d, c, L0, mi, k, T, b, err);
+            tf1 = now_ms();
+            pp_fl = tf1 - tf0;
+        }
+        if (pp_prof && d.id >= 0 && d.id < 2) {   // (DS4_PP_PROF: who waits for whom on a hybrid layer)
+            pp_host_ms[d.id][4] += pp_fl;
+            pp_host_ms[d.id][5] += now_ms() - tf1;
+            pp_host_ms[d.id][6] += ln.ms;
         }
         if (!ok) return false;
         if (!ln.ok) {
@@ -9911,7 +10922,7 @@ struct Model::Impl {
         c.cc_picks += ln.picks;
         st.cpu_experts += (int64_t) ln.picks;
         if (ln.picks == 0) return true;
-        if (sr) return w4_sum_rows(d, c, rows, err);   // (w4pre, DS4_W4_SUM_ROWS: the rows with picks alone)
+        if (sr) return w4_sum_rows(d, c, rows, T, err);   // (w4pre, DS4_W4_SUM_ROWS: the rows with picks alone)
         // (c.y: flow_layer's sets' scratch before it on the stream, the all-reduce's after; in strips of c.C rows)
         cudaStream_t s = d.st;
         const int D = g.dim, strip = std::max(1, c.C);
@@ -9957,6 +10968,17 @@ struct Model::Impl {
                 write_bc64_kernel<<<1, 64, 0, d.st>>>(c.xw.bounds, bp, 2);
                 max_rows = nrows;
             }
+            // (DS4_VA_MB: a piece computed ahead - its output into the stash, its add recorded for later)
+            float* const va_y_save = c.y;
+            if (nrows > 0 && c.va_rec != nullptr) {
+                c.y = c.va_base + c.va_off / sizeof(float);
+                c.va_off += ((size_t) nrows * D * sizeof(float) + 255) & ~(size_t) 255;
+            }
+            struct VaBack {
+                Chunk& c;
+                float* y;
+                ~VaBack() { c.y = y; }
+            } va_back{c, va_y_save};
             if (nrows > 0) {
                 x3::SetArgs sa;
 #if defined(MAYA_USE_HIP)
@@ -10073,7 +11095,9 @@ struct Model::Impl {
                     std::fwrite(yv.data(), 4, yv.size(), dump_y);
                     std::fflush(dump_y);
                 }
-                if (c.acc64 != nullptr && chunk_par())
+                if (c.va_rec != nullptr)   // (DS4_VA_MB: added where the share would have run)
+                    c.va_rec->push_back({a, nrows, c.y});
+                else if (c.acc64 != nullptr && chunk_par())
                     moe_combine_x(c.acc64, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
                 else
                     moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
@@ -14936,7 +15960,17 @@ struct Model::Impl {
     // (eg_pre) the rows read ahead, waited for and into the row cache (before any run of chunks, a prompt's end)
     void eg_ahead_end() {
         if (!eg_pre) return;
+        const bool trace = eg_pre->submitted >= 0;
+        const double join = trace ? now_ms() : 0;
+        const bool ready = trace && !eg_hint_pending();
         for (auto& b : eg_pre->b) eg_finish(*b, false);
+        if (trace) {
+            long long reads = 0;
+            for (const auto& b : eg_pre->b) reads += b->io_reads;
+            std::fprintf(stderr, "ds4: decode_hint slot=%d lookups=%lld reads=%lld issue_ms=%.2f lead_ms=%.2f "
+                                 "ready=%d join_ms=%.2f\n", eg_pre->seq, (long long) eg_pre->lookups, reads,
+                         eg_pre->issue_ms, join - eg_pre->submitted, int(ready), now_ms() - join);
+        }
         eg_pre.reset();
     }
     // A speculative batch never delays a different prompt. Reap completed hints opportunistically.
@@ -14946,7 +15980,7 @@ struct Model::Impl {
             if (b->left.load(std::memory_order_acquire)) return true;
         return false;
     }
-    void hint_tokens(int64_t at, const int* ids, int n) {
+    void hint_tokens(int64_t at, const int* ids, int n, bool beside_decode) {
         if (!eg_hint || !ids || n <= 0 || at < 0 || at >= o.max_context || pk.eg_layers <= 0 ||
             !eg_cache.capacity() || !imgs.empty() || chunk <= 0 || part_srv || part_link()) return;
         if (eg_pre) {
@@ -14956,7 +15990,12 @@ struct Model::Impl {
             eg_ahead_end();
         }
         const int64_t first = std::max<int64_t>(0, at - (pk.eg_ngram - 1));
+        const double start = beside_decode ? now_ms() : 0;
         eg_ahead_tokens(sq_bound, at, ids + first, std::min(n, chunk), first, pos);
+        if (beside_decode && eg_pre) {
+            eg_pre->submitted = now_ms();
+            eg_pre->issue_ms = eg_pre->submitted - start;
+        }
     }
     // the chunked prompt path: rows of Engram layer `only` into dst, now (a helper thread, a chunk ahead)
     void engram_rows(int64_t p0, int T, int only, uint8_t* dst, bool account = true, bool low = false) {
@@ -20557,6 +21596,8 @@ struct Model::Impl {
         unsigned next = 1;
         rtrace_open();
         ds4_lane_pipe::Sharing sharing;
+        ds4_lane_pipe::HalfShare half_share;
+        std::vector<ds4_lane_pipe::HalfShare::Layer> half_seen(half_share_stats ? L.size() : 0);
         auto report_sharing = [&] {
             std::fprintf(stderr, "ds4: lane_pipe requests=%lld picks=%lld distinct=%lld shared=%lld "
                                  "entries=%lld split_entries=%lld\n", sharing.requests, sharing.picks,
@@ -20634,6 +21675,17 @@ struct Model::Impl {
                 Layer& l = L[(size_t) li];
                 uint32_t* pr = prof.data() + (size_t) li * g.n_exp;
                 ents.clear();
+                if (half_share_stats && (tag.cut == -2 || tag.cut == -1)) {   // (raw routing, before any skip)
+                    auto& hl = half_seen[(size_t) li];
+                    const bool second = tag.cut == -1;
+                    half_share.add(hl, second, next, l.n_exp, T, l.k_exp, &r.ids[0][0], kPicks,
+                                   [&](int e) { return l.slot[(size_t) e] >= 0; });
+                    if (second && half_share.pairs && half_share.pairs % 1024 == 0)
+                        std::fprintf(stderr, "ds4: half_share pairs=%lld vram_a=%lld vram_b=%lld vram_both=%lld "
+                                     "cpu_a=%lld cpu_b=%lld cpu_both=%lld\n", half_share.pairs, half_share.vram[0],
+                                     half_share.vram[1], half_share.vram_both, half_share.cpu[0], half_share.cpu[1],
+                                     half_share.cpu_both);
+                }
                 // lookahead: the guesses made for this layer (when they are for this request), counted on decode
                 const uint8_t* fl = T == 1 && !ahead_for.empty() && ahead_for[(size_t) li] == next
                                         ? ahead_fl.data() + (size_t) li * 1024 : nullptr;
@@ -22170,9 +23222,10 @@ struct Model::Impl {
         }
         return true;
     }
-    bool mv_n(Dev& d, x3::MvJob* j, int n, std::string& err, const gg::PreQ8* pre = nullptr) {
+    bool mv_n(Dev& d, x3::MvJob* j, int n, std::string& err, const gg::PreQ8* pre = nullptr, cudaStream_t s = nullptr) {
+        if (s == nullptr) s = d.st;
         for (int a = 0; a < n; a += x3::kMaxMvJobs)
-            if (!mv_any(j + a, std::min(x3::kMaxMvJobs, n - a), d.st, pre)) {
+            if (!mv_any(j + a, std::min(x3::kMaxMvJobs, n - a), s, pre)) {
                 err = "exl3 mv failed";
                 return false;
             }
@@ -22205,11 +23258,13 @@ struct Model::Impl {
     }
     // the shared expert's swiglu on d.sg / d.su (rows of FF) and its down GEMV into d.sh_out: DS4_DECODE_TRIM 1 rounds
     // the swiglu's output to int8 where it is made, for the GEMV (swiglu_q8, PreQ8); else as before
-    bool shared_down(Dev& d, const Layer& l, int T, int FF, std::string& err) {
+    // (s null: d.st; TLLX_LIVE_shared_side: d.sx)
+    bool shared_down(Dev& d, const Layer& l, int T, int FF, std::string& err, cudaStream_t s = nullptr) {
+        if (s == nullptr) s = d.st;
         const bool q8 = (decode_trim & 1) && FF % 32 == 0 && T <= kWin && d.shq8 != nullptr;
         gg::PreQ8 pq;
         if (q8) {
-            if (!swiglu_q8(d.sg, d.su, T * FF, g.lim, d.sh, d.shq8, d.shd8, d.st)) {
+            if (!swiglu_q8(d.sg, d.su, T * FF, g.lim, d.sh, d.shq8, d.shd8, s)) {
                 err = "DS4_DECODE_TRIM: swiglu_q8 refused";
                 return false;
             }
@@ -22219,9 +23274,9 @@ struct Model::Impl {
             pq.k = FF;
             pq.rows = T;
         } else
-            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, d.st);
+            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
         x3::MvJob j = job(l.s2, d.sh, d.sh_out, T, FF, g.dim);
-        return mv_n(d, &j, 1, err, q8 ? &pq : nullptr);
+        return mv_n(d, &j, 1, err, q8 ? &pq : nullptr, s);
     }
     // (DS4_HC_FUSE) hc_split_pre_norm's arguments for layer l's attention (ffn false) or FFN: its split weights and
     // norm, the model's constants, these buffers (a decoded token's)
@@ -22317,7 +23372,7 @@ struct Model::Impl {
 
     bool draft(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, float temperature, float top_p,
                int top_k, float min_p, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min,
-               int min_n, const DraftTail& need_more = {}) {
+               int min_n, const DraftTail& need_more = {}, bool full = false) {
         if (part_link())
             return part_draft(y, out, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, conf_min,
                               cum_min, min_n);
@@ -22327,7 +23382,9 @@ struct Model::Impl {
         //  where it starts with the drafter's first draft: the argmax there too, so that choice hangs on no draw and
         //  the lookup works beside DS4_DSPARK_SAMPLE=1 as without it.  Which rounds those are follows from the tokens
         //  written so far alone, so every token is still the model's own draw)
-        drafts_q = temperature > 0.0f && sample_drafts && pen_n <= 0 && min_n <= 0;
+        // Full blocks never compete with a lookup. The target still applies its
+        // penalties and bias in verify(), independently of this proposal q.
+        drafts_q = temperature > 0.0f && (full || (sample_drafts && pen_n <= 0 && min_n <= 0));
         dq_temp = temperature;
         dq_top_p = top_p;
         dq_top_k = top_k;
@@ -22337,7 +23394,7 @@ struct Model::Impl {
         const int DB = g.d_block;
         // (DS4_DSPARK_CHAIN=2: the first block's KV rows kept for a second block - its members' buffers on the first
         //  such round; none to be had: no second block, said once)
-        const int chain = dspark_chain;
+        const int chain = full ? 0 : dspark_chain;
         const bool chain2 = chain >= 2 && DB > 0 && DB <= g.win && 2 * DB + 1 <= kWin && dchain_bufs();
         bool ok;
         dchain_bad.store(false, std::memory_order_release);
@@ -22386,6 +23443,7 @@ struct Model::Impl {
             }
         }
         pp_mark(11);
+        std::fill(solo_qs, solo_qs + kWin, 0.0f);   // (MAYA_DS4_DSPARK_QCAL: asked for this block only)
         if (!ok) drafts_q = false;
         if (max_drafts > 0 && (int) out.size() > max_drafts) {
             out.resize((size_t) max_drafts);
@@ -22655,7 +23713,7 @@ struct Model::Impl {
         sp.temperature = 0.0f;
         if (drafts_q) {   // the request's own chain: draft i drawn as the model's token i would be (verify's counter + i)
             sp.greedy = false;
-            sp.temperature = dq_temp * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
+            sp.temperature = dq_temp * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);   // (row scales: picks below)
             sp.top_p = dq_top_p;
             sp.top_k = dq_top_k;
             sp.min_p = dq_min_p;
@@ -22668,6 +23726,13 @@ struct Model::Impl {
                 else markov_add(row, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
                 if (drafts_q) {
                     sp.counter = dq_counter + (uint64_t) (counter_off + i);
+                    // (MAYA_DS4_DSPARK_QCAL: a calibrated scale for this row, decided before the draw; the stored q is
+                    //  the one drawn from, so verify's rule stays exact)
+                    const int qi = counter_off + i;
+                    const float qs = qi < kWin && solo_qs[qi] > 0.0f ? solo_qs[qi] : q_default();
+                    sp.temperature = qi < kWin && solo_qs[qi] > 0.0f ? dq_temp * solo_qs[qi]
+                                                                     : dq_temp * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
+                    if (qi < kWin) dq_scale[qi] = qs;
                     maya::kernels::sample_draft(hd.logits + (size_t) i * V, 1, V, sp, d_specq + counter_off + i,
                                                 d_ints + i + 1, hd.st);
                 } else
@@ -22779,11 +23844,11 @@ struct Model::Impl {
     // [y, noise x (block - 1)] at its own positions; the n blocks' rows through the DSpark blocks together - each
     // block's rows attending to its own conversation's drafter ring and to its own block (step_multi's rows, a run a
     // conversation) - and the trunk's head for all of them; then each conversation's markov chain and confidences, as
-    // draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself is not used here:
-    // one conversation drafts exactly as before.
-    bool can_draft_multi(const int* sv, int n) const {
+    // draft_() makes them for one. Adaptive windows use argmax. A full
+    // window can have just one drafter beside other non-drafting slots.
+    bool can_draft_multi(const int* sv, int n, bool full = false) const {
         const int T = g.d_block;
-        if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 ||
+        if (g.n_mtp == 0 || sqs.empty() || n < (full ? 1 : 2) || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 ||
             dump_d != nullptr || lend_broken)
             return false;
         for (int c = 0; c < n; ++c) {
@@ -22794,17 +23859,17 @@ struct Model::Impl {
         return true;
     }
     bool draft_multi(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                     std::vector<std::vector<float>>& conf, std::string& err) {
+                     std::vector<std::vector<float>>& conf, std::string& err, const FullDraft* full = nullptr) {
         out.assign((size_t) std::max(0, n), {});
         conf.assign((size_t) std::max(0, n), {});
-        if (!can_draft_multi(sv, n)) {
+        if (!can_draft_multi(sv, n, full != nullptr)) {
             err = "draft_multi: these conversations do not draft in one pass";
             return false;
         }
         const double t0 = now_ms();
         drafts_q = false;
         seq_park();   // (every conversation's position in sqs)
-        const bool ok = draft_multi_(sv, ys, n, out, conf, err);
+        const bool ok = draft_multi_(sv, ys, n, out, conf, err, full);
         seq_unpark();
         for (int c = 0; c < n && max_drafts > 0; ++c)
             if ((int) out[(size_t) c].size() > max_drafts) {
@@ -22816,7 +23881,7 @@ struct Model::Impl {
         return ok;
     }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                      std::vector<std::vector<float>>& conf, std::string& err) {
+                      std::vector<std::vector<float>>& conf, std::string& err, const FullDraft* full) {
         PriorScope ps(prior_now, route_prior);
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
@@ -22927,7 +23992,10 @@ struct Model::Impl {
         }
         // the drafter's final norm and the trunk's head for every row, on every member of the head group
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
-        const bool mk = mk_split;
+        // The sharded Markov head only computes argmax. Gather whole
+        // rows for a stochastic block, as in the single-user drafter.
+        const bool mk = mk_split && (!full || std::none_of(full, full + n,
+                                            [](const FullDraft& r) { return r.sampled(); }));
         for (int m = (int) hg.size() - 1; m >= 0; --m) {
             Dev& e = devs[(size_t) hg[(size_t) m]];
             cudaSetDevice(e.id);
@@ -22977,14 +24045,45 @@ struct Model::Impl {
             maya::kernels::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
-            for (int c = 0; c < n; ++c)
-                for (int i = 0; i < T; ++i) {
+            for (int c = 0; c < n; ++c) {
+                const bool sampled = full && full[c].sampled();
+                sp.greedy = !sampled;
+                sp.temperature = 0;
+                if (sampled) {
+                    const FullDraft& q = full[c];
+                    sp.temperature = q.temperature * (q_temp_scale > 0 ? q_temp_scale : 1.0f);   // (row scales below)
+                    sp.top_p = q.top_p;
+                    sp.top_k = q.top_k;
+                    sp.min_p = q.min_p;
+                    sp.seed = q.seed;
+                }
+                for (int i = 0; i < (full ? full[c].count : T); ++i) {
                     float* row = hd.logits + (size_t) (c * T + i) * V;
                     int* ic = d_ints + (size_t) c * W;
                     if (markov_q8) markov_add_q8(row, d_mk_embed, d_mk_head_q8, ic + i, V, R, hd.st);
                     else markov_add(row, d_mk_embed, d_mk_head, ic + i, V, R, hd.st);
-                    maya::kernels::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
+                    if (sampled) {
+                        sp.counter = full[c].counter + i;
+                        // (MAYA_DS4_DSPARK_QCAL: the row's scale, fixed before drawing)
+                        const float rs = i < FullDraft::kScales ? full[c].qs[i] : 0.0f;
+                        sp.temperature = rs > 0.0f ? full[c].temperature * rs
+                                                   : full[c].temperature * (q_temp_scale > 0 ? q_temp_scale : 1.0f);
+                        maya::kernels::sample_draft(row, 1, V, sp, d_specq + full[c].offset + i, ic + i + 1, hd.st);
+                    } else
+                        maya::kernels::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
                 }
+            }
+        }
+        if (full) {
+            // Fixed before sampling. No confidence head, host copy or second
+            // selection pass over the sampled proposals.
+            CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaStreamSynchronize(hd.st));
+            for (int c = 0; c < n; ++c) {
+                const int* ids = h_idx + (size_t) c * W + 1;
+                out[c].assign(ids, ids + full[c].count);
+            }
+            return true;
         }
         for (int c = 0; c < n; ++c)
             confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R, d_confv + (size_t) c * T,
@@ -23167,19 +24266,29 @@ struct Model::Impl {
     // it was drawn from (the drafter's argmax: a point at d, so p(d)), a rejected one is replaced by a draw from the
     // residual max(0, p - q) - so each kept token is distributed as the trunk's own draw.
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
-                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, int point_tail = 0) {
+                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, int point_tail = 0,
+                bool strict_suffix = false) {
+        qcal_solo.clear();
         const bool own = drafts_q && dq_temp == temperature && dq_top_p == top_p && dq_top_k == top_k &&
                          dq_min_p == min_p && dq_seed == seed && dq_counter == counter;
         // Reject inconsistent mixed windows before advancing model state.
         // The distributed protocol does not carry a prefix length.
-        if (point_tail && (point_tail < 0 || !own || !verify_fused || !lookup_sampled || part_srv || part_link() ||
-                           temperature <= 0.f || drafts.size() >= kWin || (size_t) point_tail >= drafts.size() ||
-                           (int) drafts.size() - point_tail > dq_count)) {
-            err = "invalid sampled DSpark prefix for lookup extension";
-            return false;
+        if (point_tail || strict_suffix) {
+            const bool valid = strict_suffix
+                ? maya::ds4::valid_full_suffix((int) drafts.size(), point_tail, g.d_block, temperature > 0.f,
+                                                drafts_q, own, dq_count)
+                : own && verify_fused && lookup_sampled && temperature > 0.f && point_tail > 0 &&
+                      (size_t) point_tail < drafts.size() && (int) drafts.size() - point_tail <= dq_count;
+            if (!valid || part_srv || part_link() || drafts.size() >= kWin) {
+                err = "invalid DSpark prefix for lookup extension";
+                return false;
+            }
         }
         if (part_link()) return part_verify(y, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err);
         const int n = (int) std::min<size_t>(drafts.size(), (size_t) kWin - 1);
+        // A copied token can neither excuse a mismatching DSpark proposal
+        // nor be accepted itself by FLy. The ordinary verifier checks it.
+        const int fly_n = fly_cfg().window > 0 ? (strict_suffix ? n - point_tail : n) : 0;
         const int T = n + 1, V = g.vocab;
         const int64_t p0 = pos;
         int tk[kWin];
@@ -23225,8 +24334,9 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
-            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, hd.logits, hd, toks, p0);
+            m = maya::ds4::verified_prefix(h_idx, drafts.data(), n, fly_n, [&](int first, int end) {
+                return fly_apply(first, end, h_idx, drafts.data(), 0.0f, hd.logits, hd, toks, p0);
+            });
             next = h_idx[m];
         } else {
             // row i keeps draft i with probability min(1, p(d) / q(d)), else draws from the residual max(0, p - q)
@@ -23236,7 +24346,9 @@ struct Model::Impl {
             // The fused grid draws the bonus row speculatively, before we know
             // whether the entire prefix held. No extra synchronization on a hit.
             // Keep the original distributed protocol and its sampler unchanged.
-            const bool fused = verify_fused && !part_srv;
+            // The same verifier as full multi-slot sampling. It reads q only
+            // for the original block and treats each copied token as a point.
+            const bool fused = (verify_fused || strict_suffix) && !part_srv;
             if (!own && !fused) {   // the drafter's argmax: q a point at each draft
                 for (int i = 0; i < n; ++i) {
                     h_specq[(size_t) i].n = 1;
@@ -23260,21 +24372,37 @@ struct Model::Impl {
             int h = 0;
             const int rows = fused ? T : n;
             const int* hr = pen_rows(p0 + 1, rows, sp, h);
+            // (MAYA_DS4_DSPARK_QCAL: the rows drawn from the drafter's own q, their target lists copied with the picks)
+            const int cal_rows = qcal_on && own && d_specp != nullptr && !part_srv
+                                     ? std::min(n - point_tail, dq_count) : 0;
+            auto* target = cal_rows > 0 ? d_specp : nullptr;
             if (fused) {
                 // Discarded draws can still have live probability lists.
                 // Only the retained prefix may read them, even if a point
                 // happens to equal the discarded token at the same index.
                 const int q_rows = own ? std::min(n - point_tail, dq_count) : 0;
                 maya::kernels::sample_verify_window(hd.logits, n, V, sp, d_specq, q_rows, d_ints + 32, d_ints + 16,
-                                                    hd.st, hr, h);
+                                                    hd.st, hr, h, target);
             } else {
-                maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
+                maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h,
+                                             target);
+            }
+            if (cal_rows > 0) {
+                CK(cudaMemcpyAsync(h_specp, d_specp, (size_t) cal_rows * sizeof(maya::kernels::SpecList),
+                                   cudaMemcpyDeviceToHost, hd.st));
+                CK(cudaMemcpyAsync(h_specq_cal, d_specq, (size_t) cal_rows * sizeof(maya::kernels::SpecList),
+                                   cudaMemcpyDeviceToHost, hd.st));
             }
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) rows * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
-            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd, toks, p0);
+            // Train only on original proposal distributions through the first
+            // exact rejection. FLy can defer it and the suffix can add rows.
+            int exact = 0;
+            m = maya::ds4::verified_prefix(h_idx, drafts.data(), n, fly_n, [&](int first, int end) {
+                return fly_apply(first, end, h_idx, drafts.data(), temperature, hd.logits, hd, toks, p0);
+            }, &exact);
+            if (cal_rows > 0) qcal_collect(exact, cal_rows, 0, 0, dq_scale, qcal_solo);
             next = fused || m < n
                        ? h_idx[m]
                        : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, cur_bias,
@@ -24002,7 +25130,7 @@ struct Model::Impl {
         chunk_allreduce_on(d, c, ab, mi, c.acc, n, s, c.ar_aux);
     }
     void chunk_allreduce_on(Dev& d, Chunk& c, const ArGroup& ab, int mi, float* buf, int n, cudaStream_t s,
-                            ArAux& aux) {
+                            ArAux& aux, int max_blocks = 0) {
         if (ab.nm > 1) dma_add(d.id, 3, (size_t) n * 4 * (size_t) (ab.nm - 1));   // DS4_DSTEST_DMA_TRACE: peer/AR of
 
         static const bool dma = [] {
@@ -24034,7 +25162,7 @@ struct Model::Impl {
             return;
         }
         if (dma && ab.nm > 2 && ab.sums != nullptr && ab.bflags != nullptr) allreduce_dma(buf, n, ab, mi, ++c.arb_seq, c.y, s, &aux);
-        else allreduce(buf, n, ab, mi, ++c.arb_seq, d.xcnt, s);
+        else allreduce(buf, n, ab, mi, ++c.arb_seq, d.xcnt, s, max_blocks);
     }
 
     int chunk_picks(Chunk& c, Layer& L0, Layer& l, int mi, int T) {
@@ -24052,7 +25180,10 @@ struct Model::Impl {
                 pr[e] += (uint32_t) (b[(size_t) v + 1] - b[(size_t) v]);
             }
             st.experts += (int64_t) T * k_eff;
-            if (c.flow && last) {   // (a run's last chunk: its last rows' picks, warm_after)
+            // (DS4_PP_LASTPICK_SKIP, live: not where warm_after returns before it reads them - the copy is synchronous
+            //  and, on the lane's member, waits behind the CPU lane's 53 MB input copy on the D2H engine while the
+            //  device idles after the shared expert: ~5 ms a layer, ~170 ms a 2,663-token read on GPU0)
+            if (c.flow && last && !(w4.lp_skip && !warm_reads())) {   // (a run's last chunk: its last rows' picks, warm_after)
                 const int w = std::min(T, kWarmRows);
                 L0.last_picks.resize((size_t) w * kPicks);
                 CK(cudaMemcpy(L0.last_picks.data(), c.ridx + (size_t) (T - w) * kPicks, L0.last_picks.size() * 4,
@@ -24281,7 +25412,7 @@ struct Model::Impl {
                         air = (int) std::min<long long>(c.AIM, std::max<long long>(c.AI, (long long) c.AI * ss / ssr / 32 * 32));
                     }
                     // Scores, picks and Finish never write w16 between these slices.
-                    auto* iq_cache = DS4_OPT15(INDEX_W16) && T > air &&
+                    auto* iq_cache = (DS4_OPT15(INDEX_W16) || w4.index_w16) && T > air &&
                         (size_t) l.i_wq_b.k * l.i_wq_b.n <= c.w16_elems ? c.w16 : nullptr;
                     for (int a0 = 0; a0 < T; a0 += air) {
                         const int na = std::min(air, T - a0);
@@ -24372,11 +25503,26 @@ struct Model::Impl {
             const char* e = std::getenv("DS4_AR_OVERLAP");
             return e == nullptr || std::atoi(e) != 0;
         }();
-        const bool slab_ar = overlap && nm > 2 && c.ar_s != nullptr;
+        // (DS4_AR_SLAB2, live: two members as well - ar2_kernel sums element by element, so a slab's sum is the whole
+        //  sum's rows; both members run the same slabs, so their sequence numbers stay in step)
+        //  (only where every member slabs alike: c.A follows each device's free memory at the chunks' setup - unequal
+        //  slabs would pair rows that do not match, so those groups keep the whole sum, every member alike)
+        const auto same_a = [&]() {
+            for (int m = 0; m < nm; ++m) {
+                const Chunk* o = chunks[(size_t) member(L0, m).dev].get();
+                if (o == nullptr || o->A != c.A) return false;
+            }
+            return true;
+        };
+        const bool slab2 = nm == 2 && w4.ar_slab && same_a();
+        if (nm == 2 && w4.ar_slab && !slab2 && !ar_slab_said.exchange(true))
+            std::fprintf(stderr, "ds4 w4: DS4_AR_SLAB2 off for this group: its members' attention slabs differ in rows\n");
+        if (slab2 && d.id >= 0 && d.id < 2) pp_slab_used[d.id] = true;
+        const bool slab_ar = overlap && (nm > 2 || slab2) && c.ar_s != nullptr;
         // Both layouts place the FFN buffers sg..h16 consecutively before y.
         // Leave y for DMA. A short borrowed chunk may only fit some matrices.
         uint16_t *qb = nullptr, *ob = nullptr, *oa[16] = {};
-        if (DS4_OPT15(ATTN_W16) && NHL && T > c.A) {
+        if ((DS4_OPT15(ATTN_W16) || w4.attn_w16) && NHL && T > c.A) {
             // The indexer's score slab is idle too. Its final picks live
             // separately in c.topk/c.cand. Best fit leaves larger spans intact.
             uintptr_t next[] = {(uintptr_t) c.sg, (uintptr_t) c.iq};
@@ -24447,7 +25593,8 @@ struct Model::Impl {
             if (slab_ar) {
                 CK(cudaEventRecord(c.ar_go, s));
                 CK(cudaStreamWaitEvent(c.ar_s, c.ar_go, 0));
-                chunk_allreduce_on(d, c, ab, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2);
+                chunk_allreduce_on(d, c, ab, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2,
+                                   slab2 ? w4.ar_slab_blocks : 0);
             }
         }
         if (slab_ar) {   // (the residual and the MoE after every slab's sum)
@@ -24457,7 +25604,7 @@ struct Model::Impl {
             chunk_allreduce(d, c, ab, mi, T * D, s);
         ablate(d, c.acc, T, wp, s);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
-        prof_mark(d, 1, true);
+        prof_mark(d, pp_prof ? 11 : 1, true);   // (DS4_PP_PROF: the attention's all-reduce and HC apart)
         kick(s);   // (the attention submitted while the host queues the routing)
         // the MoE
         if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err)) return false;
@@ -24557,8 +25704,13 @@ struct Model::Impl {
                 CK(cudaEventRecord(c.lane_go, s));
                 CK(cudaStreamWaitEvent(ls, c.lane_go, 0));
             }
-            CK(cudaMemcpyAsync(c.cc_x + (size_t) xw_off * D, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, ls));
-            dma_add(devs[(size_t) c.dev].id, 1, (size_t) T * D * 4);   // DS4_DSTEST_DMA_TRACE: CPU lane's input, D2H
+            // (DS4_FLOW_X_ROWS: a hybrid slice's x stays on the device - flow_x_rows copies the rows the lane reads
+            //  once the bounds and these picks are back; a CPU-lane slice's lane reads every row, as before)
+            c.xrows_pending = fcl && side && w4.x_rows && xw_off == 0;
+            if (!c.xrows_pending) {
+                CK(cudaMemcpyAsync(c.cc_x + (size_t) xw_off * D, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, ls));
+                dma_add(devs[(size_t) c.dev].id, 1, (size_t) T * D * 4);   // DS4_DSTEST_DMA_TRACE: CPU lane's input, D2H
+            }
             CK(cudaMemcpyAsync(c.cc_ridx + (size_t) xw_off * kPicks, c.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, ls));
             CK(cudaMemcpyAsync(c.cc_rw + (size_t) xw_off * kPicks, c.rw, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, ls));
             // (DS4_W4_BOUNDS_EV without the side stream: the host no longer waits for these copies with the stream,
@@ -24569,6 +25721,19 @@ struct Model::Impl {
                 c.lane_pending = true;
             }
         }
+        // (w4pre, DS4_W4_LANE_EARLY: a CPU-lane slice's lane on a thread of its own from here - its inputs' copies
+        //  queued, lane_ev after them - while this thread queues the shared expert, waits for the bounds and launches
+        //  the VRAM experts; chunk_cpu_run joins it where it ran the lane before.  The same call on the same inputs:
+        //  the same sums)
+        if (ccl && mi == lmi && c.lane_pending && w4.lane_early && !xw_phase && dump_r == nullptr)
+            lane_early_start(c, L0, mi, T, k_eff, w4.sum_rows && !(c.acc64 != nullptr && chunk_par()));
+        struct EarlyJoin {   // (every way out of this layer: an early lane's thread joined before its state goes)
+            Chunk& c;
+            ~EarlyJoin() {
+                if (c.early != nullptr && c.early->th.joinable()) c.early->th.join();
+                if (c.early != nullptr) c.early->on = false;
+            }
+        } early_join{c};
         if (hpp) {
             CK(cudaMemcpyAsync(hp.h_x, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, s));
             CK(cudaMemcpyAsync(hp.h_ridx, c.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
@@ -24605,21 +25770,36 @@ struct Model::Impl {
         //  CPU lane's inputs and the shared expert - so the stream's next work and the lane start while the shared
         //  expert still runs; everything after is queued behind it on the stream as before)
         const bool bev = w4.bounds_ev && c.flow && !hpp && !rhp && dump_r == nullptr && c.bounds_ev != nullptr;
+        const int ppd = pp_prof && d.id >= 0 && d.id < 2 ? d.id : -1;
+        const double pp_t0 = ppd >= 0 ? now_ms() : 0.0;
         if (bev) {
             if (c.flow && pump_wait)
                 while (cudaEventQuery(c.bounds_ev) == cudaErrorNotReady) {
+                    const double t1 = ppd >= 0 ? now_ms() : 0.0;
                     if (!flow_pump(c, err)) return false;
+                    if (ppd >= 0) {
+                        const double dt = now_ms() - t1;
+                        pp_host_ms[ppd][1] += dt;
+                        pp_host_ms[ppd][2] = std::max(pp_host_ms[ppd][2], dt);
+                    }
                     std::this_thread::yield();
                 }
             CK(cudaEventSynchronize(c.bounds_ev));
         } else {
             if (c.flow && pump_wait)
                 while (cudaStreamQuery(s) == cudaErrorNotReady) {
+                    const double t1 = ppd >= 0 ? now_ms() : 0.0;
                     if (!flow_pump(c, err)) return false;
+                    if (ppd >= 0) {
+                        const double dt = now_ms() - t1;
+                        pp_host_ms[ppd][1] += dt;
+                        pp_host_ms[ppd][2] = std::max(pp_host_ms[ppd][2], dt);
+                    }
                     std::this_thread::yield();
                 }
             CK(cudaStreamSynchronize(s));
         }
+        const double pp_t1 = ppd >= 0 ? now_ms() : 0.0;
         std::vector<int> b(c.bounds_pin, c.bounds_pin + n_vs + 1);
         bool hp_ran = false;
         if (hpp && !hp_launch(L0, T, b.data(), hp_v0, hp_ran, err)) return false;
@@ -24649,7 +25829,13 @@ struct Model::Impl {
             std::fflush(dump_r);
         }
         if (!chunk_profile(c, L0, l, mi, T, k_eff, b, wp.k + 1 == (int) c.fl_T.size(), err)) return false;
+        if (pp_prof) prof_mark(d, 10, true);   // (DS4_PP_PROF: the GPU idle since the shared expert, the host's turn)
+        if (ppd >= 0) {
+            pp_host_ms[ppd][0] += pp_t1 - pp_t0;
+            pp_host_ms[ppd][3] += now_ms() - pp_t1;
+        }
         if (c.flow) {
+            if (pp_prof && d.id >= 0 && d.id < 2) ++cprof_layers[d.id][ccl ? 1 : 0];
             if (ccl) {   // (DS4_CHUNK_CPU_MAX: no stream for this slice - the VRAM experts here, the rest on the CPU lane)
                 if (!chunk_cpu_run(d, c, L0, mi, T, b, xsum, err, k_eff)) return false;
             } else if (fcl) {   // (DS4_FLOW_CPU_MAX_TOKS: the stream but the thin experts, those on the CPU lane meanwhile)
@@ -24663,6 +25849,7 @@ struct Model::Impl {
                 CK(cudaStreamWaitEvent(s, c.lane_ev, 0));
                 c.lane_pending = false;
             }
+            if (pp_prof) prof_mark(d, ccl ? 9 : 8, true);   // (DS4_PP_PROF: the slice's experts, then post's own time)
             return post();
         }
         // the streamed experts as their batches arrive (each batch's slots freed for the copies at once), the VRAM ones
@@ -25329,6 +26516,47 @@ struct Model::Impl {
                     }
                 }
             }
+            c.pf = false;
+            c.pf_n = 0;
+            c.va_on = false;
+            c.va_bytes = 0;
+            c.rr_spec = c.rr_bytes;   // (flow_spec's room as without the carve-outs: the same likely ones, the same sums)
+            if (tail && w4.va_mb > 0) {   // (DS4_VA_MB: the tail's end, at most a quarter of it)
+                const size_t want = ((size_t) (w4.va_mb * 1048576.0)) & ~(size_t) 255;
+                const size_t keep = std::max<size_t>(c.ring_base_bytes(), (c.rr_bytes / 4) * 3);
+                const size_t room = c.rr_bytes > keep ? (c.rr_bytes - keep) & ~(size_t) 255 : 0;
+                const size_t vb = std::min(want, room);
+                if (vb >= ((size_t) g.dim * 4 * 64)) {   // (64 rows at least)
+                    c.rr_bytes = (c.rr_bytes - vb) & ~(size_t) 255;
+                    c.va_base = (float*) (c.rr_base + c.rr_bytes);
+                    c.va_bytes = vb;
+                    c.va_on = true;
+                }
+                if (!va_said[di % 8]) {
+                    va_said[di % 8] = true;
+                    std::fprintf(stderr, "ds4 va: CUDA%d VRAM experts computed ahead (DS4_VA_MB): %.0f MB stash%s\n",
+                                 devs[di].id, c.va_bytes / 1048576.0, c.va_on ? "" : " - off: no room");
+                }
+            }
+            if (tail && w4.pf_mb > 0) {   // (DS4_PF_CACHE: the tail's end, whole slots of the device's widest part)
+                size_t us = 0;
+                for (const Layer& l : L)
+                    if (!l.mtp)
+                        for (int m = 0; m < l.nm; ++m)
+                            if (member(l, m).dev == (int) di) us = std::max(us, align256(unit(member(l, m))));
+                const size_t want = (size_t) (w4.pf_mb * 1048576.0);
+                const size_t keep = std::max<size_t>(c.ring_base_bytes(), c.rr_bytes / 2);   // (the ring keeps half)
+                const size_t room = c.rr_bytes > keep ? c.rr_bytes - keep : 0;
+                const size_t n = us > 0 ? std::min(want, room) / us : 0;
+                if (n >= 4 && pf_alloc(c, devs[di].id)) {
+                    c.pf_stride = us;
+                    c.pf_n = (int) n;
+                    c.rr_bytes -= n * us;
+                    c.rr_bytes &= ~(size_t) 255;
+                    c.pf_base = c.rr_base + c.rr_bytes;
+                    c.pf = true;
+                }
+            }
             if (!tail && c.lay_rows != 0) {   // (back to the load's layout)
                 lay_chunk(c, chunk, c.own, 3);
                 c.lay_rows = 0;
@@ -25342,9 +26570,17 @@ struct Model::Impl {
                              devs[di].id, c.rr_bytes / 1048576.0, tail ? "the own room's tail past the run's rows" : "the base ring",
                              c.ring_base_bytes() / 1048576.0, tail ? ", DS4_W4_TAIL_RING" : "");
             }
+            if (c.pf && !pf_said[di % 8]) {
+                pf_said[di % 8] = true;
+                std::fprintf(stderr, "ds4 pf: CUDA%d read-ahead cache: %d slots of %.1f MB (%.0f MB) at the end of the byte "
+                                     "ring (DS4_PF_CACHE)\n",
+                             devs[di].id, c.pf_n, c.pf_stride / 1048576.0, c.pf_n * (double) c.pf_stride / 1048576.0);
+            }
         }
     }
     bool w4_ring_said[8] = {};
+    bool pf_said[8] = {};
+    bool va_said[8] = {};
     // (w4pre) the device's side of w4_ring_plan, at its run's start with its streams idle: the room cleared after a
     // new layout, the byte ring's state and its events (more than the ring's live items can be)
     bool w4_ring_start(Dev& d, Chunk& c, std::string& err) {
@@ -25360,6 +26596,7 @@ struct Model::Impl {
         c.rr_tail = 0;
         c.rb_layer = SIZE_MAX;
         c.rb_next = 0;
+        if (!pf_reset(c, err)) return false;
         if (!c.rv) return true;
         size_t us = 0;
         for (const Layer& l : L)
@@ -25448,6 +26685,8 @@ struct Model::Impl {
             c.wait_ms = 0;
             c.cc_layers = c.cc_picks = 0;
             c.cc_ms = 0;
+            c.cc_early = 0;
+            c.cc_wait_ms = 0;
             c.it_file = c.it_ram = c.it_spec = c.it_spec_unused = c.it_lc = c.it_helper = c.chk_n = 0;
             c.lc_il = -1;
             c.lc_used = 0;
@@ -25659,7 +26898,8 @@ struct Model::Impl {
             const bool last_k = k + 1 == nk;
             // (DS4_EG_LATE: a run of one chunk - its Engram layers wait for their own tables' rows instead)
             const bool eg_late = (k == 0 && late0) ||
-                                 (!egs.empty() && eg_late_on() && nk == 1 && eg_pf == nullptr && pk.eg_layers <= 8);
+                                 (!egs.empty() && nk == 1 && pk.eg_layers <= 8 &&
+                                  ((eg_late_on() && eg_pf == nullptr) || (eg_late_tp1ch && eg_pf != nullptr)));
             if (!egs.empty() && !eg_late) {   // chunk k's rows ready, chunk k + 1's on their way
                 const double te = now_ms();
                 if (eg_src == di) {
@@ -26978,6 +28218,11 @@ struct Model::Impl {
     // most).  Windows used to leave them there (the CPU lane read every pick through the cache, the last ones last);
     // the flow reads past it, and the decode's first tokens read them a page fault at a time - one V100, 64 GB of RAM,
     // Maya-S from an NVMe, after 4K tokens: 2.8 tokens/s the first 64, 8.0 the next.  Only the page cache sees it.
+    // warm_after's terms fixed for the process (its own early returns but n's): false - it never reads last_picks
+    bool warm_reads() const {
+        if (!file_experts || L.empty() || L[0].lay.fmt != gg::kFmtMXFP4) return false;
+        return !(devs.size() > 1 && std::getenv("DS4_WARM_GB") == nullptr);
+    }
     void warm_after(int n) {
         static const int wmin = std::getenv("DS4_WARM_MIN") ? std::atoi(std::getenv("DS4_WARM_MIN")) : 512;
         if (!file_experts || n < wmin || L.empty() || L[0].lay.fmt != gg::kFmtMXFP4) return;
@@ -27529,6 +28774,7 @@ struct Model::Impl {
         } else if (eg_pre && !(whole != nullptr && sq_bound == eg_pre->seq && fp.at == eg_pre->at && eg_pre->k > k0))
             eg_ahead_end();
         const double trc_t0 = now_ms();
+        const double trc_eg0 = st.engram_ms;   // (DS4_TURN_TRACE: the run's Engram waits, the lead rank's)
         blas_wait();   // (the prompt path's GEMM warm-up, if it still runs: finished first)
         warm_end();   // (the last prompt's warm-up: this one streams what it needs)
         // (DS4_SETTLE_MS: the profile's counts before the run - what the run picked is the difference)
@@ -27593,7 +28839,13 @@ struct Model::Impl {
             chunk_rec.reset(new std::atomic<int>[chunk_done.size()]);
             for (size_t i = 0; i < chunk_done.size(); ++i) chunk_rec[i].store(0);
         }
-        prof_chunk = prof_on;
+        // (DS4_PP_PROF, live: this run's prompt marks without DS4_PROF - a prompt's layers are few and long, so the
+        //  marks' records cost next to nothing there; the decode windows stay unmarked)
+        pp_prof = !prof_on && w4_knob("DS4_PP_PROF", 0) != 0;
+        prof_chunk = prof_on || pp_prof;
+        for (auto& r : pp_host_ms)   // (a run that failed midway leaves its host times too)
+            for (double& v : r) v = 0;
+        pp_slab_used[0] = pp_slab_used[1] = false;
         prof_clear(true);   // (a prompt run that failed midway leaves its marks)
         hprof_last = 0;
         const bool lm = lm_begin(run);
@@ -27791,11 +29043,10 @@ struct Model::Impl {
                     progress(run.p0[reported - 1] + run.T[reported - 1] - run.p0[0]);
             }
             if (all) break;
-            // (DS4_RUN_POLL_MS, 50: how often it looks whether the devices are done; the progress stays at 50 ms)
-            static const int run_poll = [] {
-                const char* v = std::getenv("DS4_RUN_POLL_MS");
-                return v != nullptr ? std::max(1, std::min(50, std::atoi(v))) : 50;
-            }();
+            // (DS4_RUN_POLL_MS, 50: how often it looks whether the devices are done; the progress stays at 50 ms - a
+            //  live switch too: the live-tune file's line, else the environment.  A run that ends right after a look
+            //  waited up to 50 ms here for nothing, 25 ms a prompt read on average)
+            const int run_poll = std::max(1, std::min(50, (int) w4_knob("DS4_RUN_POLL_MS", 50)));
             for (int waited = 0; waited < 50; waited += run_poll) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(run_poll));
                 if (run_poll >= 50) break;
@@ -27898,8 +29149,38 @@ struct Model::Impl {
                          "experts %.0f ms, between layers %.0f ms\n",
                          hprof_ms[4] + hprof_ms[5] + hprof_ms[6] + hprof_ms[7] + hprof_ms[1], hprof_ms[2],
                          hprof_ms[3], hprof_ms[0]);
+            if (pp_prof)   // (DS4_PP_PROF: each device's own GPU time by stage, the experts split by the slice's kind)
+                for (int dv = 0; dv < 2 && dv < (int) devs.size(); ++dv) {
+                    const double* x = cprof_dev_ms[dv];
+                    std::fprintf(stderr,
+                                 "ds4 pp_prof CUDA%d, %d tokens, %.0f ms wall: attention %.0f ms (Engram + mixing + "
+                                 "projections %.0f, compression + indexer %.0f, q %.0f, sparse %.0f, output %.0f), routing "
+                                 "+ shared expert %.0f ms, idle for the host's routing turn %.0f ms, experts of %d flow "
+                                 "slices %.0f ms (with the stream's waits), experts of %d CPU-lane slices %.0f ms (with "
+                                 "the lane's wait), post (lane sum, all-reduce, residual) %.0f ms, between layers %.0f ms\n",
+                                 devs[(size_t) dv].id, n, now_ms() - tl, x[4] + x[5] + x[6] + x[7] + x[1] + x[11], x[4],
+                                 x[5], x[6], x[7], x[1], x[2], x[10], cprof_layers[dv][0], x[8], cprof_layers[dv][1], x[9],
+                                 x[3], x[0]);
+                    const int di = devs[(size_t) dv].id;
+                    static const double none[8] = {};
+                    const double* h = di >= 0 && di < 2 ? pp_host_ms[di] : none;
+                    std::fprintf(stderr,
+                                 "ds4 pp_prof CUDA%d: the attention's all-reduce + HC %.0f ms (in its total above); host "
+                                 "thread: waited for the routing bounds %.0f ms (pumping the stream inside it %.0f ms, the "
+                                 "longest pump %.1f ms), from the bounds to the experts' launch %.0f ms; hybrid layers: "
+                                 "flow_layer on the host %.0f ms, then waited for the CPU lane %.0f ms (the lane's own "
+                                 "%.0f ms)%s\n",
+                                 devs[(size_t) dv].id, x[11], h[0], h[1], h[2], h[3], h[4], h[5], h[6],
+                                 di >= 0 && di < 2 && pp_slab_used[di] ? " (DS4_AR_SLAB2: sums slab by slab)" : "");
+                }
             for (double& v : cprof_ms) v = 0;
             for (double& v : hprof_ms) v = 0;
+            for (auto& r : cprof_dev_ms)
+                for (double& v : r) v = 0;
+            for (auto& r : cprof_layers)
+                for (int& v : r) v = 0;
+            for (auto& r : pp_host_ms)
+                for (double& v : r) v = 0;
             prof_chunk = false;
         }
         if (o.verbose || std::getenv("DS4_FLOW_STATS") != nullptr) {
@@ -27927,11 +29208,30 @@ struct Model::Impl {
                              (unsigned long long) c.it_file, fb, fb / std::max(1e-3, ms / 1000.0), db, bb,
                              (unsigned long long) c.it_ram, rb, hps, lcs, (unsigned long long) c.it_spec,
                              (unsigned long long) c.it_spec_unused, c.wait_ms);
+                if (c.va_on)
+                    std::fprintf(stderr, "ds4 prompt stream, CUDA%d: VRAM experts computed ahead (DS4_VA_MB): %llu shares, "
+                                         "%llu rows\n",
+                                 devs[di].id, (unsigned long long) c.va_shares, (unsigned long long) c.va_rows);
+                if (c.pf)
+                    std::fprintf(stderr, "ds4 prompt stream, CUDA%d: read-ahead cache (DS4_PF_CACHE): %llu experts read "
+                                         "ahead, %llu landed, %llu of them used, %llu picked before they landed, %llu "
+                                         "landed unused\n",
+                                 devs[di].id, (unsigned long long) c.pf_issued, (unsigned long long) c.pf_landed,
+                                 (unsigned long long) c.pf_hit, (unsigned long long) c.pf_late,
+                                 (unsigned long long) (c.pf_unused + [&] {
+                                     uint64_t n = 0;
+                                     for (const auto& ps : c.pf_slot) n += ps.state == 3;
+                                     return n;
+                                 }()));
                 if (c.cc_layers > 0)
                     std::fprintf(stderr, "ds4 prompt stream, CUDA%d: %llu slices' streamed experts on the CPU lane "
                                          "instead (DS4_CHUNK_CPU_MAX %d, DS4_FLOW_CPU_MAX_TOKS %d): %llu picks in %.0f ms\n",
                                  devs[di].id, (unsigned long long) c.cc_layers, pp_run.chunk_cpu_max,
                                  pp_run.flow_cpu_max_toks, (unsigned long long) c.cc_picks, c.cc_ms);
+                if (c.cc_early > 0)
+                    std::fprintf(stderr, "ds4 prompt stream, CUDA%d: DS4_W4_LANE_EARLY: %llu CPU-lane slices started "
+                                         "early, the host waited %.0f ms for their lanes in chunk_cpu_run\n",
+                                 devs[di].id, (unsigned long long) c.cc_early, c.cc_wait_ms);
             }
         }
         if (flow_check_now)   // (DS4_FLOW_HELPER_CHECK: each member's line, the run's every pool item compared)
@@ -27998,9 +29298,11 @@ struct Model::Impl {
         static const bool turn_trace = std::getenv("DS4_TURN_TRACE") != nullptr;
         if (turn_trace)
             std::fprintf(stderr, "ds4 trace run: %d tokens: before the run %.1f, the devices %.1f, hand-back %.1f, head + stats %.1f, "
-                                 "cache tick %.1f, warm %.1f, drafter seed %.1f, snapshots %.1f ms\n",
+                                 "cache tick %.1f, warm %.1f, drafter seed %.1f, snapshots %.1f ms; Engram waits %.1f ms "
+                                 "(DS4_EG_LATE_TP1CH %d)\n",
                          n, tl - trc_t0, trc_done - tl, trc_back - trc_done, trc_head - trc_back, trc_tick - trc_head,
-                         trc_warm - trc_tick, trc_seed - trc_warm, now_ms() - trc_seed);
+                         trc_warm - trc_tick, trc_seed - trc_warm, now_ms() - trc_seed, st.engram_ms - trc_eg0,
+                         eg_late_tp1ch);
         return true;
     }
     // the state before position `at` from the layers' snapshot set ix (the drafter's blocks: as they are - the next
@@ -28052,7 +29354,11 @@ struct Model::Impl {
                 member(l, 0).dev != groups[0].mem[0] || member(l, 1).dev != groups[0].mem[1])
                 return 0;
         }
-        return ds4_lane_pipe::cut(T, wp.nrow ? wp.rseq : nullptr);
+        if (wp.nrow && multi_unsplit) return 0;   // (DS4_MULTI_UNSPLIT: a multi step as before the pipeline)
+        const int c = ds4_lane_pipe::cut(T, wp.nrow ? wp.rseq : nullptr);
+        if (c || !wp.nrow || !multi_pipe) return c;
+        // (DS4_MULTI_PIPE: three or more conversations, cut at the most even boundary between two of them)
+        return ds4_lane_pipe::runs(T, wp.rseq) > 2 ? ds4_lane_pipe::cut_multi(T, wp.rseq) : 0;
 #endif
     }
 
@@ -28072,9 +29378,19 @@ struct Model::Impl {
             else if (lane_balance) cut = lane_cost[lane_band(p0)][T].choose(T);
         }
         wp.lane_cut = lane_pipe == 1 ? cut : 0;
+        wp.paired_attn = nullptr;
+        // Triple splits are always eager. The two-run side can share launches but
+        // never change the v2 reduction tree. Adaptive v2 stays on attn_core.
+        if (multi_pipe_attn && multi_attn && wp.lane_cut && wp.nrow && multi_pipe &&
+            devs[0].mext && devs[1].mext &&
+            (!sparse_v2 || (devs[0].attn_scr.v2 && devs[1].attn_scr.v2)) &&
+            ma_triple(wp.rseq, wp.rpos, T, wp.lane_cut, g.win, paired_plan))
+            wp.paired_attn = &paired_plan;
         if (cut && !lane_pipe_said) {
             std::fprintf(stderr, "ds4: DS4_LANE_PIPE=%s active, first window %d + %d rows\n",
                          wp.lane_cut ? "1" : "stats", cut, T - cut);
+            if (tp_balance && wp.lane_cut)
+                std::fprintf(stderr, "ds4: split TP balance mode %d\n", tp_balance);
             lane_pipe_said = true;
         }
         for (int il = 0; il < g.nl; ++il) {
@@ -28097,8 +29413,10 @@ struct Model::Impl {
             }
             wp.seq[il] = wp.seq_b[il] = 0;
             if (wp.async && !host_free(l) && !away(il)) {
-                wp.seq[il] = reserve_lane(il, lane_pipe == 2 ? cut : 0);
-                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il);
+                // (MAYA_DS4_HALF_SHARE_STATS: a split window's requests tagged -2 / -1, first / second half)
+                const bool hs_tag = half_share_stats && wp.lane_cut;
+                wp.seq[il] = reserve_lane(il, hs_tag ? -2 : lane_pipe == 2 ? cut : 0);
+                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il, hs_tag ? -1 : 0);
             }
         }
     }
@@ -28503,6 +29821,22 @@ struct Model::Impl {
         if (victim->key.split) ++st.lane_graph_evictions;
         drop_graph(*victim);
         return *victim;
+    }
+    // (DS4_MULTI_GRAPHS=2) a bucket for a multi step's shape: a free one, a new one under the budget, else the least
+    // recently used multi bucket - never a solo bucket (null: none, the window runs eager)
+    GraphWin* new_multi_graph() {
+        for (auto& w : gwins) if (w.mem.empty()) return &w;
+        if (gwins.size() < (size_t) wins_max()) {
+            gwins.emplace_back();
+            return &gwins.back();
+        }
+        GraphWin* v = nullptr;
+        for (auto& w : gwins)
+            if (w.key.split && w.key.multi && &w != lane_active && (v == nullptr || w.used < v->used)) v = &w;
+        if (v == nullptr) return nullptr;
+        ++st.lane_graph_evictions;
+        drop_graph(*v);
+        return v;
     }
     GraphWin gscratch;   // (a recap's capture: the window's second traversal, recorded into graphs - a shape that
                          //  left its bucket promotes this, its window the bucket's first run)
@@ -29440,6 +30774,25 @@ struct Model::Impl {
                 if (lane_pf_win) ++ht.pf;
             }
         }
+        // Graphs have no event at the attention/FFN boundary. Decide before
+        // dispatch so the ranks can never choose different collective orders.
+        const int runs = multi_finish && wplan.lane_cut && wplan.nrow ? ds4_lane_pipe::runs(T, wplan.rseq) : 0;
+        wplan.multi_finish = (runs == 2 || runs == 3) && !lane_active && multi_graphs == ds4_multi_graphs::kEager &&
+                             groups[0].ar.ar2 > 0 && groups[0].ar.pflags && !window_peer(devs[0], T * g.dim) &&
+                             !lane_picks && !rh_mir() && devs[0].dma_st && devs[1].dma_st;
+        if (wplan.multi_finish && gpu_trace.active) gpu_trace.mode = "finish";
+        wplan.eg_joint = eg_joint && wplan.lane_cut && wplan.nrow > 0 && !lane_active && pk.eg_layers > 0 &&
+                         wplan.nrow <= (int) eg_cap;
+        // (one decision for both ranks before dispatch; the front adds no collective, so a rank could even differ)
+        wplan.front_side = front_side && wplan.multi_finish && wplan.nrow > 0 && !gpu_trace.active && !prof_window &&
+                           !hc_side() && !hc_fuse && devs.size() == 2;
+        if (wplan.front_side) {
+            std::string fe;
+            wplan.front_side = front_setup(fe);
+        }
+#else
+        wplan.eg_joint = false;
+        wplan.front_side = false;
 #endif
         const double ht_run = hton ? now_ms() : 0;
         std::vector<std::string> errs(devs.size());
@@ -29451,8 +30804,9 @@ struct Model::Impl {
 #if !defined(MAYA_USE_HIP)
                     // The peer can already be waiting at a collective.
                     // Do not wait for that worker or run CUDA teardown.
-                    if (lane_active) {
-                        std::fprintf(stderr, "ds4: split graph member %zu failed after dispatch: %s\n", di,
+                    if (lane_active || wplan.multi_finish || wplan.paired_attn) {
+                        std::fprintf(stderr, "ds4: %s member %zu failed after dispatch: %s\n",
+                                     lane_active ? "split graph" : wplan.paired_attn ? "multi attention" : "multi finish", di,
                                      errs[di].c_str());
                         std::fflush(stderr);
                         std::_Exit(kExitUnknown);
@@ -29560,6 +30914,67 @@ struct Model::Impl {
             d.sh_out -= row * dim;
         }
     };
+
+    // (MAYA_DS4_FRONT_SIDE) the second half's own attention-front outputs, swapped in for its front on the side
+    // stream and for its whole post, so they never alias the first half's buffers that the main stream uses beside
+    // it. The first half keeps the ordinary buffers. Restored on every way out.
+    struct FrontSet {
+        Dev& d;
+        bool on;
+        float *x, *qr, *kvr, *ckr, *cgr, *mix, *a_pre, *a_post, *a_comb, *qrd8;
+        int8_t* qrq8;
+        FrontSet(Dev& dev, bool swap)
+            : d(dev), on(swap), x(d.x), qr(d.qr), kvr(d.kvr), ckr(d.ckr), cgr(d.cgr), mix(d.mix), a_pre(d.a_pre),
+              a_post(d.a_post), a_comb(d.a_comb), qrd8(d.qrd8), qrq8(d.qrq8) {
+            if (!on) return;
+            d.x = d.fx_x, d.qr = d.fx_qr, d.kvr = d.fx_kvr, d.ckr = d.fx_ckr, d.cgr = d.fx_cgr, d.mix = d.fx_mix;
+            d.a_pre = d.fx_a_pre, d.a_post = d.fx_a_post, d.a_comb = d.fx_a_comb;
+            if (d.qrq8) d.qrq8 = d.fx_qrq8, d.qrd8 = d.fx_qrd8;
+        }
+        ~FrontSet() {
+            if (!on) return;
+            d.x = x, d.qr = qr, d.kvr = kvr, d.ckr = ckr, d.cgr = cgr, d.mix = mix;
+            d.a_pre = a_pre, d.a_post = a_post, d.a_comb = a_comb, d.qrd8 = qrd8, d.qrq8 = qrq8;
+        }
+    };
+    // (MAYA_DS4_FRONT_SIDE) the side stream, its events and counters, its mv scratch and the second set of buffers
+    // on every device, made once before a window dispatches (no collective in flight). false: the switch stays off
+    bool front_ready = false, front_failed = false;
+    bool front_setup(std::string& err) {
+        if (front_ready) return true;
+        if (front_failed || !pk.gguf) return false;
+        int cur = 0;
+        (void) cudaGetDevice(&cur);
+        bool ok = true;
+        const size_t W = kWin;
+        for (Dev& d : devs) {
+            if (!ok) break;
+            ok = cudaSetDevice(d.id) == cudaSuccess &&
+                 cudaStreamCreateWithFlags(&d.fr_st, cudaStreamNonBlocking) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&d.fr_done[0], cudaEventDisableTiming) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&d.fr_done[1], cudaEventDisableTiming) == cudaSuccess && gg::prepare(d.fr_st) &&
+                 dalloc(d, d.fr_cnt, 2 * W, err) && dalloc(d, d.fx_x, W * g.dim, err) &&
+                 dalloc(d, d.fx_qr, W * g.q_lora, err) && dalloc(d, d.fx_kvr, W * g.hd, err) &&
+                 dalloc(d, d.fx_ckr, W * g.hd, err) && dalloc(d, d.fx_cgr, W * g.hd, err) &&
+                 dalloc(d, d.fx_mix, W * 32, err) && dalloc(d, d.fx_a_pre, W * 8, err) &&
+                 dalloc(d, d.fx_a_post, W * 8, err) && dalloc(d, d.fx_a_comb, W * 64, err) &&
+                 (d.qrq8 == nullptr || (dalloc(d, d.fx_qrq8, W * g.q_lora, err) &&
+                                        dalloc(d, d.fx_qrd8, W * g.q_lora / 32, err)));
+        }
+        if (ok) ok = cudaDeviceSynchronize() == cudaSuccess;   // (the counters' zeroing done before first use)
+        (void) cudaSetDevice(cur);
+        if (!ok) {
+            (void) cudaGetLastError();
+            front_failed = true;
+            std::fprintf(stderr, "ds4: MAYA_DS4_FRONT_SIDE: side stream or buffers unavailable (%s) - stays off\n",
+                         err.c_str());
+            err.clear();
+            return false;
+        }
+        front_ready = true;
+        std::fprintf(stderr, "ds4: MAYA_DS4_FRONT_SIDE ready\n");
+        return true;
+    }
 
 #if !defined(MAYA_USE_HIP)
     // Only the post is a graph. Its producer publishes into the current
@@ -29676,6 +31091,12 @@ struct Model::Impl {
         const int64_t pb = wp.nrow ? wp.rpos[cut] : p0 + cut;
         for (auto& b : gwins)   // (w9host: a bucket a pipelined fill refused - its last launches long synced now)
             if (b.stale) drop_graph(b);
+        // (DS4_MULTI_PIPE: three or more conversations - the key names two - and DS4_MULTI_GRAPHS=0: eager split)
+        if (wp.nrow && (multi_graphs == ds4_multi_graphs::kEager || ds4_lane_pipe::runs(T, wp.rseq) > 2)) {
+            lane_skip = true;
+            ++st.multi_graph_skips;
+            return nullptr;
+        }
         if (!graphs_armed || !graphs_env() || pa < kGraphFirstPos || pb < kGraphFirstPos ||
             !idle_ev.empty() || x_early || sync_decode || lane_picks || ln_win || ln_zc_nowait ||
             lane_failures >= 3 || lane_recaps > graphs_recap_max() ||
@@ -29700,7 +31121,30 @@ struct Model::Impl {
         }
         hit = w != nullptr;
         if (!hit) {
-            w = &new_graph(true);
+            // A solo miss can run the same split eagerly. Keep pipefill on
+            // hits, including after a skipped capture. Never change multi admission.
+            if (solo_graph_reuse && !wp.nrow && lane_pf_ok() && gwins.size() >= (size_t) wins_max()) {
+                GraphWin* spare = solo_history.spare(gwins, key.tune, lane_active);
+                if (spare && !spare->mem.empty()) {
+                    ++st.lane_graph_evictions;
+                    drop_graph(*spare);   // new_graph will use the empty bucket
+                }
+                if (!solo_history.admit(key, spare == nullptr)) {
+                    lane_skip = true;
+                    return nullptr;
+                }
+            }
+            if (wp.nrow && multi_graphs == ds4_multi_graphs::kSeen) {   // (DS4_MULTI_GRAPHS=2: a shape that came back,
+                GraphWin* v = multi_seen.visit(key) ? new_multi_graph() : nullptr;   //  never a solo bucket's room)
+                if (v == nullptr) {
+                    lane_skip = true;
+                    ++st.multi_graph_skips;
+                    return nullptr;
+                }
+                ++st.multi_graph_captures;
+                w = v;
+            } else
+                w = &new_graph(true);
             w->key = std::move(key);
             w->mem.resize(4 * g.nl);
             w->pending.resize(w->mem.size());
@@ -29819,10 +31263,13 @@ struct Model::Impl {
         init_pre(d.pre, T, s);
         if (tr) tr->mark(tr->events[1], s);
         x3::WinArgs pending[2];
-        auto post = [&](int il, int side) {
+        // (MAYA_DS4_FRONT_SIDE) the layer whose front each side already queued on d.fr_st (-1: none)
+        int front_il[2] = {-1, -1};
+        auto post_launch = [&](int il, int side, bool handoff) {
             const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
             const int64_t pos0 = wp.nrow ? wp.rpos[part.row] : p0 + part.row;
             LaneRows rows(d, part.row, D, H, topk_stride(), cand_stride());
+            FrontSet swap(d, wp.front_side && side == 1);   // (the second half: its own front buffers, every layer)
             if (!mi && !tap(d, il, part.n, err, part.row)) return false;
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Post], s);
 #if !defined(MAYA_USE_HIP)
@@ -29851,30 +31298,140 @@ struct Model::Impl {
                 return true;
             }
 #endif
-            if (!layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, &pending[side])) return false;
+            // The previous combine has already enqueued its wait on dma_post[1-side].
+            // This new recording gates its reduction, after our attention collective.
+            FrontCall fc;
+            fc.done = d.fr_done[side];
+            const bool fronted = wp.front_side && front_il[side] == il;
+            if (!layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, &pending[side],
+                       handoff ? d.dma_post[1-side] : nullptr, fronted ? &fc : nullptr)) return false;
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
             return true;
         };
-        auto finish = [&](int il, int side) {
+        // A post has published the request and produced all combine inputs
+        // in LaneRows. Only the ordinary mapped lead response can use DMA.
+        // Multi finish runs both ranks' combines, including host-free layers.
+        const bool can_fork = (resp_dma || lane_combine_side) && !mi && d.dma_st && !rh_mir() &&
+                              graphs::t_mode == graphs::Mode::kEager;
+        const bool early = wp.multi_finish || (can_fork && lane_combine_side);
+        bool forked[2] = {};
+        auto combine_side = [&](int il, int side) {
+            forked[side] = false;
+            if (!wp.multi_finish && !can_fork) return true;
+            x3::WinArgs& pa = pending[side];   // local copy, never the graph bucket's arguments
+            if (early) pa.out = d.moe_out + ds4_lane_pipe::output_row(wp.lane_cut, side) * (size_t) D;
+            const unsigned sq = side ? wp.seq_b[il] : wp.seq[il];
+            const int slot = (int) (sq % kRing);
+            const bool mapped = !mi && sq && pa.wait_ptr == &resps[slot].seq && pa.wait_val == sq &&
+                                pa.cpu_part == &resps[slot].part[0][0] && pa.cpu_flag == resps[slot].cpu &&
+                                !pa.cpu_picks && pa.T >= 1 && pa.T <= kWin && pa.n_embd == D;
+            if (!wp.multi_finish && !mapped) return true;
+            CK(cudaEventRecord(d.dma_post[side], s));
+            CK(cudaStreamWaitEvent(d.dma_st, d.dma_post[side], 0));
+            if (tr && wp.multi_finish)
+                tr->waited[2 * il + side] = pa.wait_ptr ? ds4_trace::SplitWait : ds4_trace::SplitLocal;
+            if (resp_dma && mapped) {
+                wait_seq(&resps[slot].seq, sq, d.dma_st);
+                CK(cudaMemcpy2DAsync(d.dma_part[side], (size_t) D * 4, &resps[slot].part[0][0], (size_t) kMaxDim * 4,
+                                     (size_t) D * 4, (size_t) pa.T, cudaMemcpyHostToDevice, d.dma_st));
+                CK(cudaMemcpyAsync(d.dma_flag[side], resps[slot].cpu, (size_t) pa.T * sizeof(int), cudaMemcpyHostToDevice,
+                                   d.dma_st));
+                pa.wait_ptr = nullptr;
+                pa.cpu_part = d.dma_part[side];
+                pa.cpu_stride = (size_t) D;
+                pa.cpu_flag = d.dma_flag[side];
+            }
+            if (early) {
+                gg::win_combine(pa, d.dma_st, tr ? tr->half(il, side)[ds4_trace::Ready] : nullptr,
+                                tr ? &tr->valid : nullptr);
+            }
+            if (wp.multi_finish) {
+                if (tr) tr->mark(tr->half(il, side)[ds4_trace::Combined], d.dma_st);
+            } else CK(cudaEventRecord(d.dma_done[side], d.dma_st));
+            forked[side] = true;
+            return true;
+        };
+        // Same rows, transport, rank order and FP32 residual as the inline finish.
+        auto reduce = [&](int il, int side, bool handoff) {
             const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
             const size_t r = part.row;
-            // Keep the original sum order: lane on rank 0, then TP, then
-            // the residual. The next post can now overwrite this side.
+            cudaStream_t stream = wp.multi_finish ? d.dma_st : s;
+            if (handoff) CK(cudaStreamWaitEvent(stream, d.dma_post[side], 0));
+            float* out = pending[side].out;
+            // Fold the residual into the last AR2 summation. Keep a single
+            // collective generation even when allreduce_post falls back.
+            const auto& ag = groups[0].ar;
+            bool fused = false;
+            if (wp.multi_finish && multi_moe_post && ag.ar2 > 0 && !window_peer(d, part.n * D)) {
+                HcPost hp;
+                hp.res = d.h2 + r * H * D;
+                hp.post = d.f_post + r * 8;
+                hp.comb = d.f_comb + r * 64;
+                hp.dim = D;
+                hp.hc = H;
+                hp.out = d.h + r * H * D;
+                dma_add(d.id, 3, (size_t) part.n * D * sizeof(float) * (ag.nm - 1));
+                fused = allreduce_post(out, part.n * D, ag, mi, ++d.ar_seq, d.xcnt, stream, hp);
+            } else {
+                window_allreduce(d, out, part.n * D, mi, ag, stream);
+            }
+            if (tr) tr->mark(tr->half(il, side)[ds4_trace::Reduced], stream);
+            if (!fused)
+                hc_post(out, d.h2 + r * H * D, d.f_post + r * 8, d.f_comb + r * 64,
+                        D, H, part.n, d.h + r * H * D, stream);
+            if (wp.multi_finish) CK(cudaEventRecord(d.dma_done[side], stream));
+            return true;
+        };
+        auto join = [&](int il, int side) {
+            if (tr) tr->mark(tr->half(il, side)[ds4_trace::Finish], s);
+            CK(cudaStreamWaitEvent(s, d.dma_done[side], 0));
+            if (tr) tr->mark(tr->half(il, side)[ds4_trace::Done], s);
+            return true;
+        };
+        auto post = [&](int il, int side) {
+            return post_launch(il, side, false) && combine_side(il, side);
+        };
+        auto finish = [&](int il, int side) {
             auto* m = tr ? tr->half(il, side) : nullptr;
+            const x3::WinArgs& ca = pending[side];
+            const bool combined = early && forked[side];
+            const bool waited = forked[side] || ca.wait_ptr;
             if (tr) {
-                tr->waited[2 * il + side] = pending[side].wait_ptr != nullptr;
+                tr->waited[2 * il + side] = combined ? ds4_trace::SideWait :
+                                            waited ? ds4_trace::InlineWait : ds4_trace::NoWait;
                 tr->mark(m[ds4_trace::Finish], s);
-                gg::win_combine(pending[side], s, pending[side].wait_ptr ? m[ds4_trace::Ready] : nullptr, &tr->valid);
-                tr->mark(m[ds4_trace::Combined], s);
-            } else gg::win_combine(pending[side], s);
-            window_allreduce(d, d.moe_out, part.n * D, mi, groups[0].ar, s);
-            if (tr) tr->mark(m[ds4_trace::Reduced], s);
-            hc_post(d.moe_out, d.h2 + r * H * D, d.f_post + r * 8, d.f_comb + r * 64,
-                    D, H, part.n, d.h + r * H * D, s);
+            }
+            if (forked[side]) CK(cudaStreamWaitEvent(s, d.dma_done[side], 0));
+            if (!combined)
+                gg::win_combine(ca, s, tr && waited ? m[ds4_trace::Ready] : nullptr, tr ? &tr->valid : nullptr);
+            if (tr) tr->mark(m[ds4_trace::Combined], s);
+            if (!reduce(il, side, false)) return false;
             if (tr) tr->mark(m[ds4_trace::Done], s);
             return true;
         };
-        if (!ds4_lane_pipe::run(g.nl, post, finish)) return false;
+        // (MAYA_DS4_FRONT_SIDE) side's rows for layer il are final when its queued reduction ends (dma_done): its
+        // front - Engram, HC, Q-A / KV - goes on d.fr_st now, beside the other half's routing and experts on st.
+        // Not on a DSpark tap layer (the tap reads the rows before Engram). No collective, no spin wait.
+        auto front = [&](int il, int side) {
+            front_il[side] = -1;
+            if (!wp.front_side || std::find(g.d_targets.begin(), g.d_targets.end(), il) != g.d_targets.end())
+                return true;
+            const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
+            const int64_t pos0 = wp.nrow ? wp.rpos[part.row] : p0 + part.row;
+            LaneRows rows(d, part.row, D, H, topk_stride(), cand_stride());
+            FrontSet swap(d, side == 1);
+            CK(cudaStreamWaitEvent(d.fr_st, d.dma_done[side], 0));
+            FrontCall fc;
+            fc.only = true;
+            fc.stream = d.fr_st;
+            if (!layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, nullptr, nullptr, &fc)) return false;
+            CK(cudaEventRecord(d.fr_done[side], d.fr_st));
+            front_il[side] = il;
+            return true;
+        };
+        if (wp.multi_finish) {
+            if (!ds4_lane_pipe::run_overlapped(g.nl, post_launch, combine_side, reduce, join, front)) return false;
+        } else if (!ds4_lane_pipe::run(g.nl, post, finish)) return false;
         if (tr) tr->mark(tr->events[tr->events.size()-3], s);
         if (!head_rows_dev(di, T, err)) return false;
         if (hton) ht.post[di] += now_ms() - ht_p;
@@ -30028,6 +31585,9 @@ struct Model::Impl {
     // with the trace on: no events, no graph nodes otherwise; a fill keeps the nodes its capture recorded.
     bool trace_sub(const Layer& l, const ds4_lane_pipe::Half* half, int upto, cudaStream_t s, bool begin = false) {
         if (!half || !gpu_trace.active || graphs::t_mode == graphs::Mode::kFill) return true;
+        // A parallel KV chain has no ordered sub-interval on st. Its join closes SubWin
+        // and backfills the remaining marks through SubKv together on the main stream.
+        if (s != devs[(size_t) l.dev].st) return true;
         auto& tr = gpu_trace.rank[l.dev];
         if (begin) tr.sub_next = 0;
         return tr.sub_marks(l.il, half->row != 0, upto, s, graphs::t_mode == graphs::Mode::kCapture);
@@ -30327,9 +31887,10 @@ struct Model::Impl {
     // (a verify window - spec_win - keeps its backups at its rows r0 .. of the ring's and the compressor's rows, and
     //  the compressor's state in snapshot `snap`: a multi step's windows each their own)
     bool attn_core(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
-                   std::string& err, int snap = 0, const ds4_lane_pipe::Half* half = nullptr) {
+                   std::string& err, int snap = 0, const ds4_lane_pipe::Half* half = nullptr,
+                   bool kv_side = false) {
         const int original = r0 + (half ? half->row : 0);
-        cudaStream_t s = d.st;
+        cudaStream_t s = kv_side ? d.st2 : d.st;
         const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         float* q = d.q + (size_t) r0 * HQ;
@@ -30380,7 +31941,14 @@ struct Model::Impl {
         }
         const void* ckv = nullptr;
         int ckv_fmt = kKvFp4;
-        if (!attn_sel(l, mi, d, p0, T, r0, wp, A, err, snap, ar.nsel, ckv, nullptr, nullptr, false, half)) return false;
+        if (!attn_sel(l, mi, d, p0, T, r0, wp, A, err, snap, ar.nsel, ckv, s, nullptr, false, half)) return false;
+        if (kv_side) {
+            if (graphs::t_mode != graphs::Mode::kFill) {
+                CK(cudaEventRecord(d.ol_done, s));
+                CK(cudaStreamWaitEvent(d.st, d.ol_done, 0));
+            }
+            s = d.st;   // sparse attention reads both the rotated Q and the completed KV / selections
+        }
         if (!trace_sub(l, half, ds4_trace::SubKv, s)) return false;   // (no compressor / indexer: the ring alone)
         if (l.mtp) {   // the block's rows (BF16), after the ring's in ext, as every query's selection
             ckv = d.ext + (size_t) g.win * HD;
@@ -30460,10 +32028,10 @@ struct Model::Impl {
             int nmax = 0;
             for (int t = 0; t < T; ++t) {
                 cl.n[t] = lim.n[t];
-                cl.k[t] = wp.cand[l.il][t];
-                tr.n[t] = wp.cand[l.il][t] * g.cand_blk;
+                cl.k[t] = wp.cand[l.il][mp.original(t)];
+                tr.n[t] = cl.k[t] * g.cand_blk;
                 tr.k[t] = lim.k[t];
-                nmax = std::max(nmax, wp.cand[l.il][t] * g.cand_blk);
+                nmax = std::max(nmax, tr.n[t]);
             }
             index_score_rows(d.iq, d.iw, krows, g.ix_heads, g.ix_hd, T, nmax, d.cand, (int) cand_stride(),
                              g.cand_blk, cl, d.scores, ss, s);
@@ -30484,23 +32052,21 @@ struct Model::Impl {
         }
         return true;
     }
-    bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err) {
+    bool attn_multi_kv(Layer& L0, int mi, const MaPlan& mp, cudaStream_t s, std::string& err) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
-        cudaStream_t s = d.st;
-        const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD, T = mp.T, ts = (int) topk_stride();
+        const int HD = g.hd, T = mp.T;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         RingRuns rr;
         rr.runs = mp.nrun;
         for (int k = 0; k < mp.nrun; ++k) {
             const MaRun& u = mp.run[k];
             rr.ring[k] = attn_seq(L0, mi, u.seq).win;
-            rr.bak[k] = spec_win ? l.ring_bak + (size_t) u.r0 * win_rb() : nullptr;
+            rr.bak[k] = spec_win ? l.ring_bak + (size_t) mp.original(u.r0) * win_rb() : nullptr;
             rr.p0[k] = l.mtp ? (long long) g.win : (long long) u.p0;   // (a block's ring: its rows as they lie)
             rr.e0[k] = u.e0;
             rr.T[k] = u.n;
         }
-        ring_to_ext_runs(rr, d.mext, g.win, HD, s);
         Finish fk;
         fk.w = l.kv_norm;
         fk.eps = g.eps;
@@ -30509,16 +32075,31 @@ struct Model::Impl {
         fk.quant = 1;
         fk.dst = d.mext;
         fk.dst_stride = HD;
-        FinishRows fr;
-        for (int t = 0; t < T; ++t) {
-            fr.pos[t] = mp.pos[t];
-            fr.dst[t] = mp.dst[t];
+        if (!multi_kv || l.mtp || !kv_rows_runs(rr, g.win, HD, d.kvr, fk, s)) {
+            ring_to_ext_runs(rr, d.mext, g.win, HD, s);
+            FinishRows fr;
+            for (int t = 0; t < T; ++t) {
+                fr.pos[t] = mp.pos[t];
+                fr.dst[t] = mp.dst[t];
+            }
+            if (!finish_rows(d.kvr, T, HD, HD, fk, fr, s)) {
+                err = "DS4_MULTI_ATTN: the KV rows' finish refused";
+                return false;
+            }
+            if (!l.mtp) ext_to_ring_runs(rr, d.mext, g.win, HD, s);
         }
-        if (!finish_rows(d.kvr, T, HD, HD, fk, fr, s)) {
-            err = "DS4_MULTI_ATTN: the KV rows' finish refused";
-            return false;
-        }
-        if (!l.mtp) ext_to_ring_runs(rr, d.mext, g.win, HD, s);
+        return true;
+    }
+    bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err,
+                    const ds4_lane_pipe::Half* half = nullptr, bool side_kv = false) {
+        Layer& l = member(L0, mi);
+        Dev& d = devs[(size_t) l.dev];
+        cudaStream_t s = d.st;
+        const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD, T = mp.T, ts = (int) topk_stride();
+        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        if (side_kv) {
+            CK(cudaStreamWaitEvent(s, d.ol_done, 0));
+        } else if (!attn_multi_kv(L0, mi, mp, s, err)) return false;
         AttnRows ar;
         AttnCkv ck;
         for (int t = 0; t < T; ++t) {
@@ -30553,8 +32134,8 @@ struct Model::Impl {
         for (int k = 0; k < mp.nrun; ++k) {
             const MaRun& u = mp.run[k];
             const void* c = nullptr;
-            if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, attn_seq(L0, mi, u.seq), err, k, ar.nsel + u.r0, c, nullptr,
-                          nullptr, sel_multi))
+            if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, attn_seq(L0, mi, u.seq), err, mp.snapshot(k),
+                          ar.nsel + u.r0, c, nullptr, nullptr, sel_multi, half))
                 return false;
             for (int i = 0; i < u.n; ++i) ck.ckv[u.r0 + i] = c;
         }
@@ -30570,6 +32151,11 @@ struct Model::Impl {
             }
             iota_rows_at(d.topk, T, io, ts, s);
             sparse_attn(d.q, d.mext, d.mext, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, kKvBf16, 0, &d.attn_scr);
+        } else if (half && sparse_v2 && NHL % 16 == 0) {
+            if (!sparse_attn_v2_rows(d.q, d.mext, ck, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, d.attn_scr)) {
+                err = "DS4_MULTI_PIPE_ATTN: fixed v2 splits do not fit";
+                return false;
+            }
         } else {
             // a run's class: the kernels sparse_attn takes for it - the few-queries path for one query (1) or a few
             // (2), else (0) the packed kernel, which keeps its own launch
@@ -30694,12 +32280,21 @@ struct Model::Impl {
 
     // layer L0 for the window, as group member mi (its share of the heads, of the output projection and of the FFNs;
     // the partial sums all-reduced across the group)
+    // (MAYA_DS4_FRONT_SIDE) only: the front (Engram, the attention's HC mix / split / pre-norm and its Q-A / KV
+    // projection) on `stream`, then return; or done: that front already ran there - wait for `done` instead
+    struct FrontCall {
+        bool only = false;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t done = nullptr;
+    };
     bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err,
-               const ds4_lane_pipe::Half* half = nullptr, x3::WinArgs* pending = nullptr) {
+               const ds4_lane_pipe::Half* half = nullptr, x3::WinArgs* pending = nullptr,
+               cudaEvent_t after_attention_ar = nullptr, const FrontCall* front = nullptr) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);
-        cudaStream_t s = d.st;
+        const bool f_only = front && front->only, f_skip = front && !front->only;
+        cudaStream_t s = f_only ? front->stream : d.st;
         const int nm = L0.nm;
         // (DS4_HC_FUSE: a decoded token's split and norm in one launch on st, so its mixes are not beside it; =2 a
         // window's rows too)
@@ -30708,10 +32303,15 @@ struct Model::Impl {
         // alter compressor backups or record events before the TP barrier.
         const bool dry = half && graphs::t_mode == graphs::Mode::kFill;
         const bool hs = hc_side() && !fuse;   // (the mixes on st2)
+        if (front && (fuse || hs || l.mtp || !half || graphs::t_mode != graphs::Mode::kEager || gpu_trace.active ||
+                      prof_window || (f_only && front->stream == nullptr) || (f_skip && front->done == nullptr))) {
+            err = "MAYA_DS4_FRONT_SIDE: a front outside its eligible layout";
+            return false;
+        }
         cudaStream_t hcs = hs ? d.st2 : s;
         const bool n8_mix = n8_hc && half && g.hc == 4 && T >= 2 && T <= 8 && T <= kWin;
         const bool ms = !fuse && (n8_mix || hc_mix_split_on(hs, T));   // (DS4_HC_MIX_SPLIT: hc_mix + hc_split in one launch)
-        unsigned* hcc = d.hc_cnt + (hs ? kWin : 0);         // (its counters: the stream's own)
+        unsigned* hcc = f_only ? d.fr_cnt : d.hc_cnt + (hs ? kWin : 0);   // (its counters: the stream's own)
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ag = groups[(size_t) L0.grp].ar;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
@@ -30719,6 +32319,9 @@ struct Model::Impl {
         //  rows are one run)
         const bool ma =
             !half && multi_attn && wp.nrow > 0 && d.mext != nullptr && ma_plan(wp.rseq, wp.rpos, T, g.win, l.mtp, d.mplan);
+        // (DS4_MULTI_PIPE: a pipeline half that holds several conversations - q rotated by each row's own position,
+        //  each conversation's rows through attn_core as a run of their own, its own snapshot)
+        const bool hruns = half && wp.nrow > 0 && ds4_lane_pipe::runs(T, wp.rseq + half->row) > 1;
         // (MAYA_DS4_ATTN_OL: a single conversation's window, one GPU, the hc mixes not on st2 - its KV / indexer
         // chain beside the q side's GEMVs, the same kernels the same bits, joined before the sparse attention)
         static const bool attn_ol_on = [] {
@@ -30730,22 +32333,40 @@ struct Model::Impl {
                                                           // queues, beside these streams: it may run beside this)
         prof_mark(d, 0);
         if (!trace_sub(l, half, -1, s, true)) return false;   // (GPU trace: this half's attention parts from here)
+        gg::PreQ8 xq8;
+        // (DS4_HC_MSN: the mix, split and norm below in one launch - fuse, so on st with no mix-split launch)
+        const bool msn = fuse && hc_msn_on && T <= kWin;
+        if (!f_skip) {   // (MAYA_DS4_FRONT_SIDE: the front, here or on the side stream - the same launches)
         // Engram
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
             const size_t per = (size_t) cols * (ehd + ehd / 32);
-            eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
-            uint8_t* src = h_eg + ((size_t) l.eg * eg_cap + (half ? half->row : 0)) * per;
-            for (int t = 0; !dry && t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
-                CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per, (size_t) cols * ehd,
-                                   cudaMemcpyHostToDevice, s));
-            uint8_t* sc = d.eg_rows + (size_t) T * cols * ehd;
-            for (int t = 0; !dry && t < T; ++t)
-                CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * ehd,
-                                   (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
-            engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
-            if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
-            engram_gate(d.h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
+            // (MAYA_DS4_EG_JOINT: the first half's launch covers the window's rows - each row's copy, dequant and
+            //  GEMV column as alone; the second half finds its rows in eg_kv and only gates)
+            const bool joint = half && wp.eg_joint && !dry;
+            const int rows = joint ? wp.nrow : T, r0 = joint ? 0 : (half ? half->row : 0);
+            if (!joint || half->row == 0) {
+                eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
+                uint8_t* src = h_eg + ((size_t) l.eg * eg_cap + r0) * per;
+                uint8_t* sc = d.eg_rows + (size_t) rows * cols * ehd;
+                if (joint) {   // the same bytes in the same places, two copies instead of two a row
+                    CK(cudaMemcpy2DAsync(d.eg_rows, (size_t) cols * ehd, src, per, (size_t) cols * ehd, (size_t) rows,
+                                         cudaMemcpyHostToDevice, s));
+                    CK(cudaMemcpy2DAsync(sc, (size_t) cols * (ehd / 32), src + (size_t) cols * ehd, per,
+                                         (size_t) cols * (ehd / 32), (size_t) rows, cudaMemcpyHostToDevice, s));
+                } else {
+                    for (int t = 0; !dry && t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
+                        CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per,
+                                           (size_t) cols * ehd, cudaMemcpyHostToDevice, s));
+                    for (int t = 0; !dry && t < T; ++t)
+                        CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * ehd,
+                                           (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
+                }
+                engram_dequant(d.eg_rows, sc, rows * cols, ehd, d.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
+                const x3::MvJob eg = job(l.eg_wkv, d.eg_x, d.eg_kv, rows, (size_t) cols * ehd, (size_t) (H + 1) * D);
+                if (!(f_only ? mv_s(s, {eg}, err) : mv(d, {eg}, err))) return false;
+            }
+            engram_gate(d.h, d.eg_kv + (joint ? (size_t) half->row * (H + 1) * D : 0), l.eg_w, H, D, T, g.eps, s);
         }
         if (!trace_sub(l, half, ds4_trace::SubEngram, s)) return false;
         // attention
@@ -30755,8 +32376,6 @@ struct Model::Impl {
             CK(cudaEventRecord(d.hc_go, s));
             CK(cudaStreamWaitEvent(d.st2, d.hc_go, 0));
         }
-        // (DS4_HC_MSN: the mix, split and norm below in one launch - fuse, so on st with no mix-split launch)
-        const bool msn = fuse && hc_msn_on && T <= kWin;
         if (msn) {
             HcMsn ma;
             ma.fn = l.hca_fn;
@@ -30770,7 +32389,6 @@ struct Model::Impl {
                          g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, hcs);
         else
             hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcs);
-        gg::PreQ8 xq8;
         if (fuse) {   // (d.xq8 / d.xd8 null without hc_q8: x alone)
             if (!msn)
                 hc_split_pre_norm(
@@ -30792,10 +32410,25 @@ struct Model::Impl {
         {
             x3::MvJob j[4];
             const int nj = attn_in_jobs(l, d.x, d.qr, d.kvr, d.ckr, d.cgr, T, j);
-            if (!mv_n(d, j, nj, err, fuse && hc_q8 ? &xq8 : nullptr)) return false;
+            if (!mv_n(d, j, nj, err, fuse && hc_q8 ? &xq8 : nullptr, s)) return false;
         }
+        }   // (the front)
+        if (f_only) return true;   // (the caller records its end on the side stream)
+        if (f_skip) CK(cudaStreamWaitEvent(s, front->done, 0));
         if (!trace_sub(l, half, ds4_trace::SubQa, s)) return false;   // (q_a + kv: one Q6_K call)
         if (ol) CK(cudaEventRecord(d.ol_go, s));   // (MAYA_DS4_ATTN_OL: the attention's inputs done, st2 may start)
+        // Eager triples: the two-run half has independent KV and Q buffers.
+        // Only the KV ring and its backups move to st2, after any HC work.
+        // The indexer and both ranks' collectives stay ordered on st.
+        const bool paired = hruns && wp.paired_attn && wp.paired_attn->first_row == half->row;
+        const bool paired_side = multi_kv_side && paired && wp.multi_finish && NHL > 0 && d.st2 &&
+                                 graphs::t_mode == graphs::Mode::kEager && !l.mtp;
+        if (paired_side) {
+            CK(cudaEventRecord(d.ol_go, s));
+            CK(cudaStreamWaitEvent(d.st2, d.ol_go, 0));
+            if (!attn_multi_kv(L0, mi, *wp.paired_attn, d.st2, err)) return false;
+            CK(cudaEventRecord(d.ol_done, d.st2));
+        }
         Finish fq;
         fq.w = l.q_norm;
         fq.eps = g.eps;
@@ -30809,9 +32442,27 @@ struct Model::Impl {
             qrp.d = d.qrd8;
             qrp.k = g.q_lora;
             qrp.rows = T;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            // Q-B is the only consumer of these INT8 rows. The indexer
+            // still reads the same normalized FP32 qr values.
+            qrp.qb_planes = qb_reuse && NHL > 0 && g.q_lora == 1280 &&
+                            l.wq_b.fmt == gg::kFmtGG && l.wq_b.gg_type == gg::iq::kQ6_KR &&
+                            gg::q8_batch() && q6r::x_planes.on();
+            fq.q8_planes = qrp.qb_planes;
+#endif
         }
         finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
         if (ol) CK(cudaEventRecord(d.ol_q, s));   // (MAYA_DS4_ATTN_OL: q's norm done, the indexer's i_wq_b may read)
+        // The split's indexer and Q-B only read the normalized qr. Run the KV chain after any HC
+        // work already on st2. BF16 index projections need no per-stream gg::mv scratch (no allocation
+        // during capture). A folded rotation in kv_rows would depend on Q-B, so keep that case serial.
+        const bool kv_side = tp_balance && half && NHL > 0 && d.st2 && ds4_lane_pipe::kv_side(
+            tp_balance, mi, hruns, fin_fold && kv_one,
+            !l.ix_src || (l.i_wq_b.fmt == gg::kFmtBF16 && (!l.owns_k || l.i_wk.fmt == gg::kFmtBF16)));
+        if (kv_side && !dry) {
+            CK(cudaEventRecord(d.ol_go, s));
+            CK(cudaStreamWaitEvent(d.st2, d.ol_go, 0));
+        }
         if (NHL > 0) {
             x3::MvJob jb = job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ);
             if (!mv_n(d, &jb, 1, err, qr8 ? &qrp : nullptr)) return false;
@@ -30820,7 +32471,7 @@ struct Model::Impl {
             fr.pos = (int) p0;
             fr.vpp = NHL;
             fr.freqs = freqs;
-            if (wp.nrow == 0 || half) {
+            if ((wp.nrow == 0 || half) && !hruns) {
                 if (fin_fold && kv_one && !l.mtp) {   // (DS4_FIN_FOLD: attn_core's kv_rows launch rotates q)
                     d.q_fin = fr;
                     d.q_fin_n = T * NHL;
@@ -30828,9 +32479,10 @@ struct Model::Impl {
                     if (ol) CK(cudaEventRecord(d.ol_q, s));   // (re-record: the rotation reads wq_b's output)
                 } else
                     finish(d.q, T * NHL, HD, HD, fr, s);
-            } else if (ma) {   // (DS4_MULTI_ATTN: every row by its own position, one launch)
+            } else if (ma || hruns) {   // (DS4_MULTI_ATTN, DS4_MULTI_PIPE: every row by its own position, one launch)
                 FinishRows fp;
-                for (int t = 0; t < T; ++t) fp.pos[t] = (int) wp.rpos[t];
+                const int r0h = half ? half->row : 0;
+                for (int t = 0; t < T; ++t) fp.pos[t] = (int) wp.rpos[r0h + t];
                 if (!finish_rows(d.q, T * NHL, HD, HD, fr, fp, s)) {
                     err = "DS4_MULTI_ATTN: q's rotation refused";
                     return false;
@@ -30843,9 +32495,23 @@ struct Model::Impl {
         }
         prof_mark(d, 9);   // (DS4_PROF: the attention's input GEMVs, q's norm, wq_b and its rotation)
         if (!trace_sub(l, half, ds4_trace::SubProj, s)) return false;
-        if (half) {
+        if (paired) {
+            // LaneRows already offsets topk/cand. Positions, backup rows and snapshots
+            // still refer to the full window. This split has only one TP group.
+            if (!attn_multi(L0, mi, *wp.paired_attn, wp, err, half, paired_side)) return false;
+        } else if (hruns) {   // (DS4_MULTI_PIPE: the half's conversations a run each, as the multi step's loop below)
+            const int* rs = wp.rseq + half->row;
+            for (int t = 0, k = half->snapshot; t < T; ++k) {
+                int u = t + 1;
+                while (u < T && rs[u] == rs[t]) ++u;
+                const ds4_lane_pipe::Half run{half->row, half->n, k, false};
+                if (!attn_core(l, mi, d, wp.rpos[half->row + t], u - t, t, wp, attn_seq(L0, mi, rs[t]), err, k, &run))
+                    return false;
+                t = u;
+            }
+        } else if (half) {
             const AttnSeq state = wp.nrow ? attn_seq(L0, mi, wp.rseq[half->row]) : attn_bound(l);
-            if (!attn_core(l, mi, d, p0, T, 0, wp, state, err, half->snapshot, half)) return false;
+            if (!attn_core(l, mi, d, p0, T, 0, wp, state, err, half->snapshot, half, kv_side)) return false;
         } else if (wp.nrow == 0) {
             if (ol) {   // (MAYA_DS4_ATTN_OL: the KV / indexer chain on st2 beside the q side's GEMVs above)
                 int nsel[kWin];
@@ -30903,6 +32569,7 @@ struct Model::Impl {
                 window_allreduce(d, d.ao, T * D, mi, ag, s);
         }
         if (!trace_post(ds4_trace::ArEnd)) return false;
+        if (after_attention_ar) CK(cudaEventRecord(after_attention_ar, s));
         if (hs && !dry) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
         ablate(d, d.ao, T, wp, s);
         if (!ap) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
@@ -30945,21 +32612,60 @@ struct Model::Impl {
         }
         const gg::PreQ8* ffn_q8 = fuse && hc_fuse_win && hc_q8 ? &xq8 : nullptr;   // (the shared expert's w1 / w3)
         if (wp.async) {
-            // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
-            // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
-            // router made), and waits for the answer only before the experts' sum
+            // (TLLX_LIVE_shared_side=1|2: the shared expert on d.sx beside the rest - 1 from where it runs on st (after
+            //  the routing's publish), 2 from the FFN's norm on (beside the router's GEMV too) - and joined into st
+            //  before its output's first reader: moe_down, win_experts' combine, or the layer's end where the combine
+            //  is a later launch (a split window's post).  The same kernels on the same inputs into the same buffers,
+            //  the mv scratch d.sx's own: the same bits.  A fill journals the launches and leaves the events to the
+            //  graph its capture made, as the side stream's other users do)
+            const int sxm = shared_side > 0 && d.sx != nullptr && pk.gguf ? shared_side : 0;
+            const bool sxf = graphs::t_mode == graphs::Mode::kFill;
+            bool sx_open = false;
+            auto shared_go = [&](cudaStream_t ss) -> bool {
+                const bool side = ss != s;
+                if (side && !sxf) {
+                    CK(cudaEventRecord(d.sx_go, s));
+                    CK(cudaStreamWaitEvent(d.sx, d.sx_go, 0));
+                }
+                x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
+                if (!mv_n(d, js, 2, err, ffn_q8, ss)) return false;
+                if (!shared_down(d, l, T, FF, err, ss)) return false;
+                if (side) {
+                    if (!sxf) CK(cudaEventRecord(d.sx_done, d.sx));
+                    sx_open = true;
+                }
+                return true;
+            };
+            auto shared_join = [&]() -> bool {
+                if (!sx_open) return true;
+                if (!sxf) CK(cudaStreamWaitEvent(s, d.sx_done, 0));
+                sx_open = false;
+                return true;
+            };
+            if (sxm == 2 && !shared_go(d.sx)) return false;
+            // The split has one TP2 group with replicated gates and FFN inputs. Its mapped ring is
+            // portable. Move only the request (including lookahead and self-answer). Keep the lead's
+            // wait and sum below. Use the same producer on both workers even for a fully resident
+            // layer where the two members' n_vram bookkeeping can give different priors.
             const unsigned sq = half && half->row ? wp.seq_b[l.il] : wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0 && sq != 0;   // (sq 0: a host-free layer - no mailbox, no wait)
-            // (DS4_ROUTE_FUSE: a decoded token's lead with one layer of lookahead and a next layer to guess - the two
+            const bool publish = ds4_lane_pipe::publishes(
+                tp_balance, half != nullptr, mi, sq, !tp_balance || !half || prior_for(L0) == prior_for(member(L0, 1)));
+            // Eligibility lives on the lead, but the next gate and bias must belong to this GPU.
+            auto next_gate = [&](int a) -> const Layer* {
+                const Layer* next = ahead_layer(L0, a);
+                return next ? &member(*next, mi) : nullptr;
+            };
+            // (DS4_ROUTE_FUSE: a decoded token's publisher with one layer of lookahead and a next layer to guess - the two
             //  gates in one launch, the routing and the guesses in another; =2 a window's rows too; every other case as
             //  before)
             const bool rf_t = T == 1 || (route_fuse_win && T <= kWin);
-            const Layer* nx1 = route_fuse && rf_t && !l.mtp && lead && ahead_mode == 1 ? ahead_layer(L0, 1) : nullptr;
+            const Layer* nx1 = route_fuse && rf_t && !l.mtp && publish && ahead_mode == 1 ? next_gate(1) : nullptr;
             const int m1 = nx1 != nullptr ? std::max(1, std::min(kAhead1, nx1->k_exp + ahead_extra)) : 0;
             // (MAYA_MIXED_HELPER's lead: the request into this GPU's mirror, then copied out by DMA - a GPU's own
             //  stores into host memory crawl over a USB4 link)
-            Req* const preq = rh_mir() && lead ? rh_dreq : reqs + slot;
+            Req* const preq = rh_mir() && publish ? rh_dreq : reqs + slot;
             RoutePair rp;
             if (nx1 != nullptr) {
                 rp.logits = d.glog;
@@ -31001,8 +32707,8 @@ struct Model::Impl {
                 gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
                 // lookahead: the next layers' guesses (their gate on this FFN input), published below
                 int na[2] = {0, 0};
-                for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
-                    const Layer* nx = ahead_layer(L0, a);
+                for (int a = 1; publish && a <= std::min(2, ahead_mode); ++a) {
+                    const Layer* nx = next_gate(a);
                     if (nx == nullptr) break;
                     const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra))
                                          : std::min(kPicks, nx->k_exp);
@@ -31013,18 +32719,14 @@ struct Model::Impl {
                     na[a - 1] = m;
                 }
                 route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
-                              d.plan_ptr, lead ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
-                              na[0], na[1], lead && self_answer ? resps + slot : nullptr, d.cpu_any,
+                              d.plan_ptr, publish ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
+                              na[0], na[1], publish && self_answer ? resps + slot : nullptr, d.cpu_any,
                               lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
                               prior_for(l));
             }
-            if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
+            if (rh_mir() && publish && !rh_req_out(slot, T, s, err)) return false;
             if (!trace_post(ds4_trace::Experts)) return false;
-            {
-                x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
-                if (!mv_n(d, js, 2, err, ffn_q8)) return false;
-            }
-            if (!shared_down(d, l, T, FF, err)) return false;
+            if (sxm != 2 && !shared_go(sxm == 1 ? d.sx : s)) return false;
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             // (a tensor-parallel group: every member sums its own FF band, so every member adds its own part of the
@@ -31082,6 +32784,7 @@ struct Model::Impl {
                     ma.cpu_flag = rhd ? rh_ones : &rh_dresp->cpu[0];
                 }
                 prof_mark(d, 4);
+                if (!shared_join()) return false;   // (TLLX_LIVE_shared_side: moe_down adds sh_out)
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
                 else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
             } else {   // each distinct expert read once for the window's tokens
@@ -31166,7 +32869,8 @@ struct Model::Impl {
                 if (pending) {
                     wa.do_combine = false;
                     *pending = wa;
-                }
+                } else if (!shared_join())   // (TLLX_LIVE_shared_side: win_experts' combine adds sh_out)
+                    return false;
                 if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, pending && moe_skinny)
                                                : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
@@ -31175,6 +32879,7 @@ struct Model::Impl {
                 prof_mark(d, 3);   // (DS4_PROF: a window's experts - without DS4_MOE_LATE_PART the host's answer waited
                                    //  for inside them)
             }
+            if (!shared_join()) return false;   // (TLLX_LIVE_shared_side: a post's later combine adds sh_out)
             if (mi == 0 && (!half || graphs::t_mode == graphs::Mode::kEager))
                 st.experts += (int64_t) T * l.k_exp;
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
@@ -31414,16 +33119,31 @@ struct Model::Impl {
         int seq = 0, r0 = 0, n = 0;
         int64_t p0 = 0;
         bool prepared = false;
+        int q_offset = -1;   // DSpark order, independent of the trunk's physical row
+        bool no_bonus = false;
         bool open = false;   // (its verdict not taken yet: verify_multi)
+        bool qcal = false;   // (MAYA_DS4_DSPARK_QCAL: its target lists come back with the prepared picks)
+        float qs0[kWin] = {};   // (... the scale each proposal row was drawn at)
+        std::vector<maya::ds4::QcalRow> qcal_rows;
     };
     std::vector<MRun> mruns;
     int pair_picks[kWin];   // survives per-slot rollback, logprobs and drafter seeding
 
     bool prepare_verify_multi(int i, const std::vector<int>& drafts, float temp, float top_p, int top_k,
-                              float min_p, uint64_t seed, uint64_t counter, std::string& err) {
-        if (i < 0 || i >= (int) mruns.size() || !mruns[i].open ||
-            (int) drafts.size() != mruns[i].n - 1) { err = "invalid paired verify run"; return false; }
-        const MRun& r = mruns[i];
+                              float min_p, uint64_t seed, uint64_t counter, std::string& err, const FullDraft* full) {
+        if (i < 0 || i >= (int) mruns.size() || !mruns[i].open) { err = "invalid paired verify run"; return false; }
+        MRun& r = mruns[i];
+        if (full ? !full->matches(r.seq, r.n, (int) drafts.size(), kWin, temp, top_p, top_k, min_p, seed, counter)
+                 : (int) drafts.size() != r.n - 1) {
+            err = "draft and verification rows disagree";
+            return false;
+        }
+        r.q_offset = full && full->sampled() ? full->offset : -1;
+        r.no_bonus = full && full->no_bonus();
+        r.qcal = qcal_on && r.q_offset >= 0 && d_specp != nullptr;
+        r.qcal_rows.clear();
+        for (int t = 0; t < kWin; ++t)
+            r.qs0[t] = full && t < FullDraft::kScales && full->qs[t] > 0.0f ? full->qs[t] : q_default();
         Dev& hd = devs[head_dev];
         CK(cudaSetDevice(hd.id));
         maya::kernels::SamplerParams sp;
@@ -31437,7 +33157,7 @@ struct Model::Impl {
             sp.counter = counter;
         }
         sp.logit_bias = cur_bias;
-        const int base = r.r0, n = r.n - 1;
+        const int base = r.r0, n = (int) drafts.size();
         const float* lg = hd.logits + (size_t) base * g.vocab;
         int h = 0;
         const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &seq_tokens(r.seq), hd.st, base);
@@ -31448,11 +33168,24 @@ struct Model::Impl {
         else {
             std::copy(drafts.begin(), drafts.end(), h_idx + 32 + base);
             CK(cudaMemcpyAsync(d_ints + 32 + base, h_idx + 32 + base, n * sizeof(int), cudaMemcpyHostToDevice, hd.st));
-            maya::kernels::sample_verify_window(lg, n, g.vocab, sp, nullptr, 0, d_ints + 32 + base,
-                                                 d_ints + 16 + base, hd.st, hr, h);
+            const auto* q = r.q_offset < 0 ? nullptr : d_specq + r.q_offset;
+            auto* target = r.qcal ? d_specp + base : nullptr;
+            if (r.no_bonus)
+                maya::kernels::sample_verify(lg, n, g.vocab, sp, q, d_ints + 32 + base, d_ints + 16 + base, hd.st, hr, h,
+                                             target);
+            else
+                maya::kernels::sample_verify_window(lg, n, g.vocab, sp, q, q ? n : 0, d_ints + 32 + base,
+                                                    d_ints + 16 + base, hd.st, hr, h, target);
         }
         if (i + 1 == (int) mruns.size()) {
             const int rows = base + r.n;
+            if (std::any_of(mruns.begin(), mruns.end(), [](const MRun& x) { return x.qcal; })) {
+                // (MAYA_DS4_DSPARK_QCAL: ~25 KB with the picks' own sync; read in verify_multi)
+                CK(cudaMemcpyAsync(h_specp, d_specp, (size_t) rows * sizeof(maya::kernels::SpecList),
+                                   cudaMemcpyDeviceToHost, hd.st));
+                CK(cudaMemcpyAsync(h_specq_cal, d_specq, (size_t) kWin * sizeof(maya::kernels::SpecList),
+                                   cudaMemcpyDeviceToHost, hd.st));
+            }
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, rows * sizeof(int), cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             std::copy_n(h_idx, rows, pair_picks);
@@ -31869,6 +33602,19 @@ struct Model::Impl {
         if (host_timing) ht_pre = now_ms() - ht_entry;
         const double tl = now_ms();
         spec_win = spec;
+        struct MultiTraceScope {
+            ds4_trace::Trace& trace;
+            ~MultiTraceScope() { trace.active = false; }
+        } multi_trace_scope{gpu_trace};
+        if (par && wp.lane_cut && (n == 2 || n == 3) && gpu_trace.every &&
+            ++gpu_trace.step % gpu_trace.every == 0) {
+            gpu_trace.start(devs, g.nl);
+            gpu_trace.users = n;
+            // A half can visit attn_core twice. Its fine-grained marks
+            // would cover only the first visit. Keep the full spans.
+            if (n == 3)
+                for (auto& rank : gpu_trace.rank) rank.sub_valid = false;
+        }
         {
             PriorScope ps(prior_now, route_prior);   // (a multi step's rows are decoded tokens or verify windows)
             ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
@@ -31890,6 +33636,8 @@ struct Model::Impl {
             const cudaError_t se = head_wait(d.st);   // (w9host: TLLX_LIVE_head_poll_us)
             if (host_timing) ht_sync += now_ms() - ht_sync_start;
             st.head_ms += now_ms() - th;
+            if (gpu_trace.active && se == cudaSuccess)
+                gpu_trace.report(devs, g.nl, head_dev, T, wp.lane_cut, th, now_ms());
             if (se != cudaSuccess) {
                 err = std::string("the multi step: ") + cudaGetErrorString(se);
                 wp.nrow = 0;
@@ -31901,6 +33649,11 @@ struct Model::Impl {
             for (int i = 0; i < n; ++i) sqs[(size_t) sv[i]].pos += lens[i];
             st.tokens += T;
             if (wp.lane_cut && n == 2) ++st.lane_pipe_pairs;
+            if (wp.multi_finish) ++st.multi_finish_steps;
+            if (wp.front_side) ++st.front_side_steps;
+            if (wp.eg_joint) ++st.eg_joint_steps;
+            if (wp.paired_attn) ++st.multi_pipe_attn_steps;
+            if (wp.lane_cut && n > 2) ++st.multi_pipe_steps;
             if (wp.lane_cut) lane_finish(T, wp.rpos[0], wp, now_ms() - tl);
             const double ht_tick_start = host_timing ? now_ms() : 0;
             cache_tick(T);
@@ -31950,8 +33703,11 @@ struct Model::Impl {
             return false;
         }
         MRun& r = mruns[(size_t) i];
+        // The last physical row always provides next. Without a bonus
+        // it verifies the last draft instead of drawing an extra token.
         const int n = r.n - 1, V = g.vocab;
-        if ((int) drafts.size() < n) {
+        const int offered = n + int(r.no_bonus);
+        if ((int) drafts.size() < offered || ((r.q_offset >= 0 || r.no_bonus) && !r.prepared)) {
             err = "verify_multi: " + std::to_string(drafts.size()) + " drafts for a window of " + std::to_string(r.n);
             return false;
         }
@@ -31966,6 +33722,13 @@ struct Model::Impl {
         if (r.prepared && !DS4_OPT15(CHECK)) {
             const int* result = pair_picks + r.r0;
             while (m < n && result[m] == drafts[m]) ++m;
+            // (MAYA_DS4_DSPARK_QCAL: the exact rule's prefix, before any FLy extension; a no-bonus run's last row is
+            //  verified as a proposal too)
+            if (r.qcal) {
+                int raw = m;
+                while (raw < offered && result[raw] == drafts[(size_t) raw]) ++raw;
+                qcal_collect(raw, offered, r.r0, r.q_offset, r.qs0, r.qcal_rows);
+            }
             if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, result, drafts.data(), temperature, lg, hd, q.toks, r.p0);
             next = result[m];
         } else if (temperature <= 0.0f) {
@@ -31981,7 +33744,7 @@ struct Model::Impl {
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd, q.toks, r.p0);
             next = h_idx[m];
-        } else {   // (the drafter's argmax: q a point at each draft - verify()'s rule)
+        } else {   // Check prepared DSpark with its own q. Legacy argmax uses points.
             maya::kernels::SamplerParams sp;
             sp.greedy = false;
             sp.temperature = temperature;
@@ -31991,25 +33754,28 @@ struct Model::Impl {
             sp.seed = seed;
             sp.counter = counter;
             sp.logit_bias = cur_bias;
-            if (n > 0) {
-                for (int k = 0; k < n; ++k) {
-                    h_specq[(size_t) k].n = 1;
-                    h_specq[(size_t) k].ids[0] = drafts[(size_t) k];
-                    h_specq[(size_t) k].p[0] = 1.0;
-                    h_idx[k] = drafts[(size_t) k];
+            if (offered > 0) {
+                if (r.q_offset < 0) {
+                    for (int k = 0; k < offered; ++k) {
+                        h_specq[(size_t) k].n = 1;
+                        h_specq[(size_t) k].ids[0] = drafts[(size_t) k];
+                        h_specq[(size_t) k].p[0] = 1.0;
+                    }
+                    CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) offered * sizeof(maya::kernels::SpecList),
+                                       cudaMemcpyHostToDevice, hd.st));
                 }
-                CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) n * sizeof(maya::kernels::SpecList),
-                                   cudaMemcpyHostToDevice, hd.st));
-                CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
+                std::copy_n(drafts.begin(), offered, h_idx);
+                CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) offered * 4, cudaMemcpyHostToDevice, hd.st));
                 int h = 0;
-                const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
-                maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+                const int* hr = pen_rows(r.p0 + 1, offered, sp, h, &q.toks);
+                maya::kernels::sample_verify(lg, offered, V, sp, d_specq + std::max(0, r.q_offset),
+                                             d_ints + 32, d_ints + 16, hd.st, hr, h);
+                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) offered * 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
                 if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd, q.toks, r.p0);
             }
-            if (m < n) next = h_idx[m];
+            if (m < offered) next = h_idx[m];
             else {   // (every draft kept: the row after them, as sample_row's - its counter counter + n)
                 sp.counter = counter + (uint64_t) n;
                 int h = 0;
@@ -32051,12 +33817,13 @@ struct Model::Impl {
         }
         seq_unpark();
         if (!ok) return false;
-        accepted = m;
-        st.drafts_offered += n;
-        st.drafts_accepted += m;
-        for (int k = 0; k < n && k <= m && k < 8; ++k) {
+        accepted = m;   // prefix before next, including for a no-bonus run
+        const int kept = FullDraft::kept(r.no_bonus, r.n, m, next, drafts.data());
+        st.drafts_offered += offered;
+        st.drafts_accepted += kept;
+        for (int k = 0; k < offered && k <= kept && k < 8; ++k) {
             ++st.draft_reached[k];
-            if (k < m) ++st.draft_kept[k];
+            if (k < kept) ++st.draft_kept[k];
         }
         return true;
     }
@@ -32529,7 +34296,9 @@ bool Model::marks_inside(int n, const std::vector<int64_t>& rel) const {
     return on && p.inner_cost(n, rel) <= p.chunk;
 }
 void Model::set_window_ok(bool ok) { p_->window_ok = ok; }
-void Model::engram_hint(int64_t at, const int* toks, int n) { p_->hint_tokens(at, toks, n); }
+void Model::engram_hint(int64_t at, const int* toks, int n, bool beside_decode) {
+    p_->hint_tokens(at, toks, n, beside_decode);
+}
 int Model::feed_unit() const { return p_->chunk > 0 ? std::max(p_->chunk, (int) p_->o.max_context) : kWin; }
 bool Model::feed_plan(int n, int logits_rows, int slot, FeedPlan& plan) {
     Impl& p = *p_;
@@ -32675,19 +34444,19 @@ void Model::set_images(std::vector<Image> images) {
 int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->g.d_block : 0; }
 bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
                   float mp, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min, int min_n,
-                  const DraftTail& need_more) {
+                  const DraftTail& need_more, bool full) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
     return pool_guard(p, p0, false, err, [&] {
-        return p.draft(y, d, c, err, t, tp, tk, mp, seed, counter, max_n, conf_min, cum_min, min_n, need_more);
+        return p.draft(y, d, c, err, t, tp, tk, mp, seed, counter, max_n, conf_min, cum_min, min_n, need_more, full);
     });
 }
 bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
-                   int& accepted, int& next, std::string& err, int point_tail) {
+                   int& accepted, int& next, std::string& err, int point_tail, bool strict_suffix) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
     return pool_guard(p, p0, false, err,
-                      [&] { return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, point_tail); });
+                      [&] { return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, point_tail, strict_suffix); });
 }
 int Model::verify_max() const { return kWin; }
 // A second prefill need not produce the same state. Restore the exact
@@ -32838,6 +34607,9 @@ bool Model::can_sample_drafts(float temperature) const {
 bool Model::can_extend_sampled() const {
     return p_->drafts_q && p_->verify_fused && p_->lookup_sampled && !p_->part_srv && !p_->part_link();
 }
+bool Model::can_extend_full() const {
+    return !p_->part_srv && !p_->part_link();
+}
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }
 int Model::vocab() const { return p_->g.vocab; }
@@ -32864,6 +34636,14 @@ int Model::sample_multi(int row, float t, float tp, int tk, float mp, uint64_t s
 bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
     return p_->step_runs(seqs, toks, lens, n, true, err);
 }
+bool Model::balance_three() const {
+#if defined(MAYA_USE_HIP)
+    return false;
+#else
+    return p_->multi_balance && p_->multi_pipe && !p_->multi_unsplit && p_->lane_pipe == 1 &&
+           p_->par && p_->pk.gguf && p_->devs.size() == 2 && p_->groups.size() == 1;
+#endif
+}
 bool Model::pipe_ready() const { return p_->pipe_ready(); }
 bool Model::pipe_submit(int slot, const int* seqs, const int* tokens, int n, std::string& err) {
     return p_->pipe_submit(slot, seqs, tokens, n, err);
@@ -32874,18 +34654,45 @@ void Model::pipe_tick() { p_->pipe_tick(); }
 int Model::pipe_sample(int slot, int row, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->pipe_sample(slot, row, t, tp, tk, mp, seed, counter);
 }
+int Model::draft_limit() const {
+    return p_->max_drafts > 0 ? std::min(p_->max_drafts, draft_block()) : draft_block();
+}
+bool Model::draft_full(const FullDraft* runs, const int* ys, int n, std::vector<std::vector<int>>& out,
+                       std::string& err) {
+    if (!runs || n < 1 || n > kWin) { err = "invalid full draft group"; return false; }
+    int slots[kWin];
+    for (int j = 0; j < n; ++j) {
+        if (runs[j].count < 1 || runs[j].count > draft_limit() || runs[j].offset != j * draft_block()) {
+            err = "invalid full draft layout";
+            return false;
+        }
+        slots[j] = runs[j].seq;
+    }
+    std::vector<std::vector<float>> unused;
+    return p_->draft_multi(slots, ys, n, out, unused, err, runs);
+}
 bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft_multi(seqs, n); }
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,
                         std::vector<std::vector<float>>& c, std::string& err) {
     return p_->draft_multi(seqs, ys, n, d, c, err);
 }
 bool Model::prepare_verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp,
-                                 uint64_t seed, uint64_t counter, std::string& err) {
-    return p_->prepare_verify_multi(i, d, t, tp, tk, mp, seed, counter, err);
+                                 uint64_t seed, uint64_t counter, std::string& err, const FullDraft* full) {
+    return p_->prepare_verify_multi(i, d, t, tp, tk, mp, seed, counter, err, full);
 }
 bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed,
                          uint64_t counter, int& accepted, int& next, std::string& err) {
     return p_->verify_multi(i, d, t, tp, tk, mp, seed, counter, accepted, next, err);
+}
+void Model::set_qcal(bool on) { p_->qcal_on = on; }
+const std::vector<QcalRow>& Model::qcal_last(int i) const {
+    static const std::vector<QcalRow> none;
+    if (i < 0) return p_->qcal_solo;
+    return i < (int) p_->mruns.size() ? p_->mruns[(size_t) i].qcal_rows : none;
+}
+void Model::set_draft_scales(const float* scales, int n) {
+    std::fill(p_->solo_qs, p_->solo_qs + kWin, 0.0f);
+    for (int t = 0; scales && t < n && t < kWin; ++t) p_->solo_qs[t] = scales[t] > 0.0f ? scales[t] : 0.0f;
 }
 void Model::reset() {
     p_->reset();

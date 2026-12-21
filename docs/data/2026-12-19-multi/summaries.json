@@ -1,0 +1,667 @@
+{
+ "w11-261219-2300-par-n2-ml.json": {
+  "summary": {
+   "clients": 2,
+   "calls": 24,
+   "errors": 0,
+   "makespan_s": 120.49,
+   "out_tokens": 2639,
+   "agg_out_tok_s": 21.9,
+   "agg_decode_tok_s": 27.31,
+   "decode_busy_s_by_k": {
+    "1": 73.25,
+    "2": 23.37
+   },
+   "tps_med": 21.45,
+   "tps_p10": 16.326,
+   "ttft_p50": 4.471,
+   "ttft_p90": 7.088,
+   "ttft_p99": 7.656,
+   "ttft_max": 7.74,
+   "ttft_first_p50": 3.234,
+   "ttft_later_p50": 4.714,
+   "ttft_later_p90": 7.114,
+   "new_tokens_p50": 2654.0,
+   "cache_hit": 0.8384,
+   "tasks": 2,
+   "tasks_cut": 0,
+   "success": 0,
+   "tool_validity": null,
+   "by_k": {
+    "1": {
+     "calls": 19,
+     "tps_med": 20.79,
+     "agg_tps_est": 20.79
+    },
+    "2": {
+     "calls": 5,
+     "tps_med": 44.84,
+     "agg_tps_est": 89.68
+    }
+   },
+   "per_client": {
+    "0": {
+     "calls": 12,
+     "out_tokens": 1297,
+     "tps_med": 21.03,
+     "tps_p10": 16.299,
+     "ttft_med": 4.215,
+     "ttft_p90": 7.114,
+     "tasks": 1,
+     "success": 0
+    },
+    "1": {
+     "calls": 12,
+     "out_tokens": 1342,
+     "tps_med": 22.32,
+     "tps_p10": 16.776,
+     "ttft_med": 4.716,
+     "ttft_p90": 6.931,
+     "tasks": 1,
+     "success": 0
+    }
+   }
+  },
+  "engine": {
+   "requests": 24,
+   "matched": 24,
+   "unmatched_engine": 0,
+   "prefill_tok_s": 569.5,
+   "read_ms_p50": 3970.0,
+   "read_ms_p90": 6183.9,
+   "reused_share": 0.8384,
+   "engine_tps_med": 21.29,
+   "engine_tps_by_running": {
+    "1": {
+     "n": 4,
+     "tps_med": 32.72
+    },
+    "2": {
+     "n": 20,
+     "tps_med": 20.33
+    }
+   },
+   "drafts_kept": 0.7073
+  },
+  "args": {
+   "clients": 2,
+   "mode": "agentbench",
+   "duration": 240.0,
+   "agent_turns": 12,
+   "max_tokens": 1500,
+   "effort": "low",
+   "temperature": 0.0,
+   "seed": 1234
+  }
+ },
+ "w11-261219-2300-par-w24-n2-ml.json": {
+  "summary": {
+   "clients": 2,
+   "calls": 24,
+   "errors": 0,
+   "makespan_s": 115.41,
+   "out_tokens": 2808,
+   "agg_out_tok_s": 24.33,
+   "agg_decode_tok_s": 34.65,
+   "decode_busy_s_by_k": {
+    "1": 60.32,
+    "2": 20.71
+   },
+   "tps_med": 45.365,
+   "tps_p10": 14.982,
+   "ttft_p50": 4.226,
+   "ttft_p90": 7.192,
+   "ttft_p99": 7.552,
+   "ttft_max": 7.584,
+   "ttft_first_p50": 3.115,
+   "ttft_later_p50": 4.431,
+   "ttft_later_p90": 7.197,
+   "new_tokens_p50": 2654.0,
+   "cache_hit": 0.8384,
+   "tasks": 2,
+   "tasks_cut": 0,
+   "success": 0,
+   "tool_validity": null,
+   "by_k": {
+    "1": {
+     "calls": 13,
+     "tps_med": 16.58,
+     "agg_tps_est": 16.58
+    },
+    "2": {
+     "calls": 11,
+     "tps_med": 48.93,
+     "agg_tps_est": 97.86
+    }
+   },
+   "per_client": {
+    "0": {
+     "calls": 12,
+     "out_tokens": 1370,
+     "tps_med": 44.515,
+     "tps_p10": 13.025,
+     "ttft_med": 4.226,
+     "ttft_p90": 7.392,
+     "tasks": 1,
+     "success": 0
+    },
+    "1": {
+     "calls": 12,
+     "out_tokens": 1438,
+     "tps_med": 45.565,
+     "tps_p10": 15.896,
+     "ttft_med": 4.697,
+     "ttft_p90": 7.144,
+     "tasks": 1,
+     "success": 0
+    }
+   }
+  },
+  "engine": {
+   "requests": 24,
+   "matched": 24,
+   "unmatched_engine": 0,
+   "prefill_tok_s": 651.4,
+   "read_ms_p50": 3703.5,
+   "read_ms_p90": 4363.7,
+   "reused_share": 0.8384,
+   "engine_tps_med": 43.73,
+   "engine_tps_by_running": {
+    "1": {
+     "n": 2,
+     "tps_med": 51.49
+    },
+    "2": {
+     "n": 22,
+     "tps_med": 43.73
+    }
+   },
+   "drafts_kept": 0.8136
+  },
+  "args": {
+   "clients": 2,
+   "mode": "agentbench",
+   "duration": 240.0,
+   "agent_turns": 12,
+   "max_tokens": 1500,
+   "effort": "low",
+   "temperature": 0.0,
+   "seed": 1234
+  }
+ },
+ "w14-261219-2345-m3-A1-n2-ml.json": {
+  "summary": {
+   "clients": 2,
+   "calls": 24,
+   "errors": 0,
+   "makespan_s": 141.38,
+   "out_tokens": 3536,
+   "agg_out_tok_s": 25.01,
+   "agg_decode_tok_s": 26.1,
+   "decode_busy_s_by_k": {
+    "1": 93.51,
+    "2": 41.97
+   },
+   "tps_med": 19.445,
+   "tps_p10": 15.202,
+   "ttft_p50": 3.942,
+   "ttft_p90": 5.251,
+   "ttft_p99": 6.47,
+   "ttft_max": 6.681,
+   "ttft_first_p50": 3.426,
+   "ttft_later_p50": 3.942,
+   "ttft_later_p90": 5.329,
+   "new_tokens_p50": 2654.0,
+   "cache_hit": 0.8384,
+   "tasks": 2,
+   "tasks_cut": 0,
+   "success": 0,
+   "tool_validity": null,
+   "by_k": {
+    "1": {
+     "calls": 16,
+     "tps_med": 19.0,
+     "agg_tps_est": 19.0
+    },
+    "2": {
+     "calls": 8,
+     "tps_med": 20.475,
+     "agg_tps_est": 40.95
+    }
+   },
+   "per_client": {
+    "0": {
+     "calls": 12,
+     "out_tokens": 1777,
+     "tps_med": 19.8,
+     "tps_p10": 15.139,
+     "ttft_med": 3.942,
+     "ttft_p90": 5.644,
+     "tasks": 1,
+     "success": 0
+    },
+    "1": {
+     "calls": 12,
+     "out_tokens": 1759,
+     "tps_med": 19.43,
+     "tps_p10": 16.322,
+     "ttft_med": 3.942,
+     "ttft_p90": 4.939,
+     "tasks": 1,
+     "success": 0
+    }
+   }
+  },
+  "engine": {
+   "requests": 24,
+   "matched": 24,
+   "unmatched_engine": 0,
+   "prefill_tok_s": 629.8,
+   "read_ms_p50": 3796.0,
+   "read_ms_p90": 4738.0,
+   "reused_share": 0.8384,
+   "engine_tps_med": 19.1,
+   "engine_tps_by_running": {
+    "1": {
+     "n": 1,
+     "tps_med": 20.65
+    },
+    "2": {
+     "n": 23,
+     "tps_med": 18.9
+    }
+   },
+   "drafts_kept": 0.5962
+  },
+  "args": {
+   "clients": 2,
+   "mode": "agentbench",
+   "duration": 240.0,
+   "agent_turns": 12,
+   "max_tokens": 1500,
+   "effort": "low",
+   "temperature": 0.0,
+   "seed": 1234
+  }
+ },
+ "w14-261219-2345-m3-A2-n2-ml.json": {
+  "summary": {
+   "clients": 2,
+   "calls": 24,
+   "errors": 0,
+   "makespan_s": 138.6,
+   "out_tokens": 3350,
+   "agg_out_tok_s": 24.17,
+   "agg_decode_tok_s": 27.59,
+   "decode_busy_s_by_k": {
+    "1": 88.72,
+    "2": 32.71
+   },
+   "tps_med": 20.705,
+   "tps_p10": 13.776,
+   "ttft_p50": 4.079,
+   "ttft_p90": 6.674,
+   "ttft_p99": 7.687,
+   "ttft_max": 7.836,
+   "ttft_first_p50": 3.562,
+   "ttft_later_p50": 4.079,
+   "ttft_later_p90": 6.995,
+   "new_tokens_p50": 2654.0,
+   "cache_hit": 0.8384,
+   "tasks": 2,
+   "tasks_cut": 0,
+   "success": 0,
+   "tool_validity": null,
+   "by_k": {
+    "1": {
+     "calls": 17,
+     "tps_med": 19.86,
+     "agg_tps_est": 19.86
+    },
+    "2": {
+     "calls": 7,
+     "tps_med": 33.74,
+     "agg_tps_est": 67.48
+    }
+   },
+   "per_client": {
+    "0": {
+     "calls": 12,
+     "out_tokens": 1506,
+     "tps_med": 21.33,
+     "tps_p10": 15.349,
+     "ttft_med": 4.329,
+     "ttft_p90": 6.995,
+     "tasks": 1,
+     "success": 0
+    },
+    "1": {
+     "calls": 12,
+     "out_tokens": 1844,
+     "tps_med": 20.705,
+     "tps_p10": 12.102,
+     "ttft_med": 3.878,
+     "ttft_p90": 5.215,
+     "tasks": 1,
+     "success": 0
+    }
+   }
+  },
+  "engine": {
+   "requests": 24,
+   "matched": 24,
+   "unmatched_engine": 0,
+   "prefill_tok_s": 595.4,
+   "read_ms_p50": 3848.0,
+   "read_ms_p90": 5199.4,
+   "reused_share": 0.8384,
+   "engine_tps_med": 20.66,
+   "engine_tps_by_running": {
+    "1": {
+     "n": 3,
+     "tps_med": 47.07
+    },
+    "2": {
+     "n": 21,
+     "tps_med": 19.85
+    }
+   },
+   "drafts_kept": 0.5794
+  },
+  "args": {
+   "clients": 2,
+   "mode": "agentbench",
+   "duration": 240.0,
+   "agent_turns": 12,
+   "max_tokens": 1500,
+   "effort": "low",
+   "temperature": 0.0,
+   "seed": 1234
+  }
+ },
+ "w14-261219-2345-m3-B1-n2-ml.json": {
+  "summary": {
+   "clients": 2,
+   "calls": 24,
+   "errors": 0,
+   "makespan_s": 130.8,
+   "out_tokens": 3330,
+   "agg_out_tok_s": 25.46,
+   "agg_decode_tok_s": 33.68,
+   "decode_busy_s_by_k": {
+    "1": 70.25,
+    "2": 28.62
+   },
+   "tps_med": 24.71,
+   "tps_p10": 17.734,
+   "ttft_p50": 4.373,
+   "ttft_p90": 7.169,
+   "ttft_p99": 7.422,
+   "ttft_max": 7.471,
+   "ttft_first_p50": 3.253,
+   "ttft_later_p50": 4.51,
+   "ttft_later_p90": 7.182,
+   "new_tokens_p50": 2654.0,
+   "cache_hit": 0.8384,
+   "tasks": 2,
+   "tasks_cut": 0,
+   "success": 0,
+   "tool_validity": null,
+   "by_k": {
+    "1": {
+     "calls": 13,
+     "tps_med": 21.97,
+     "agg_tps_est": 21.97
+    },
+    "2": {
+     "calls": 11,
+     "tps_med": 38.7,
+     "agg_tps_est": 77.4
+    }
+   },
+   "per_client": {
+    "0": {
+     "calls": 12,
+     "out_tokens": 1642,
+     "tps_med": 32.675,
+     "tps_p10": 19.868,
+     "ttft_med": 4.316,
+     "ttft_p90": 7.253,
+     "tasks": 1,
+     "success": 0
+    },
+    "1": {
+     "calls": 12,
+     "out_tokens": 1688,
+     "tps_med": 23.19,
+     "tps_p10": 17.518,
+     "ttft_med": 4.373,
+     "ttft_p90": 6.796,
+     "tasks": 1,
+     "success": 0
+    }
+   }
+  },
+  "engine": {
+   "requests": 24,
+   "matched": 24,
+   "unmatched_engine": 0,
+   "prefill_tok_s": 562.1,
+   "read_ms_p50": 3860.5,
+   "read_ms_p90": 6512.7,
+   "reused_share": 0.8384,
+   "engine_tps_med": 24.3,
+   "engine_tps_by_running": {
+    "1": {
+     "n": 6,
+     "tps_med": 45.35
+    },
+    "2": {
+     "n": 18,
+     "tps_med": 22.57
+    }
+   },
+   "drafts_kept": 0.6887
+  },
+  "args": {
+   "clients": 2,
+   "mode": "agentbench",
+   "duration": 240.0,
+   "agent_turns": 12,
+   "max_tokens": 1500,
+   "effort": "low",
+   "temperature": 0.0,
+   "seed": 1234
+  }
+ },
+ "w14-261219-2345-m3-B2-n2-ml.json": {
+  "summary": {
+   "clients": 2,
+   "calls": 24,
+   "errors": 0,
+   "makespan_s": 132.13,
+   "out_tokens": 3322,
+   "agg_out_tok_s": 25.14,
+   "agg_decode_tok_s": 28.93,
+   "decode_busy_s_by_k": {
+    "1": 89.44,
+    "2": 25.38
+   },
+   "tps_med": 22.725,
+   "tps_p10": 18.028,
+   "ttft_p50": 4.565,
+   "ttft_p90": 6.953,
+   "ttft_p99": 7.932,
+   "ttft_max": 8.093,
+   "ttft_first_p50": 3.262,
+   "ttft_later_p50": 4.623,
+   "ttft_later_p90": 7.032,
+   "new_tokens_p50": 2654.0,
+   "cache_hit": 0.8384,
+   "tasks": 2,
+   "tasks_cut": 0,
+   "success": 0,
+   "tool_validity": null,
+   "by_k": {
+    "1": {
+     "calls": 18,
+     "tps_med": 21.145,
+     "agg_tps_est": 21.14
+    },
+    "2": {
+     "calls": 6,
+     "tps_med": 44.68,
+     "agg_tps_est": 89.36
+    }
+   },
+   "per_client": {
+    "0": {
+     "calls": 12,
+     "out_tokens": 1591,
+     "tps_med": 22.76,
+     "tps_p10": 19.705,
+     "ttft_med": 4.704,
+     "ttft_p90": 7.322,
+     "tasks": 1,
+     "success": 0
+    },
+    "1": {
+     "calls": 12,
+     "out_tokens": 1731,
+     "tps_med": 22.725,
+     "tps_p10": 14.638,
+     "ttft_med": 4.412,
+     "ttft_p90": 5.832,
+     "tasks": 1,
+     "success": 0
+    }
+   }
+  },
+  "engine": {
+   "requests": 24,
+   "matched": 24,
+   "unmatched_engine": 0,
+   "prefill_tok_s": 533.9,
+   "read_ms_p50": 4346.5,
+   "read_ms_p90": 6362.3,
+   "reused_share": 0.8384,
+   "engine_tps_med": 22.29,
+   "engine_tps_by_running": {
+    "1": {
+     "n": 4,
+     "tps_med": 45.93
+    },
+    "2": {
+     "n": 20,
+     "tps_med": 21.16
+    }
+   },
+   "drafts_kept": 0.6803
+  },
+  "args": {
+   "clients": 2,
+   "mode": "agentbench",
+   "duration": 240.0,
+   "agent_turns": 12,
+   "max_tokens": 1500,
+   "effort": "low",
+   "temperature": 0.0,
+   "seed": 1234
+  }
+ },
+ "w14-261219-2345-m3-D-n2-ml.json": {
+  "summary": {
+   "clients": 2,
+   "calls": 24,
+   "errors": 0,
+   "makespan_s": 135.96,
+   "out_tokens": 3303,
+   "agg_out_tok_s": 24.29,
+   "agg_decode_tok_s": 28.67,
+   "decode_busy_s_by_k": {
+    "1": 84.87,
+    "2": 30.34
+   },
+   "tps_med": 21.35,
+   "tps_p10": 14.547,
+   "ttft_p50": 4.476,
+   "ttft_p90": 6.678,
+   "ttft_p99": 7.363,
+   "ttft_max": 7.369,
+   "ttft_first_p50": 3.535,
+   "ttft_later_p50": 4.476,
+   "ttft_later_p90": 6.867,
+   "new_tokens_p50": 2654.0,
+   "cache_hit": 0.8384,
+   "tasks": 2,
+   "tasks_cut": 0,
+   "success": 0,
+   "tool_validity": null,
+   "by_k": {
+    "1": {
+     "calls": 17,
+     "tps_med": 20.76,
+     "agg_tps_est": 20.76
+    },
+    "2": {
+     "calls": 7,
+     "tps_med": 39.33,
+     "agg_tps_est": 78.66
+    }
+   },
+   "per_client": {
+    "0": {
+     "calls": 12,
+     "out_tokens": 1679,
+     "tps_med": 18.835,
+     "tps_p10": 12.393,
+     "ttft_med": 4.501,
+     "ttft_p90": 5.236,
+     "tasks": 1,
+     "success": 0
+    },
+    "1": {
+     "calls": 12,
+     "out_tokens": 1624,
+     "tps_med": 22.0,
+     "tps_p10": 19.469,
+     "ttft_med": 4.306,
+     "ttft_p90": 6.867,
+     "tasks": 1,
+     "success": 0
+    }
+   }
+  },
+  "engine": {
+   "requests": 24,
+   "matched": 24,
+   "unmatched_engine": 0,
+   "prefill_tok_s": 606.8,
+   "read_ms_p50": 4023.0,
+   "read_ms_p90": 4818.1,
+   "reused_share": 0.8384,
+   "engine_tps_med": 21.0,
+   "engine_tps_by_running": {
+    "1": {
+     "n": 2,
+     "tps_med": 54.94
+    },
+    "2": {
+     "n": 22,
+     "tps_med": 20.05
+    }
+   },
+   "drafts_kept": 0.7176
+  },
+  "args": {
+   "clients": 2,
+   "mode": "agentbench",
+   "duration": 240.0,
+   "agent_turns": 12,
+   "max_tokens": 1500,
+   "effort": "low",
+   "temperature": 0.0,
+   "seed": 1234
+  }
+ }
+}

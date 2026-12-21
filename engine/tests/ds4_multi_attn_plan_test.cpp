@@ -6,6 +6,7 @@
 #undef NDEBUG
 #endif
 #include "../src/ds4/ds4_multi_attn.hpp"
+#include "../src/ds4/ds4_lane_pipe.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -143,9 +144,55 @@ void check_spans(const MaPlan& p, const int* cls, int max_rows) {
     assert(run == p.nrun && row == p.T);
 }
 
+void check_triples() {
+    int widths = 0;
+    for (int a = 1; a <= kMaRows - 2; ++a)
+        for (int b = 1; b <= kMaRows - a - 1; ++b)
+            for (int c = 1; c <= kMaRows - a - b; ++c) {
+                ++widths;
+                const int lens[] = {a, b, c}, slots[] = {2, 0, 1};
+                const int64_t start[] = {127, 65535, 3};
+                int seq[kMaRows], n = 0;
+                int64_t pos[kMaRows];
+                for (int i = 0; i < 3; ++i)
+                    for (int t = 0; t < lens[i]; ++t, ++n) {
+                        seq[n] = slots[i];
+                        pos[n] = start[i] + t;
+                    }
+                MaPlan p;
+                for (int cut : {a, a + b}) {
+                    assert(ma_triple(seq, pos, n, cut, 128, p));
+                    const auto h = ds4_lane_pipe::half(n, seq, cut, cut == a);
+                    assert(p.first_row == h.row && p.first_run == h.snapshot && p.T == h.n && p.nrun == 2);
+                    const auto buf = shared(p, 128, false);
+                    for (int k = 0; k < p.nrun; ++k) {
+                        const MaRun& run = p.run[k];
+                        const int id = p.snapshot(k);
+                        assert(id == (cut == a ? k + 1 : k) && run.seq == slots[id] && run.n == lens[id]);
+                        const auto want = per_run(start[id], lens[id], 128, false);
+                        for (int j = 0; j < run.n; ++j) {
+                            const int local = run.r0 + j, original = p.original(local);
+                            assert(original == h.row + local && seq[original] == run.seq);
+                            assert(pos[original] == p.pos[local] && buf[local] == want[j]);
+                        }
+                    }
+                }
+                assert(!ma_triple(seq, pos, n, 0, 128, p));
+                if (b > 1) assert(!ma_triple(seq, pos, n, a + 1, 128, p));
+            }
+    assert(widths == 560);
+    MaPlan p;
+    const int seq[] = {0, 1, 2, 3, 0};
+    const int64_t pos[5] = {};
+    assert(!ma_triple(seq, pos, 2, 1, 128, p));
+    assert(!ma_triple(seq, pos, 4, 2, 128, p));
+    assert(!ma_triple(seq, pos, 5, 1, 128, p));
+}
+
 }  // namespace
 
 int main() {
+    check_triples();
     const int win = 128;
     // a decode step: one row a conversation, at the start, inside the first window and well past it
     check_plan({1}, {0}, win, false);

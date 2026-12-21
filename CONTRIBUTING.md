@@ -18,11 +18,20 @@ Comment on the issue before you start, so two people do not build the same thing
 3. **Target Broadwell AVX2.** No AVX-512 on the box. Other paths may exist but are not measured.
 4. **CI green** (`server`, `cpu-lane`, `maya-ds4` for sm_70).
 5. **Document the switch** and how to measure it in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+6. **Show before and after in the PR body.** Embed a [comparison chart](docs/pr-charts/)
+   with units, a source and a short takeaway. Include regressions. Label simulations
+   and projections explicitly. When a change has no comparable measurements, show
+   the old and new behavior in a diagram or paired screenshots. Update the comparison
+   when matched results arrive. This also applies to PRs opened via API or CLI.
 
 ## How changes reach production
 
 CI green → merge to `main` (switch off) → A/B on the box (control, candidate, candidate, control, warm) → switch enabled in production only if it wins and the pair-vs-solo check passes → [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) updated with the numbers.
 
-**Every production change and every measurement window updates the README table "Current speed vs. goal"** (and the chart when the numbers move), publishes its raw data under `docs/data/` and adds a line to [docs/HISTORY.md](docs/HISTORY.md). Anyone opening the repo should see how fast production is right now and how far it is from the goal.
+**Every production change and measurement window gets a report.** Publish raw data and charts
+in `docs/data/`, update [benchmarks](docs/BENCHMARKS.md) and [history](docs/HISTORY.md), and
+link the latest results from the [README comparison](README.md#maya-vs-voltaseek).
+Include only metrics with a recorded Maya baseline in the chart. Put other measurements
+and performance targets in the report.
 
 The engine's general contributor notes from Project Maya are in [engine/CONTRIBUTING.md](engine/CONTRIBUTING.md).

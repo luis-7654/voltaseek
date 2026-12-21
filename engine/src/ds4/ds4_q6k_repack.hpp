@@ -20,6 +20,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -27,7 +28,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define Q6R_HD __host__ __device__ __forceinline__
 #else
 #define Q6R_HD inline
@@ -36,6 +37,55 @@
 namespace maya::ds4::q6r {
 
 constexpr int kBlockBytes = 210;
+
+// Host-side switches shared by the GGUF quantizer and the IQ dispatch. A live
+// override lasts until the next reload. A missing key restores the environment.
+struct Switch {
+    std::atomic<int> live{-1};
+    bool start;
+    Switch(const char* primary, const char* alias) {
+        const char* p = std::getenv(primary);
+        if (!p) p = std::getenv(alias);
+        start = p && std::strcmp(p, "1") == 0;
+    }
+    bool on() const {
+        const int v = live.load(std::memory_order_relaxed);
+        return v < 0 ? start : v == 1;
+    }
+};
+inline Switch x_planes{"MAYA_DS4_Q6K_X_PLANES", "DS4_Q6K_X_PLANES"};
+inline Switch f16_warp{"MAYA_DS4_Q6K_F16_WARP", "DS4_Q6K_F16_WARP"};
+inline Switch qb8{"MAYA_DS4_Q6K_QB8", "DS4_Q6K_QB8"};
+
+// Each 8-lane group owns a full Q-B row. The original 32-lane chains
+// have five groups of eight sub-blocks. Visit them in reduction order.
+Q6R_HD int qb8_block(int step, int lane) {
+    return (step == 0 ? 0 : step == 1 ? 32 : step == 2 ? 16 : step == 3 ? 8 : 24) + (lane & 7);
+}
+inline bool can_qb8(int jobs, int k, int rows, int cols) {
+    return jobs == 1 && k == 1280 && rows > 0 && rows % 8 == 0 && cols >= 1 && cols <= 16;
+}
+
+// One column still takes k bytes. All low 16-byte halves come first, then all
+// high halves. The activation scales and the DP4A word order are unchanged.
+Q6R_HD int x_index(int k, int kb, int lane) {
+    return kb * 16 + (lane & 15) + (lane >= 16 ? k / 2 : 0);
+}
+
+// All readers of a shared Q8 rounding must agree on its byte layout. Only
+// choose planes when the entire batched rounding feeds repacked Q6_K jobs.
+template <typename Job>
+inline bool can_plane(bool batch, int q8_jobs, const Job* jobs, int count, int repacked_type) {
+    if (!batch || q8_jobs || count < 1 || count > 8) return false;
+    for (int j = 0; j < count; ++j) {
+        if (jobs[j].type != repacked_type || jobs[j].ncol != jobs[0].ncol ||
+            jobs[j].ncol < 1 || jobs[j].ncol > 16 || jobs[j].k <= 0 || jobs[j].k % 256) return false;
+        // The 12/13-column kernels regressed on several long rows on V100.
+        // Keep only Q-B at these widths. Decide before sharing or consuming xq.
+        if ((jobs[j].ncol == 12 || jobs[j].ncol == 13) && jobs[j].k != 1280) return false;
+    }
+    return true;
+}
 
 /// rows a group: the fewest whose bytes are a multiple of 16 (k a multiple of 256)
 Q6R_HD int group_rows(int k) {
@@ -72,17 +122,30 @@ Q6R_HD RowOff row_at(int k, int r, size_t ld) {
     return o;
 }
 
+Q6R_HD uint32_t leftover(uint32_t a, uint32_t b, uint32_t c) {
+    constexpr uint32_t M = 0x03030303u;
+    return ((a & M) << 2) | ((b & M) << 4) | ((c & M) << 6);
+}
+
+// Two words for each lane's eight FP16 outputs. Lane 3 reads pair (w4,w5)
+// too, and combines it with the words from lanes 0 and 1.
+Q6R_HD void f16_words(int p, uint32_t a, uint32_t b, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+                      uint32_t& lo, uint32_t& hi) {
+    lo = p == 3 ? leftover(w0, w1, w2) : a & 0xFCFCFCFCu;
+    hi = p == 3 ? leftover(w3, a, b) : b & 0xFCFCFCFCu;
+}
+
 /// the 8 dp4a words (bytes 4 q, q = v - 32) of a sub-block from its 6 stored words
 Q6R_HD void q6r_words(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t w4, uint32_t w5, uint32_t (&q)[8]) {
-    const uint32_t H = 0xFCFCFCFCu, M = 0x03030303u;
+    const uint32_t H = 0xFCFCFCFCu;
     q[0] = w0 & H;
     q[1] = w1 & H;
     q[2] = w2 & H;
     q[3] = w3 & H;
     q[4] = w4 & H;
     q[5] = w5 & H;
-    q[6] = ((w0 & M) << 2) | ((w1 & M) << 4) | ((w2 & M) << 6);
-    q[7] = ((w3 & M) << 2) | ((w4 & M) << 4) | ((w5 & M) << 6);
+    q[6] = leftover(w0, w1, w2);
+    q[7] = leftover(w3, w4, w5);
 }
 
 // ---------------------------------------------------------------- host: the conversion and its inverse

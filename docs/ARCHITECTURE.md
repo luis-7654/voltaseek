@@ -15,7 +15,7 @@ Server (Python, serve/)
    │  line protocol (GEN / T / DONE …)
    ▼
 Engine maya-ds4 (C++/CUDA, src/ds4/)
-   - scheduler: up to 2 conversations, prompts read in pieces, answers between pieces
+   - scheduler: up to 3 conversations, prompts read in pieces, answers between pieces
    - model: 40 layers tensor-parallel over GPU0+GPU1, CPU lane for RAM experts
    - DSpark drafter + prompt lookup, exact verify, sampling
    - slots / sessions, restore points, live-tune file
@@ -25,12 +25,12 @@ Engine maya-ds4 (C++/CUDA, src/ds4/)
 
 **Tensor parallel (TP2).** Every main layer is split across both GPUs. The experts' FFN columns are split in blocks of 256 (`DS4_TP_SHARES`): layers 0–19 3:6 (GPU0:GPU1), layers 20–39 6:3, drafter blocks whole on one GPU each. Each layer does two all-reduces over peer access (`DS4_CUDA_PEER_AR`, `DS4_AR2`).
 
-**Expert placement.** Of ~15,500 expert parts per GPU, ~1,530 live in VRAM (the hottest according to a routing profile). All others live as NUMA copies in a tmpfs volume (121.6 GB, each matrix split by rows across both sockets).
+**Expert placement.** Of ~15,500 expert parts per GPU, 1,497 on GPU 0 and 1,494 on GPU 1 live in VRAM in the [three-slot run](data/2026-12-21-q6k-production/). A routing profile selects them. All others live as NUMA copies in a tmpfs volume (121.6 GB, each matrix split by rows across both sockets).
 - **VRAM expert cache with heat.** The optional cache moves frequently routed experts into VRAM. Keep placement fixed for the reference run. [Greedy divergence](BUGS.md#greedy-divergence) occurred even with byte-correct copies.
 - **Recode cache:** selected RAM experts are also kept in faster CPU formats (`iq1x`, `q4x`, `q4x16`).
 - **Routing prior (lossy, level "L1"):** `DS4_ROUTE_PRIOR=0.40` slightly prefers VRAM experts in decode, `MAYA_DS4_RAM_SKIP_W=0.22` skips RAM experts with tiny weights. Prefill uses `DS4_PROMPT_ROUTE_PRIOR=0.25` and `DS4_PROMPT_TOPK=4` on layers 2–19.
 
-**CPU lane (decode).** After a layer's routing, the GPUs run the shared expert and VRAM experts while the CPU lane (38 threads, AVX2 kernels for IQ1/IQ2/q4x) computes the RAM experts. GPU0 (leader) collects the CPU result. In the Dec 17 profile that was **~10–11 % of the expert calls at ~21–25 ms per step**. GPU0 waits ~27 ms per step for it, GPU1 ~28 ms at the all-reduce: **the CPU lane is the critical path of decode**.
+**CPU lane (decode).** After a layer's routing, the GPUs run the shared expert and VRAM experts while the CPU lane (38 threads, AVX2 kernels for IQ1/IQ2/q4x) computes the RAM experts. GPU0 (leader) collects the CPU result. In the Dec 17 profile that was **~10–11 % of the expert calls at ~21–25 ms per step**. Before pipelining, GPU0 waited ~27 ms per step and GPU1 ~28 ms at the all-reduce. The [Dec 19 GPU trace](data/2026-12-19-gpu-trace/) measured 2.1 ms of exposed CPU wait after pipelining.
 
 **Prompt path (prefill).** Prompts are read in chunks of up to 8,704 rows. Per layer:
 - **VRAM experts** run on the GPU directly.
@@ -47,15 +47,15 @@ Profile: ~60 % GPU expert compute, ~25 % attention, ~6 % routing.
 ## Decoding
 
 - **DSpark drafter** (`dspark-xs2`, 2-bit) proposes tokens. Verification is exact, also when sampling (rejection rule, checked with `--sampler-test`).
-- **DraftCost** plans the window size from measured cost per row count, solo and paired, and cuts on the product of drafter confidences (`DS4_DSPARK_CONF=0.30`).
+- **DraftCost** can adapt the window size to cost and confidence. Production uses [full DSpark blocks](data/2026-12-20-dspark-full/) across all three slots with `MAYA_DS4_DSPARK_FULL=1`.
 - **Prompt lookup** (suffix drafter per slot) adds proposals from the conversation's own history.
-- Result: ~2.7 tokens per step, ~62–70 ms per step.
+- The [Dec 21 measurements](data/2026-12-21-q6k-production/) break down round time, token yield and acceptance by workload.
 
-## Two users
+## Concurrent users
 
-- **Shared steps:** `--parallel 2` lets two conversations share the engine. Their answers run in one step (`step_multi_spec` / `verify_multi`, shared DraftCost table).
+- The engine serves up to three conversations with `--parallel 3`. The active slots share decode steps (`step_multi_spec` / `verify_multi`).
 - **Prompts in pieces:** A prompt is read in pieces, and running answers write tokens between pieces (`MAYA_DS4_READ_SHARE=40` %, `READ_SHARE_ALL`, `READ_SLOTS=1`).
-- **Measured:** ~55 tok/s total with two users vs. 42–45 alone. In a two-user run, 56 % of the wall time was prefill and other non-decode work.
+- The [production configuration](PRODUCTION.md) allocates up to 262,144 tokens per slot. Compare rates over the rounds when all requested slots were active.
 
 ## Caching and reuse
 

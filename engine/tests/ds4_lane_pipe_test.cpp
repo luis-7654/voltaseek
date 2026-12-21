@@ -1,10 +1,13 @@
 #include "ds4_adaptive.hpp"
 #include "ds4_lane_pipe.hpp"
+#include "ds4_multi_graphs.hpp"
 #include "ds4_step_trace.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -42,6 +45,188 @@ static void schedule(int layers) {
     REQUIRE(lp::run(layers, post, finish));
     REQUIRE(high == 2 && !outstanding && joined == 2 * layers);
     REQUIRE(done[0] == layers - 1 && done[1] == layers - 1);
+}
+
+// The two streams must present the same sequence of collectives as run().
+// A rank waiting on a different generation can deadlock the other GPU.
+static void overlapped(int layers) {
+    std::vector<int> reference, actual;
+    auto attention = [&](int l, int b) { reference.push_back(4*l + 2*b); return true; };
+    auto moe = [&](int l, int b) { reference.push_back(4*l + 2*b + 1); return true; };
+    REQUIRE(lp::run(layers, attention, moe));
+    int posted[2] = {-1,-1}, combined[2] = {-1,-1}, reduced[2] = {-1,-1}, joined[2] = {-1,-1};
+    int ring[64] = {}, handoff = -1;
+    auto launch = [&](int l, int b, bool prev) {
+        REQUIRE(joined[b] == l-1 && posted[b] == l-1 && handoff == -1);
+        const int id = 2*l+b;
+        REQUIRE(prev == (id != 0));
+        if (prev) {
+            REQUIRE(combined[1-b] == (id-1)/2);
+            handoff = id-1;
+        }
+        REQUIRE(!ring[(61+id)%64]);
+        ring[(61+id)%64] = id+1;
+        actual.push_back(2*id);
+        posted[b] = l;
+        return true;
+    };
+    auto combine = [&](int l, int b) {
+        REQUIRE(handoff == -1 && posted[b] == l && combined[b] == l-1);
+        const int id = 2*l+b;
+        REQUIRE(ring[(61+id)%64] == id+1);
+        combined[b] = l;
+        return true;
+    };
+    auto reduce = [&](int l, int b, bool wait) {
+        const int id = 2*l+b;
+        REQUIRE(wait ? handoff == id : id == 2*layers-1);
+        REQUIRE(combined[b] == l && reduced[b] == l-1);
+        handoff = -1;
+        actual.push_back(2*id+1);
+        reduced[b] = l;
+        return true;
+    };
+    auto join = [&](int l, int b) {
+        REQUIRE(reduced[b] == l && joined[b] == l-1);
+        ring[(61+2*l+b)%64] = 0;
+        joined[b] = l;
+        return true;
+    };
+    REQUIRE(lp::run_overlapped(layers, launch, combine, reduce, join));
+    REQUIRE(actual == reference && joined[0] == layers-1 && joined[1] == layers-1);
+    for (int fail = 0; fail < 8*layers; ++fail) {
+        int calls = 0;
+        auto event = [&](int, int, bool = false) { return calls++ != fail; };
+        REQUIRE(!lp::run_overlapped(layers, event, event, event, event));
+        REQUIRE(calls == fail+1);
+    }
+}
+
+// MAYA_DS4_FRONT_SIDE: a side's next attention front is offered right after
+// its reduction is queued and before its next post. Every (layer, side) gets
+// exactly one offer except both sides' first layer, and the collective order
+// does not change.
+static void overlapped_front(int layers) {
+    std::vector<int> reference, actual;
+    auto attention = [&](int l, int b) { reference.push_back(4*l + 2*b); return true; };
+    auto moe = [&](int l, int b) { reference.push_back(4*l + 2*b + 1); return true; };
+    REQUIRE(lp::run(layers, attention, moe));
+    int posted[2] = {-1,-1}, reduced[2] = {-1,-1}, joined[2] = {-1,-1}, fronted[2] = {0,0};
+    std::vector<int> offers(2 * layers, 0);
+    auto launch = [&](int l, int b, bool) {
+        // The front of this post, if any, was offered before it.
+        REQUIRE(l == 0 || fronted[b] == l);
+        actual.push_back(2*(2*l+b));
+        posted[b] = l;
+        return true;
+    };
+    auto combine = [&](int, int) { return true; };
+    auto reduce = [&](int l, int b, bool) {
+        actual.push_back(2*(2*l+b)+1);
+        reduced[b] = l;
+        return true;
+    };
+    auto join = [&](int l, int b) {
+        joined[b] = l;
+        return true;
+    };
+    auto front = [&](int l, int b) {
+        REQUIRE(l >= 1 && l < layers && reduced[b] == l-1 && posted[b] == l-1 && joined[b] <= l-2);
+        ++offers[2*l+b];
+        fronted[b] = l;
+        return true;
+    };
+    REQUIRE(lp::run_overlapped(layers, launch, combine, reduce, join, front));
+    REQUIRE(actual == reference);
+    for (int l = 0; l < layers; ++l)
+        for (int b = 0; b < 2; ++b) REQUIRE(offers[2*l+b] == (l ? 1 : 0));
+    // A refused front stops the traversal like any other step.
+    int calls = 0;
+    auto refuse = [&](int l, int b) { fronted[b] = l; return ++calls < 2; };
+    posted[0] = posted[1] = reduced[0] = reduced[1] = joined[0] = joined[1] = -1;
+    fronted[0] = fronted[1] = 0;
+    if (layers > 1) REQUIRE(!lp::run_overlapped(layers, launch, combine, reduce, join, refuse));
+}
+
+// MAYA_DS4_HALF_SHARE_STATS: distinct experts per half and those both halves use.
+static void half_share() {
+    lp::HalfShare h;
+    lp::HalfShare::Layer layer;
+    auto vram = [](int e) { return e % 2 == 0; };
+    const int k = 2, stride = 3;
+    const int a[] = {4, 5, -1, 4, 7, -1};    // rows {4,5}, {4,7}: VRAM 4; CPU 5, 7
+    const int b[] = {7, 8, -1, 9, 4, -1};    // rows {7,8}, {9,4}: VRAM 8, 4; CPU 7, 9
+    h.add(layer, false, 10, 16, 2, k, a, stride, vram);
+    h.add(layer, true, 12, 16, 2, k, b, stride, vram);   // not the request right after: ignored
+    REQUIRE(h.pairs == 0);
+    h.add(layer, false, 20, 16, 2, k, a, stride, vram);
+    h.add(layer, true, 21, 16, 2, k, b, stride, vram);
+    REQUIRE(h.pairs == 1 && h.vram[0] == 1 && h.cpu[0] == 2 && h.vram[1] == 2 && h.cpu[1] == 2);
+    REQUIRE(h.vram_both == 1 && h.cpu_both == 1);
+    h.add(layer, true, 22, 16, 2, k, b, stride, vram);   // a second half without a first: ignored
+    REQUIRE(h.pairs == 1);
+}
+
+static void balance_three() {
+    // Enumerate all positive triples that fit in a verification window.
+    for (int a = 1; a <= 14; ++a) for (int b = 1; a+b <= 15; ++b) for (int c = 1; a+b+c <= 16; ++c) {
+        const int original[] = {a,b,c}, rows = a+b+c;
+        const int ids[] = {7,1,4};
+        for (int n : {2,3}) for (bool enabled : {false,true}) {
+            int lengths[] = {a,b,c}, slots[] = {7,1,4}, seq[16];
+            const int* ptr[] = {ids,ids+1,ids+2};
+            lp::VerifyOrder layout(enabled, n, slots, ptr, lengths);
+            REQUIRE(layout.swapped == (enabled && n == 3 && b > a && b > c));
+            for (int j = 0, t = 0; j < 3; ++j) {
+                const int r = layout.run(j);
+                REQUIRE(slots[r] == ids[j] && *ptr[r] == ids[j] && lengths[r] == original[j]);
+                for (int q = 0; q < lengths[j]; ++q) seq[t++] = slots[j];
+            }
+            if (!enabled || n != 3) continue;
+            const int split = lp::cut_multi(rows, seq);
+            for (int width : original) REQUIRE(std::abs(rows-2*split) <= std::abs(rows-2*width));
+            const auto right = lp::half(rows, seq, split, 1);
+            REQUIRE(!right.continuation && right.snapshot == (split == lengths[0] ? 1 : 2));
+        }
+    }
+}
+
+static void tp_balance() {
+    for (const char* v : {"", "0", "4", "-1", "12", "2x", " 3"}) REQUIRE(lp::balance_mode(v) == 0);
+    REQUIRE(lp::balance_mode(nullptr) == 0);
+    REQUIRE(lp::balance_mode("1") == 1 && lp::balance_mode("2 \r\n") == 2 && lp::balance_mode("3") == 3);
+    for (int mode = 0; mode <= 3; ++mode) {
+        for (bool split : {false, true}) for (bool same : {false, true}) {
+            unsigned next = 61;
+            int ring[64] = {};
+            auto post = [&](int layer, int side) {
+                const unsigned seq = layer % 11 == 0 ? 0 : next++;
+                const bool a = lp::publishes(mode, split, 0, seq, same);
+                const bool b = lp::publishes(mode, split, 1, seq, same);
+                REQUIRE(int(a) + int(b) == int(seq != 0));
+                if (seq) {
+                    REQUIRE(b == (split && same && (mode == 1 || mode == 3)));
+                    REQUIRE(!ring[seq % 64]);
+                    ring[seq % 64] = 2 * layer + side + 1;
+                }
+                return true;
+            };
+            unsigned consume = next;
+            auto finish = [&](int layer, int side) {
+                if (layer % 11 == 0) return true;
+                int& slot = ring[consume++ % 64];
+                REQUIRE(slot == 2 * layer + side + 1);
+                slot = 0;
+                return true;
+            };
+            REQUIRE(lp::run(40, post, finish));
+            REQUIRE(next == consume && next > 128);
+        }
+        for (int flags = 0; flags < 16; ++flags) {
+            const bool enabled = lp::kv_side(mode, flags & 1, flags & 2, flags & 4, flags & 8);
+            REQUIRE(enabled == (mode >= 2 && flags == 8));
+        }
+    }
 }
 
 static void graph_keys() {
@@ -156,6 +341,64 @@ static void adaptive() {
     REQUIRE(h.limit(10) == 10);
 }
 
+// Let every early combine complete immediately, the maximum overlap of live
+// outputs. Alternate mailbox and inline layers so B(l) must survive A(l+1)
+// and an inline B(l) must not clobber A(l+1). Compare to serial finish.
+static void early_combine_test() {
+    for (int rows = 2; rows <= 16; ++rows) for (int cut = 1; cut < rows; ++cut) {
+        float out[16] = {};
+        auto sum = [](int l, int r) {
+            const float gpu = std::fma(0.13f, float(16*l+r), -42.1f);
+            // (r+1)/16 is exact for every row, so contracting the multiply with
+            // the following add in just one inlined copy cannot change the bits.
+            const float cpu = l % 3 ? 0.0625f * (r+1) : 0.0f;
+            return (gpu + cpu) + 1.7f;
+        };
+        auto combine = [&](int l, int side) {
+            auto h = lp::half(rows, nullptr, cut, side);
+            for (int i = 0; i < h.n; ++i)
+                out[lp::output_row(cut, side) + i] = sum(l, h.row+i);
+        };
+        auto post = [&](int l, int side) {
+            if (l % 3) combine(l, side);
+            return true;
+        };
+        auto finish = [&](int l, int side) {
+            if (!(l % 3)) combine(l, side);
+            auto h = lp::half(rows, nullptr, cut, side);
+            for (int i = 0; i < h.n; ++i) {
+                const float expected = sum(l, h.row+i);
+                float& actual = out[h.row+i];
+                REQUIRE(std::memcmp(&actual, &expected, sizeof(float)) == 0);
+                actual = 0;  // an in-place collective may overwrite every output
+            }
+            return true;
+        };
+        REQUIRE(lp::run(40, post, finish));
+    }
+}
+
+static void slot_rates() {
+    using W = ds4_trace::SlotWindows;
+    W w;
+    std::vector<W::Counts> samples;
+    auto add = [&](int t, W::Counts c) { w.sample(t, c, [&](W::Counts x) { samples.push_back(x); }); };
+    add(0, {1});
+    add(6000, {200, 1});
+    add(11000, {401, 200, 1});   // new output belongs to the next interval
+    add(15999, {601, 421, 177});
+    add(26000, {610, 424, 180}); // two full intervals with no new output
+    add(27000, {612, 0, 183});
+    add(28000, {614, 1, 200});   // reuse after cancellation
+    add(32000, {815, 203, 403});
+    add(33000, {});
+    REQUIRE(samples.size() == 5);
+    REQUIRE(samples[0][0] == 0 && samples[0][1] == 0 && samples[0][2] == -1);
+    REQUIRE(samples[1][0] == 200 && samples[1][1] == 221 && samples[1][2] == 176);
+    for (int i = 2; i < 4; ++i) REQUIRE(!samples[i][0] && !samples[i][1] && !samples[i][2]);
+    REQUIRE(samples[4][0] == 201 && samples[4][1] == 202 && samples[4][2] == 203);
+}
+
 static void trace_test() {
     using namespace ds4_trace;
     REQUIRE(interval(nullptr) == 0 && interval("0") == 0 && interval("-1") == 0);
@@ -186,6 +429,25 @@ static void trace_test() {
     Timeline clipped;
     REQUIRE(clipped.build(t, 40, t[2+Finish]+0.5, t[2+Ready]));
     REQUIRE(clipped.sync[Wait] == 0.5 && peer_overlap(clipped,b) == 0.5);
+    REQUIRE(ready_time(NoWait, 5, 99) == 5);
+    REQUIRE(ready_time(SideWait, 5, 7) == 7);
+    REQUIRE(ready_time(InlineWait, 5, 4) == 4);
+    for (auto k : {SplitWait, SplitLocal}) {
+        for (auto mark : {Ready, Combined, Reduced}) {
+            REQUIRE(finish_time(k, mark, 5, 3) == 5);
+            REQUIRE(finish_time(k, mark, 5, 8) == (k == SplitLocal && mark == Ready ? 5 : 8));
+        }
+    }
+    t[2+Ready] = ready_time(SideWait, t[2+Finish], t[2+Posted]);
+    Timeline hidden;
+    REQUIRE(hidden.build(t, 40, 0, tick));
+    REQUIRE(hidden.full[Wait] == 79 && hidden.full[Combine] == 81);
+    REQUIRE(hidden.full[Tp] == a.full[Tp]);
+    for (auto mark : {Ready, Combined, Reduced})
+        t[2+mark] = finish_time(SplitWait, mark, t[2+Finish], t[2+Posted]);
+    Timeline early;
+    REQUIRE(early.build(t, 40, 0, tick));
+    REQUIRE(early.full[Wait] == 79 && early.full[Combine] == 79 && early.full[Tp] == 159);
     t[2+Ready] = -1;
     Timeline invalid;
     REQUIRE(!invalid.build(t, 40, 0, tick));
@@ -247,11 +509,148 @@ static void trace_parts_test() {
     REQUIRE(shortened.build(t, layers, 0, tick, &sub) && !shortened.parts);
 }
 
+// DS4_MULTI_PIPE: runs, the most even conversation boundary, each half's first snapshot; DS4_MULTI_GRAPHS' parse and
+// recurrence table
+static void multi_test() {
+    REQUIRE(lp::runs(0, nullptr) == 0 && lp::runs(5, nullptr) == 1);
+    int one[] = {3, 3, 3, 3};
+    REQUIRE(lp::runs(4, one) == 1 && lp::cut_multi(4, one) == 0 && lp::cut_multi(4, nullptr) == 0);
+    int two[] = {1, 1, 1, 0, 0};
+    REQUIRE(lp::runs(5, two) == 2 && lp::cut_multi(5, two) == 3 && lp::cut(5, two) == 3);
+    // four conversations of 4 rows: the middle boundary
+    int four[16];
+    for (int t = 0; t < 16; ++t) four[t] = t / 4;
+    REQUIRE(lp::runs(16, four) == 4 && lp::cut(16, four) == 0 && lp::cut_multi(16, four) == 8);
+    auto a = lp::half(16, four, 8, 0), b = lp::half(16, four, 8, 1);
+    REQUIRE(a.row == 0 && a.n == 8 && a.snapshot == 0 && !a.continuation);
+    REQUIRE(b.row == 8 && b.n == 8 && b.snapshot == 2 && !b.continuation);
+    REQUIRE(lp::runs(b.n, four + b.row) == 2);
+    // 1 + 5 + 2 rows: the boundary at 6 (6 against 2) is more even than the one at 1 (1 against 7)
+    int three[] = {7, 2, 2, 2, 2, 2, 5, 5};
+    REQUIRE(lp::runs(8, three) == 3 && lp::cut_multi(8, three) == 6);
+    b = lp::half(8, three, 6, 1);
+    REQUIRE(b.snapshot == 2 && !b.continuation && b.n == 2);
+    // a tie keeps the earlier boundary
+    int tie[] = {0, 1, 1, 2};
+    REQUIRE(lp::cut_multi(4, tie) == 1 || lp::cut_multi(4, tie) == 3);
+    REQUIRE(lp::cut_multi(4, tie) == 1);
+    // every split of every 2..4 conversation layout: whole conversations each side, the second half's first snapshot
+    // is its first run's index
+    std::mt19937 rng(7);
+    for (int it = 0; it < 2000; ++it) {
+        const int nconv = 2 + (int) (rng() % 3);
+        int seq[16], rows = 0;
+        for (int c = 0; c < nconv && rows < 16; ++c) {
+            const int n = 1 + (int) (rng() % 4);
+            for (int j = 0; j < n && rows < 16; ++j) seq[rows++] = 10 + c;
+        }
+        const int cut = lp::cut_multi(rows, seq);
+        if (lp::runs(rows, seq) < 2) {
+            REQUIRE(cut == 0);
+            continue;
+        }
+        REQUIRE(cut > 0 && cut < rows && seq[cut] != seq[cut - 1]);
+        const auto h = lp::half(rows, seq, cut, 1);
+        REQUIRE(h.snapshot == lp::runs(cut, seq) && !h.continuation);
+        for (int i = 1; i < rows; ++i)   // no boundary is more even
+            if (seq[i] != seq[i - 1]) REQUIRE(std::abs(2 * i - rows) >= std::abs(2 * cut - rows));
+    }
+    namespace mg = ds4_multi_graphs;
+    REQUIRE(mg::parse(nullptr) == -1 && mg::parse("") == -1 && mg::parse("3") == -1 && mg::parse("1x") == -1);
+    REQUIRE(mg::parse("0") == 0 && mg::parse("1\n") == 1 && mg::parse("2 \r\n") == 2);
+    mg::Seen seen;
+    auto key = [](int rows, int split) {
+        lp::GraphKey k{rows, split, 0, 0, 1, true, true, 1, {}};
+        k.layer(4, 64, 64 + split, true);
+        return k;
+    };
+    REQUIRE(!seen.visit(key(8, 4)) && !seen.visit(key(8, 4)) && seen.visit(key(8, 4)) && seen.visit(key(8, 4)));
+    REQUIRE(!seen.visit(key(9, 4)));
+    // kRecent other shapes, each once, push it out: it starts again; clear() forgets all
+    seen.clear();
+    for (int i = 0; i < 3; ++i) seen.visit(key(8, 4));
+    for (int i = 0; i < mg::Seen::kRecent; ++i) REQUIRE(!seen.visit(key(10 + i / 8, 1 + i % 8)));
+    REQUIRE(!seen.visit(key(8, 4)));
+    REQUIRE(!seen.visit(key(8, 4)) && seen.visit(key(8, 4)));
+    seen.clear();
+    REQUIRE(!seen.visit(key(8, 4)));
+}
+
+static void solo_graph_reuse() {
+    namespace mg = ds4_multi_graphs;
+    mg::SoloReuse history;
+    const auto shape = [](int pos) {
+        lp::GraphKey key{8, 4, 0, 0, 0, false, true, 1, {}};
+        key.layer(4, pos, pos + 4, true);
+        key.layer(64, pos, pos + 4, false);
+        return key;
+    };
+    const auto a = shape(60), b = shape(64);
+    REQUIRE(!(a == b));
+    struct Bucket { lp::GraphKey key; std::vector<int> mem; };
+    std::vector<Bucket> pool{{a, {1}}, {b, {1}}, {a, {1}}};
+    const auto spare = [&](const Bucket* active) { return history.spare(pool, a.tune, active); };
+    REQUIRE(!spare(nullptr));   // every key is current
+    pool[0].key.split = 0;
+    ++pool[0].key.tune;
+    REQUIRE(!spare(nullptr));   // an ordinary bucket uses its own key
+    ++pool[1].key.tune;
+    REQUIRE(!spare(&pool[1]));  // pinned
+    REQUIRE(spare(nullptr) == &pool[1]);
+    pool[2].mem.clear();
+    REQUIRE(spare(nullptr) == &pool[2]);   // empty beats stale
+    REQUIRE(history.admit(a, false));   // free bucket
+    REQUIRE(!history.admit(a, true));   // full, first encounter
+    auto multi = a;
+    multi.multi = true;
+    REQUIRE(history.admit(multi, true));
+    REQUIRE(!history.admit(b, true));   // same width but a different compressor phase
+    REQUIRE(history.admit(a, true));
+    REQUIRE(!history.admit(a, true));   // a later eviction requires a fresh pair
+    auto tuned = a;
+    ++tuned.tune;
+    REQUIRE(!history.admit(tuned, true));
+    history.clear();
+    REQUIRE(!history.admit(a, true));
+    for (unsigned i = 0; i < mg::SoloReuse::kRecent; ++i) {
+        auto rare = b;
+        rare.tune += i;
+        REQUIRE(!history.admit(rare, true));
+    }
+    REQUIRE(!history.admit(a, true));   // aged out
+    REQUIRE(history.admit(a, true));
+    // Check wraparound and admission against a FIFO of misses, consuming
+    // both occurrences when a key is promoted.
+    history.clear();
+    std::vector<int> fifo;
+    std::mt19937 rng(4242);
+    for (int i = 0; i < 5000; ++i) {
+        auto key = a;
+        const int id = int(rng() % 21);
+        key.tune = (uint32_t) id;
+        const auto it = std::find(fifo.begin(), fifo.end(), id);
+        const bool repeat = it != fifo.end();
+        if (repeat) *it = -1;
+        fifo.push_back(repeat ? -1 : id);
+        if (fifo.size() > mg::SoloReuse::kRecent) fifo.erase(fifo.begin());
+        REQUIRE(history.admit(key, true) == repeat);
+    }
+}
+
 int main() {
+    slot_rates();
+    balance_three();
+    for (int n : {0, 1, 2, 40, 64}) overlapped(n);
+    for (int n : {0, 1, 2, 3, 40}) overlapped_front(n);
+    half_share();
+    early_combine_test();
+    multi_test();
     trace_test();
     trace_parts_test();
     adaptive();
+    tp_balance();
     graph_keys();
+    solo_graph_reuse();
     for (int n : {1, 2, 40, 64}) {
         graph_generations(n, 61);
         graph_generations(n, ~7u);

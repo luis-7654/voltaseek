@@ -6,6 +6,7 @@
 #include "ds4_pdl.cuh"
 #include "ds4_numerics.cuh"
 #include "ds4_q6k.cuh"
+#include "ds4_q6k_repack.hpp"
 #include "ds4_pool.hpp"
 
 #include <cuda_fp16.h>
@@ -406,7 +407,8 @@ __device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, i
             for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
             if (e >= len) continue;
             const float sc = am / 127.0f;
-            q[e] = (int8_t) (am > 0.0f ? __float2int_rn(r[j] / sc) : 0);
+            const int at = f.q8_planes ? q6r::x_index(len, e / 32, e & 31) : e;
+            q[at] = (int8_t) (am > 0.0f ? __float2int_rn(r[j] / sc) : 0);
             if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
         }
     }
@@ -2775,6 +2777,13 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
 // ---------------------------------------------------------------- (w7sparse) the few-queries path in one pass
 #if !defined(MAYA_USE_HIP)
 #include "ds4_sparse_v2.cuh"
+
+// Pass cache addresses by value. Each query keeps its own selection and window offset.
+__global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_rows_kernel(
+    const float* __restrict__ q, const uint16_t* __restrict__ win, AttnCkv c, const int* __restrict__ sel,
+    int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
+    v2_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
+}
 #endif
 
 // ---------------------------------------------------------------- sparse attention on RDNA 3 / 4's matrix cores
@@ -3306,6 +3315,22 @@ __global__ void __launch_bounds__(kThreads) kv_rows_kernel(uint8_t* ring, uint16
                       f.dst != nullptr ? f.dst + (long long) r * f.dst_stride : nullptr, r);
     __syncthreads();   // (ext row n + r written before it is read)
     ext_row_to_ring(ext + (size_t) (n + r) * d, ring, p0, n, T, r, d, backup);
+}
+// Every block owns exactly the ring slot it may replace. p0-n+r and
+// p0+r coincide modulo n. No other run shares this conversation's ring.
+__global__ void __launch_bounds__(kThreads) kv_rows_runs_kernel(RingRuns rr, int n, int d, float* x, Finish f) {
+    pdl_wait();
+    pdl_trigger();
+    const int r = blockIdx.x, k = blockIdx.y;
+    uint16_t* ext = f.dst + (size_t) rr.e0[k] * d;
+    ring_row_to_ext(rr.ring[k], ext + (size_t) r * d, rr.p0[k] - n + r, n, d);
+    if (r >= rr.T[k]) return;
+    __syncthreads();
+    const int t = rr.e0[k] - k * n + r;   // packed inputs exclude the rings
+    uint16_t* dst = ext + (size_t) (n + r) * d;
+    finish_vec<false>(x + (size_t) t * d, d, f, (int) (rr.p0[k] + r), dst, t);
+    __syncthreads();
+    ext_row_to_ring(dst, rr.ring[k], rr.p0[k], n, rr.T[k], r, d, rr.bak[k]);
 }
 // (DS4_MULTI_ATTN) block (t, k): run k's row t (past its rows: nothing)
 __global__ void __launch_bounds__(kThreads) ext_to_ring_runs_kernel(const RingRuns rr, const uint16_t* __restrict__ ext,
@@ -5547,6 +5572,10 @@ constexpr size_t kV7Smem = kV7RegA + kV7RegB + kV7RegC;
 static_assert(kV7RegA >= (size_t) kV7RowsV * kV7LdQ * 2 && kV7RegA >= (size_t) 16 * 512 * 4, "region A");
 static_assert(kV7RegC >= (size_t) 2 * 16 * kV7LdS * 2, "region C");
 static_assert(kV7Smem <= 96 * 1024, "a V100's shared memory");
+// (DS4_V7_WSYNC, live: WS - phase 1's steps synchronised by each warp alone. A warp writes and reads only its own 16 key
+//  rows of Ks there, so the two block barriers a step become warp barriers; Q is shared, so one block barrier before
+//  the steps. The same loads, MMAs and stores in the same order: the same bits)
+template <bool WS>
 __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const float* __restrict__ q,
                                                                        const uint16_t* __restrict__ win,
                                                                        const uint8_t* __restrict__ ckv,
@@ -5668,11 +5697,14 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
         wm::fragment<wm::accumulator, 16, 16, 16, float> acc, accl;   // (the low parts' own chain)
         wm::fill_fragment(acc, 0.0f);
         wm::fill_fragment(accl, 0.0f);
+        if (WS) __syncthreads();   // (every warp's Q row written before any warp reads Q)
         for (int st = 0; st < steps; ++st) {
             const int r0 = st / P1 * kV7Rows1, kc = st % P1 * 32;
-            __syncthreads();   // (the step before's MMAs done with Ks)
+            if (WS) __syncwarp();
+            else __syncthreads();   // (the step before's MMAs done with Ks)
             put(rw, 16, Ks + (tid >> 1) * kV7LdK + (tid & 1) * 16);
-            __syncthreads();
+            if (WS) __syncwarp();
+            else __syncthreads();
             if (st + 1 < steps) fetch((st + 1) / P1 * kV7Rows1 + (tid >> 1), (st + 1) % P1 * 32 + (tid & 1) * 16, 16, rw);
             if (r0 + warp * 16 < total) {
 #pragma unroll
@@ -5775,6 +5807,8 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
     __trap();
 #endif
 }
+static std::atomic<bool> g_v7_wsync{false};
+void set_v7_wsync(bool on) { g_v7_wsync.store(on, std::memory_order_relaxed); }
 // sparse_attn_v7_kernel's device: compute capability 7.x (V100, RTX 20) on CUDA, unless DS4_ATTN_V7=0
 static bool attn_v7_now() {
 #if !defined(MAYA_USE_HIP)
@@ -5786,7 +5820,9 @@ static bool attn_v7_now() {
     if (v == 0) {
         cudaDeviceProp p{};
         v = cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.major == 7 &&
-                    cudaFuncSetAttribute(sparse_attn_v7_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    cudaFuncSetAttribute(sparse_attn_v7_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int) kV7Smem) == cudaSuccess &&
+                    cudaFuncSetAttribute(sparse_attn_v7_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          (int) kV7Smem) == cudaSuccess
                 ? 2 : 1;
         cudaGetLastError();
@@ -5880,6 +5916,17 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
 #if !defined(MAYA_USE_HIP)
 // (w7sparse) DS4_SPARSE_V2_BLOCKS: the blocks sparse_v2_kernel aims at (splits = that / (heads / 16 x queries), at most
 // what the scratch holds); read once, default 240 (three a multiprocessor of a V100's 80)
+// DS4_SPARSE_V2_SPLITS=N (1..64, 0/unset: by T): a fixed split count, deterministic per token (see v2_splits)
+static int v2_fixed_splits() {
+    static const int n = [] {
+        const char* v = std::getenv("DS4_SPARSE_V2_SPLITS");
+        const int k = v != nullptr ? std::atoi(v) : 0;
+        const int r = k >= 1 && k <= kV2MaxSplits ? k : 0;
+        if (r) std::fprintf(stderr, "ds4: DS4_SPARSE_V2_SPLITS=%d: sparse attention v2 with a fixed split count\n", r);
+        return r;
+    }();
+    return n;
+}
 static int v2_blocks() {
     static const int b = [] {
         const char* v = std::getenv("DS4_SPARSE_V2_BLOCKS");
@@ -5890,6 +5937,7 @@ static int v2_blocks() {
 }
 // its shared memory (37 KB a block, two a multiprocessor) as the carveout's preference, once a device (a hint; not
 // while a stream captures)
+template <bool Multi = false>
 static void v2_prep(cudaStream_t s) {
     static std::atomic<int> done[64];
     int dev = 0;
@@ -5899,8 +5947,12 @@ static void v2_prep(cudaStream_t s) {
         cudaGetLastError();
         return;
     }
-    (void) cudaFuncSetAttribute(sparse_v2_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                (int) cudaSharedmemCarveoutMaxShared);
+    if constexpr (Multi)
+        (void) cudaFuncSetAttribute(sparse_v2_rows_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    (int) cudaSharedmemCarveoutMaxShared);
+    else
+        (void) cudaFuncSetAttribute(sparse_v2_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    (int) cudaSharedmemCarveoutMaxShared);
     cudaGetLastError();
     std::fprintf(stderr, "ds4: CUDA%d sparse attention v2 (TLLX_LIVE_sparse_v2: one pass over the packed rows, %d blocks)\n",
                  dev, v2_blocks());
@@ -5929,10 +5981,18 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     if (v2 && a.gen == 0 && heads_per_block <= 0 && heads % kV2Heads == 0 && T >= 1 && T <= kWin && scr != nullptr &&
         scr->rows != nullptr) {
         const size_t floats = (size_t) scr->max_t * (size_t) scr->cap * 512 / 2;   // (its BF16 rows' bytes as floats)
-        const int S = v2_splits(T, heads, floats, v2_blocks());
+        const int fixed = v2_fixed_splits();
+        const bool own = fixed > 0 && scr->v2 != nullptr;   // (its own partials: room for the fixed count at kWin)
+        const int S = v2_splits(T, heads, own ? scr->v2_floats : floats, v2_blocks(), fixed);
+        if (fixed > 0 && S != fixed) {   // (the scratch too small for the fixed count at this T: say so once)
+            static std::atomic<int> told{0};
+            if (!told.exchange(1))
+                std::fprintf(stderr, "ds4: DS4_SPARSE_V2_SPLITS=%d does not fit the scratch at %d queries (%d splits): "
+                                     "such windows are not deterministic per token\n", fixed, T, S);
+        }
         if (S >= 1) {
             v2_prep(s);
-            float* part = (float*) scr->rows;
+            float* part = own ? scr->v2 : (float*) scr->rows;
             pdl_launch(sparse_v2_kernel, dim3(S, heads / kV2Heads, T), kV2Threads, 0, s, q, win, (const uint8_t*) ckv, sel,
                        sel_stride, a, heads, S, scale, part);
             if (fin != nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->vpp >= 1 && d <= kFinMax * kThreads) {
@@ -5963,8 +6023,12 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         }
 #if !defined(MAYA_USE_HIP)
         if (a.gen && a.kcap + a.win <= kV7Max && heads % 16 == 0 && attn_v7_now()) {
-            pdl_launch(sparse_attn_v7_kernel, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win, (const uint8_t*) ckv, sel,
-                       sel_stride, a, sink, heads, scale, out);
+            if (g_v7_wsync.load(std::memory_order_relaxed))
+                pdl_launch(sparse_attn_v7_kernel<true>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
+                           (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
+            else
+                pdl_launch(sparse_attn_v7_kernel<false>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
+                           (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
             return;
         }
         if (attn_mma_now() && heads % 16 == 0) {
@@ -6023,6 +6087,24 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 
 // (DS4_MULTI_ATTN) sparse_attn's few-queries launches for rows of several conversations: the unpack with each row's own
 // cache, then the kernel sparse_attn takes for a run of one query or of a few - each block (head, row) as there
+bool sparse_attn_v2_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
+                         const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
+                         cudaStream_t s, const AttnScratch& scr) {
+#if !defined(MAYA_USE_HIP)
+    if (d != 512 || heads < 1 || heads % kV2Heads || a.gen || T < 1 || T > kWin || !scr.v2) return false;
+    const int S = v2_fixed_splits();
+    if (!S || v2_splits(T, heads, scr.v2_floats, v2_blocks(), S) != S) return false;
+    v2_prep<true>(s);
+    pdl_launch(sparse_v2_rows_kernel, dim3(S, heads / kV2Heads, T), kV2Threads, 0, s, q, win, c, sel, sel_stride,
+               a, heads, S, scale, scr.v2);
+    pdl_launch(sparse_v2_combine_kernel<false>, dim3(heads, T), kThreads, 0, s, (const float*) scr.v2, a, sink,
+               heads, S, out, Finish());
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
                       cudaStream_t s, bool one, const AttnScratch* scr) {
@@ -6048,6 +6130,19 @@ void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, c
 }
 void ring_to_ext_runs(const RingRuns& r, uint16_t* ext, int n, int d, cudaStream_t s) {
     if (r.runs > 0) pdl_launch(ring_to_ext_runs_kernel, dim3(n, r.runs), kThreads, 0, s, r, ext, n, d);
+}
+bool kv_rows_runs(const RingRuns& r, int n, int d, float* x, const Finish& f, cudaStream_t s) {
+    if (r.runs < 2 || r.runs > kWin || n < 1 || d < 1 || d % 32 || d > kFinMax * kThreads ||
+        !x || !f.dst || f.dst_stride != d || f.vpp != 1 || f.pdst || f.q8) return false;
+    int rows = 0;
+    for (int k = 0; k < r.runs; ++k) {
+        if (!r.ring[k] || r.p0[k] < 0 || r.T[k] < 1 || r.T[k] > n || r.e0[k] != k * n + rows) return false;
+        for (int j = 0; j < k; ++j) if (r.ring[j] == r.ring[k]) return false;
+        rows += r.T[k];
+    }
+    if (rows > kWin) return false;
+    pdl_launch(kv_rows_runs_kernel, dim3(n, r.runs), kThreads, 0, s, r, n, d, x, f);
+    return true;
 }
 void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cudaStream_t s) {
     if (d % 32 != 0) {
@@ -6210,12 +6305,15 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
     allreduce(x, n, a, mi, seq, cnt, s);
     return false;
 }
-void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s) {
+void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s, int max_blocks) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the collective's sequence and its slot)
     const int slot = (int) (seq % (unsigned) a.slots);
     if (a.nm == 2 && a.ar2 > 0 && a.pflags != nullptr) {   // (DS4_AR2: the put and the sums in one pipelined launch)
         const int n4 = n / 4;
-        const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));
+        // (max_blocks, DS4_AR_SLAB2_BLOCKS: fewer blocks - fewer SMs held while they wait for the other member; every
+        //  member the same grid, so the same ranges and flags; each value's sum the same __fadd_rn)
+        const int cap = max_blocks > 0 ? std::min(kAr2Blocks, max_blocks) : kAr2Blocks;
+        const int blocks = std::max(1, std::min(cap, cdiv(n4, kThreads)));
         if (a.ar2 == 2)
             raw_launch(ar2_kernel<true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
                        a.slots, seq, HcPost());   // (the kernel's defaulted tail, spelled out: a function pointer

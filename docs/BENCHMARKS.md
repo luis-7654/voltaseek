@@ -2,6 +2,196 @@
 
 **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## Configuration C, Dec 21 · CPU and GPU trace
+
+[Raw trace, charts and method](data/2026-12-21-profile-c/). In three short
+reasoning runs with one, two and three clients, the visible wait for CPU
+results occupied 10.4%, 14.5% and 17.0% of the final GPU synchronization
+interval. Each run covered 32 steps at its requested concurrency. The
+report separates these percentages from full GPU times and CPU counters.
+
+## Adaptive verification on two V100s, Dec 21
+
+[Raw counters, charts, limits and release checks](data/2026-12-21-verify-prefix/).
+On the same binary, enabling `VERIFY_PREFIX` on top of seven native switches
+cut the shared round from 115.1 to 97.3 ms for two reasoning clients and
+155.0 to 125.2 ms for three. Mean request rates per client rose from 21.04
+to 24.25 and 15.51 to 17.88 tok/s. Solo is outside this planner. There
+were only two repeats per arm. In a separate [rollout check](data/2026-12-21-verify-prefix/#release-checks)
+a late third client saw its first token after 3.37 s. Nine slow rounds
+reduced simultaneous throughput to 9.65 tok/s per client.
+See the [paired workload protocol](WINDOW.md#paired-workloads-and-decode-rates)
+for future comparisons across 20–30 distinct prompts per configuration.
+
+## Five decode candidates, Dec 21
+
+[Design, checks and GPU protocol](data/2026-12-21-engine-five/). All default
+to off. Four ran together in D. The expert sharing counter was disabled.
+Only `EG_JOINT` and `FRONT_SIDE` had individual greedy checks on this box.
+
+| Switch | Work affected |
+|---|---|
+| `MAYA_DS4_EG_JOINT` | Eager multi split: the first half's Engram layer projects all window rows. The second half only gates. |
+| `MAYA_DS4_HALF_SHARE_STATS` | Start option. Counts experts both halves of a split window use in the same layer (VRAM and CPU lane). |
+| `MAYA_DS4_DSPARK_QCAL` | `1`: per-position proposal temperature from the overlaps the verifier measures for nine scales. `2`: measure only. `MAYA_DS4_DSPARK_QCAL_MIN` rows per position before a scale is used (64). |
+| `MAYA_DS4_FRONT_SIDE` | Multi-finish split: the next half's Engram, HC and Q-A/KV run on a side stream beside the other half's routing and experts. |
+| `MAYA_DS4_VERIFY_COST` | With `VERIFY_PREFIX`: measured round time per slot count and half sizes instead of 7 + rows. `MAYA_DS4_VERIFY_FAIR` caps any slot's predicted loss against the complete layout (0.10). |
+
+Measure in this order: sampler unit test on one V100, greedy parity for
+`EG_JOINT` and `FRONT_SIDE`, then `HALF_SHARE_STATS=1` with `DSPARK_QCAL=2`
+for statistics, then warm ABBA one switch at a time. `VERIFY_COST` last.
+
+## Solo code edits and prefill during decode, Dec 21
+
+Both ran in [configuration D](data/2026-12-21-verify-prefix/). Both default to off and
+accept live overrides between request groups. Set either to `0` to go back
+to the existing path. The bare `DS4_` alias also works.
+
+- `MAYA_DS4_FULL_SUFFIX=1` requires `MAYA_DS4_DSPARK_FULL=1`, speculation
+  and prompt lookup (`--suffix-draft` positive). In a solo answer, after
+  DSpark proposes all five tokens, the engine looks for the same sequence
+  preceded by at least three matching committed tokens in this request.
+  It adds up to `MAYA_DS4_LOOKUP_EXTEND_MAX` tokens (default 8) within the
+  context, generation and 16-row verifier limits. Increase
+  `MAYA_DS4_LOOKUP_EXTEND_MIN` to require a longer match. Thinking, other
+  active requests, partitioned verification and partial blocks disable
+  the extension. The sampled verifier keeps the original five proposal
+  distributions. It checks each copied token as a point proposal. FLy
+  cannot accept a copied token or use one as lookahead. Wider windows
+  cost time even when the first proposals fail.
+- `MAYA_DS4_DECODE_FIRST=1` applies to chunked prefill in parallel serving.
+  Flush ready tokens before a competing read and reserve the recent decode
+  cost for that number of active answers. The remaining time sets the
+  prefill piece size. `MAYA_DS4_DECODE_GAP_MS` at startup sets the target
+  interval (default 750 ms). A piece is non-preemptible and can overrun,
+  even at the 128-row floor. Existing read limits and an explicit
+  `MAYA_DS4_READ_SHARE` still apply, including for consecutive short reads.
+  Without a share, require the configured round count and repay the previous
+  piece in decode time up to one target interval. Smaller pieces can increase
+  expert reads and time to first token for the arriving request.
+
+The CPU test `ds4_serve_turn_test` covers edit corrections, verifier limits,
+all mismatch patterns at widths 5–15, publication, cancellation and read
+pacing. GPU parity and performance require a separate measurement window.
+
+### Measuring the two switches independently
+
+In an isolated bridge with three slots, enable `MAYA_DS4_LOOKUP_STATS=1`,
+`MAYA_DS4_READ_PROF=1` and `MAYA_DS4_SLOT_RATES=1` for diagnostics. Run
+the [slot probe](../engine/tools/window/probe_slots.py) in A/B/B/A order,
+matching placement, starting state and reused-token counts. Change only
+one switch at a time. Use a fresh, equal-length stagger tag for each cold
+trial. Repeat with warm prefixes separately.
+
+```sh
+python3 -I probe_slots.py edit-a --clients 1 --edit --tokens 2048 --parity
+python3 -I probe_slots.py sampled-a --clients 1 --edit --tokens 2048 --temperature 1 --seed 4242
+python3 -I probe_slots.py fresh-a --clients 1 --code --tokens 768
+python3 -I probe_slots.py busy-a --clients 3 --code --stagger 3 --stagger-tag run001 --tokens 768
+```
+
+With FLy off, check greedy output and logprob fingerprints, token IDs and
+`edit_exact` before timing without `--parity`. Compare sampled quality over
+multiple seeds separately. A wider window can change a seeded continuation.
+Check `ext_rounds`, `ext_reached`, `ext_kept` and `ext_offered` alongside
+wall time and solo TPS. For staggered runs, verify that `busy_reads` shows
+the overlap. Report each active slot's worst and p10 full five-second TPS,
+the new client's time to first token, and the p95, maximum and count over
+750 ms of gaps between nonempty stream events. One event may carry several
+tokens. Repeat with `--think` and with three simultaneous arrivals.
+
+## Full drafts, attention and prompt preparation candidates, Dec 21
+
+All switches below default to off. Set one to `1` at a time. The `MAYA_` spelling
+takes precedence over the bare `DS4_` alias. The Python switch is read at
+service construction. The native switches also accept live tuning between
+request groups. Remove overrides and restore the starting environment to revert.
+
+| Switch | Work affected |
+|---|---|
+| `MAYA_DS4_VERIFY_PREFIX` | With full DSpark enabled, still draw five proposals per eligible slot. Choose 2–5 to verify before drawing, only on complete two- or three-client groups in a 16-row window. Solo and short tails keep the original layout. |
+| `MAYA_DS4_MULTI_KV` | Group independent trunk KV ring reads, normalization, backup and writes in one launch. Unsupported layouts and drafter rings keep the old path. |
+| `MAYA_DS4_MULTI_KV_SIDE` | In eager three-client split attention with multi-finish, overlap the two-run half's KV work with Q-B. Join the side stream before attention uses the ring. |
+| `MAYA_DS4_MULTI_MOE_POST` | Fold the split expert residual into the existing AR2 reduction on the multi-finish stream, keeping rank order and transport. One fewer kernel per half and layer when eligible. |
+| `MAYA_DS4_QB_REUSE` | Reuse the normalized query's INT8 output for the single Q6_K_R projection at K=1280 with decode trim bit 2, Q8 batching and X planes. Mismatched inputs take the original conversion. |
+| `MAYA_DS4_Q6K_QB8` | Assign eight lanes per Q-B row. Requires Q8 batching, X planes, a single repacked K=1280 job, complete eight-row groups and B=1…16. Works with fresh or reused Q8 inputs. |
+| `MAYA_DS4_PROMPT_SPARSE_ROWS` | Schedule only selected input rows for masked CPU prompt experts with compact output. Group sparse reductions by touched token in the original per-token sum order. |
+| `MAYA_DS4_EG_HINT_DECODE` | With Engram hints and cache enabled, prefetch the first bounded text piece after prefix selection while a peer decodes and no other reader is queued. |
+| `MAYA_DS4_PREFLIGHT_REUSE` | Reuse the raw text token IDs once for matching resolved 1214 inputs in the same bridge boot. Four entries per service, ten seconds of validity. Media, missing admission, disabled memo and memo verification follow the usual path. |
+
+The verification planner tracks the fraction of rounds reaching each proposed
+position, separately for thinking and answers. It uses full blocks for the first
+eight observations, every 16 rounds and after three consecutive saturated
+short rounds. Its approximate cost is seven fixed rows plus the actual trunk
+row count, informed by the [full-block comparison](data/2026-12-20-dspark-full/).
+This is a heuristic. The sampler still verifies against the original proposal
+distribution. A different width can change a seeded stochastic continuation.
+
+### Measurements and release checks
+
+- [Q-B on Volta](data/2026-12-21-qb8/) covers the full CPU comparison
+  and sm_70 register usage. Run `ds4_q6k_paths_bench --qb8` separately
+  to compare against the existing activation planes on one free V100.
+  Measure the switch with `QB_REUSE` fixed before testing their interaction.
+- [Synthetic CPU preparation](data/2026-12-21-preflight/) saved 37.3% at
+  99,127 tokens across two runs. Bridge preflight reuse stayed disabled in
+  the GPU window. Its end-to-end impact on tool requests is still unknown.
+- Build `ds4_multi_attn_test` and `ds4_q6k_paths_bench` by name. Run the
+  former with `--time` and the latter with `--compact` on a single selected
+  GPU. The pre-published AR2 peer in the arithmetic test still requires a
+  separate two-device progress and parity check on the running model.
+- Check greedy token IDs and logprobs with FLy off against the baseline
+  for solo, pair and triple, including slot permutations and context restores.
+  Then run warmed ABBA blocks with matched workloads and cache states.
+  Measure per-slot p10 and minimum over full five-second intervals as well
+  as mean decode rate, accepted tokens, shared round time and GPU memory.
+  With `DS4_MULTI_STATS=1`, compare `predicted`, `offered`, `accepted` and
+  `verify_rows`. Time the final runs without the GPU trace.
+- Compare fresh and repeated tool results at fixed prefix length during
+  peer decode. Record client TTFT, peer stalls and CPU expert time.
+  The slot probe collects `decode_hint` issue time, lead time, reads,
+  readiness and join time including cache insertion. Separate the NVMe
+  comparison from software changes.
+
+## Q6_K_R on the production engine, Dec 21
+
+[Results, sanitized data, both earlier attempts and recompute script](data/2026-12-21-q6k-production/).
+Two ABAB pairs on `8a9a6fc` kept full DSpark blocks enabled. The solo Python
+round fell from 78.31 to 70.08 ms. Two reasoning clients went from 122.33
+to 116.30 ms per shared round at 3.01 tokens each and 41.7% acceptance.
+Three clients went from 163.39 to 164.62 ms at 2.82 → 2.79 tokens each
+and 38.6% → 37.7% acceptance. The three-client result varied by run.
+
+The median first token on new 2,510-token prompts arrived after 2,565 → 2,209 ms.
+The first control read was unusually slow. When only the prefill switch varied,
+median latency went from 2,273 to 2,295 ms. Greedy checks with FLy off agreed
+across one to three clients after a restart of the previous binary. The first
+comparison against the long-running process had diverged with both switches off.
+
+## Full DSpark blocks, Dec 20
+
+[Raw data and recompute script](data/2026-12-20-dspark-full/README.md). `MAYA_DS4_DSPARK_FULL=1` makes every
+request draft the whole block (15 proposals, rotating bonus row at three slots). Two ABAB pairs on `660e176`:
+solo code 53.2 → 60.2 tok/s; two thinking agents 82.8 → 119.1 ms per round, 26.0 → 24.1 tok/s per slot; three
+thinking agents 98.3 → 158.4 ms, 20.0 → 18.4 tok/s. Tokens per round rise by 33-49 %, acceptance falls
+(57 → 39 %, 62 → 41 %). Output is identical between switch off and on at temperature 0.
+
+## Three slots and solo Python, Dec 20
+
+[Raw data, script and full results](data/2026-12-20-slots/README.md).
+On production build `93cb04c`, four 320-token solo Python responses
+averaged **64.56 ms per estimated round** (median 62.91, p90 70.83,
+bootstrap 95% 61.10–68.59), 3.867 tokens per round, 83.8% draft acceptance
+and 59.90 tok/s. Overlapping KV with Q-B gave 59.65 ms (58.33, 64.10,
+58.01–62.72) at 3.488 tokens per round, 83.2% acceptance and 58.47 tok/s.
+Leave the overlap option off. Draft yield moved even on control repeats.
+
+At three simultaneous Python requests the 512-token production checks gave
+143.52 ms per estimated round (145.07, 145.69, 140.15–145.69), 4.163 tokens
+per round, 92.0% acceptance and 84.73 tok/s total during the three full
+five-second intervals. The slot minimum was 23.2 tok/s. The three-slot
+configuration was enabled for capacity. Sustained 40–50 tok/s each remains open.
+
 ## Headline measure since 19 Dec 2026: milliseconds per round
 
 Reports lead with **ms per decode round** (median, p90, round-weighted mean with 95 % interval) per request kind, and
@@ -28,6 +218,34 @@ Sparse attention v2 (`TLLX_LIVE_sparse_v2`) in the ABAB of window 2, thinking, m
 The round gets shorter in both pairs, and the tokens per round fall in both pairs (−9 % and −16 %), so thinking tok/s
 falls (42.0 → 39.2 and 43.3 → 38.5). With FLy approximate verify on, a changed summation order changes which drafts are
 kept; whether the acceptance loss is systematic is re-measured with fixed seeds and longer runs.
+
+## Dec 21 Q6_K_R decode and prefill on V100
+
+The Dec 20 split trace put much of the GPU time in attention projections and
+output. On a single V100, the [isolated benchmark](data/2026-12-21-q6k-paths/)
+reduced the sum of median projection times by 8.81% at 3+3 columns, 27.95% at
+6+6 and 20.72% at 6+10. Expanding four samples of 1,024 rows to FP16 took
+53.58% less time. All three runs matched the control bit for bit. These
+measurements cover synthetic inputs. The [full-engine comparison](data/2026-12-21-q6k-production/)
+measured decode rounds and prompt processing separately.
+
+Both switches default to off and require weights repacked at load with
+`MAYA_DS4_Q6K_REPACK=1`. Set them independently in the environment or live-tune
+file. The `MAYA_` spelling takes precedence over the short spelling in each.
+
+| Switch | Work affected |
+|---|---|
+| `MAYA_DS4_Q6K_X_PLANES=1` | Batched Q8 rounding writes two planes in the existing scratch. The one-row Q6_K_R GEMV reads contiguous halves for the exact column count. Mixed Q8_0 or low-bit formats, unequal widths and unbatched rounding keep the original layout. At widths 12 and 13 only K=1280 uses the new path. |
+| `MAYA_DS4_Q6K_F16_WARP=1` | A warp expands a block of 256 Q6_K_R weights. Groups of four lanes share the packed codes. The following prompt GEMM is unchanged. |
+
+For the [engine window](WINDOW.md), hold placement, full DSpark blocks,
+sampling, graph settings, input IDs and seeds fixed. Check off versus the
+previous build, then off versus each switch alone and both together. Compare
+greedy token IDs, solo and paired verification, and the same three-slot replay
+before timing. Warm graphs after each change. Run ABAB in one process with
+one, two and three slots. Report round times, accepted tokens, per-slot rates,
+warm and cold TTFT and prefill throughput. Use a separate trace for projection
+and output times. Set both keys to 0 to return to the original paths.
 
 ## Dec 17 production baseline (routing level L1)
 
@@ -90,10 +308,23 @@ interleaved with and without the switch, median of four each after warm-up, gree
 | One user, technical explanation | 38.8 | 38.4 (±0) |
 | One user, synthetic prompt | 54.3 | 63.8 (+17 %) |
 
-In production (from 21:26 UTC, two real coding agents, engine log): two answers decoding side by side for
-~200 s held **35.0 + 33.6 = 68.6 tok/s total** (7,689 and 6,652 tokens); per-round wall time in those runs
-49–55 ms, CPU share of expert calls ~10 %. Single answers right after the boot (expert cache still cold)
-37–66 tok/s.
+In production after 21:26 UTC two coding requests averaged **35.00** and **33.62 tok/s**
+over their respective lifetimes. An earlier version added the averages and described
+68.6 tok/s as sustained for about 200 s. The completion order rules that out.
+
+| Completion order | Prompt | Reused | Read ms | Output | Decode ms |
+|---|---:|---:|---:|---:|---:|
+| 7 | 2186 | 1528 | 2404 | 7689 | 219683 |
+| 13 | 9964 | 9875 | 836 | 140 | 2677 |
+| 14 | 10159 | 10104 | 698 | 3967 | 133538 |
+| 12 | 3155 | 3097 | 640 | 6652 | 197879 |
+
+Requests 13 and 14 continued the first conversation and finished before 12.
+Their combined reads and decode took 137,749 ms. That leaves **at most 60.13 s**
+of overlap between 7 and 12. The 76.3 tok/s resident benchmark above is a separate
+experiment. The old 49–55 ms figure also mixed per-request elapsed time with a
+global round counter that can count both participants in a shared step.
+Single answers after startup with cold expert caches ran at 37–66 tok/s.
 
 Outputs were token-identical in all 58 runs. Draft acceptance was identical between modes.
 These measurements used eager split windows and predate the graph experiment (#12). `min_rows` 3–5 gave similar results to 2, 6 was worse.
@@ -206,6 +437,268 @@ rejections. Require 48 matching rows and asymmetric hits in both orders,
 bitwise equal ordinary logits and equal tokens in all exact passes. Repeat with eight buckets to exercise eviction and
 run a long mixed-width soak. Any unexpected fallback, hang, missing coverage
 or output drift needs investigation before interpreting throughput.
+
+### Balance routing and attention in split decode
+
+`TLLX_LIVE_tp_balance` in `DS4_LIVE_TUNE` selects two independent experiments
+between requests. The startup value is `MAYA_DS4_TP_BALANCE` (fallback
+`DS4_TP_BALANCE`, default **0**). Removing the live line restores the startup
+value on reload. Invalid values select 0. Only CUDA TP2 lane-pipeline posts
+use this setting. A change of live generation separates the graph buckets.
+
+| Mode | Work in each half |
+|---|---|
+| 0 | Rank 0 publishes the CPU request. Q-B and KV run in sequence. |
+| 1 | Rank 1 publishes the request, including lookahead with its own gate weights and the existing empty-answer shortcut. Both ranks still route locally. Different route priors keep publication on rank 0. |
+| 2 | Rank 0 runs the ring, KV and index selection on its existing second stream after Q normalization, alongside Q-B and rotation. Sparse attention waits for both. |
+| 3 | Both changes together. |
+
+Mode 2 requires heads on rank 0 and a single run in the half. It keeps the
+serial path when Q rotation is folded into KV or the index projections would
+need extra stream scratch (only BF16 projections are eligible). With overlap,
+the main stream's `attn_win` includes the exposed wait for the whole side
+chain. Its `attn_idx` and `attn_topk` marks close at the same join, so compare
+total `attn` across modes. Rank 1 keeps the original marks.
+
+In 43 six-row eager pairs on Dec 20, full stream times on ranks 0/1 averaged
+9.64/7.97 ms for projection, 8.80/7.73 for output, 3.99/3.95 for Engram and
+8.56/5.85 for routing. The trace includes launch gaps. It cannot isolate
+clock differences or the PCIe contribution. These are baseline observations.
+The changes aim for bitwise equality on the two V100s. They preserve the
+attention kernels, replicated router inputs, rank 0 CPU sum and TP order.
+
+**GPU verification pending.** Repeat the [split checks](#gpu-verification)
+with `MAYA_DS4_TP_BALANCE` exported as 0, 1, 2 and 3. Use startup settings
+for both checks because `--multi-check` bypasses the request reload. Keep
+`MAYA_DS4_MULTI_GRAPHS=1` for the replay checks. Include long contexts, ring
+wrap, forced rejections, mailbox reuse, self-answer on/off and pipelined
+refill. Require identical logits, taps and tokens with full split coverage.
+Reject hangs, unexpected fallbacks or drift.
+
+Then measure each candidate against 0 in warm ABAB blocks in one process,
+solo and paired, with `TLLX_LIVE_multi_graphs=0` and `TLLX_LIVE_gpu_trace=16`.
+Keep prompts, placement, routing and all other switches fixed. Warm the new
+graph buckets after each change. Group by mode and row count. Compare wall
+ms per round and rank 1 full `tp` (fourth field, includes the collective
+itself), alongside both ranks' `route`, `attn`, `wait` and accepted tokens.
+Confirm the winner with tracing off.
+
+### Split decode for two and three users
+
+**Unmeasured candidates, default off.** The [Dec 20 trace](https://github.com/luis-7654/voltaseek/pull/55)
+covers 105 **two-user** steps on `9442c12`. Mean rank 0 time was 88.32 ms.
+Attention, routing and VRAM experts took 68.07 ms. Wait, combine, TP and residual
+took 18.35 ms. Even subtracting that entire last group, including the attention
+collective that stays on the main stream, would leave 69.97 ms at unchanged
+costs elsewhere. That is an optimistic calculation on the old trace. Stream
+overhead, GPU contention and late CPU replies can erase a gain. At the observed
+2.71 committed tokens per conversation per round, 40 or 50 tok/s would require
+**67.75 or 54.20 ms for the whole round**, including drafting and sampling.
+Three-user costs and acceptance need their own measurements.
+
+| Startup switch | Override between requests | What to test |
+|---|---|---|
+| `MAYA_DS4_MULTI_FINISH=1` | `TLLX_LIVE_multi_finish` | Eager CUDA TP2 split windows of two or three users with AR2. Each rank combines its own rows on a side stream. The next half's attention collective releases the previous MoE collective and residual while the main stream routes and runs experts. Join before reusing those rows and drain both halves before the head. |
+| `MAYA_DS4_MULTI_BALANCE=1` | `TLLX_LIVE_multi_balance` | With three users and `MULTI_PIPE=1`, put a strictly longest middle verification run first. For lengths 2, 5, 2 this gives 5 + 4 instead of 2 + 7. Only the launch descriptors move. Verify and apply feedback in request order. No change to draft lengths or sampling parameters. |
+| `MAYA_DS4_DSPARK_FULL=1` | `MAYA_DS4_DSPARK_FULL` | Full DSpark blocks throughout local serving, across phases and user counts. |
+| `MAYA_DS4_MULTI_STATS=1` | Startup only | Report physical multi-user rounds and slow steps on the adaptive control. Full mode includes this automatically. |
+| `MAYA_DS4_DRAFT_FAIR=1` | `MAYA_DS4_DRAFT_FAIR` | With `DS4_DRAFT_COST=1`, plan DSpark prefixes and suffix proposals jointly for two or three users in serve mode. |
+| `MAYA_DS4_MULTI_PIPE_ATTN=1` | `TLLX_LIVE_multi_pipe_attn` | Batch the two-run half of a three-user split with `DS4_MULTI_PIPE=1` and `DS4_MULTI_ATTN=1`. |
+| `MAYA_DS4_SPARSE_V2=1` | `TLLX_LIVE_sparse_v2` | Startup equivalent of the existing sparse v2 switch for standalone checks. Keep identical on both arms. With v2 use a fixed `DS4_SPARSE_V2_SPLITS` on both arms. |
+| `MAYA_DS4_SLOT_RATES=1` | Startup only | In `--serve --parallel N`, count emitted tokens per decoding slot over complete five-second windows. See below. |
+
+The bare `DS4_` names work when their `MAYA_` names are absent. Enable
+`DS4_LANE_PIPE=1`, `DS4_MULTI_GRAPHS=0` and, for triples, `DS4_MULTI_PIPE=1`.
+The finish path retains rank 0's CPU contribution and the sequence of TP sums.
+It requires response streams on both GPUs, mapped AR2 and no peer transport.
+Its counter is `multi_finish` on the existing `ds4: multi` line. The GPU trace
+shows `pair-finish` or `triple-finish`. Side-stream sections show only the time
+exposed at the join. Triple traces omit attention subparts because one half
+can contain two attention runs. Keep single-user measurements separate.
+
+**Full-block experiment.** Both switches default to off. In local `--serve`, full mode uses one
+DSpark block on every eligible step, including solo. It supersedes the confidence and cost cuts,
+adaptive widths, cooldown, second block, and lookup substitution or extension. Explicit `spec=0`,
+the configured draft maximum, remaining token and context limits, and thinking boundaries still
+apply. At positive temperature each run draws from its own distribution using its seed and token
+counter. Greedy requests use argmax. The target applies penalties and bias during verification.
+Sampling can change seeded output. Disable FLy to check exact verification.
+
+With a five-token drafter the trunk needs six rows per user including a bonus.
+Three users share 16 rows by rotating the bonus. Two runs use their last row
+to verify draft five. That verdict is their next token on both acceptance and
+rejection. Four to eight users run in bounded groups. The CPU test
+`ds4_full_draft_test` enumerates slot orders, truncations, rejections and hits.
+
+Compare `MAYA_DS4_DSPARK_FULL=0/1` in a warm ABAB on the same local server.
+Set `MAYA_DS4_MULTI_STATS=1` and `MAYA_DS4_SLOT_RATES=1` at startup.
+Check greedy outputs and top-five logprobs with FLy off, mixed temperatures,
+different seeds, penalties, context tails, cancellations and three-to-one transitions.
+For a separate correctness run set `DS4_OPT15_CHECK=1` to recheck prepared picks.
+Use the normal verifier for timings. Measure solo, pairs and triples separately.
+The `multi_stats` line counts the engine's committed work, possibly including EOS.
+Divide `total_ms` and `committed` by `rounds` for step time and yield. The elapsed
+time is shared by the slots. Use `slot_rates` for delivered tokens. The `slow_multi`
+line covers steps of at least 500 ms. Engram wait may overlap verification.
+Greater width may cost more than it saves, especially at low acceptance.
+
+Run the following on isolated hardware with fixed placement, a read-only
+profile, fixed sparse splits, FLy disabled and a timeout. Use the same flags
+with the finish switch off for the control. Repeat triples with balancing off.
+Test the production widths, long contexts and ring wrap. `--multi-check`
+uses startup settings and checks solo logits, accepted tokens, rollback and
+actual split coverage. With DSpark and at least 25 output tokens, the triple
+check also forces rejections in all six slot orders. Reject any drift, hang,
+missing coverage or memory error.
+
+```bash
+for users in 2 3; do
+  MAYA_DS4_LANE_PIPE=1 MAYA_DS4_MULTI_GRAPHS=0 MAYA_DS4_MULTI_PIPE=1 \
+  MAYA_DS4_MULTI_FINISH=1 MAYA_DS4_MULTI_BALANCE=1 MAYA_DS4_FLY_WINDOW=0 \
+  DS4_AR2_DECODE=2 timeout -k 30s 30m maya-ds4 --pack "$PACK" --gpus 0,1 --tp 2 \
+    --ids "@$IDS" --profile-readonly --no-expert-cache --parallel "$users" --multi-check --dspark on --n 128
+done
+```
+
+For each slot count run the [warm A/B protocol](WINDOW.md) in one process,
+one switch at a time, then the combination. For three users include the
+unsplit control and ordinary split control. Compare the same prompts, seeds,
+cache hits and context lengths. Record placement and free VRAM on each boot.
+Report wall ms per round, committed tokens per round, acceptance and TTFT.
+Use the concurrent load driver with sustained overlapping generations and
+a second workload with staggered prompt reads. Confirm with GPU tracing off.
+
+An example `ds4: slot_rates ms=5000 s0=211 s1=204 s2=172` means 42.2, 40.8 and
+34.4 tok/s. That interval misses a 40 tok/s floor. Count all complete intervals
+with the target number of slots and report the minimum and p10 per slot plus
+the fraction where **every** slot reaches 200 tokens. A 50 tok/s floor requires
+250. Pauses count, including full zero windows. The clock starts on the first
+shared output flush and resets when a slot joins or leaves. Discard partial
+intervals. Missing intervals provide no evidence of sustained throughput.
+The counters exclude the initial prompt wait and network delivery. They
+contain no request IDs, prompt text or generated text. The existing
+`engine/tools/window/multiload.py merge` command adds `engine.slot_rates`
+grouped by active slots. Divide `all_ge_40` or `all_ge_50` by `windows` for the
+fraction of intervals passing the corresponding floor.
+
+### Three-slot test sequence
+
+The [Dec 20 measurements](data/2026-12-20-slots/README.md) cover the serving path. Standalone GPU parity remains open. Use the same context
+limit and weight placement wherever possible. Record any change in expert
+placement when adding a slot. Keep the two-slot control on the current
+production binary as well as a control with all new switches off on the new
+binary. Keep FLy off for parity. Time cold starts separately.
+
+1. Repeat the standalone checks above, setting `MAYA_DS4_SPARSE_V2=1` and
+   `DS4_SPARSE_V2_SPLITS=16` in both arms. At three users set
+   `MAYA_DS4_MULTI_PIPE_ATTN=1` for the candidate. Require DSpark, at
+   least 25 tokens and full shared attention coverage. The two-run side
+   uses one layout across ranks and layers, separate ring backups, original
+   candidate offsets and one compressor snapshot per run. It shares KV
+   and attention launches and compatible indexer work. V2 keeps its
+   per-query split count and merge order. Adaptive v2 uses separate calls
+   and fails the candidate coverage check. No extra VRAM pool is needed.
+2. Check the actual serve path. Use the same four fixed prompts for solo,
+   parallel control and parallel candidate. On a drained test instance
+   run the following from `engine/tools/window` for each arm with `N=2`
+   and again with `N=3`. Use a separate output directory per arm.
+
+   ```bash
+   for clients in 1 "$N"; do
+     python3 -I parity.py --clients "$clients" --url "$URL" --api-key-file "$KEY_FILE" \
+       --label "$ARM-$clients" --out "$OUT/$ARM-$clients.json" || exit 1
+   done
+   python3 -I parity.py --exact "$OUT/$ARM-1.json" "$OUT/$ARM-$N.json" || exit 1
+   ```
+
+   Also compare corresponding control and candidate files with `--exact`.
+   It requires identical returned text, tokens, logprobs and top-five maps.
+   The standalone test checks full logits. Inspect the matching engine log
+   slice for actual overlap and switch coverage, since server queues can
+   serialize concurrent HTTP calls.
+3. Warm each arm after every live reload. Compare control and candidate
+   twice in alternating order. Test fair scheduling alone at two slots.
+   At three slots compare unsplit and split first, then hold the split
+   fixed and toggle attention, scheduling, balance and finish individually
+   before combining winners. Use aligned seeds, equal prompt reuse and the
+   same workload mix. Measure the effect of scheduling on both width and
+   committed tokens. Compare GPU time at matching widths. Run sustained
+   and staggered clients, include long prompts and inspect TTFT.
+4. Merge each isolated log slice with `multiload.py merge`. Check
+   `engine.draft_fair` for planned rounds, probes and committed tokens
+   per planned round for each slot. Require positive
+   `requests_with_triples` and matching `requests_with_full_pipe_attn`
+   for the attention arm. These count request summaries that can cover
+   the same triple. Never add their per-request step counts. Evaluate
+   all complete simultaneous windows as above. Exclude failed requests,
+   missing coverage or parity drift from performance claims.
+
+The fair scheduler learns acceptance corrections per request, phase and
+draft position. It tests a read-only suffix after each eligible DSpark
+prefix, subject to the existing lookup switches, confidence floor, room
+and 16-row cap. It estimates costs by concurrency, context, total rows
+and measured split. Among plans with at least 97% of the best **predicted**
+aggregate rate, it maximizes the lowest predicted slot rate. Equal choices
+rotate. High-confidence probes can explore a larger, poorly measured size.
+The 97% threshold is a tuning choice, not a measured bound. Explicit
+cumulative cuts, other concurrency levels and solo calls keep the existing
+planner. All proposals still pass through the original verifier.
+
+### Several conversations in one step (`DS4_MULTI_GRAPHS`, `DS4_MULTI_PIPE`)
+
+Off by default; all also live (`TLLX_LIVE_multi_graphs`, `TLLX_LIVE_multi_unsplit`, `TLLX_LIVE_multi_pipe`, read between
+requests).
+
+**Why.** The production process's DraftCost table on Dec 19 (`gov-sched-2-engine.log`, process from 08:16 to 14:55
+UTC) prices a step of two conversations at 9–12 rows at **150–175 ms** (ctx ≥ 64K, 37–175 rounds each), a solo step at
+4–6 rows at 72–91 ms and at 10–16 rows at 118–156 ms. On Dec 17, before split graphs, a paired step at 8 rows cost
+95–102 ms. A split graph's key names the rows, the cut, both conversations and every layer's compressor completions on
+each side, so a pair's shape seldom repeats; every miss captures (host_timing `prep_cap` 75–90 ms against
+`prep_rep` ~7 ms) and evicts a solo bucket (`buckets=8/8`). Steps of three or more conversations get no cut at all
+(`ds4_lane_pipe::cut` returns 0), so they run unsplit, eager, with the CPU lane in series.
+
+| Switch | Value | What changes | Output |
+|---|---|---|---|
+| `DS4_MULTI_GRAPHS` | 1 (default) | as before: every new multi shape is captured | – |
+| | 0 | a multi step's split window runs eager, no lookup, no capture, no eviction | same launches, same bits |
+| | 2 | replays a resident multi bucket; a missing shape is captured only after it came 3 times among the last 32 multi shapes, into a free bucket or the least recently used multi bucket, never a solo one; else eager | same |
+| `DS4_MULTI_UNSPLIT` | 1 | every multi step runs unsplit, as before the pipeline: dense weights and shared experts once for all rows, attention in one launch (`DS4_MULTI_ATTN`), the CPU lane not hidden; solo windows keep the pipeline | the path of Dec 17 (token-identical to the pipeline then) |
+| `DS4_MULTI_PIPE` | 1 | a step of 3+ conversations is cut at the most even conversation boundary (`cut_multi`); a half that holds several conversations rotates q by each row's position and runs attention a conversation at a time, each with its own snapshot (as the unsplit multi step does); these windows always run eager | must match the unsplit path; **check with `--multi-check` at `--parallel 3/4` before timing** |
+
+Counters: one line per request, `ds4: multi rid=… graph_skips=… graph_captures=… pipe3=…`, next to the `split` line.
+`TLLX_LIVE_gpu_trace=N` also traces every N-th step of two conversations through the pipeline; its line reads
+`mode=pair-eager` (or `pair-replay`, `pair-capture`, `pair-pipefill`) with `rows=<first>+<second conversation>`.
+
+**Measured Dec 19** ([data](data/2026-12-19-multi/README.md), two concurrent agent loops, ABAB in one process):
+`multi_graphs=0` cuts the paired round from 109 to 92 ms pooled (−16 %) and raises decode over the run by 16 %;
+it is faster at every width except the one 6 + 6 shape that graphs replay (98–100 ms against 100–113 ms eager).
+`multi_unsplit=1` is slower than pipelined eager pairs at every width (rejected). `TLLX_LIVE_graph_wins` above 8 ran
+a capture out of GPU1 memory and disarmed all graphs: keep 8. `multi_graphs=2` and `multi_pipe=1` are not measured yet.
+
+Measure in one process (ABAB on ms per round, DraftCost `2 at once` / `3 at once` / `4 at once`, `host_timing`):
+
+```sh
+# live_tune.env, a block each, 240 s of 2 (then 3, 4) concurrent agent loops
+TLLX_LIVE_host_timing=50
+TLLX_LIVE_multi_graphs=1   # control
+TLLX_LIVE_multi_graphs=0   # eager pairs
+TLLX_LIVE_multi_graphs=2   # admission (with TLLX_LIVE_graph_wins=16 for room beside the solo buckets)
+TLLX_LIVE_multi_unsplit=1  # pairs unsplit (shared weights and experts, lane in series)
+TLLX_LIVE_multi_pipe=1     # 3+ conversations through the pipeline (needs --parallel 3 or 4)
+```
+
+Correctness of `DS4_MULTI_PIPE` before any timing (isolated GPUs, as the multi check above):
+
+```sh
+DS4_LANE_PIPE=1 DS4_MULTI_PIPE=1 timeout -k 30s 30m maya-ds4 "${common[@]}" \
+  --no-expert-cache --parallel 4 --multi-check --dspark on --n 128
+```
+
+**Measured Dec 20 in production** ([data](data/2026-12-20-pair-trace/README.md), `TLLX_LIVE_gpu_trace=16` with two real
+users, `multi_graphs=0`): a paired step costs what a solo step of the same width costs (rank 0, full stream time: 6 rows
+80 ms, 8 rows 90 ms, 10+ rows 108 ms). The GPUs set the step (host posts it in ~47 ms); rank 1 waits 22–33 ms a step in
+the all-reduce for rank 0. Note: in `--parallel` serving the live-tune file is re-read only when a request starts while
+no other one runs.
 
 ### Resident TP2 benchmark
 
@@ -1131,6 +1624,47 @@ Memory pro Block können den Vorteil aufheben. Noch keine GPU-Messung.
   Verschlechterung von Sync und Decode-Zeit je Token. Abweichungen bei
   Ausgaben, fehlende Stichproben oder Fehler schließen eine Freigabe aus.
 
+### CPU-Antwort im Split-Decode parallel addieren
+
+`TLLX_LIVE_lane_combine_side=1` in der privaten `DS4_LIVE_TUNE`-Datei
+schaltet den Versuch zwischen Anfragen ein, `=0` wieder aus. Ohne Eintrag
+gilt der Startwert `MAYA_DS4_LANE_COMBINE_SIDE`, ersatzweise
+`DS4_LANE_COMBINE_SIDE` (Standard aus). Nur für GGUF mit TP2 und aktivem
+Split. Die Wahl der Zeilengrenze durch `DS4_LANE_BALANCE` bleibt unabhängig.
+
+Rank 0 startet nach dem Post jeder Hälfte auf einem eigenen CUDA-Stream
+den Wait auf die CPU-Antwort und den bisherigen Combine-Kernel. Parallel
+kann der Hauptstream die andere Hälfte rechnen. Beide Hälften nutzen
+getrennte Zeilen in `moe_out`, auch wenn eine Schicht ohne Mailbox im
+Hauptstream bleibt. Vor dem MoE-All-Reduce wartet der Hauptstream auf das
+Ende der Summe. Das gilt auch bei Capture und Replay der einzelnen Posts.
+Mit `DS4_LANE_RESP_DMA=1` folgt die Summe auf demselben Stream direkt auf
+die Kopie der Zeilen und Flags. Ohne DMA liest sie wie bisher Hostspeicher.
+
+Bitgleichheit ist zu erwarten. Die FP32-Reihenfolge bleibt auf Rank 0
+VRAM-Picks, CPU-Summe, Shared Expert, danach die TP-Summe. Die CPU-Summe
+auf Rank 1 zu verschieben würde die Rundung ändern. Der CPU-Test
+`ds4_lane_pipe` simuliert überlappende Ausgaben und die Zeitzuordnung.
+CUDA-Parität und Gewinn sind offen.
+
+1. Im isolierten Fenster die [GPU-Prüfung](#gpu-verification) mit Startwert
+   0 und 1 bei fester Platzierung ausführen, zuerst ohne DMA. Für
+   `--lane-pipe-check` Eager, Capture, Replay, erzwungenen Rückfall,
+   Rollback, Logits und Folgetokens prüfen. Für `--parallel 2 --multi-check`
+   die normalen Paar-Graphs eingeschaltet lassen. Zusätzlich die Paarläufe
+   mit `TLLX_LIVE_multi_graphs=0` gegen dieselbe Referenz prüfen. Keine
+   Abweichungen bei exakten Vergleichen zulassen. Mit DMA separat wiederholen.
+2. Im selben warmen Prozess A/B/A/B mit Live-Werten 0/1/0/1,
+   `TLLX_LIVE_gpu_trace=16` und festen Aufgaben, Kontexten und Seeds messen.
+   Nach jedem Wechsel die Graphs aufwärmen. Solo und Paar (Paar eager)
+   getrennt nach Zeilenzahl und Modus auswerten. Median der ms je Runde,
+   volle Stream-Zeit beider Ranks, `tp` auf Rank 1 sowie `wait` und
+   `combine` auf Rank 0 vergleichen. `tp` enthält beide Reduktionen samt
+   Wartezeit. Bei früher Summe zeigen `wait` und `combine` nur die am
+   Hauptstream verbleibende Zeit inklusive Join. Bereits überlappte Arbeit
+   ist in den anderen Abschnitten enthalten. Auf verworfene Traces, Hänger,
+   Tokenabweichungen und Verlagerung der Zeit in andere Abschnitte achten.
+
 ### Kleine IQ-Gruppen im Split-Decode auf sm_70
 
 Im bestehenden `DS4_LIVE_TUNE`-File schaltet `TLLX_LIVE_moe_skinny=1` ab
@@ -1211,3 +1745,28 @@ der Shared-Memory-Bänke und ein vollständig verdeckter HC-Start.
    Durchsatz steigen, im Mittel mindestens 2 % mehr Token/s. Bei mehr als 2 %
    A/A-Streuung wiederholen. Keine Übernahme allein aufgrund einer kürzeren
    Teilzeit. Am Ende Ausgangsdatei wiederherstellen und Graphen aufwärmen.
+
+## Reusing solo split graphs when the cache is full
+
+The opt-in `MAYA_DS4_SOLO_GRAPH_REUSE=1` (fallback `DS4_SOLO_GRAPH_REUSE`)
+applies only to solo split windows with pipelined fill enabled. Use
+`TLLX_LIVE_solo_graph_reuse=1` in the live-tune file for a window.
+Zero turns it off. Removing the line restores the startup setting.
+
+A miss first uses an empty bucket or reclaims an unpinned split graph from
+an earlier live-tune generation. When neither exists and the cache cannot
+grow, the split runs eagerly. The next miss of that
+exact shape within 16 eligible misses can evict a graph and capture. The
+history consumes both observations on admission. Hits still use pipelined
+fill. Cold fills, multi windows, adaptive hot journals and session swaps
+keep their existing paths. The 16 keys live on the host. GPU capacity
+and the eight-bucket production limit stay unchanged.
+
+Test with two fixed solo coding prompts, 512 or more generated tokens and
+the same initial cache state. Alternate off/on/off/on, warm each arm, compare
+greedy text and top-five log probabilities with FLy off, and record
+`ds4: split` captures, hits, skips and evictions per 1,000 output tokens.
+Use a separate host-timing run to measure capture overhead. A reduction in
+captures can lose to more eager execution. Require shorter wall time and
+comparable tokens per round on both prompts before enabling this in production.
+The host test `ds4_lane_pipe` covers the policy. GPU performance is unmeasured.

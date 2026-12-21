@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="303" viewBox="0 0 780 303" role="img">
+<title>Production A/B on two V100s, 21 Dec 2026</title>
+<desc>Bars show speed as a fraction of each row’s lower target. Two repeats per setting.</desc>
+<g font-family="system-ui, sans-serif">
+<text x="10" y="26" text-anchor="start" font-size="21" font-weight="680" fill="#142b3e">Decode on two V100s</text>
+<text x="766" y="25" text-anchor="end" font-size="14" font-weight="500" fill="#495f70">21 Dec 2026</text>
+<rect x="10" y="44" rx="3" width="17.00" height="11" fill="#9cabb8"/>
+<text x="34" y="55" text-anchor="start" font-size="14" font-weight="450" fill="#495f70">Both off</text>
+<rect x="123" y="44" rx="3" width="17.00" height="11" fill="#2f65ec"/>
+<text x="147" y="55" text-anchor="start" font-size="14" font-weight="450" fill="#495f70">Both on</text>
+<text x="766" y="55" text-anchor="end" font-size="14" font-weight="500" fill="#495f70">Lower target</text>
+<path d="M10 72H767" stroke="#dee6ed"/>
+<text x="10" y="100" text-anchor="start" font-size="15" font-weight="620" fill="#142b3e">Solo Python</text>
+<text x="10" y="118" text-anchor="start" font-size="13" font-weight="450" fill="#495f70">tokens/s</text>
+<rect x="233" y="87" rx="3" width="241.54" height="11" fill="#9cabb8"/>
+<text x="647" y="98" text-anchor="end" font-size="15" font-weight="640" fill="#495f70">56.1</text>
+<rect x="233" y="107" rx="3" width="269.92" height="11" fill="#2f65ec"/>
+<text x="647" y="118" text-anchor="end" font-size="15" font-weight="640" fill="#2f65ec">62.7</text>
+<text x="766" y="109" text-anchor="end" font-size="16" font-weight="600" fill="#142b3e">75</text>
+<path d="M556.00 82v42" stroke="#495f70" stroke-dasharray="3 3"/>
+<path d="M10 135H767" stroke="#dee6ed"/>
+<text x="10" y="163" text-anchor="start" font-size="15" font-weight="620" fill="#142b3e">Two reasoning clients</text>
+<text x="10" y="181" text-anchor="start" font-size="13" font-weight="450" fill="#495f70">tokens/s each</text>
+<rect x="233" y="150" rx="3" width="198.44" height="11" fill="#9cabb8"/>
+<text x="647" y="161" text-anchor="end" font-size="15" font-weight="640" fill="#495f70">24.6</text>
+<rect x="233" y="170" rx="3" width="208.72" height="11" fill="#2f65ec"/>
+<text x="647" y="181" text-anchor="end" font-size="15" font-weight="640" fill="#2f65ec">25.8</text>
+<text x="766" y="172" text-anchor="end" font-size="16" font-weight="600" fill="#142b3e">40</text>
+<path d="M556.00 145v42" stroke="#495f70" stroke-dasharray="3 3"/>
+<path d="M10 198H767" stroke="#dee6ed"/>
+<text x="10" y="226" text-anchor="start" font-size="15" font-weight="620" fill="#142b3e">Three reasoning clients</text>
+<text x="10" y="244" text-anchor="start" font-size="13" font-weight="450" fill="#495f70">tokens/s each</text>
+<rect x="233" y="213" rx="3" width="139.58" height="11" fill="#9cabb8"/>
+<text x="647" y="224" text-anchor="end" font-size="15" font-weight="640" fill="#495f70">17.3</text>
+<rect x="233" y="233" rx="3" width="136.76" height="11" fill="#2f65ec"/>
+<text x="647" y="244" text-anchor="end" font-size="15" font-weight="640" fill="#2f65ec">16.9</text>
+<text x="766" y="235" text-anchor="end" font-size="16" font-weight="600" fill="#142b3e">40</text>
+<path d="M556.00 208v42" stroke="#495f70" stroke-dasharray="3 3"/>
+<text x="10" y="285" text-anchor="start" font-size="13" font-weight="450" fill="#495f70">Two runs per setting. Each row is scaled to its own target. Per-user rates cover shared rounds.</text>
+</g>
+</svg>

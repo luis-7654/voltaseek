@@ -121,7 +121,7 @@ L 601.143082 23.04
     <g id="ytick_3">
      <g id="line2d_15"/>
      <g id="text_9">
-      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #191919" x="175.348" y="41.644573" transform="rotate(-0 175.348 41.644573)">Stock engine (Dec 15)</text>
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #191919" x="175.348" y="41.644573" transform="rotate(-0 175.348 41.644573)">Maya opt3 (Dec 15)</text>
      </g>
     </g>
    </g>
@@ -255,8 +255,8 @@ L 601.143082 162.816
    </g>
    <g id="patch_7">
     <path d="M 178.848 185.598726 
-L 485.011934 185.598726 
-L 485.011934 169.17397 
+L 501.059148 185.598726
+L 501.059148 169.17397
 L 178.848 169.17397 
 z
 " clip-path="url(#p53f6acf705)" style="fill: #257de0"/>
@@ -270,13 +270,13 @@ z
 " clip-path="url(#p53f6acf705)" style="fill: url(#he3213c0676); stroke: #257de0; stroke-width: 1.2; stroke-linejoin: miter"/>
    </g>
    <g id="text_22">
-    <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #191919" x="490.576094" y="179.984395" transform="rotate(-0 490.576094 179.984395)">69–76 tok/s</text>
+    <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #191919" x="506.623308" y="179.984395" transform="rotate(-0 506.623308 179.984395)">76.3 tok/s</text>
    </g>
    <g id="text_23">
     <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #191919" x="564.477734" y="206.475937" transform="rotate(-0 564.477734 206.475937)">2 × 45 tok/s</text>
    </g>
    <g id="text_24">
-    <text style="font-weight: 700; font-size: 11.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #191919" x="178.848" y="156.816" transform="rotate(-0 178.848 156.816)">Decode, two users (total)</text>
+    <text style="font-weight: 700; font-size: 11.5px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #191919" x="178.848" y="156.816" transform="rotate(-0 178.848 156.816)">Decode, two users (warm benchmark total)</text>
    </g>
   </g>
   <g id="axes_3">

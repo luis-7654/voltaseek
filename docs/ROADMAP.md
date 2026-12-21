@@ -22,11 +22,32 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 | Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | ~10 GB available | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
 | Correctness | — | — | pair = solo bit-exact, needle test passes | pair check, `--opt15-check`, needle |
 
+## Status (Dec 21, 2026)
+
+Production uses [configuration C](data/2026-12-21-verify-prefix/) on `a8b3e5f`
+with three 262144-token slots and both [morning Q6_K_R overrides](data/2026-12-21-q6k-production/).
+On short reasoning requests with two / three clients the shared round took
+97.3 / 125.2 ms. During simultaneous decode each client received 24.54 /
+17.69 tok/s. Solo Python averaged 51.97 tok/s on a different continuation
+from the morning. The short trials leave the throughput targets open.
+
+1. Recheck CPU expert completion and GPU 0 arrival at the all-reduce
+   under sustained concurrency. The [short C profile](data/2026-12-21-profile-c/)
+   shows visible waits on GPU 0 that the Dec 19 solo result cannot predict.
+2. Measure late arrivals and existing streams together. Nine of 90 shared
+   rounds took 47% of shared decode time during release. Correlate Engram
+   waits with I/O latency. Isolate decode priority before reconsidering it.
+3. Use [20–30 paired prompts](WINDOW.md#paired-workloads-and-decode-rates)
+   per setting, including solo reasoning, complete edits, and long agent
+   turns with matched cache reuse. Check where the solo responses diverge.
+4. Measure bridge preflight reuse separately on warm agent turns. The
+   earlier cold reads alone do not measure the warm target.
+
 ## Status (Dec 19, 2026)
 
-Production runs `pr14live-57e4305`: fixed placement, selective IQ2, IQ1x, XS2, pipeline, FLy 1, eight graph buckets,
+Production ran `pr14live-57e4305`: fixed placement, selective IQ2, IQ1x, XS2, pipeline, FLy 1, eight graph buckets,
 persistent shared starts with learned reminders (PR #15) and `MAYA_DS4_IQ1_PF=1` (PR #16). The current numbers are in
-the [README table](../README.md#current-speed-vs-goal). Decode for one user has barely moved since the Dec 17 baseline.
+the [production report](data/2026-12-21-q6k-production/).
 The big steps below (leaner GPU path first, then the lane again, and better drafting) are still open.
 
 **Where the time goes now (GPU step trace, Dec 19).** Of an 84 ms step the host waits 61 ms for the GPUs; of their

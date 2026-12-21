@@ -70,16 +70,20 @@ void sample_draft(const float* logits, int n_tokens, int n_vocab, const SamplerP
 // its sample_draft) -> out[t], distributed as sample_tokens' draw.  A draft q[t] does not hold gets the plain draw.
 // With penalties (p.penalty_last_n > 0) `history` holds each row's tokens as in sample_tokens: p is then the
 // penalized distribution, and the rule keeps every token distributed as sample_tokens' penalized draw.
+// target (optional, device, n_tokens entries): each row's own kept list and probabilities p, as the rule used them
+// (calibration of the proposal on the host; the draws and picks do not change).
 void sample_verify(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, const SpecList* q,
-                   const int* draft, int* out, void* stream, const int* history = nullptr, int history_len = 0);
+                   const int* draft, int* out, void* stream, const int* history = nullptr, int history_len = 0,
+                   SpecList* target = nullptr);
 
 // As sample_verify for n_drafts, followed by one plain draw at counter + n_drafts.
 // logits, out and any history have n_drafts + 1 rows. Only the first q_rows
 // proposals have stored distributions. Later rows have unit mass at draft[t].
 // The last draw is used only if every draft was accepted.
+// target: as sample_verify's, for the n_drafts proposal rows (the last, plain row writes none).
 void sample_verify_window(const float* logits, int n_drafts, int n_vocab, const SamplerParams& p, const SpecList* q,
                           int q_rows, const int* draft, int* out, void* stream, const int* history = nullptr,
-                          int history_len = 0);
+                          int history_len = 0, SpecList* target = nullptr);
 
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.

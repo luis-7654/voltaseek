@@ -13,6 +13,8 @@
 #pragma once
 
 #include "ds4_logprobs.hpp"
+#include "ds4_full_draft.hpp"
+#include "ds4_qcal.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -125,10 +127,17 @@ struct Stats {
     int64_t tokens = 0;
     int64_t lane_pipe_solo = 0;   // split single-request verification windows
     int64_t lane_pipe_pairs = 0;   // completed two-conversation windows using DS4_LANE_PIPE
+    int64_t multi_finish_steps = 0; // both ranks finished the two MoE halves on side streams
+    int64_t front_side_steps = 0;   // MAYA_DS4_FRONT_SIDE: split windows with the next half's front on a side stream
+    int64_t eg_joint_steps = 0;     // MAYA_DS4_EG_JOINT: split windows with one Engram projection per layer
+    int64_t multi_pipe_attn_steps = 0; // triple splits that used a shared attention plan
     int64_t lane_graph_captures = 0, lane_graph_replays = 0;   // whole split windows, both ranks
     int64_t lane_graph_pairs = 0;   // replays with two independent conversations
     int64_t lane_graph_invalidations = 0, lane_graph_evictions = 0, lane_graph_fallbacks = 0;
     int64_t lane_shifted = 0, lane_graph_skips = 0, lane_post_swap = 0;
+    // DS4_MULTI_GRAPHS / DS4_MULTI_PIPE (--parallel): multi steps' split windows run eager by the mode (skips), shapes
+    // captured after they recurred (mode 2), and completed windows of three or more conversations through the pipeline
+    int64_t multi_graph_skips = 0, multi_graph_captures = 0, multi_pipe_steps = 0;
     int64_t lane_graph_launches = 0;   // individual half-layer launches, including first use
     int64_t experts = 0, cpu_experts = 0;   // routed experts run, and how many of them on the CPU lane
     int64_t lane_rows = 0, lane_rc_gu = 0, lane_rc_dn = 0;   // IQ lane rows (entry x tokens); of them on a recoded gate/up, down
@@ -262,11 +271,13 @@ public:
     bool draft(int y, std::vector<int>& drafts, std::vector<float>& conf, std::string& err, float temperature = 0.0f,
                float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0, uint64_t counter = 0,
                int max_n = 0, float conf_min = 0.0f, float cum_min = 0.0f, int min_n = 0,
-               const DraftTail& need_more = {});
+               const DraftTail& need_more = {}, bool full = false);
     /// point_tail gives the number of deterministic proposals appended
-    /// after a selected prefix of sampled drafts. Zero is the original API.
+    /// after a selected prefix of sampled drafts. With strict_suffix the prefix
+    /// can also be greedy and FLy may only examine the original prefix.
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
-                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, int point_tail = 0);
+                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, int point_tail = 0,
+                bool strict_suffix = false);
     /// A verify window's tokens at most (y and the drafts after it); verify() takes drafts from any source - those not
     /// the drafter's own draws as a point each (q 1)
     int verify_max() const;
@@ -283,11 +294,12 @@ public:
     bool can_sample_drafts(float temperature) const;
     /// Local sampler can verify point proposals after the full sampled prefix.
     bool can_extend_sampled() const;
+    bool can_extend_full() const;
 
     /// The parallel scheduler permits cross-chunk windows only while this prompt reads alone.
     void set_window_ok(bool ok);
     /// toks starts at position zero, n counts available tokens from the indicated position onward.
-    void engram_hint(int64_t at, const int* toks, int n);
+    void engram_hint(int64_t at, const int* toks, int n, bool beside_decode = false);
     /// Tokens a feed call takes at a time to use the chunked prompt path (all of a prompt: its chunks run as a
     /// pipeline; 16 without it).
     int feed_unit() const;
@@ -374,6 +386,8 @@ public:
     /// its conversation's tokens; the conversation keeps y and the accepted drafts, and its drafter rings are seeded
     /// with them.  The bound conversation stays bound.
     bool step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
+    /// Whether the serving loop may balance three speculative windows before step_multi_spec.
+    bool balance_three() const;
     /// Pipelined decode (MAYA_DS4_PIPE=1) on a layer split: two of step_multi's steps in flight, each GPU taking them in
     /// turn, so the split's GPUs run at once.  pipe_ready(): the setting is on, the model is split across GPUs and every
     /// trunk layer is host-free on its GPU.  pipe_submit(slot, ...): one token into each of n distinct conversations
@@ -394,13 +408,25 @@ public:
     /// together.  can_draft_multi: whether these conversations fit one pass (their blocks in a window, each its
     /// block's room in its context); else each drafts alone with draft().
     bool can_draft_multi(const int* seqs, int n) const;
+    int draft_limit() const;
+    /// Full-block mode. Runs in draft order retain disjoint q rows until
+    /// prepare_verify_multi consumes them in physical verification order.
+    bool draft_full(const FullDraft* runs, const int* ys, int n, std::vector<std::vector<int>>& out,
+                    std::string& err);
     bool draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
                      std::vector<std::vector<float>>& conf, std::string& err);
     // After step_multi_spec, queue in run order with each request's penalties/bias set.
     bool prepare_verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k,
-                              float min_p, uint64_t seed, uint64_t counter, std::string& err);
+                              float min_p, uint64_t seed, uint64_t counter, std::string& err, const FullDraft* full = nullptr);
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
+    /// MAYA_DS4_DSPARK_QCAL (ds4_qcal.hpp): collect each sampled proposal row's overlap with the target for every
+    /// candidate scale during verification (one extra list copy with the picks). qcal_last: the rows of the last
+    /// verify_multi of physical run i, or of the last solo verify (i < 0). set_draft_scales: the solo drafter's scale
+    /// for the next block's rows (0 = default), decided before drawing and used once.
+    void set_qcal(bool on);
+    const std::vector<QcalRow>& qcal_last(int i) const;
+    void set_draft_scales(const float* scales, int n);
 
     void reset();
     /// Keep the state at the current position in checkpoint slot 0 or 1 (the end of a prompt, the position before it);

@@ -1,0 +1,114 @@
+--- a/engine/tools/window/probe_slots.py
++++ b/engine/tools/window/probe_slots.py
+@@ -33,6 +33,48 @@
+     "Implement an in-memory inventory manager in Python with classes, validation, reporting, import, "
+     "export and a complete unittest suite. Include at least 200 lines. Start with code.",
+ ]
++
++
++# Profile C, fixed inputs. A task has the same seed at every client count.
++CODE_TASKS = [
++    "a library catalogue with edition deduplication and loans",
++    "a train timetable with transfer planning and service exceptions",
++    "an inventory ledger with stock reservations and reversals",
++    "a calendar with recurring events, conflicts and time zones",
++    "a dependency graph with cycle detection and incremental rebuilds",
++    "a text editor buffer with multi-level undo and redo",
++    "a streaming log summarizer with rolling percentiles",
++    "a small spreadsheet with cell references and dependency tracking",
++    "a parcel tracker with history and delivery windows",
++    "a scientific units library with conversions and derived quantities",
++    "a classroom seating planner with accessibility constraints",
++    "a prefix index with autocomplete and ranked suggestions",
++]
++THINK_TASKS = [
++    "Design a thread-safe disk-backed task scheduler in Rust. Analyze races, starvation and crashes carefully, then supply a complete implementation with property tests.",
++    "Investigate the correctness of a lock-free multi-producer bounded ring queue under the C++ memory model. Analyze ABA, overflow and torn reads. Give a robust implementation and prove the invariants.",
++    "Develop a Python query optimizer for nested SQL joins using dynamic programming. Work through tricky selectivity estimates and present a full implementation with examples and tests.",
++    "Design a file synchronizer for offline edits. Analyze concurrent renames and deletions. Give a deterministic merge algorithm and prove convergence.",
++    "Find the best route for a ferry fleet with variable loading times and tide windows. Derive a scheduling algorithm and prove it on a worked example.",
++    "Build an incremental parser for nested expressions in a code editor. Work through invalid syntax, edits across token boundaries, complexity and tests.",
++    "Design a fair queue for a print server with long and short tasks. Derive worst case bounds on waiting times and show a counterexample for naive scheduling.",
++    "Construct an exact geometry algorithm for the union area of overlapping rectangles. Derive the sweep invariants and test degenerate shapes.",
++    "Develop a cost model for an analytical column store. Compare dictionary and run-length encoding on skewed data and specify an adaptive algorithm.",
++    "Plan an autonomous greenhouse controller with noisy sensors and intermittent power. Model the feedback loop and derive robust safety bounds.",
++    "Investigate an event sourcing system where late events can change invoices. Explain consistency, ordering, replay, idempotency and tests in detail.",
++    "Derive a timetabling algorithm for schools with optional subjects and several campuses. Include constraints, infeasibility diagnosis and a worked instance.",
++]
++
++
++def profile_prompt(index, think):
++    if think:
++        return THINK_TASKS[index]
++    return ("Implement " + CODE_TASKS[index] + " in Python. Include classes, validation, "
++            "serialization, examples and a complete unittest suite. Use at least 200 lines. Start with code.")
++
++
++def clock_ms():
++    return round(time.monotonic() * 1000 - ORIGIN, 2)
+
+
+ def fingerprint(value):
+@@ -143,13 +185,15 @@
+                 "Investigate the correctness of a lock-free multi-producer bounded ring queue under the C++ memory model. Analyze ABA, overflow and torn reads. Give a robust implementation and prove the invariants.",
+                 "Develop a Python query optimizer for nested SQL joins using dynamic programming. Work through tricky selectivity estimates and present a full implementation with examples and tests."
+             ][i]
++        if a.series is not None:
++            prompt = profile_prompt(a.series + i, a.think)
+         if a.stagger and i == a.clients - 1:
+             prompt = ("Notes on rehearsal, tempo and dynamics. " * 480) + "\n" + prompt
+             if a.stagger_tag:
+                 prompt = a.stagger_tag + "\n" + prompt
+         temperature = a.temperature if a.temperature is not None else (1.0 if a.think else 0)
+         data = dict(model="TLLX/DeepSeek-V4.1-Flash-1214", stream=True,
+-                    temperature=temperature, seed=a.seed + i if a.think else a.seed,
++                    temperature=temperature, seed=a.seed + (a.series or 0) + i if a.think else a.seed,
+                     reasoning_effort="high" if a.think else "none", max_tokens=a.tokens, messages=[dict(role="user", content=prompt)])
+         if a.prefill:
+             # Fresh leading tag keeps the body out of cross-arm prefix reuse.
+@@ -200,7 +244,9 @@
+             body = "".join(thinking) + "".join(text)
+             if not body.strip() or "\x00" in body:
+                 raise RuntimeError("empty or invalid stream")
+-            result = dict(client=i, reasoning_chars=sum(map(len, thinking)), answer_chars=sum(map(len, text)),
++            result = dict(client=i, start_ms=round(start * 1000 - ORIGIN, 2),
++                          event_times=[round(t * 1000 - ORIGIN, 2) for t in timestamps],
++                          reasoning_chars=sum(map(len, thinking)), answer_chars=sum(map(len, text)),
+                           ttft_ms=round((timestamps[0]-start)*1000), wall_ms=round((time.monotonic()-start)*1000),
+                           **stream_gaps(timestamps),
+                           output=fingerprint(["".join(thinking), "".join(text)]))
+@@ -217,6 +263,7 @@
+
+     with open(a.log, "rb") as f:
+         f.seek(0, os.SEEK_END)
++        opened = clock_ms()
+         with concurrent.futures.ThreadPoolExecutor(a.clients) as pool:
+             clients = list(pool.map(send, range(a.clients)))
+         # DONE reaches the bridge before the engine writes request and anatomy
+@@ -231,7 +278,9 @@
+         r"ds4: draft_fair slot=(\d+) rounds=(\d+) probes=(\d+) committed=(\d+)", log)]
+
+     trace = re.findall(r"ds4: gpu_trace step=[a-zA-Z0-9._=:+/ -]+", log)
+-    print(json.dumps(dict(label=a.label, trace=trace, steps=step_stats(log, "multi_stats"),
++    host = re.findall(r"ds4: host_timing [^\r\n]+", log)
++    lost = len(re.findall(r"ds4: gpu_trace (?:discarded|unavailable)", log))
++    print(json.dumps(dict(label=a.label, opened=opened, closed=clock_ms(), host=host, lost=lost, trace=trace, steps=step_stats(log, "multi_stats"),
+                           busy_reads=step_stats(log, "busy_read"),
+                           slow=step_stats(log, "slow_multi"), hints=step_stats(log, "decode_hint"),
+                           clients=clients, requests=reqs, windows=windows, schedules=schedules, fair=fair)))
+@@ -244,6 +293,7 @@
+     parser.add_argument("--tokens", type=int, default=512)
+     parser.add_argument("--stagger", type=float, default=0)
+     parser.add_argument("--stagger-tag", help="fresh prefix for the delayed client's long input")
++    parser.add_argument("--series", type=int, help="first zero-based task ID")
+     parser.add_argument("--temperature", type=float, help="override the prompt mode's default sampling temperature")
+     parser.add_argument("--seed", type=int, default=4242, help="base sampling seed")
+     parser.add_argument("--think", action="store_true")
+@@ -256,6 +306,7 @@
+     parser.add_argument("--parity", action="store_true")
+     parser.add_argument("--log", default="/tmp/maya-ds4-engine.log")
+     parser.add_argument("--key-file", default="/run/secrets/strata-api-key")
++    ORIGIN = int(os.environ.get("TRACE_ORIGIN_MS", "0"))
+     try:
+         probe(parser.parse_args())
+     except MissingCounters as exc:

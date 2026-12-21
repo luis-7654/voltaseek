@@ -161,7 +161,7 @@ def hy4_tool_pictures_noted(messages: list) -> list:
 from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
                             EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, check_messages, config_effort,
                             deepseek_effort_kwargs,
-                            deepseek_images,
+                            deepseek_images, deepseek_only_text,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
                             plain_spans_for_prompt, unmark_literals, LiteralMemo, TemplateError)
@@ -1578,6 +1578,18 @@ class StrataEngine:
                 return
             print(reuse_check_text(turns["turns"], turns["n"], int(f["first_diff"]), rid, int(f.get("reused", "-1"))),
                   flush=True)
+            # MAYA_REUSE_DIFF_TEXT=1 (w5kv): where the first difference falls in a system turn (a harness's own text:
+            # its instructions, tools, effort line - never a user's or a tool's text) the prompt's text around it, so the
+            # change that made a long conversation read again shows (a fork's tool set, a date, a reordered section)
+            fd = int(f["first_diff"])
+            if reuse_diff_text_on() and "text" in turns and 0 < fd < turns["n"] and \
+                    int(f.get("reused", "0")) < fd and int(f.get("prompt", "0")) - int(f.get("reused", "0")) >= 4096:
+                k, role, into, _ = turn_at(turns["turns"], fd)
+                if role in ("system", "start"):
+                    s = turns["text"](fd - 24, fd + 40)
+                    pre = turns["text"](fd - 24, fd)
+                    print(f"[maya] reuse-check: rid {rid} the prompt around token {fd} (system turn #{k}, {into} in): "
+                          f"{pre[-120:]!r} | {s[len(pre):][:200]!r}", flush=True)
         except Exception as e:   # (a line this server does not know: said, never fatal)
             print(f"[maya] reuse-check: the engine's line was not read ({type(e).__name__})", flush=True)
 
@@ -3393,6 +3405,15 @@ def reuse_check_on() -> bool:
     return os.environ.get("MAYA_REUSE_CHECK", "") == "1"
 
 
+def reuse_diff_text_on() -> bool:
+    """MAYA_REUSE_DIFF_TEXT=1 (w5kv, with MAYA_REUSE_CHECK=1; the environment's value, else DS4_LIVE_TUNE's): the prompt's
+    text around a first difference that falls in a system turn, for a read of 4096 tokens or more (off by default)."""
+    if not reuse_check_on():
+        return False
+    from serve.frontend import _live_flag
+    return _live_flag("MAYA_REUSE_DIFF_TEXT")
+
+
 def deepseek_turns(ids, openers: dict, tool_head=(), think_end=None) -> list:
     """The turns of a DeepSeek prompt as the template rendered it -> [(start, role, think_end_at), ...] in order.  A
     turn opens with its role's special token (openers: id -> role; <｜System｜>, <｜User｜>, <｜Assistant｜>,
@@ -3568,6 +3589,10 @@ class Service:
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.fifo = FairLock()
         self.stopping = False            # the server is ending: a request still queued is refused, not started
+        self._ds_preflight = None
+        if os.getenv("MAYA_DS4_PREFLIGHT_REUSE", os.getenv("DS4_PREFLIGHT_REUSE", "0")) == "1":
+            from serve.ds_prompt_memo import PreflightIds
+            self._ds_preflight = PreflightIds()
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.response_limits = limits_from_env()
@@ -3754,6 +3779,26 @@ class Service:
             return True
         return any("1214" in str(v or "") for v in (self.model, self.model_label, self.model_dir, self.pack_model_name))
 
+    def _encode_ds4(self, prompt, suffix):
+        turn_mark("rendered")
+        plain = plain_spans_for_prompt(prompt)
+        if not suffix and prompt_memo_on():
+            # (TLLX: the part a recent prompt shares taken from its ids - serve/ds_prompt_memo.py; the same ids)
+            dm = getattr(self, "_ds_memo", None)
+            if dm is None:
+                from serve.ds_prompt_memo import DsPromptMemo
+                dm = self._ds_memo = DsPromptMemo(self.tok, keep=8)
+            if dm.usable():
+                ids = dm.encode(str(prompt), plain)
+                turn_mark("encoded")
+                if os.environ.get("MAYA_PROMPT_MEMO") == "verify":
+                    full = self.tok.encode(str(prompt), parse_special=True, plain=plain)
+                    if full != ids:
+                        raise RuntimeError("MAYA_PROMPT_MEMO: the DeepSeek ids differ from the whole prompt's")
+                    print(f"[maya] prompt memo verified: {len(ids)} ids", flush=True)
+                return ids
+        return self.tok.encode(str(prompt) + suffix, parse_special=True, plain=plain)
+
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
@@ -3764,24 +3809,7 @@ class Service:
             # token, genuine image placeholder, and assistant-only grounding marker (<｜ref｜>, <｜box｜>, <｜point｜>,
             # <｜polygon｜>).  Everything outside those spans is tokenized as ordinary literal text.
             prompt = self.template.render(messages, tools=tools, **kwargs)
-            turn_mark("rendered")
-            plain = plain_spans_for_prompt(prompt)
-            if not suffix and prompt_memo_on():
-                # (TLLX: the part a recent prompt shares taken from its ids - serve/ds_prompt_memo.py; the same ids)
-                dm = getattr(self, "_ds_memo", None)
-                if dm is None:
-                    from serve.ds_prompt_memo import DsPromptMemo
-                    dm = self._ds_memo = DsPromptMemo(self.tok, keep=8)
-                if dm.usable():
-                    ids = dm.encode(str(prompt), plain)
-                    turn_mark("encoded")
-                    if os.environ.get("MAYA_PROMPT_MEMO") == "verify":
-                        full = self.tok.encode(str(prompt), parse_special=True, plain=plain)
-                        if full != ids:
-                            raise RuntimeError("MAYA_PROMPT_MEMO: the DeepSeek ids differ from the whole prompt's")
-                        print(f"[maya] prompt memo verified: {len(ids)} ids", flush=True)
-                    return ids
-            return self.tok.encode(str(prompt) + suffix, parse_special=True, plain=plain)
+            return self._encode_ds4(prompt, suffix)
         memo = prompt_memo_on()
         if memo:
             if getattr(self, "_lit_memo", None) is None:   # (_prompt_memo first: another request's thread reads it once _lit_memo is set)
@@ -3829,7 +3857,11 @@ class Service:
             head = list(self.tok.encode("<tool_result>"))
             spec = self._ds_turn_spec = (openers, head[:-1] or head)   # (its last piece may join the result's text)
         openers, head = spec
-        return {"n": len(ids), "turns": deepseek_turns(ids, openers, head, self.think_end_id)}
+        out = {"n": len(ids), "turns": deepseek_turns(ids, openers, head, self.think_end_id)}
+        if reuse_diff_text_on():   # (w5kv: the text around a first difference in a system turn, decoded on demand)
+            tok = self.tok
+            out["text"] = lambda a, b: tok.decode(list(ids[max(0, a):max(0, b)]))
+        return out
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
@@ -4859,6 +4891,40 @@ class Service:
         calls = self._call_openings(tools)
         return [[self.think_text_id]] + calls if calls else None
 
+    def _preflight_ids(self, messages, tools, kwargs, suffix):
+        """Return (raw text ids, key to publish after validation), or None for normal preparation."""
+        bridge = getattr(self, "tllx_bridge", None)
+        local = getattr(bridge, "local", None)
+        boot = getattr(bridge, "boot", None)
+        if (not boot or not self._is_deepseek_1214() or type(self.template) is not ChatTemplate
+                or not prompt_memo_on() or os.getenv("MAYA_PROMPT_MEMO") == "verify"
+                or "add_generation_prompt" in kwargs):
+            return None
+        preparing = getattr(local, "preparing", False)
+        if not preparing:
+            record = getattr(local, "record", None)
+            if (not record or record.get("bootId") != boot or not record.get("started")
+                    or record.get("released") or record.get("cancel") is None or record["cancel"].is_set()):
+                return None
+        if not deepseek_only_text(messages):
+            return None
+
+        # Compare *after* tool ordering, guard notes and learned system layout. The text encoder
+        # is pure at this point. Reply reuse, media, context checks and all run state stay local.
+        from serve.ds41_encoding import encode_messages
+        turn_mark("render_start")
+        inputs = self.template.deepseek_inputs(messages, tools, kwargs)
+        key = self._ds_preflight.key(boot, inputs, suffix)
+        if not preparing:
+            ids = self._ds_preflight.take(key)
+            if ids is not None:
+                turn_mark("preflight_hit")
+                turn_mark("rendered")
+                turn_mark("encoded")
+                return ids, None
+        prompt = encode_messages(**inputs, reuse_last_user=True)
+        return self._encode_ds4(prompt, suffix), key if preparing else None
+
     def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
@@ -4952,17 +5018,22 @@ class Service:
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
             messages = hy4_tool_pictures_noted(messages)   # (a tool result's picture: a text note, not a 400)
-        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x / Hy4: the model's own ids)
+        cached = None
+        if getattr(self, "_ds_preflight", None) is not None:
+            cached = self._preflight_ids(messages, tools, kwargs, prefill)
+        raw_ids, publish = cached if cached is not None else (self.render_ids(messages, tools, kwargs, prefill), None)
+        ids = self._as_written(raw_ids)
         self.embeddings.path = None
-        media = media_of(messages)
+        media = media_of(messages) if cached is None else []
         if media and self.text_only() and getattr(self.template, "glm_dsa", False) and \
                 not media_of([m for m in messages if m.get("role") != "tool"]):
             # GLM-5.3 (glm-dsa, text only): pictures in tool results alone (an agent read an image file, a tool took a
             # screenshot) - its template already wrote its own note in their place ("You are unable to process this
             # image ..."), so the agent's turn goes on instead of failing every retry; a user's picture is the 400 below
             media = []
-        images = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
-                  else [src for kind, src in media if kind == "image"])
+        images = [] if cached is not None else (
+            deepseek_images(messages) if getattr(self.template, "deepseek", False)
+            else [src for kind, src in media if kind == "image"])
         if isinstance(self.vision, ENGINE_VISION) and any(kind == "video" for kind, _ in media):
             # the engines' own vision towers (DeepSeek, MiniMax, Hy4) read pictures only: say so instead of dropping
             # the video (with a picture next to it) or failing on a missing video encoder (without one)
@@ -5128,6 +5199,8 @@ class Service:
             resume = self._keep_suffix(tools, kwargs, THINK_NOTE)
             if resume is not None and resume[1]:
                 given["_think_resume"] = resume
+        if publish is not None:
+            self._ds_preflight.put(publish, raw_ids)
         return ids, thinking, max_new
 
     def chat_prompt(self, req: dict):
