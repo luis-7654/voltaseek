@@ -14,6 +14,7 @@
 
 #include "ds4_logprobs.hpp"
 #include "ds4_full_draft.hpp"
+#include "ds4_qcal.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -127,6 +128,8 @@ struct Stats {
     int64_t lane_pipe_solo = 0;   // split single-request verification windows
     int64_t lane_pipe_pairs = 0;   // completed two-conversation windows using DS4_LANE_PIPE
     int64_t multi_finish_steps = 0; // both ranks finished the two MoE halves on side streams
+    int64_t front_side_steps = 0;   // MAYA_DS4_FRONT_SIDE: split windows with the next half's front on a side stream
+    int64_t eg_joint_steps = 0;     // MAYA_DS4_EG_JOINT: split windows with one Engram projection per layer
     int64_t multi_pipe_attn_steps = 0; // triple splits that used a shared attention plan
     int64_t lane_graph_captures = 0, lane_graph_replays = 0;   // whole split windows, both ranks
     int64_t lane_graph_pairs = 0;   // replays with two independent conversations
@@ -414,6 +417,13 @@ public:
                               float min_p, uint64_t seed, uint64_t counter, std::string& err, const FullDraft* full = nullptr);
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
+    /// MAYA_DS4_DSPARK_QCAL (ds4_qcal.hpp): collect each sampled proposal row's overlap with the target for every
+    /// candidate scale during verification (one extra list copy with the picks). qcal_last: the rows of the last
+    /// verify_multi of physical run i, or of the last solo verify (i < 0). set_draft_scales: the solo drafter's scale
+    /// for the next block's rows (0 = default), decided before drawing and used once.
+    void set_qcal(bool on);
+    const std::vector<QcalRow>& qcal_last(int i) const;
+    void set_draft_scales(const float* scales, int n);
 
     void reset();
     /// Keep the state at the current position in checkpoint slot 0 or 1 (the end of a prompt, the position before it);

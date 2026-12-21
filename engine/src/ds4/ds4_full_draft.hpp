@@ -14,6 +14,10 @@ struct FullDraft {
     int count = 0;    // proposals to verify
     int offset = 0;   // proposal distributions, in drafter order
     int rows = 1;     // trunk [y, drafts ...], possibly without the last draft
+    // MAYA_DS4_DSPARK_QCAL: the proposal temperature of each row as a multiple of the request's temperature,
+    // decided before the draws (0: the engine's default). Never part of matches(): the target is unchanged.
+    static constexpr int kScales = 16;
+    float qs[kScales] = {};
 
     static int available(bool enabled, int block, int limit, int64_t left, int64_t room) {
         if (!enabled || left < block || room <= 1) return 0;

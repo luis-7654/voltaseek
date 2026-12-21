@@ -2,6 +2,22 @@
 
 **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## Five decode candidates, Dec 21 (offline)
+
+[Design, checks and GPU protocol](data/2026-12-21-engine-five/). All off by default, none measured on a GPU.
+
+| Switch | Work affected |
+|---|---|
+| `MAYA_DS4_EG_JOINT` | Eager multi split: the first half's Engram layer projects all window rows. The second half only gates. |
+| `MAYA_DS4_HALF_SHARE_STATS` | Start option. Counts experts both halves of a split window use in the same layer (VRAM and CPU lane). |
+| `MAYA_DS4_DSPARK_QCAL` | `1`: per-position proposal temperature from the overlaps the verifier measures for nine scales. `2`: measure only. `MAYA_DS4_DSPARK_QCAL_MIN` rows per position before a scale is used (64). |
+| `MAYA_DS4_FRONT_SIDE` | Multi-finish split: the next half's Engram, HC and Q-A/KV run on a side stream beside the other half's routing and experts. |
+| `MAYA_DS4_VERIFY_COST` | With `VERIFY_PREFIX`: measured round time per slot count and half sizes instead of 7 + rows. `MAYA_DS4_VERIFY_FAIR` caps any slot's predicted loss against the complete layout (0.10). |
+
+Measure in this order: sampler unit test on one V100, greedy parity for
+`EG_JOINT` and `FRONT_SIDE`, then `HALF_SHARE_STATS=1` with `DSPARK_QCAL=2`
+for statistics, then warm ABBA one switch at a time. `VERIFY_COST` last.
+
 ## Full drafts, attention and prompt preparation candidates, Dec 21
 
 All switches below default to off. Set one to `1` at a time. The `MAYA_` spelling

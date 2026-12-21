@@ -40,6 +40,7 @@
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
 #include "ds4_packinfo.hpp"
+#include "ds4_verify_cost.hpp"
 #include "ds4_watchdog.hpp"
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/env_alias.hpp"
@@ -696,7 +697,8 @@ struct SoloStats {
 bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
            int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr,
-           SoloStats::Phase* stats = nullptr, ds4_adaptive::Horizon* feedback = nullptr, bool full = false) {
+           SoloStats::Phase* stats = nullptr, ds4_adaptive::Horizon* feedback = nullptr, bool full = false,
+           maya::ds4::QcalUse qcal = {}) {
     out.clear();
     offered = accepted = 0;
     const double t0 = now_ms();
@@ -740,6 +742,12 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         std::vector<int> drafts;
         std::vector<float> conf;
         const double td = now_ms();
+        if (qcal.cal && qcal.apply && temperature > 0) {   // (MAYA_DS4_DSPARK_QCAL: from earlier rounds only)
+            float scales[maya::ds4::FullDraft::kScales] = {};
+            for (int t = 0; t < m.draft_limit() && t < maya::ds4::FullDraft::kScales; ++t)
+                scales[t] = qcal.cal->choose(t, qcal.min_obs);
+            m.set_draft_scales(scales, maya::ds4::FullDraft::kScales);
+        }
         if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter,
                      m.draft_limit(), 0, 0, 0, {}, true)) return false;
         draft_ms = now_ms() - td;
@@ -750,6 +758,8 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             int next = -1;
             if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err))
                 return false;
+            if (qcal.cal)
+                for (const auto& row : m.qcal_last(-1)) qcal.cal->observe(row);
             if (rl.on()) rl.note(pos0, false, made_count, offered, accepted, conf);
             counter += accepted + 1;
             out.assign(drafts.begin(), drafts.begin() + accepted);
@@ -3018,6 +3028,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         bool full = false;
         bool adapt_verify = false, hint_on_decode = false;
+        // MAYA_DS4_VERIFY_COST=1 (with VERIFY_PREFIX): price layouts by measured round times
+        // per slot count and pipeline split instead of the static seven-row intercept.
+        bool measured_verify = false;
+        double verify_fair = 0.10;
+        maya::ds4::VerifyCost verify_cost;
+        long long verify_explored = 0, verify_planned = 0;
+        // MAYA_DS4_DSPARK_QCAL=1 calibrates the sampled proposal's temperature per position from the overlaps the
+        // verifier measures (ds4_qcal.hpp); =2 measures only. One estimator per sampling chain and phase.
+        int qcal_mode = 0;
+        double qcal_min = 64;
+        maya::ds4::QcalBook qcal_book;
         const char* multi_stats_env = ds4_env("DS4_MULTI_STATS");
         const bool multi_stats = multi_stats_env && !std::strcmp(multi_stats_env, "1");
         unsigned full_turn = 0;
@@ -3308,12 +3329,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 //  windows of three or more conversations through the pipeline - over the request's decode)
                 if (se.multi_graph_skips != a.sd.multi_graph_skips || se.multi_graph_captures != a.sd.multi_graph_captures ||
                     se.multi_pipe_steps != a.sd.multi_pipe_steps || se.multi_finish_steps != a.sd.multi_finish_steps)
-                    std::fprintf(stderr, "ds4: multi rid=%lld graph_skips=%lld graph_captures=%lld pipe3=%lld multi_finish=%lld pipe_attn=%lld\n", a.r.rid,
+                    std::fprintf(stderr, "ds4: multi rid=%lld graph_skips=%lld graph_captures=%lld pipe3=%lld multi_finish=%lld pipe_attn=%lld "
+                                 "front_side=%lld eg_joint=%lld\n", a.r.rid,
                                  (long long) (se.multi_graph_skips - a.sd.multi_graph_skips),
                                  (long long) (se.multi_graph_captures - a.sd.multi_graph_captures),
                                  (long long) (se.multi_pipe_steps - a.sd.multi_pipe_steps),
                                  (long long) (se.multi_finish_steps - a.sd.multi_finish_steps),
-                                 (long long) (se.multi_pipe_attn_steps - a.sd.multi_pipe_attn_steps));
+                                 (long long) (se.multi_pipe_attn_steps - a.sd.multi_pipe_attn_steps),
+                                 (long long) (se.front_side_steps - a.sd.front_side_steps),
+                                 (long long) (se.eg_joint_steps - a.sd.eg_joint_steps));
                 const long long ex = (long long) (se.experts - a.sd.experts);
                 const long long cx = (long long) (se.cpu_experts - a.sd.cpu_experts);
                 std::fprintf(stderr, "maya ds4 serve: anatomy rid=%lld rounds=%.0f wall_ms=%.1f cpu_lane_ms=%.2f "
@@ -3463,6 +3487,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     return m.live_knob((std::string("MAYA_") + key).c_str(), v && !std::strcmp(v, "1") ? 1 : 0) == 1;
                 };
                 adapt_verify = full && enabled("DS4_VERIFY_PREFIX");
+                measured_verify = adapt_verify && enabled("DS4_VERIFY_COST");
+                {
+                    const char* v = ds4_env("DS4_DSPARK_QCAL");
+                    qcal_mode = full ? (int) m.live_knob("MAYA_DS4_DSPARK_QCAL", v ? std::atoi(v) : 0) : 0;
+                    if (qcal_mode < 0 || qcal_mode > 2) qcal_mode = 0;
+                    const char* mn = ds4_env("DS4_DSPARK_QCAL_MIN");
+                    qcal_min = std::max(1.0, m.live_knob("MAYA_DS4_DSPARK_QCAL_MIN", mn ? std::atof(mn) : 64));
+                    m.set_qcal(qcal_mode != 0);
+                }
+                {
+                    const char* v = ds4_env("DS4_VERIFY_FAIR");
+                    verify_fair = std::clamp(m.live_knob("MAYA_DS4_VERIFY_FAIR", v ? std::atof(v) : 0.10), 0.0, 1.0);
+                }
                 hint_on_decode = enabled("DS4_EG_HINT_DECODE");
                 if (dc != nullptr) {
                     dc->sync(m.live_tune_gen());
@@ -3675,6 +3712,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 else if (a.in_think) room = r.soft_room(std::min(room, r.think_budget - a.produced), a.produced);
                 run[i] = {a.seq, r.temperature, r.top_p, r.min_p, r.top_k, r.seed, a.counter};
                 run[i].count = FullDraft::available(r.spec < 0 ? spec : r.spec != 0, block, m.draft_limit(), left, room);
+                if (qcal_mode == 1 && r.temperature > 0) {   // (before any draw of this round)
+                    const auto& cal = qcal_book.at(r.temperature, r.top_p, r.top_k, r.min_p, a.in_think);
+                    for (int t = 0; t < run[i].count && t < FullDraft::kScales; ++t) run[i].qs[t] = cal.choose(t, qcal_min);
+                }
             }
             const unsigned turn = full_turn++;
             if (!maya::ds4::draft_layout(run, n, block, m.verify_max(), turn)) {
@@ -3688,11 +3729,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             // Only the verifier is shortened. The independent, complete
             // drafter layout retains the original draws and q offsets.
+            const bool balance = n == 3 && m.balance_three();
             if (adapt_verify) {
                 const maya::ds4::VerifyHistory* history[8];
                 for (int i = 0; i < n; ++i) history[i] = &group[i]->verification[group[i]->in_think];
-                maya::ds4::plan_verify(run, history, n, block, m.verify_max(), turn);
+                if (measured_verify) {
+                    const auto info = maya::ds4::plan_verify_measured(run, history, n, block, m.verify_max(), turn,
+                                                                       verify_cost, balance, verify_fair);
+                    verify_planned += info.planned;
+                    verify_explored += info.explored;
+                } else
+                    maya::ds4::plan_verify(run, history, n, block, m.verify_max(), turn);
             }
+            const maya::ds4::VerifySplit split = maya::ds4::verify_split(run, n, balance);
             std::vector<std::vector<int>> proposed;
             if (nd && !m.draft_full(active, ys, nd, proposed, err)) return false;
             std::vector<int> drafts[8], inputs[8];
@@ -3714,7 +3763,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 inputs[i].insert(inputs[i].end(), drafts[i].begin(), drafts[i].begin() + (lengths[i] - 1));
                 ptr[i] = inputs[i].data();
             }
-            ds4_lane_pipe::VerifyOrder order(n == 3 && m.balance_three(), n, slots, ptr, lengths);
+            ds4_lane_pipe::VerifyOrder order(balance, n, slots, ptr, lengths);
             if (!m.step_multi_spec(slots, ptr, lengths, n, err)) return false;
             // Prepare in physical order for one D2H. VerifyOrder is a single
             // swap, so it is also the inverse mapping back to request order.
@@ -3735,6 +3784,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                     d.seed, d.counter, prefix, next, err)) return false;
                 const int kept = d.kept(prefix, next, drafts[i].data());
                 if (adapt_verify) a.verification[a.in_think].observe(d.count, kept);
+                if (qcal_mode && d.sampled()) {
+                    auto& cal = qcal_book.at(d.temperature, d.top_p, d.top_k, d.min_p, a.in_think);
+                    for (const auto& row : m.qcal_last(order.run(i))) cal.observe(row);
+                    if (multi_stats && cal.rows && cal.rows % 4096 < (long long) m.qcal_last(order.run(i)).size())
+                        cal.print(a.in_think ? "thinking" : "answer");
+                }
                 a.counter += prefix + 1;
                 a.d_off += d.count;
                 a.d_acc += kept;
@@ -3752,6 +3807,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 stats.compact += d.no_bonus();
             }
             timer.finish(group, n, m.stats());
+            // The whole round (draws, trunk, verification) at the layout it ran with.
+            if (measured_verify && split.a > 0) {
+                verify_cost.observe(n, split, now_ms() - timer.start);
+                if (multi_stats && verify_cost.observed % 512 == 0)
+                    std::fprintf(stderr, "ds4: verify_cost observed=%lld clipped=%lld planned=%lld explored=%lld "
+                                 "pair_12=%.2f pair_8=%.2f triple_16=%.2f triple_10=%.2f\n", verify_cost.observed,
+                                 verify_cost.rejected, verify_planned, verify_explored,
+                                 verify_cost.estimate(2, {6, 6}), verify_cost.estimate(2, {4, 4}),
+                                 verify_cost.estimate(3, {6, 10}), verify_cost.estimate(3, {4, 6}));
+            }
             return true;
         };
         // each running request writes its next token; those whose next one the model must make go below (with
@@ -3895,7 +3960,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const bool round_ok = round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : live_conf(m, conf_min), a.r.temperature,
                                             a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err,
                                             a.r.cum, L, full ? nullptr : dc, a.solo.phase(a.in_think),
-                                            full ? nullptr : a.feedback.get(a.in_think), full);
+                                            full ? nullptr : a.feedback.get(a.in_think), full,
+                                            qcal_mode && a.r.temperature > 0
+                                                ? maya::ds4::QcalUse{&qcal_book.at(a.r.temperature, a.r.top_p, a.r.top_k,
+                                                                                   a.r.min_p, a.in_think),
+                                                                     qcal_min, qcal_mode == 1}
+                                                : maya::ds4::QcalUse{});
                 if (L != nullptr) {
                     a.lkt += L->tally() - lkt0;
                     if (L->bound != nullptr) {   // (DS4_LOOKUP_PER_SLOT: the shared drafter back for the next round)
