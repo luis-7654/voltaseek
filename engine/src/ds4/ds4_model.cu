@@ -3149,6 +3149,12 @@ struct Model::Impl {
             return it->second == "1" ? 1 : 0;
         };
         gg::iq_cpu_switches(iq_override("DS4_IQ1_LUT"), iq_override("DS4_IQ2_FAST"));
+        const bool old_planes = q6r::x_planes.on(), old_warp = q6r::f16_warp.on();
+        q6r::x_planes.live.store(iq_override("DS4_Q6K_X_PLANES"), std::memory_order_relaxed);
+        q6r::f16_warp.live.store(iq_override("DS4_Q6K_F16_WARP"), std::memory_order_relaxed);
+        if (old_planes != q6r::x_planes.on() || old_warp != q6r::f16_warp.on())
+            std::fprintf(stderr, "ds4: DS4_Q6K_X_PLANES=%d DS4_Q6K_F16_WARP=%d\n",
+                         int(q6r::x_planes.on()), int(q6r::f16_warp.on()));
         if (o.adaptive_serve) {
             auto toggle = [&](const char* name) {
                 const int v = iq_override(name);
