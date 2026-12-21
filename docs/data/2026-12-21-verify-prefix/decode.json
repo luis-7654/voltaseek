@@ -1,0 +1,27 @@
+{
+  "title": "Decode per client",
+  "kind": "2 × V100",
+  "subtitle": "Two runs per setting · mean request rates · window 67 · Dec 21",
+  "before": "A · new switches off",
+  "after": "C · eight switches on",
+  "unit": " tok/s",
+  "decimals": 2,
+  "lower_is_better": false,
+  "rows": [
+    [
+      "Solo Python",
+      49.445,
+      51.965
+    ],
+    [
+      "2 thinking clients",
+      20.46,
+      24.25
+    ],
+    [
+      "3 thinking clients",
+      15.428333333333333,
+      17.878333333333334
+    ]
+  ]
+}

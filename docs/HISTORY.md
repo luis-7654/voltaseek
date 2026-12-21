@@ -2,6 +2,13 @@
 
 Times in UTC, 2026.
 
+**Dec 21, 17:27 UTC.** [Adaptive DSpark verification](data/2026-12-21-verify-prefix/)
+went live on `a8b3e5f` with seven other switches. Compared with those seven
+alone, request decode rates rose 15.3% per user on the two- and three-client
+reasoning fixtures. The rollout matched the previous greedy responses and
+top-five log probabilities with one to three clients. A late arrival saw its
+first token in 3.37 s. Existing streams still paused for up to 6.00 s.
+
 **Dec 21, 07:05 UTC.** [V100 projection and unpacking tests](data/2026-12-21-q6k-paths/)
 covered one through sixteen columns. The bit-exact Q6_K_R candidates saved
 8.81% / 27.95% / 20.72% of isolated projection time for the solo / pair /

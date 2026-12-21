@@ -2,9 +2,24 @@
 
 **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
-## Five decode candidates, Dec 21 (offline)
+## Adaptive verification on two V100s, Dec 21
 
-[Design, checks and GPU protocol](data/2026-12-21-engine-five/). All off by default, none measured on a GPU.
+[Raw counters, charts, limits and release checks](data/2026-12-21-verify-prefix/).
+On the same binary, enabling `VERIFY_PREFIX` on top of seven native switches
+cut the shared round from 115.1 to 97.3 ms for two reasoning clients and
+155.0 to 125.2 ms for three. Mean request rates per client rose from 21.04
+to 24.25 and 15.51 to 17.88 tok/s. Solo is outside this planner. There
+were only two repeats per arm. In a separate [rollout check](data/2026-12-21-verify-prefix/#release-checks)
+a late third client saw its first token after 3.37 s. Nine slow rounds
+reduced simultaneous throughput to 9.65 tok/s per client.
+See the [paired workload protocol](WINDOW.md#paired-workloads-and-decode-rates)
+for future comparisons across 20–30 distinct prompts per configuration.
+
+## Five decode candidates, Dec 21
+
+[Design, checks and GPU protocol](data/2026-12-21-engine-five/). All default
+to off. Four ran together in D. The expert sharing counter was disabled.
+Only `EG_JOINT` and `FRONT_SIDE` had individual greedy checks on this box.
 
 | Switch | Work affected |
 |---|---|
@@ -20,7 +35,7 @@ for statistics, then warm ABBA one switch at a time. `VERIFY_COST` last.
 
 ## Solo code edits and prefill during decode, Dec 21
 
-These are **unmeasured on the V100**. Both switches default to off and
+Both ran in [configuration D](data/2026-12-21-verify-prefix/). Both default to off and
 accept live overrides between request groups. Set either to `0` to go back
 to the existing path. The bare `DS4_` alias also works.
 
@@ -111,8 +126,8 @@ distribution. A different width can change a seeded stochastic continuation.
   to compare against the existing activation planes on one free V100.
   Measure the switch with `QB_REUSE` fixed before testing their interaction.
 - [Synthetic CPU preparation](data/2026-12-21-preflight/) saved 37.3% at
-  99,127 tokens across two runs. GPU parity, decode rate, prefill and
-  end-to-end time to first token are still unmeasured for these switches.
+  99,127 tokens across two runs. Bridge preflight reuse stayed disabled in
+  the GPU window. Its end-to-end impact on tool requests is still unknown.
 - Build `ds4_multi_attn_test` and `ds4_q6k_paths_bench` by name. Run the
   former with `--time` and the latter with `--compact` on a single selected
   GPU. The pre-published AR2 peer in the arithmetic test still requires a

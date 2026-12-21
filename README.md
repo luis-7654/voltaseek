@@ -22,11 +22,14 @@ Same [HPE DL380 Gen9](docs/HARDWARE.md), same DeepSeek V4.1 Flash 1214 weights (
   <img src="docs/data/2026-12-21-q6k-production/maya-light.svg" width="680" alt="Maya and Voltaseek in tokens per second. Single-user decode measured 20.4–22.7 and 62.7. Cold prefill measured 171 and 1,144.">
 </picture>
 
-[Maya 1.2.17 · Dec 15](docs/HISTORY.md#dec-15-getting-it-running) · [Voltaseek · Dec 21](docs/data/2026-12-21-q6k-production/)
+[Maya 1.2.17 · Dec 15](docs/HISTORY.md#dec-15-getting-it-running) · [Voltaseek · Dec 21 morning](docs/data/2026-12-21-q6k-production/)
 
 These December 2026 measurements used different workloads and routing settings.
 The early Maya build already included local CPU optimizations. Voltaseek decoded Python
 code in the solo test. The cold prompts were about 3,700 tokens for Maya and 2,510 for Voltaseek.
+
+The [latest V100 measurements](docs/data/2026-12-21-verify-prefix/) cover adaptive
+verification with concurrent users and explain how draft acceptance affected solo speed.
 
 ## How it works
 
