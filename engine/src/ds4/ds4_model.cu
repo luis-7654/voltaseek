@@ -2868,6 +2868,9 @@ struct Model::Impl {
     bool resp_dma = false;
     bool lane_combine_side = lane_flag("DS4_LANE_COMBINE_SIDE");
     bool multi_finish = lane_flag("DS4_MULTI_FINISH");
+    // TLLX_LIVE_wait_hw / DS4_WAIT_HW=1 (off by default, the same bits): GPU 0's side stream waits for the CPU lane's
+    // answer in hardware (cuStreamWaitValue32), not with a kernel that polls beside the other half's attention
+    bool wait_hw = lane_flag("DS4_WAIT_HW");
 
     // On the device's current context. Only DMA needs extra storage. A failed live enable
     // leaves no partial set of events for the next request to reuse.
@@ -2981,6 +2984,7 @@ struct Model::Impl {
         bool tile_new = false;
         bool sv2_new = lane_flag("DS4_SPARSE_V2");   // (w7sparse: TLLX_LIVE_sparse_v2)
         bool combine_new = lane_flag("DS4_LANE_COMBINE_SIDE");
+        bool wait_hw_new = lane_flag("DS4_WAIT_HW");
         bool reuse_new = lane_flag("DS4_SOLO_GRAPH_REUSE");
         bool hot_solo_new = lane_flag("DS4_SOLO_GRAPH_HOT");
         bool multi_finish_new = lane_flag("DS4_MULTI_FINISH");
@@ -3162,6 +3166,8 @@ struct Model::Impl {
                 hot_solo_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_finish") == 0)
                 multi_finish_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_wait_hw") == 0)
+                wait_hw_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_balance") == 0)
                 multi_balance_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_pipe_attn") == 0)
@@ -3364,6 +3370,8 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: multi response streams unavailable, TLLX_LIVE_multi_finish stays off\n");
             }
         }
+        if (wait_hw != wait_hw_new) std::fprintf(stderr, "ds4: TLLX_LIVE_wait_hw=%d\n", int(wait_hw_new));
+        wait_hw = wait_hw_new;
         if (multi_finish != multi_finish_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_multi_finish=%d\n", int(multi_finish_new));
         multi_finish = multi_finish_new;
@@ -31386,7 +31394,7 @@ struct Model::Impl {
             }
             if (early) {
                 gg::win_combine(pa, d.dma_st, tr ? tr->half(il, side)[ds4_trace::Ready] : nullptr,
-                                tr ? &tr->valid : nullptr);
+                                tr ? &tr->valid : nullptr, wait_hw);
             }
             if (wp.multi_finish) {
                 if (tr) tr->mark(tr->half(il, side)[ds4_trace::Combined], d.dma_st);
@@ -31446,7 +31454,8 @@ struct Model::Impl {
             }
             if (forked[side]) CK(cudaStreamWaitEvent(s, d.dma_done[side], 0));
             if (!combined)
-                gg::win_combine(ca, s, tr && waited ? m[ds4_trace::Ready] : nullptr, tr ? &tr->valid : nullptr);
+                gg::win_combine(ca, s, tr && waited ? m[ds4_trace::Ready] : nullptr, tr ? &tr->valid : nullptr,
+                                wait_hw);
             if (tr) tr->mark(m[ds4_trace::Combined], s);
             if (!reduce(il, side, false)) return false;
             if (tr) tr->mark(m[ds4_trace::Done], s);
