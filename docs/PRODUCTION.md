@@ -171,8 +171,8 @@ TLLX_PREWARM=1
 ### Live-tune file
 
 `DS4_LIVE_TUNE` is read between requests. These are its active entries on
-20 December. The production environment retains FLy at 1. The experimental
-comparisons used 0 except where noted in the [report](data/2026-12-20-slots/README.md).
+21 December. The [Q6_K_R comparison](data/2026-12-21-q6k-production/) used FLy 0 for
+the greedy response checks and the production value of 1 for timing.
 
 ```sh
 DS4_ENGRAM_PREFETCH=1

@@ -23,6 +23,10 @@ Comment on the issue before you start, so two people do not build the same thing
 
 CI green → merge to `main` (switch off) → A/B on the box (control, candidate, candidate, control, warm) → switch enabled in production only if it wins and the pair-vs-solo check passes → [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) updated with the numbers.
 
-**Every production change and every measurement window updates the README table "Current speed vs. goal"** (and the chart when the numbers move), publishes its raw data under `docs/data/` and adds a line to [docs/HISTORY.md](docs/HISTORY.md). Anyone opening the repo should see how fast production is right now and how far it is from the goal.
+**Every production change and measurement window gets a report.** Publish raw data and charts
+in `docs/data/`, update [benchmarks](docs/BENCHMARKS.md) and [history](docs/HISTORY.md), and
+link the latest results from the [README comparison](README.md#maya-vs-voltaseek).
+Keep that table to metrics with a recorded Maya baseline. Put other measurements
+and performance targets in the report.
 
 The engine's general contributor notes from Project Maya are in [engine/CONTRIBUTING.md](engine/CONTRIBUTING.md).

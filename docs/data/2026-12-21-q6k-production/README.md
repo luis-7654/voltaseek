@@ -4,6 +4,11 @@
 
 ## Results on the production engine
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="speed-dark.svg">
+  <img src="speed-light.svg" width="780" alt="Decode speed relative to each goal. Raw rates are in the next table.">
+</picture>
+
 | Decode group | Both switches | ms/round | Tokens/round per client | Accepted | Tokens/s per client | ms/round by run |
 |---|---|---:|---:|---:|---:|---:|
 | Solo Python | off | 78.31 | 4.39 | 69.2% | 56.08 | 73.53 / 83.10 |
@@ -12,6 +17,11 @@
 | Two reasoning clients | on | 116.30 | 3.01 | 41.7% | 25.85 | 117.95 / 114.66 |
 | Three reasoning clients | off | 163.39 | 2.82 | 38.6% | 17.29 | 170.79 / 156.45 |
 | Three reasoning clients | on | 164.62 | 2.79 | 37.7% | 16.94 | 169.22 / 160.19 |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="first-token-dark.svg">
+  <img src="first-token-light.svg" width="720" alt="Median time to first token with both switches off and on. Values are in the next table.">
+</picture>
 
 | Prefill group | Both switches | Total tokens read | Total reused | Read tokens/s | Median first token in ms | Median by run in ms |
 |---|---|---:|---:|---:|---:|---:|
@@ -107,7 +117,10 @@ actual read and reuse counts when comparing first-token times.
 
 ## Calculation
 
-Run `python3 -B report.py` from this directory. Multi-user round time and
+Run `python3 -B report.py` from this directory. Rebuild the decode and latency
+charts with `python3 -B chart.py` and `python3 -B first_token.py`.
+
+Multi-user round time and
 per-user rates use only steps with every requested slot active. Each slot
 reports the same shared time. Count it once and average the committed tokens
 over the slots. Solo rounds use generated tokens minus accepted draft tokens,

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="215" viewBox="0 0 720 215" role="img">
+<title>Median time to first token, including queueing</title>
+<desc>Two runs per setting. Shorter bars indicate less waiting.</desc>
+<g font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<text x="0" y="20" text-anchor="start" font-size="16" font-weight="600" fill="#172033">Median time to first token (ms)</text>
+<text x="524" y="20" text-anchor="end" font-size="14" font-weight="400" fill="#53657b">Lower is better</text>
+<rect x="546" y="10" width="11.00" height="10" rx="3" fill="#98a9bd"/>
+<text x="563" y="20" text-anchor="start" font-size="14" font-weight="600" fill="#172033">Both off</text>
+<rect x="639" y="10" width="11.00" height="10" rx="3" fill="#2f65ec"/>
+<text x="656" y="20" text-anchor="start" font-size="14" font-weight="600" fill="#172033">Both on</text>
+<path d="M0 33H718" stroke="#dce3eb"/>
+<text x="0" y="58" text-anchor="start" font-size="15" font-weight="600" fill="#172033">New prompt</text>
+<text x="0" y="78" text-anchor="start" font-size="14" font-weight="400" fill="#53657b">2,510 new tokens</text>
+<rect x="214" y="51" width="253.23" height="10" rx="3" fill="#98a9bd"/>
+<rect x="214" y="66" width="218.04" height="10" rx="3" fill="#2f65ec"/>
+<text x="621" y="69" text-anchor="end" font-size="17" font-weight="500" fill="#53657b">2,565</text>
+<text x="710" y="69" text-anchor="end" font-size="17" font-weight="650" fill="#172033">2,209</text>
+<path d="M0 94H718" stroke="#dce3eb"/>
+<text x="0" y="119" text-anchor="start" font-size="15" font-weight="600" fill="#172033">Follow-up</text>
+<text x="0" y="139" text-anchor="start" font-size="14" font-weight="400" fill="#53657b">364 new · 2,512 reused</text>
+<rect x="214" y="112" width="150.80" height="10" rx="3" fill="#98a9bd"/>
+<rect x="214" y="127" width="151.35" height="10" rx="3" fill="#2f65ec"/>
+<text x="621" y="130" text-anchor="end" font-size="17" font-weight="500" fill="#53657b">1,528</text>
+<text x="710" y="130" text-anchor="end" font-size="17" font-weight="650" fill="#172033">1,533</text>
+<path d="M0 155H718" stroke="#dce3eb"/>
+<text x="0" y="180" text-anchor="start" font-size="15" font-weight="600" fill="#172033">3 users at once</text>
+<text x="0" y="200" text-anchor="start" font-size="14" font-weight="400" fill="#53657b">1,055 new tokens each</text>
+<rect x="214" y="173" width="310.00" height="10" rx="3" fill="#98a9bd"/>
+<rect x="214" y="188" width="294.35" height="10" rx="3" fill="#2f65ec"/>
+<text x="621" y="191" text-anchor="end" font-size="17" font-weight="500" fill="#53657b">3,140</text>
+<text x="710" y="191" text-anchor="end" font-size="17" font-weight="650" fill="#172033">2,982</text>
+</g>
+</svg>

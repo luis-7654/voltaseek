@@ -14,9 +14,16 @@ were off until the full-engine comparison later that morning.
 |---|---|
 | morning | DeepSeek-V4.1-Flash-1214 prepared on Project Maya, `UD-IQ1_M` download, Engram tables on SSD |
 | opt1–opt3 | Broadwell AVX2 IQ kernels (`IQ2_XS` 3.2× vs ggml), NUMA `q4x` cache, 2-bit `iq1x` kernel, Maya v1.2.17 |
-| first window | decode **20.4–22.7 tok/s**, 3.7K cold prefill 171 tok/s |
+| first window | Maya 1.2.17 `opt3` with a serial layer split and BF16 DSpark. Single-user decode **20.4–22.7 tok/s**, 3.7K cold prefill **171 tok/s** |
 | opt4/opt5 | TP2 instead of a serial layer split, `dspark-xs2` drafter, YOCO across TP, `performance` governor, live tuning → **32.3 tok/s** |
 | evening | public behind the API gateway |
+
+The [original README](https://github.com/luis-7654/voltaseek/blob/bc9c5dc5d901a6b0a82393fb3fd37be98bd64aaf/README.md)
+rounded this first window to 20–23 tok/s and called it “stock”. The local
+`opt3` build already contained Broadwell CPU changes. The [Dec 21 comparison](data/2026-12-21-q6k-production/)
+used the same server and model, with TP2, the XS2 drafter and different
+routing and prompt lengths. The historical rates reflect all of these differences.
+Only the same-process A/B isolates the two new switches.
 
 ## Dec 16: throughput
 
