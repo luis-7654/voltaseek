@@ -1731,3 +1731,28 @@ der Shared-Memory-Bänke und ein vollständig verdeckter HC-Start.
    Durchsatz steigen, im Mittel mindestens 2 % mehr Token/s. Bei mehr als 2 %
    A/A-Streuung wiederholen. Keine Übernahme allein aufgrund einer kürzeren
    Teilzeit. Am Ende Ausgangsdatei wiederherstellen und Graphen aufwärmen.
+
+## Reusing solo split graphs when the cache is full
+
+The opt-in `MAYA_DS4_SOLO_GRAPH_REUSE=1` (fallback `DS4_SOLO_GRAPH_REUSE`)
+applies only to solo split windows with pipelined fill enabled. Use
+`TLLX_LIVE_solo_graph_reuse=1` in the live-tune file for a window.
+Zero turns it off. Removing the line restores the startup setting.
+
+A miss first uses an empty bucket or reclaims an unpinned split graph from
+an earlier live-tune generation. When neither exists and the cache cannot
+grow, the split runs eagerly. The next miss of that
+exact shape within 16 eligible misses can evict a graph and capture. The
+history consumes both observations on admission. Hits still use pipelined
+fill. Cold fills, multi windows, adaptive hot journals and session swaps
+keep their existing paths. The 16 keys live on the host. GPU capacity
+and the eight-bucket production limit stay unchanged.
+
+Test with two fixed solo coding prompts, 512 or more generated tokens and
+the same initial cache state. Alternate off/on/off/on, warm each arm, compare
+greedy text and top-five log probabilities with FLy off, and record
+`ds4: split` captures, hits, skips and evictions per 1,000 output tokens.
+Use a separate host-timing run to measure capture overhead. A reduction in
+captures can lose to more eager execution. Require shorter wall time and
+comparable tokens per round on both prompts before enabling this in production.
+The host test `ds4_lane_pipe` covers the policy. GPU performance is unmeasured.

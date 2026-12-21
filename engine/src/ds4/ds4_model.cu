@@ -2269,6 +2269,8 @@ struct Model::Impl {
     // shape once it recurred, never in place of a solo bucket.  The same launches whichever way: the same output
     int multi_graphs = ds4_multi_graphs::env_mode();
     ds4_multi_graphs::Seen multi_seen;
+    bool solo_graph_reuse = lane_flag("DS4_SOLO_GRAPH_REUSE");
+    ds4_multi_graphs::SoloReuse solo_history;
     // DS4_MULTI_PIPE / TLLX_LIVE_multi_pipe=1 (off by default): a step of three or more conversations through the TP2
     // pipeline too, cut at the most even conversation boundary (ds4_lane_pipe::cut_multi); its split windows run
     // eager (the graph key names two conversations at most).  Off: such a step runs unsplit, as before
@@ -2975,6 +2977,7 @@ struct Model::Impl {
         bool tile_new = false;
         bool sv2_new = lane_flag("DS4_SPARSE_V2");   // (w7sparse: TLLX_LIVE_sparse_v2)
         bool combine_new = lane_flag("DS4_LANE_COMBINE_SIDE");
+        bool reuse_new = lane_flag("DS4_SOLO_GRAPH_REUSE");
         bool multi_finish_new = lane_flag("DS4_MULTI_FINISH");
         bool multi_balance_new = lane_flag("DS4_MULTI_BALANCE");
         bool pipe_attn_new = lane_flag("DS4_MULTI_PIPE_ATTN");
@@ -3148,6 +3151,8 @@ struct Model::Impl {
                 sv2_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
             else if (std::strcmp(k, "TLLX_LIVE_lane_combine_side") == 0)
                 combine_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_solo_graph_reuse") == 0)
+                reuse_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_finish") == 0)
                 multi_finish_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_balance") == 0)
@@ -3380,6 +3385,10 @@ struct Model::Impl {
                 multi_seen.clear();
             }
             multi_graphs = mg;
+            if (solo_graph_reuse != reuse_new)
+                std::fprintf(stderr, "ds4: TLLX_LIVE_solo_graph_reuse=%d\n", int(reuse_new));
+            solo_graph_reuse = reuse_new;
+            solo_history.clear();   // the split key includes the live-tune generation
             const bool mp = mp_new >= 0 ? mp_new != 0 : multi_pipe_env();
             if (mp != multi_pipe) std::fprintf(stderr, "ds4: TLLX_LIVE_multi_pipe=%d\n", int(mp));
             multi_pipe = mp;
@@ -31112,6 +31121,19 @@ struct Model::Impl {
         }
         hit = w != nullptr;
         if (!hit) {
+            // A solo miss can run the same split eagerly. Keep pipefill on
+            // hits, including after a skipped capture. Never change multi admission.
+            if (solo_graph_reuse && !wp.nrow && lane_pf_ok() && gwins.size() >= (size_t) wins_max()) {
+                GraphWin* spare = solo_history.spare(gwins, key.tune, lane_active);
+                if (spare && !spare->mem.empty()) {
+                    ++st.lane_graph_evictions;
+                    drop_graph(*spare);   // new_graph will use the empty bucket
+                }
+                if (!solo_history.admit(key, spare == nullptr)) {
+                    lane_skip = true;
+                    return nullptr;
+                }
+            }
             if (wp.nrow && multi_graphs == ds4_multi_graphs::kSeen) {   // (DS4_MULTI_GRAPHS=2: a shape that came back,
                 GraphWin* v = multi_seen.visit(key) ? new_multi_graph() : nullptr;   //  never a solo bucket's room)
                 if (v == nullptr) {

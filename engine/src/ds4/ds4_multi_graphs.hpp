@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace ds4_multi_graphs {
 
@@ -68,6 +69,49 @@ struct Seen {
         return ++victim->visits >= kSeen;
     }
     void clear() { *this = Seen{}; }
+};
+
+// A full solo cache can lose a frequently replayed graph to one rare
+// compressor phase. Remember only missed keys, with no CUDA resources.
+// A second miss in the last kRecent eligible misses earns one capture.
+// Forget it on promotion so a later eviction starts a fresh observation.
+struct SoloReuse {
+    static constexpr unsigned kRecent = 16;
+    std::array<ds4_lane_pipe::GraphKey, kRecent> recent{};
+    unsigned next = 0;
+
+    // A tune reload changes every split key. Reclaim such a bucket before
+    // evicting any graph from this generation, even a non-split one.
+    template <class Bucket>
+    static Bucket* spare(std::vector<Bucket>& pool, uint32_t tune, const Bucket* active) {
+        Bucket* old = nullptr;
+        for (auto& b : pool) {
+            if (&b == active) continue;
+            if (b.mem.empty()) return &b;
+            if (!old && b.key.split && b.key.tune != tune) old = &b;
+        }
+        return old;
+    }
+
+    bool admit(const ds4_lane_pipe::GraphKey& key, bool full) {
+        if (!full || key.multi) return true;
+        for (auto& previous : recent) {
+            if (previous.rows && previous == key) {
+                previous.rows = 0;
+                recent[next].rows = 0;
+                next = (next + 1) % kRecent;
+                return true;
+            }
+        }
+        recent[next] = key;
+        next = (next + 1) % kRecent;
+        return false;
+    }
+
+    void clear() {
+        for (auto& key : recent) key.rows = 0;
+        next = 0;
+    }
 };
 
 }  // namespace ds4_multi_graphs
