@@ -138,6 +138,42 @@ class ChatTemplate:
         a required call's prompt ends with.  (The parser reads the same opening in GLM's spelling, CALL_START + name.)"""
         return "<tool_calls%s><tool_call%s>%s" % (self.hy4_tag, self.hy4_tag, name or "")
 
+    @staticmethod
+    def deepseek_inputs(messages, tools, kwargs):
+        """Resolve the live prompt settings and learned layout before comparing encoder inputs."""
+        history = copy.deepcopy(messages)
+        if history and history[0].get("role") == "system" and deepseek_strip_billing():
+            history[0]["content"] = strip_billing_header(history[0].get("content"))
+        session = False
+        if deepseek_static_first():
+            if tools and history and history[0].get("role") != "system":
+                history.insert(0, {"role": "system", "content": ""})
+            from serve.ds_static_first import static_first
+            history, session = static_first(history)
+        schemas = [t if "function" in t else {"type": "function", "function": t}
+                   for t in tools or []]
+        if schemas:
+            if not history or history[0].get("role") != "system":
+                history.insert(0, {"role": "system", "content": ""})
+            if session and _live_flag("MAYA_DS4_PREFIX_TIERS"):
+                # Stable across restarts and independent of extra MCP servers.
+                def schema_name(t):
+                    return str(t["function"].get("name") or "")
+                schemas.sort(key=schema_name)
+                addons = [t for t in schemas if schema_name(t).startswith("mcp__")]
+                if addons:
+                    history[1]["tools"] = addons
+                    schemas = [t for t in schemas if not schema_name(t).startswith("mcp__")]
+            history[0]["tools"] = schemas
+        effort = kwargs.get("reasoning_effort")
+        options = deepseek_effort_kwargs(None if effort == AUTO else effort)
+        thinking = kwargs.get("enable_thinking") is not False and options.get("enable_thinking") is not False
+        return dict(messages=history, thinking_mode="thinking" if thinking else "chat",
+                    reasoning_effort=options.get("reasoning_effort"),
+                    drop_thinking=not deepseek_keep_thinking(),
+                    effort_after_system=deepseek_effort_after_system(),
+                    effort_message=next(i for i, m in enumerate(history) if m.get("_session")) if session else None)
+
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
         name = kwargs.pop("effort_name", None)   # (effort_kwargs: the client's level where it is not GLM's - MiniMax's)
@@ -154,37 +190,10 @@ class ChatTemplate:
             # Pinned, reviewed upstream encoder: keep its roles, tool ordering,
             # namespace semantics, tasks and thinking policy in one implementation.
             from serve.ds41_encoding import encode_messages
-            history = copy.deepcopy(messages)
-            if history and history[0].get("role") == "system" and deepseek_strip_billing():
-                history[0]["content"] = strip_billing_header(history[0].get("content"))
-            session = False
-            if deepseek_static_first():
-                if tools and history and history[0].get("role") != "system":
-                    history.insert(0, {"role": "system", "content": ""})
-                from serve.ds_static_first import static_first
-                history, session = static_first(history)
-            schemas = [t if "function" in t else {"type": "function", "function": t}
-                       for t in tools or []]
-            if schemas:
-                if not history or history[0].get("role") != "system":
-                    history.insert(0, {"role": "system", "content": ""})
-                if session and _live_flag("MAYA_DS4_PREFIX_TIERS"):
-                    # Stable across restarts and independent of extra MCP servers.
-                    def schema_name(t):
-                        return str(t["function"].get("name") or "")
-                    schemas.sort(key=schema_name)
-                    addons = [t for t in schemas if schema_name(t).startswith("mcp__")]
-                    if addons:
-                        history[1]["tools"] = addons
-                        schemas = [t for t in schemas if not schema_name(t).startswith("mcp__")]
-                history[0]["tools"] = schemas
-            options = deepseek_effort_kwargs(kwargs.get("reasoning_effort"))
-            thinking = kwargs.get("enable_thinking") is not False and options.get("enable_thinking") is not False
-            prompt = encode_messages(history, thinking_mode="thinking" if thinking else "chat",
-                                     reasoning_effort=options.get("reasoning_effort"),
-                                     drop_thinking=not deepseek_keep_thinking(),
-                                     effort_after_system=deepseek_effort_after_system(),
-                                     effort_message=next(i for i, m in enumerate(history) if m.get("_session")) if session else None)
+            inputs = self.deepseek_inputs(messages, tools, kwargs)
+            history = inputs["messages"]
+            thinking = inputs["thinking_mode"] == "thinking"
+            prompt = encode_messages(**inputs)
             # The reference encoder always opens a generation turn after a user,
             # tool result or late system message. Expose Jinja's opt-out without
             # changing the pinned encoder or removing explicit task tokens.
@@ -578,6 +587,26 @@ def media_of(messages: list[dict]) -> list[tuple[str, str]]:
     template renders their markers in, so the order their embeddings are read in."""
     return [(item["type"], item["source"]) for m in messages if isinstance(m.get("content"), list)
             for item in m["content"] if item.get("type") in ("image", "video")]
+
+
+def deepseek_only_text(messages: list[dict]) -> bool:
+    """Prove that merging/sorting tool results cannot produce media. Any other
+    content shape takes the normal renderer and ordered image collection path."""
+    def plain(content):
+        if content is None or isinstance(content, str):
+            return True
+        if not isinstance(content, list):
+            return False
+        for item in content:
+            if not isinstance(item, dict):
+                return False
+            if item.get("type") == "text" and isinstance(item.get("text"), str):
+                continue
+            if item.get("type") != "tool_result" or not plain(item.get("content")):
+                return False
+        return True
+
+    return all(plain(m.get("content")) and plain(m.get("content_blocks")) for m in messages)
 
 
 def deepseek_images(messages: list[dict]) -> list[str]:
