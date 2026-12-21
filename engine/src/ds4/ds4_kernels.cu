@@ -3705,7 +3705,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                                                             unsigned long long* plan_ptr, Req* req,
                                                             const float* __restrict__ bias_vl, unsigned vl,
                                                             int* cpu_any, float rs_w, int rs_k,
-                                                            unsigned* count, float prior, int prior_from) {
+                                                            unsigned* count, float prior, int prior_from, int own) {
     pdl_wait();
     pdl_trigger();
     __shared__ float sc[1024], bs[1024];
@@ -3713,7 +3713,9 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     __shared__ int bi[32];
     __shared__ int pick[16];
     __shared__ int on_cpu;
+    __shared__ float s_own;
     const int t = blockIdx.x;
+    if (!(prior > 0.0f)) own = 0;
     logits += (size_t) t * 1024;
     if (bias_vl != nullptr && ((vl >> t) & 1u)) bias = bias_vl;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
@@ -3722,17 +3724,41 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
         sc[i] = sqrtf(sp);
         bs[i] = sc[i] + bias[i];
         // (DS4_ROUTE_PRIOR: the selection only, sc stays; DS4_ROUTE_PRIOR_FROM: after the router's own first picks, below)
-        if (prior > 0.0f && prior_from <= 0 && vram[i] != 0ull) bs[i] += prior;
+        if (prior > 0.0f && prior_from <= 0 && own == 0 && vram[i] != 0ull) bs[i] += prior;
     }
     __syncthreads();
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
     unsigned nf = 0u;   // (thread 0's: the picks that found no finite score)
-    for (int r = 0; r < k; ++r) {
+    // own: first the k picks the router makes without the prior - 1: their scores' sum normalises the weights, 2: their
+    // numbers go into the request (TLLX_LIVE_true_heat) - then the selection itself, from the scores as they were
+    for (int r = own != 0 ? -k : 0; r < k; ++r) {
+        if (own != 0 && r == 0) {
+            if (threadIdx.x == 0) {
+                float so = 0.0f;
+                for (int q = 0; q < k; ++q) {
+                    const int e = pick[q];
+                    if ((nf >> q) & 1u) continue;
+                    so += sc[e];
+                    bs[e] = sc[e] + bias[e];
+                }
+                s_own = so;
+                if (req != nullptr && (own & 2) != 0)
+                    for (int q = 0; q < k; ++q) req->ahead[t][kAhead1 + q] = ((nf >> q) & 1u) ? -1 : pick[q];
+            }
+            nf = 0u;
+            __syncthreads();
+            if (prior_from <= 0) {
+                for (int i = threadIdx.x; i < n; i += blockDim.x)
+                    if (vram[i] != 0ull) bs[i] += prior;
+                __syncthreads();
+            }
+        }
         if (r > 0 && r == prior_from && prior > 0.0f) {
             for (int i = threadIdx.x; i < n; i += blockDim.x)
                 if (vram[i] != 0ull && bs[i] > -FLT_MAX) bs[i] += prior;
             __syncthreads();
         }
+        const int at = r < 0 ? r + k : r;
         float best = -FLT_MAX;
         int bix = 0x7fffffff;
         for (int i = threadIdx.x; i < n; i += blockDim.x)
@@ -3749,8 +3775,8 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
             int ix = 0x7fffffff;
             for (int q = 0; q < (int) (blockDim.x >> 5); ++q)
                 if (bv[q] > b || (bv[q] == b && bi[q] < ix)) b = bv[q], ix = bi[q];
-            if (ix >= n) ix = 0, nf |= 1u << r;   // (no finite score left in the row: a pick in bounds, no weight)
-            pick[r] = ix;
+            if (ix >= n) ix = 0, nf |= 1u << at;   // (no finite score left in the row: a pick in bounds, no weight)
+            pick[at] = ix;
             bs[ix] = -FLT_MAX;
         }
         __syncthreads();
@@ -3761,6 +3787,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
         int cpu = 0;
         float sk;
         const unsigned keep = route_keep(sc, pick, k, s, rs_w, rs_k, sk) & ~nf;   // (a pick with no score: dropped)
+        if ((own & 1) != 0 && s_own > sk) sk = s_own;   // (over the router's own picks: a stand-in gets no more than its due)
         for (int r = 0; r < k; ++r) {
             const bool kept = (keep >> r) & 1u;   // (a dropped pick: no weight, off the device, not on the CPU lane)
             const float wv = kept ? sc[pick[r]] / (sk + 1e-20f) * route_scale : 0.0f;
@@ -4867,13 +4894,13 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
                    unsigned vl, int na0, int na1, Resp* resp, int* cpu_any, const unsigned* host_done,
-                   unsigned* count, float prior, int prior_from) {
+                   unsigned* count, float prior, int prior_from, int own) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: req - the mailbox's ring slot - and the request's sequence)
     if (req == nullptr || host_done == nullptr) resp = nullptr;
     if (resp == nullptr) cpu_any = nullptr;
     const ResidentSkip rs = resident_skip();
     pdl_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
-               vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, prior > 0.0f ? prior : 0.0f, prior_from);
+               vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, prior > 0.0f ? prior : 0.0f, prior_from, own);
     if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done);
 }
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s) {
