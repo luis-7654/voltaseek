@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="304" viewBox="0 0 680 304" role="img">
+<title>Maya 1.2.17 and Voltaseek on two Tesla V100s, December 2026</title>
+<desc>Single-user decode, 20.4–22.7 and 62.7 tokens/s. Cold prefill, 171 and 1,144 tokens/s. Each panel starts at zero.</desc>
+<g font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<text x="0" y="23" text-anchor="start" fill="#f0f4fa" font-size="21" font-weight="650">Single-user decode</text>
+<text x="678" y="23" text-anchor="end" fill="#adbacb" font-size="16" font-weight="400">tokens/s</text>
+<path d="M116 40v72" stroke="#303b4b"/>
+<text x="116" y="133" text-anchor="middle" fill="#adbacb" font-size="15" font-weight="400">0</text>
+<path d="M222 40v72" stroke="#303b4b"/>
+<text x="222" y="133" text-anchor="middle" fill="#adbacb" font-size="15" font-weight="400">20</text>
+<path d="M328 40v72" stroke="#303b4b"/>
+<text x="328" y="133" text-anchor="middle" fill="#adbacb" font-size="15" font-weight="400">40</text>
+<path d="M434 40v72" stroke="#303b4b"/>
+<text x="434" y="133" text-anchor="middle" fill="#adbacb" font-size="15" font-weight="400">60</text>
+<path d="M540 40v72" stroke="#303b4b"/>
+<text x="540" y="133" text-anchor="middle" fill="#adbacb" font-size="15" font-weight="400">80</text>
+<text x="0" y="64" text-anchor="start" fill="#adbacb" font-size="18" font-weight="500">Maya</text>
+<text x="0" y="100" text-anchor="start" fill="#f0f4fa" font-size="18" font-weight="600">Voltaseek</text>
+<rect x="116" y="49" width="120.31" height="18" rx="4" fill="#8799b0"/>
+<path d="M224.12 48v20" stroke="#f0f4fa" stroke-width="2"/>
+<rect x="116" y="85" width="332.18" height="18" rx="4" fill="#6b95ff"/>
+<text x="678" y="65" text-anchor="end" fill="#adbacb" font-size="19" font-weight="500">20.4–22.7</text>
+<text x="678" y="102" text-anchor="end" fill="#85aaff" font-size="23" font-weight="700">62.7</text>
+<text x="0" y="183" text-anchor="start" fill="#f0f4fa" font-size="21" font-weight="650">Cold prefill</text>
+<text x="678" y="183" text-anchor="end" fill="#adbacb" font-size="16" font-weight="400">tokens/s</text>
+<path d="M116 200v72" stroke="#303b4b"/>
+<text x="116" y="293" text-anchor="middle" fill="#adbacb" font-size="15" font-weight="400">0</text>
+<path d="M222 200v72" stroke="#303b4b"/>
+<text x="222" y="293" text-anchor="middle" fill="#adbacb" font-size="15" font-weight="400">300</text>
+<path d="M328 200v72" stroke="#303b4b"/>
+<text x="328" y="293" text-anchor="middle" fill="#adbacb" font-size="15" font-weight="400">600</text>
+<path d="M434 200v72" stroke="#303b4b"/>
+<text x="434" y="293" text-anchor="middle" fill="#adbacb" font-size="15" font-weight="400">900</text>
+<path d="M540 200v72" stroke="#303b4b"/>
+<text x="540" y="293" text-anchor="middle" fill="#adbacb" font-size="15" font-weight="400">1,200</text>
+<text x="0" y="224" text-anchor="start" fill="#adbacb" font-size="18" font-weight="500">Maya</text>
+<text x="0" y="260" text-anchor="start" fill="#f0f4fa" font-size="18" font-weight="600">Voltaseek</text>
+<rect x="116" y="209" width="60.42" height="18" rx="4" fill="#8799b0"/>
+<rect x="116" y="245" width="404.13" height="18" rx="4" fill="#6b95ff"/>
+<text x="678" y="225" text-anchor="end" fill="#adbacb" font-size="19" font-weight="500">171</text>
+<text x="678" y="262" text-anchor="end" fill="#85aaff" font-size="23" font-weight="700">1,144</text>
+</g>
+</svg>

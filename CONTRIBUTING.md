@@ -26,7 +26,7 @@ CI green → merge to `main` (switch off) → A/B on the box (control, candidate
 **Every production change and measurement window gets a report.** Publish raw data and charts
 in `docs/data/`, update [benchmarks](docs/BENCHMARKS.md) and [history](docs/HISTORY.md), and
 link the latest results from the [README comparison](README.md#maya-vs-voltaseek).
-Keep that table to metrics with a recorded Maya baseline. Put other measurements
+Include only metrics with a recorded Maya baseline in the chart. Put other measurements
 and performance targets in the report.
 
 The engine's general contributor notes from Project Maya are in [engine/CONTRIBUTING.md](engine/CONTRIBUTING.md).
