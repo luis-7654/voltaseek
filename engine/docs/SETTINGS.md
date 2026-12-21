@@ -1585,6 +1585,17 @@ difference fails the start); `ds4_gguf_test --trims` checks every mode.
 | `MAYA_DS4_Q8_SHARE` | on | `0`: each job rounds its own input, even one another job of the call reads (the same bits either way); both `0`: as before |
 | `MAYA_DS4_Q8_CHECK` | off | `1`: the batched, shared rounding checked against the per-job one on every GPU at load |
 
+### Repacked Q6_K on CUDA
+
+These settings also work in the live-tune file for matrices loaded with
+`MAYA_DS4_Q6K_REPACK=1`. A live value of `0` disables the path. Removing the
+key restores its environment value. See the [V100 tests](../../docs/data/2026-12-21-q6k-paths/).
+
+| Setting | Default | Effect of `1` |
+| --- | --- | --- |
+| `MAYA_DS4_Q6K_X_PLANES` | off | Use two Q8 input planes and one output row per warp for eligible repacked batches. This overrides the fast, rows and tail choices for these batches. Requires batched Q8 rounding. |
+| `MAYA_DS4_Q6K_F16_WARP` | off | Expand one block of 256 repacked weights per warp for FP16 prompt GEMMs. |
+
 ## DeepSeek: Q8_0 GEMVs on the tensor cores
 
 A GGUF pack's Q8_0 matrices (the attention's projections, the shared expert, the output head) are read by `q8_mv`, one

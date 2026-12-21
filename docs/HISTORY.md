@@ -2,6 +2,12 @@
 
 Times in UTC, 2026.
 
+**Dec 21, 07:05 UTC.** [V100 projection and unpacking tests](data/2026-12-21-q6k-paths/)
+covered one through sixteen columns. The bit-exact Q6_K_R candidates saved
+8.81% / 27.95% / 20.72% of isolated projection time for the solo / pair /
+balanced triple splits and 53.58% of sampled prompt unpacking time. Both
+remain off pending a full-engine comparison.
+
 ## Dec 15: getting it running
 
 | | |

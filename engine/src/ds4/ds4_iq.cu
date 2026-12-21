@@ -12,7 +12,7 @@
 // TLLX_LIVE_plugin (ds4_plugin.hpp): three call sites may launch a plugin's kernel in place of the built-in one -
 // the Q6_K GEMVs (mv), the token / window experts (gate_up, down) and the prompt sets' tiles (launch_set).  Not in the
 // HIP or Intel (SYCL) build, maya-mm3 / hy4 (MAYA_DS4_IQ_ONLY) or a plugin's own build (DS4_PLUGIN_SDK)
-#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL) && !defined(MAYA_DS4_IQ_ONLY) && !defined(DS4_PLUGIN_SDK)
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL) && !defined(MAYA_DS4_IQ_ONLY) && !defined(DS4_PLUGIN_SDK) && !defined(DS4_Q6_BENCH)
 #define DS4_PLUGIN_HOOKS 1
 #include "ds4_plugin.hpp"
 #else
@@ -3449,6 +3449,21 @@ void q6k_repack_tail_set(int value) {
 void tc_rm_set(int value) { g_tc_rm_live.store(value >= 4 ? 4 : value >= 2 ? 2 : value >= 1 ? 1 : 0); }
 void mv_rpw_set(int value) { g_rpw_live.store(value == 1 || value == 2 || value == 4 ? value : 0); }
 
+bool mv_q6r_planes(const MvJob* jobs, int n, cudaStream_t s) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (!q6r::can_plane(true, 0, jobs, n, kQ6_KR)) return false;
+    Jobs J{};
+    int rows = 0;
+    for (int i = 0; i < n; ++i) {
+        J.j[i] = jobs[i];
+        rows = std::max(rows, jobs[i].n);
+    }
+    return q6r_mv(J, n, rows, jobs[0].ncol, s, true);
+#else
+    return false;
+#endif
+}
+
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     // the jobs by type, up to kMaxJobs a launch
     bool done[64] = {};
@@ -3565,7 +3580,13 @@ bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, 
 #if !defined(MAYA_USE_HIP)
     if (type == kQ6_KR) {   // (w3q6k: whole groups of rows from w - the loader's matrices and views)
         if (((uintptr_t) w & 15) != 0 || n % q6r::group_rows(k) != 0) return false;
-        pdl_launch(q6r_f16_rows_kernel, blocks, kThreads, 0, s, w, k, n, dst, ldd);
+        if (q6r::f16_warp.on() && k > 0 && k <= 65535 * 1024) {
+            const int threads = k % 1280 == 0 ? 160 : 128;
+            const dim3 grid(n, (k / 8 + threads - 1) / threads);
+            pdl_launch(q6r_f16_warp_kernel, grid, threads, 0, s, w, k, q6r::group_rows(k), dst, ldd);
+        } else {
+            pdl_launch(q6r_f16_rows_kernel, blocks, kThreads, 0, s, w, k, n, dst, ldd);
+        }
         return cudaGetLastError() == cudaSuccess;
     }
 #endif
