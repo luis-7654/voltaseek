@@ -128,6 +128,30 @@ static void check_qb_graph(cudaGraph_t g, Trial trial, int arm, int rows, int wi
     require(projections == 1, "Q-B launch geometry differs from the selected arm");
 }
 
+static void check_triplet_graph(cudaGraph_t g, const Shape& sh, int arm) {
+    size_t count = 0;
+    CU(cudaGraphGetNodes(g, nullptr, &count));
+    std::vector<cudaGraphNode_t> nodes(count);
+    CU(cudaGraphGetNodes(g, nodes.data(), &count));
+    int projections = 0;
+    const bool qb = sh.k == 1280;
+    const size_t stage = 3u * (qb ? 40 : q6r::kTripletMaxK / 32) * 36;
+    for (auto node : nodes) {
+        cudaGraphNodeType type;
+        CU(cudaGraphNodeGetType(node, &type));
+        if (type != cudaGraphNodeTypeKernel) continue;
+        cudaKernelNodeParams p{};
+        CU(cudaGraphKernelNodeGetParams(node, &p));
+        if (p.gridDim.x != (unsigned) sh.rows[0] / (qb ? 16 : 8) || p.gridDim.y != (unsigned) sh.jobs ||
+            p.blockDim.x != (qb ? 128u : 256u)) continue;
+        cudaFuncAttributes attr{};
+        CU(cudaFuncGetAttributes(&attr, p.func));
+        require((attr.sharedSizeBytes >= stage) == (arm == 1), "Triplet activation staging fallback");
+        ++projections;
+    }
+    require(projections == 1, "Missing or ambiguous triplet projection");
+}
+
 template<class Run>
 static void compare(const Shape& sh, int width, cudaStream_t s, void* out, size_t bytes, Run run, Trial trial) {
     const bool qb8 = trial == Trial::qb8 || trial == Trial::qb8_reused;
@@ -159,6 +183,7 @@ static void compare(const Shape& sh, int width, cudaStream_t s, void* out, size_
             run();
             CU(cudaStreamEndCapture(s, &g));
             if (qb8) check_qb_graph(g, trial, arm, sh.rows[0], width);
+            if (trial == Trial::triplet) check_triplet_graph(g, sh, arm);
             CU(cudaGraphInstantiate(&exec[arm], g, 0));
             CU(cudaGraphDestroy(g));
             CU(cudaMemsetAsync(out, arm ? 0x33 : 0xcc, bytes, s));

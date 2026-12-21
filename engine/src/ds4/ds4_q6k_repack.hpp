@@ -58,6 +58,15 @@ inline Switch f16_warp{"MAYA_DS4_Q6K_F16_WARP", "DS4_Q6K_F16_WARP"};
 inline Switch qb8{"MAYA_DS4_Q6K_QB8", "DS4_Q6K_QB8"};
 inline Switch triplet{"MAYA_DS4_Q6K_TRIPLET", "DS4_Q6K_TRIPLET"};
 
+constexpr int kTripletMaxK = 6144;
+template <typename Job>
+inline bool can_triplet(const Job* jobs, int count) {
+    if (count < 1 || count > 8) return false;
+    for (int j = 0; j < count; ++j)
+        if (jobs[j].ncol != 3 || jobs[j].k <= 0 || jobs[j].k > kTripletMaxK || jobs[j].k % 256) return false;
+    return true;
+}
+
 // Each 8-lane group owns a full Q-B row. The original 32-lane chains
 // have five groups of eight sub-blocks. Visit them in reduction order.
 Q6R_HD int qb8_block(int step, int lane) {

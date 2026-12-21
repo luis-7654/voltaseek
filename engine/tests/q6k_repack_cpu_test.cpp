@@ -508,10 +508,26 @@ int main(int argc, char** argv) {
                     }
                     planar += y1.size();
                     if (B == 3) {
+                        struct TripletJob { int k, ncol; } batch[] = {{k, B}, {6144, B}};
+                        if (!q6r::can_triplet(batch, 2) || q6r::can_triplet(batch, 0)) return 2;
+                        batch[1].k += 256;
+                        if (q6r::can_triplet(batch, 2)) return 2;
+                        batch[1] = {1280, 2};
+                        if (q6r::can_triplet(batch, 2)) return 2;
+                        std::vector<int8_t> staged(xp.size());
+                        std::vector<float> scales(xd.size());
+                        for (int tid = 0; tid < 256; ++tid) {
+                            for (int i = tid; i < 6 * nsb; i += 256)
+                                std::memcpy(&staged[16 * i], &xp[16 * i], 16);
+                            for (int i = tid; i < 3 * nsb; i += 256) scales[i] = xd[i];
+                        }
+                        Job tiled = jp;
+                        tiled.xq = staged.data();
+                        tiled.xd = scales.data();
                         std::fill(y1.begin(), y1.end(), std::nanf(""));
-                        q6r_mv(jp, 2, false);
+                        q6r_mv(tiled, 1, false);
                         if (std::memcmp(y0.data(), y1.data(), y0.size() * sizeof(float))) {
-                            std::printf("%s bias=%d: two-row planar triplet differs\n", sh.name, withb);
+                            std::printf("%s bias=%d: staged planar triplet differs\n", sh.name, withb);
                             ++fails;
                         }
                     }

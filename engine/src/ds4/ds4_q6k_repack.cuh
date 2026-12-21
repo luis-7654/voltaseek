@@ -121,14 +121,27 @@ __device__ __forceinline__ void q6r_x(const MvJob& b, int c, int kb, int nsb, in
 }
 __host__ __device__ constexpr int q6r_pow2(int n) { return n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : n <= 8 ? 8 : 16; }
 
-template <int NC, int R, bool TAIL, bool PLANES = false>
+template <int NC, int R, bool TAIL, bool PLANES = false, bool STAGE = false>
 __global__ void __launch_bounds__(kThreads) q6r_kernel(const Jobs J) {
-    static_assert(!PLANES || (!TAIL && (R == 1 || (NC == 3 && R == 2))));
+    static_assert(!PLANES || (R == 1 && !TAIL));
+    static_assert(!STAGE || (PLANES && NC == 3));
     pdl_wait();
     pdl_trigger();
     const MvJob& b = J.j[blockIdx.y];
     const int lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R;
+    // Share all three columns between the eight warps, including the
+    // partial CTA at the end of a shorter job. Keep only one weight
+    // chain per warp. A second chain cost 99 registers on sm_70.
+    constexpr int entries = STAGE ? 3 * q6r::kTripletMaxK / 32 : 1;
+    __shared__ int4 xq[2 * entries];
+    __shared__ float scale[entries];
+    if constexpr (STAGE) {
+        const int n = 3 * (b.k / 32);
+        for (int i = threadIdx.x; i < 2 * n; i += kThreads) xq[i] = __ldg(reinterpret_cast<const int4*>(b.xq) + i);
+        for (int i = threadIdx.x; i < n; i += kThreads) scale[i] = __ldg(b.xd + i);
+        __syncthreads();
+    }
     if (row0 >= b.n) return;
     const int nr = min(R, b.n - row0), nsb = b.k / 32, ncol = PLANES ? NC : b.ncol;
     Q6rRow w[R];
@@ -161,7 +174,13 @@ __global__ void __launch_bounds__(kThreads) q6r_kernel(const Jobs J) {
                 if (c < ncol) {
                     int4 xa, xb;
                     float xd;
-                    q6r_x<PLANES>(b, c, kb, nsb, xa, xb, xd);
+                    if constexpr (STAGE) {
+                        xa = xq[2 * c * nsb + kb];
+                        xb = xq[(2 * c + 1) * nsb + kb];
+                        xd = scale[c * nsb + kb];
+                    } else {
+                        q6r_x<PLANES>(b, c, kb, nsb, xa, xb, xd);
+                    }
 #pragma unroll
                     for (int r = 0; r < R; ++r) acc[r][c] = fmaf(xd, q6r_dot(s[r], xa, xb), acc[r][c]);
                 }
@@ -414,7 +433,7 @@ static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, 
     }
     const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
     if (planes) {
-        const bool triplet = max_c == 3 && q6r::triplet.on();
+        const bool triplet = max_c == 3 && q6r::triplet.on() && q6r::can_triplet(J.j, nj);
         if (q6r::qb8.on() && q6r::can_qb8(nj, J.j[0].k, max_n, max_c)) {
             const dim3 grid((unsigned) ((max_n + 15) / 16));
             if (triplet) {
@@ -430,11 +449,8 @@ static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, 
 #undef QB8_
             return true;
         }
-        // Share every xq pair and scale between two rows without changing
-        // either row's lane ordering, including a partial last warp.
         if (triplet) {
-            const dim3 g2((unsigned) ((max_n + 2 * kWarps - 1) / (2 * kWarps)), (unsigned) nj);
-            pdl_launch(q6r_kernel<3, 2, false, true>, g2, kThreads, 0, s, J);
+            pdl_launch(q6r_kernel<3, 1, false, true, true>, g1, kThreads, 0, s, J);
             return true;
         }
         // All jobs have the same NC. Keep the production R=1 chain even
