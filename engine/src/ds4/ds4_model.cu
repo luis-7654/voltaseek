@@ -21,6 +21,8 @@
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
 #include "ds4_fly.hpp"
+#include "ds4_qcal.hpp"
+#include "ds4_full_suffix.hpp"
 #include "ds4_step_trace.cuh"
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #if !defined(MAYA_USE_HIP)
@@ -48,6 +50,7 @@
 #include "ds4_marks.hpp"
 #include "ds4_markov_q8.hpp"
 #include "ds4_multi_attn.hpp"
+#include "ds4_prompt_rows.hpp"
 #include "ds4_os.hpp"
 #include "ds4_copy_cache.hpp"
 #include "ds4_load_guard.hpp"
@@ -754,6 +757,15 @@ struct Dev {
     float* dma_part[2] = {nullptr, nullptr};
     int* dma_flag[2] = {nullptr, nullptr};
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
+    // (MAYA_DS4_FRONT_SIDE) the next half's attention front beside the previous half: its stream (own mv scratch),
+    // each side's end (fr -> st), hc_mix_split's counters for that stream, and the second half's own copy of the
+    // front's outputs (the first half keeps the ordinary buffers; FrontSet swaps them in for the whole post)
+    cudaStream_t fr_st = nullptr;
+    cudaEvent_t fr_done[2] = {nullptr, nullptr};
+    unsigned* fr_cnt = nullptr;
+    float *fx_x = nullptr, *fx_qr = nullptr, *fx_kvr = nullptr, *fx_ckr = nullptr, *fx_cgr = nullptr,
+          *fx_mix = nullptr, *fx_a_pre = nullptr, *fx_a_post = nullptr, *fx_a_comb = nullptr, *fx_qrd8 = nullptr;
+    int8_t* fx_qrq8 = nullptr;
     // (DS4_ATTN_PF) wait_seq_pf's stop word and sink (2 words), its launches' count (each launch's token) and its read
     // ahead's blocks
     unsigned* pf_stop = nullptr;
@@ -1390,6 +1402,8 @@ struct WinPlan {
     unsigned seq[kMaxL] = {}, seq_b[kMaxL] = {};
     int lane_cut = 0;   // DS4_LANE_PIPE: first row of the second half, 0 for normal windows
     bool multi_finish = false;   // eager split, one decision for both workers before dispatch
+    bool eg_joint = false;       // (MAYA_DS4_EG_JOINT) the first half projects the window's Engram rows
+    bool front_side = false;     // (MAYA_DS4_FRONT_SIDE) the next half's attention front beside the previous half
     const MaPlan* paired_attn = nullptr;  // the two-run half of a triple, shared by both ranks
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
@@ -1686,6 +1700,30 @@ struct Model::Impl {
     // checks it is its own)
     maya::kernels::SpecList* d_specq = nullptr;
     std::vector<maya::kernels::SpecList> h_specq = std::vector<maya::kernels::SpecList>(kWin);
+    // MAYA_DS4_DSPARK_QCAL (ds4_qcal.hpp): each verified sampled row's target list on the head device, both lists'
+    // pinned copies (read after the verify's own sync), the scale each solo proposal row was drawn at, the scales
+    // asked for the next solo block (0: the request's default), and the overlaps of the last verified rows
+    bool qcal_on = false;
+    maya::kernels::SpecList* d_specp = nullptr;
+    maya::kernels::SpecList* h_specp = nullptr;
+    maya::kernels::SpecList* h_specq_cal = nullptr;
+    float dq_scale[kWin] = {};
+    float solo_qs[kWin] = {};
+    std::vector<maya::ds4::QcalRow> qcal_solo;
+    float q_default() const { return q_temp_scale > 0.0f ? q_temp_scale : 1.0f; }
+    // the overlaps of rows [0, qcal_rows(prefix, q_rows)) of a verified run: its pinned lists at p_base / q_base
+    void qcal_collect(int prefix, int q_rows, int p_base, int q_base, const float* s0,
+                      std::vector<maya::ds4::QcalRow>& out) const {
+        out.clear();
+        if (h_specp == nullptr || h_specq_cal == nullptr) return;
+        const int rows = maya::ds4::qcal_rows(prefix, q_rows);
+        for (int t = 0; t < rows && p_base + t < kWin && q_base + t < kWin; ++t) {
+            maya::ds4::QcalRow row;
+            row.pos = t;
+            if (maya::ds4::qcal_alpha(h_specp[p_base + t], h_specq_cal[q_base + t], (double) s0[t], row.alpha))
+                out.push_back(row);
+        }
+    }
     bool drafts_q = false;
     int dq_count = 0;   // actual returned prefix, including any second DSpark block
     bool verify_fused = prompt_env_f("DS4_VERIFY_FUSED", 0.f) != 0;
@@ -1959,6 +1997,7 @@ struct Model::Impl {
     // pause after it, and put into the row cache before the next run starts - where that chunk's own reads find them:
     // the same bytes, read earlier.  DS4_PROMPT_EG_AHEAD=0: none.
     struct EgAhead {
+        double submitted = -1, issue_ms = 0;         // first-piece hint beside a decoding peer
         int seq = -1, k = -1;                         // (the plan's conversation and chunk, where it starts)
         int64_t at = -1;
         bool staged = false;
@@ -2240,6 +2279,21 @@ struct Model::Impl {
     bool multi_pipe = multi_pipe_env();
     bool multi_balance = lane_flag("DS4_MULTI_BALANCE");
     bool multi_pipe_attn = lane_flag("DS4_MULTI_PIPE_ATTN");
+    bool multi_kv = lane_flag("DS4_MULTI_KV");
+    bool multi_kv_side = lane_flag("DS4_MULTI_KV_SIDE");
+    bool multi_moe_post = lane_flag("DS4_MULTI_MOE_POST");
+    // MAYA_DS4_EG_JOINT: in an eager multi split the first half's Engram layer projects every row of the window (the
+    // rows depend on token ids only); the second half gates with its rows. One weight read and two copies per layer
+    bool eg_joint = lane_flag("DS4_EG_JOINT");
+    // MAYA_DS4_HALF_SHARE_STATS=1 (start): count the experts both halves of a split window route to in the same layer,
+    // in VRAM and on the CPU lane - the reads a cross-half grouping could save at most (serve_lane, every 1024 pairs)
+    const bool half_share_stats = lane_flag("DS4_HALF_SHARE_STATS");
+    // MAYA_DS4_FRONT_SIDE: in an eager multi split with multi-finish, the next half's attention front (Engram gate,
+    // HC mix and split, pre-norm, Q-A/KV projection) runs on a side stream as soon as its rows are final, beside the
+    // previous half's routing and experts, into that half's own buffers (run_lane_pipe's front, FrontSet)
+    bool front_side = lane_flag("DS4_FRONT_SIDE");
+    bool qb_reuse = lane_flag("DS4_QB_REUSE");
+    bool prompt_sparse_rows = lane_flag("DS4_PROMPT_SPARSE_ROWS");
     MaPlan paired_plan;
     // DS4_MULTI_UNSPLIT / TLLX_LIVE_multi_unsplit=1 (off by default): every multi step runs unsplit, as before the TP2
     // pipeline - its rows' dense weights and shared experts once, its attention in one launch (DS4_MULTI_ATTN), the
@@ -3149,8 +3203,22 @@ struct Model::Impl {
             return it->second == "1" ? 1 : 0;
         };
         gg::iq_cpu_switches(iq_override("DS4_IQ1_LUT"), iq_override("DS4_IQ2_FAST"));
-        const bool old_planes = q6r::x_planes.on(), old_warp = q6r::f16_warp.on();
+        const auto feature_on = [&](const char* name) {
+            const int setting = iq_override(name);
+            return setting < 0 ? lane_flag(name) : setting == 1;
+        };
+        multi_kv = feature_on("DS4_MULTI_KV");
+        multi_kv_side = feature_on("DS4_MULTI_KV_SIDE");
+        multi_moe_post = feature_on("DS4_MULTI_MOE_POST");
+        eg_joint = feature_on("DS4_EG_JOINT");
+        front_side = feature_on("DS4_FRONT_SIDE");
+        qb_reuse = feature_on("DS4_QB_REUSE");
+        prompt_sparse_rows = feature_on("DS4_PROMPT_SPARSE_ROWS");
+        const bool old_planes = q6r::x_planes.on(), old_warp = q6r::f16_warp.on(), old_qb8 = q6r::qb8.on();
         q6r::x_planes.live.store(iq_override("DS4_Q6K_X_PLANES"), std::memory_order_relaxed);
+        q6r::qb8.live.store(iq_override("DS4_Q6K_QB8"), std::memory_order_relaxed);
+        if (old_qb8 != q6r::qb8.on())
+            std::fprintf(stderr, "ds4: DS4_Q6K_QB8=%d\n", int(q6r::qb8.on()));
         q6r::f16_warp.live.store(iq_override("DS4_Q6K_F16_WARP"), std::memory_order_relaxed);
         if (old_planes != q6r::x_planes.on() || old_warp != q6r::f16_warp.on())
             std::fprintf(stderr, "ds4: DS4_Q6K_X_PLANES=%d DS4_Q6K_F16_WARP=%d\n",
@@ -6825,6 +6893,9 @@ struct Model::Impl {
             if (g.n_mtp > 0 && (int) di == head_dev && !dalloc(d, d_confv, kWin, err)) return false;
             if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
+            if (spec_bufs() && (int) di == head_dev &&
+                (!dalloc(d, d_specp, kWin, err) || !halloc(h_specp, kWin, err) || !halloc(h_specq_cal, kWin, err)))
+                return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
             CK(cudaMemcpy(d.freqs_win, freqs_win.data(), freqs_win.size() * 4, cudaMemcpyHostToDevice));
@@ -10176,6 +10247,7 @@ struct Model::Impl {
     std::vector<uint8_t> cc_xq, cc_hq;
     std::vector<float> cc_hd, cc_yd;
     std::vector<int> cc_tok, cc_off, cc_tcnt, cc_tlist;
+    PromptRows cc_sparse;   // under cc_mu like the other CPU slice scratch
     std::vector<char> cc_need;
     std::vector<float> cc_w;
     // (DS4_FLOW_CPU_MAX_TOKS, flow_cpu_run: exp_mask - the experts to take, mask[e] != 0, in place of every one at a
@@ -10247,26 +10319,8 @@ struct Model::Impl {
         const int SB = std::max(kCcSlots, gg::kMxCpuMaxN);
         // XW's thin experts touch at most n_exp * MAX_TOKS rows (3840 at 10). Do not grow
         // the quantized scratch to a whole window when most of its rows have no CPU pick.
-        std::vector<int> compact;
-        int quant_rows = T;
-        if (c.xw.piece && exp_mask) {
-            compact.assign((size_t) T, -1);
-            quant_rows = 0;
-            for (int t : cc_tok)
-                if (compact[(size_t) t] < 0) compact[(size_t) t] = quant_rows++;
-        }
-        cc_xq.resize((size_t) quant_rows * xs + 64);
-        cc_hq.resize((size_t) SB * hs + 64);
-        cc_hd.resize((size_t) SB * FF);
-        cc_yd.resize((size_t) SB * E);
-        uint8_t* const xq = (uint8_t*) (((uintptr_t) cc_xq.data() + 63) & ~(uintptr_t) 63);
-        uint8_t* const hq = (uint8_t*) (((uintptr_t) cc_hq.data() + 63) & ~(uintptr_t) 63);
-        float* const hd = cc_hd.data();
-        float* const yd = cc_yd.data();
-        std::function<void(int)> f[kMaxNH];
-        // each row's input quantized once (the rows with a pick here), over the nodes' pools all
         cc_need.assign((size_t) T, 0);
-        for (int j = 0; j < np; ++j) cc_need[(size_t) cc_tok[(size_t) j]] = 1;
+        for (int t : cc_tok) cc_need[(size_t) t] = 1;
         std::vector<int> orow;   // (w4pre, rows_out: row t's place in out)
         if (rows_out != nullptr) {
             orow.assign((size_t) T, -1);
@@ -10277,12 +10331,35 @@ struct Model::Impl {
                 }
             std::memset(out, 0, rows_out->size() * (size_t) E * sizeof(float));
         }
+        const bool selected = prompt_sparse_rows && rows_out && exp_mask;
+        std::vector<int> xw_rows;
+        int quant_rows = selected ? (int) rows_out->size() : T;
+        if (!selected && c.xw.piece && exp_mask) {
+            xw_rows.assign((size_t) T, -1);
+            quant_rows = 0;
+            for (int t : cc_tok)
+                if (xw_rows[(size_t) t] < 0) xw_rows[(size_t) t] = quant_rows++;
+        }
+        const auto& compact = selected ? orow : xw_rows;
+        cc_xq.resize((size_t) quant_rows * xs + 64);
+        cc_hq.resize((size_t) SB * hs + 64);
+        cc_hd.resize((size_t) SB * FF);
+        cc_yd.resize((size_t) SB * E);
+        uint8_t* const xq = (uint8_t*) (((uintptr_t) cc_xq.data() + 63) & ~(uintptr_t) 63);
+        uint8_t* const hq = (uint8_t*) (((uintptr_t) cc_hq.data() + 63) & ~(uintptr_t) 63);
+        float* const hd = cc_hd.data();
+        float* const yd = cc_yd.data();
+        std::function<void(int)> f[kMaxNH];
+        // each row's input quantized once (the rows with a pick here), over the nodes' pools all
         std::atomic<bool> xmap_bad{false};   // (DS4_FLOW_X_ROWS: a row read that flow_x_rows did not copy)
-        const int njq = (T + NH - 1) / NH;
+        const int quant_jobs = selected ? quant_rows : T;
+        const int njq = (quant_jobs + NH - 1) / NH;
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
-                const int t = j * NH + X;
-                if (t < T && cc_need[(size_t) t]) {
+                const int index = j * NH + X;
+                if (index >= quant_jobs) return;
+                const int t = selected ? (*rows_out)[index] : index;
+                if (cc_need[(size_t) t]) {
                     const int row = compact.empty() ? t : compact[(size_t) t];
                     // (DS4_FLOW_X_ROWS: row t where flow_x_rows put it - a row it left out has no pick here)
                     const int xr = xmap != nullptr ? xmap[(size_t) t] : t;
@@ -10395,28 +10472,36 @@ struct Model::Impl {
             sto.clear();
             if (!pump()) return false;
             // out[t] += w y for the batch's picks of row t, in their order (a row a job: no two jobs write one row)
-            cc_tcnt.assign((size_t) T + 1, 0);
-            for (int j = jb0; j < jb0 + ns; ++j) ++cc_tcnt[(size_t) cc_tok[(size_t) j] + 1];
-            for (int t = 0; t < T; ++t) cc_tcnt[(size_t) t + 1] += cc_tcnt[(size_t) t];
-            cc_tlist.resize((size_t) ns);
-            {
+            const bool sparse = prompt_sparse_rows && ns < T / 2;
+            if (sparse) {
+                cc_sparse.group(T, cc_tok.data() + jb0, ns);
+            } else {
+                cc_tcnt.assign((size_t) T + 1, 0);
+                for (int j = jb0; j < jb0 + ns; ++j) ++cc_tcnt[(size_t) cc_tok[(size_t) j] + 1];
+                for (int t = 0; t < T; ++t) cc_tcnt[(size_t) t + 1] += cc_tcnt[(size_t) t];
+                cc_tlist.resize((size_t) ns);
                 std::vector<int> fill(cc_tcnt.begin(), cc_tcnt.end() - 1);
                 for (int j = jb0; j < jb0 + ns; ++j) cc_tlist[(size_t) fill[(size_t) cc_tok[(size_t) j]]++] = j;
             }
+            const int jobs = sparse ? (int) cc_sparse.rows.size() : T;
             for (int X = 0; X < NH; ++X)
                 f[X] = [&, X](int j) {
-                    const int t = j * NH + X;
-                    if (t >= T) return;
+                    const int index = j * NH + X;
+                    if (index >= jobs) return;
+                    const int t = sparse ? cc_sparse.rows[index] : index;
                     if (!orow.empty() && orow[(size_t) t] < 0) return;   // (w4pre: no pick of this row here)
                     float* o = out + (size_t) (orow.empty() ? t : orow[(size_t) t]) * E;
-                    for (int q = cc_tcnt[(size_t) t]; q < cc_tcnt[(size_t) t + 1]; ++q) {
-                        const int pj = cc_tlist[(size_t) q];
+                    const auto add_pick = [&](int pj) {
                         const float w = cc_w[(size_t) pj];
                         const float* y = yd + (size_t) (pj - jb0) * E;
                         for (int i = 0; i < E; ++i) o[i] += w * y[i];
-                    }
+                    };
+                    if (sparse) {
+                        for (int q = cc_sparse.head[t]; q >= 0; q = cc_sparse.next[q]) add_pick(jb0 + q);
+                    } else
+                        for (int q = cc_tcnt[t]; q < cc_tcnt[t + 1]; ++q) add_pick(cc_tlist[q]);
                 };
-            run_nodes(njq, f);
+            run_nodes((jobs + NH - 1) / NH, f);
             a = b;
         }
         picks = (uint64_t) np;
@@ -15866,7 +15951,17 @@ struct Model::Impl {
     // (eg_pre) the rows read ahead, waited for and into the row cache (before any run of chunks, a prompt's end)
     void eg_ahead_end() {
         if (!eg_pre) return;
+        const bool trace = eg_pre->submitted >= 0;
+        const double join = trace ? now_ms() : 0;
+        const bool ready = trace && !eg_hint_pending();
         for (auto& b : eg_pre->b) eg_finish(*b, false);
+        if (trace) {
+            long long reads = 0;
+            for (const auto& b : eg_pre->b) reads += b->io_reads;
+            std::fprintf(stderr, "ds4: decode_hint slot=%d lookups=%lld reads=%lld issue_ms=%.2f lead_ms=%.2f "
+                                 "ready=%d join_ms=%.2f\n", eg_pre->seq, (long long) eg_pre->lookups, reads,
+                         eg_pre->issue_ms, join - eg_pre->submitted, int(ready), now_ms() - join);
+        }
         eg_pre.reset();
     }
     // A speculative batch never delays a different prompt. Reap completed hints opportunistically.
@@ -15876,7 +15971,7 @@ struct Model::Impl {
             if (b->left.load(std::memory_order_acquire)) return true;
         return false;
     }
-    void hint_tokens(int64_t at, const int* ids, int n) {
+    void hint_tokens(int64_t at, const int* ids, int n, bool beside_decode) {
         if (!eg_hint || !ids || n <= 0 || at < 0 || at >= o.max_context || pk.eg_layers <= 0 ||
             !eg_cache.capacity() || !imgs.empty() || chunk <= 0 || part_srv || part_link()) return;
         if (eg_pre) {
@@ -15886,7 +15981,12 @@ struct Model::Impl {
             eg_ahead_end();
         }
         const int64_t first = std::max<int64_t>(0, at - (pk.eg_ngram - 1));
+        const double start = beside_decode ? now_ms() : 0;
         eg_ahead_tokens(sq_bound, at, ids + first, std::min(n, chunk), first, pos);
+        if (beside_decode && eg_pre) {
+            eg_pre->submitted = now_ms();
+            eg_pre->issue_ms = eg_pre->submitted - start;
+        }
     }
     // the chunked prompt path: rows of Engram layer `only` into dst, now (a helper thread, a chunk ahead)
     void engram_rows(int64_t p0, int T, int only, uint8_t* dst, bool account = true, bool low = false) {
@@ -21487,6 +21587,8 @@ struct Model::Impl {
         unsigned next = 1;
         rtrace_open();
         ds4_lane_pipe::Sharing sharing;
+        ds4_lane_pipe::HalfShare half_share;
+        std::vector<ds4_lane_pipe::HalfShare::Layer> half_seen(half_share_stats ? L.size() : 0);
         auto report_sharing = [&] {
             std::fprintf(stderr, "ds4: lane_pipe requests=%lld picks=%lld distinct=%lld shared=%lld "
                                  "entries=%lld split_entries=%lld\n", sharing.requests, sharing.picks,
@@ -21564,6 +21666,17 @@ struct Model::Impl {
                 Layer& l = L[(size_t) li];
                 uint32_t* pr = prof.data() + (size_t) li * g.n_exp;
                 ents.clear();
+                if (half_share_stats && (tag.cut == -2 || tag.cut == -1)) {   // (raw routing, before any skip)
+                    auto& hl = half_seen[(size_t) li];
+                    const bool second = tag.cut == -1;
+                    half_share.add(hl, second, next, l.n_exp, T, l.k_exp, &r.ids[0][0], kPicks,
+                                   [&](int e) { return l.slot[(size_t) e] >= 0; });
+                    if (second && half_share.pairs && half_share.pairs % 1024 == 0)
+                        std::fprintf(stderr, "ds4: half_share pairs=%lld vram_a=%lld vram_b=%lld vram_both=%lld "
+                                     "cpu_a=%lld cpu_b=%lld cpu_both=%lld\n", half_share.pairs, half_share.vram[0],
+                                     half_share.vram[1], half_share.vram_both, half_share.cpu[0], half_share.cpu[1],
+                                     half_share.cpu_both);
+                }
                 // lookahead: the guesses made for this layer (when they are for this request), counted on decode
                 const uint8_t* fl = T == 1 && !ahead_for.empty() && ahead_for[(size_t) li] == next
                                         ? ahead_fl.data() + (size_t) li * 1024 : nullptr;
@@ -23321,6 +23434,7 @@ struct Model::Impl {
             }
         }
         pp_mark(11);
+        std::fill(solo_qs, solo_qs + kWin, 0.0f);   // (MAYA_DS4_DSPARK_QCAL: asked for this block only)
         if (!ok) drafts_q = false;
         if (max_drafts > 0 && (int) out.size() > max_drafts) {
             out.resize((size_t) max_drafts);
@@ -23590,7 +23704,7 @@ struct Model::Impl {
         sp.temperature = 0.0f;
         if (drafts_q) {   // the request's own chain: draft i drawn as the model's token i would be (verify's counter + i)
             sp.greedy = false;
-            sp.temperature = dq_temp * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
+            sp.temperature = dq_temp * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);   // (row scales: picks below)
             sp.top_p = dq_top_p;
             sp.top_k = dq_top_k;
             sp.min_p = dq_min_p;
@@ -23603,6 +23717,13 @@ struct Model::Impl {
                 else markov_add(row, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
                 if (drafts_q) {
                     sp.counter = dq_counter + (uint64_t) (counter_off + i);
+                    // (MAYA_DS4_DSPARK_QCAL: a calibrated scale for this row, decided before the draw; the stored q is
+                    //  the one drawn from, so verify's rule stays exact)
+                    const int qi = counter_off + i;
+                    const float qs = qi < kWin && solo_qs[qi] > 0.0f ? solo_qs[qi] : q_default();
+                    sp.temperature = qi < kWin && solo_qs[qi] > 0.0f ? dq_temp * solo_qs[qi]
+                                                                     : dq_temp * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
+                    if (qi < kWin) dq_scale[qi] = qs;
                     maya::kernels::sample_draft(hd.logits + (size_t) i * V, 1, V, sp, d_specq + counter_off + i,
                                                 d_ints + i + 1, hd.st);
                 } else
@@ -23921,7 +24042,7 @@ struct Model::Impl {
                 sp.temperature = 0;
                 if (sampled) {
                     const FullDraft& q = full[c];
-                    sp.temperature = q.temperature * (q_temp_scale > 0 ? q_temp_scale : 1.0f);
+                    sp.temperature = q.temperature * (q_temp_scale > 0 ? q_temp_scale : 1.0f);   // (row scales below)
                     sp.top_p = q.top_p;
                     sp.top_k = q.top_k;
                     sp.min_p = q.min_p;
@@ -23934,6 +24055,10 @@ struct Model::Impl {
                     else markov_add(row, d_mk_embed, d_mk_head, ic + i, V, R, hd.st);
                     if (sampled) {
                         sp.counter = full[c].counter + i;
+                        // (MAYA_DS4_DSPARK_QCAL: the row's scale, fixed before drawing)
+                        const float rs = i < FullDraft::kScales ? full[c].qs[i] : 0.0f;
+                        sp.temperature = rs > 0.0f ? full[c].temperature * rs
+                                                   : full[c].temperature * (q_temp_scale > 0 ? q_temp_scale : 1.0f);
                         maya::kernels::sample_draft(row, 1, V, sp, d_specq + full[c].offset + i, ic + i + 1, hd.st);
                     } else
                         maya::kernels::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
@@ -24132,19 +24257,29 @@ struct Model::Impl {
     // it was drawn from (the drafter's argmax: a point at d, so p(d)), a rejected one is replaced by a draw from the
     // residual max(0, p - q) - so each kept token is distributed as the trunk's own draw.
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
-                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, int point_tail = 0) {
+                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, int point_tail = 0,
+                bool strict_suffix = false) {
+        qcal_solo.clear();
         const bool own = drafts_q && dq_temp == temperature && dq_top_p == top_p && dq_top_k == top_k &&
                          dq_min_p == min_p && dq_seed == seed && dq_counter == counter;
         // Reject inconsistent mixed windows before advancing model state.
         // The distributed protocol does not carry a prefix length.
-        if (point_tail && (point_tail < 0 || !own || !verify_fused || !lookup_sampled || part_srv || part_link() ||
-                           temperature <= 0.f || drafts.size() >= kWin || (size_t) point_tail >= drafts.size() ||
-                           (int) drafts.size() - point_tail > dq_count)) {
-            err = "invalid sampled DSpark prefix for lookup extension";
-            return false;
+        if (point_tail || strict_suffix) {
+            const bool valid = strict_suffix
+                ? maya::ds4::valid_full_suffix((int) drafts.size(), point_tail, g.d_block, temperature > 0.f,
+                                                drafts_q, own, dq_count)
+                : own && verify_fused && lookup_sampled && temperature > 0.f && point_tail > 0 &&
+                      (size_t) point_tail < drafts.size() && (int) drafts.size() - point_tail <= dq_count;
+            if (!valid || part_srv || part_link() || drafts.size() >= kWin) {
+                err = "invalid DSpark prefix for lookup extension";
+                return false;
+            }
         }
         if (part_link()) return part_verify(y, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err);
         const int n = (int) std::min<size_t>(drafts.size(), (size_t) kWin - 1);
+        // A copied token can neither excuse a mismatching DSpark proposal
+        // nor be accepted itself by FLy. The ordinary verifier checks it.
+        const int fly_n = fly_cfg().window > 0 ? (strict_suffix ? n - point_tail : n) : 0;
         const int T = n + 1, V = g.vocab;
         const int64_t p0 = pos;
         int tk[kWin];
@@ -24190,8 +24325,9 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
-            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, hd.logits, hd, toks, p0);
+            m = maya::ds4::verified_prefix(h_idx, drafts.data(), n, fly_n, [&](int first, int end) {
+                return fly_apply(first, end, h_idx, drafts.data(), 0.0f, hd.logits, hd, toks, p0);
+            });
             next = h_idx[m];
         } else {
             // row i keeps draft i with probability min(1, p(d) / q(d)), else draws from the residual max(0, p - q)
@@ -24201,7 +24337,9 @@ struct Model::Impl {
             // The fused grid draws the bonus row speculatively, before we know
             // whether the entire prefix held. No extra synchronization on a hit.
             // Keep the original distributed protocol and its sampler unchanged.
-            const bool fused = verify_fused && !part_srv;
+            // The same verifier as full multi-slot sampling. It reads q only
+            // for the original block and treats each copied token as a point.
+            const bool fused = (verify_fused || strict_suffix) && !part_srv;
             if (!own && !fused) {   // the drafter's argmax: q a point at each draft
                 for (int i = 0; i < n; ++i) {
                     h_specq[(size_t) i].n = 1;
@@ -24225,21 +24363,37 @@ struct Model::Impl {
             int h = 0;
             const int rows = fused ? T : n;
             const int* hr = pen_rows(p0 + 1, rows, sp, h);
+            // (MAYA_DS4_DSPARK_QCAL: the rows drawn from the drafter's own q, their target lists copied with the picks)
+            const int cal_rows = qcal_on && own && d_specp != nullptr && !part_srv
+                                     ? std::min(n - point_tail, dq_count) : 0;
+            auto* target = cal_rows > 0 ? d_specp : nullptr;
             if (fused) {
                 // Discarded draws can still have live probability lists.
                 // Only the retained prefix may read them, even if a point
                 // happens to equal the discarded token at the same index.
                 const int q_rows = own ? std::min(n - point_tail, dq_count) : 0;
                 maya::kernels::sample_verify_window(hd.logits, n, V, sp, d_specq, q_rows, d_ints + 32, d_ints + 16,
-                                                    hd.st, hr, h);
+                                                    hd.st, hr, h, target);
             } else {
-                maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
+                maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h,
+                                             target);
+            }
+            if (cal_rows > 0) {
+                CK(cudaMemcpyAsync(h_specp, d_specp, (size_t) cal_rows * sizeof(maya::kernels::SpecList),
+                                   cudaMemcpyDeviceToHost, hd.st));
+                CK(cudaMemcpyAsync(h_specq_cal, d_specq, (size_t) cal_rows * sizeof(maya::kernels::SpecList),
+                                   cudaMemcpyDeviceToHost, hd.st));
             }
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) rows * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
-            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd, toks, p0);
+            // Train only on original proposal distributions through the first
+            // exact rejection. FLy can defer it and the suffix can add rows.
+            int exact = 0;
+            m = maya::ds4::verified_prefix(h_idx, drafts.data(), n, fly_n, [&](int first, int end) {
+                return fly_apply(first, end, h_idx, drafts.data(), temperature, hd.logits, hd, toks, p0);
+            }, &exact);
+            if (cal_rows > 0) qcal_collect(exact, cal_rows, 0, 0, dq_scale, qcal_solo);
             next = fused || m < n
                        ? h_idx[m]
                        : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, cur_bias,
@@ -29250,8 +29404,10 @@ struct Model::Impl {
             }
             wp.seq[il] = wp.seq_b[il] = 0;
             if (wp.async && !host_free(l) && !away(il)) {
-                wp.seq[il] = reserve_lane(il, lane_pipe == 2 ? cut : 0);
-                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il);
+                // (MAYA_DS4_HALF_SHARE_STATS: a split window's requests tagged -2 / -1, first / second half)
+                const bool hs_tag = half_share_stats && wp.lane_cut;
+                wp.seq[il] = reserve_lane(il, hs_tag ? -2 : lane_pipe == 2 ? cut : 0);
+                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il, hs_tag ? -1 : 0);
             }
         }
     }
@@ -30616,6 +30772,18 @@ struct Model::Impl {
                              groups[0].ar.ar2 > 0 && groups[0].ar.pflags && !window_peer(devs[0], T * g.dim) &&
                              !lane_picks && !rh_mir() && devs[0].dma_st && devs[1].dma_st;
         if (wplan.multi_finish && gpu_trace.active) gpu_trace.mode = "finish";
+        wplan.eg_joint = eg_joint && wplan.lane_cut && wplan.nrow > 0 && !lane_active && pk.eg_layers > 0 &&
+                         wplan.nrow <= (int) eg_cap;
+        // (one decision for both ranks before dispatch; the front adds no collective, so a rank could even differ)
+        wplan.front_side = front_side && wplan.multi_finish && wplan.nrow > 0 && !gpu_trace.active && !prof_window &&
+                           !hc_side() && !hc_fuse && devs.size() == 2;
+        if (wplan.front_side) {
+            std::string fe;
+            wplan.front_side = front_setup(fe);
+        }
+#else
+        wplan.eg_joint = false;
+        wplan.front_side = false;
 #endif
         const double ht_run = hton ? now_ms() : 0;
         std::vector<std::string> errs(devs.size());
@@ -30737,6 +30905,67 @@ struct Model::Impl {
             d.sh_out -= row * dim;
         }
     };
+
+    // (MAYA_DS4_FRONT_SIDE) the second half's own attention-front outputs, swapped in for its front on the side
+    // stream and for its whole post, so they never alias the first half's buffers that the main stream uses beside
+    // it. The first half keeps the ordinary buffers. Restored on every way out.
+    struct FrontSet {
+        Dev& d;
+        bool on;
+        float *x, *qr, *kvr, *ckr, *cgr, *mix, *a_pre, *a_post, *a_comb, *qrd8;
+        int8_t* qrq8;
+        FrontSet(Dev& dev, bool swap)
+            : d(dev), on(swap), x(d.x), qr(d.qr), kvr(d.kvr), ckr(d.ckr), cgr(d.cgr), mix(d.mix), a_pre(d.a_pre),
+              a_post(d.a_post), a_comb(d.a_comb), qrd8(d.qrd8), qrq8(d.qrq8) {
+            if (!on) return;
+            d.x = d.fx_x, d.qr = d.fx_qr, d.kvr = d.fx_kvr, d.ckr = d.fx_ckr, d.cgr = d.fx_cgr, d.mix = d.fx_mix;
+            d.a_pre = d.fx_a_pre, d.a_post = d.fx_a_post, d.a_comb = d.fx_a_comb;
+            if (d.qrq8) d.qrq8 = d.fx_qrq8, d.qrd8 = d.fx_qrd8;
+        }
+        ~FrontSet() {
+            if (!on) return;
+            d.x = x, d.qr = qr, d.kvr = kvr, d.ckr = ckr, d.cgr = cgr, d.mix = mix;
+            d.a_pre = a_pre, d.a_post = a_post, d.a_comb = a_comb, d.qrd8 = qrd8, d.qrq8 = qrq8;
+        }
+    };
+    // (MAYA_DS4_FRONT_SIDE) the side stream, its events and counters, its mv scratch and the second set of buffers
+    // on every device, made once before a window dispatches (no collective in flight). false: the switch stays off
+    bool front_ready = false, front_failed = false;
+    bool front_setup(std::string& err) {
+        if (front_ready) return true;
+        if (front_failed || !pk.gguf) return false;
+        int cur = 0;
+        (void) cudaGetDevice(&cur);
+        bool ok = true;
+        const size_t W = kWin;
+        for (Dev& d : devs) {
+            if (!ok) break;
+            ok = cudaSetDevice(d.id) == cudaSuccess &&
+                 cudaStreamCreateWithFlags(&d.fr_st, cudaStreamNonBlocking) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&d.fr_done[0], cudaEventDisableTiming) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&d.fr_done[1], cudaEventDisableTiming) == cudaSuccess && gg::prepare(d.fr_st) &&
+                 dalloc(d, d.fr_cnt, 2 * W, err) && dalloc(d, d.fx_x, W * g.dim, err) &&
+                 dalloc(d, d.fx_qr, W * g.q_lora, err) && dalloc(d, d.fx_kvr, W * g.hd, err) &&
+                 dalloc(d, d.fx_ckr, W * g.hd, err) && dalloc(d, d.fx_cgr, W * g.hd, err) &&
+                 dalloc(d, d.fx_mix, W * 32, err) && dalloc(d, d.fx_a_pre, W * 8, err) &&
+                 dalloc(d, d.fx_a_post, W * 8, err) && dalloc(d, d.fx_a_comb, W * 64, err) &&
+                 (d.qrq8 == nullptr || (dalloc(d, d.fx_qrq8, W * g.q_lora, err) &&
+                                        dalloc(d, d.fx_qrd8, W * g.q_lora / 32, err)));
+        }
+        if (ok) ok = cudaDeviceSynchronize() == cudaSuccess;   // (the counters' zeroing done before first use)
+        (void) cudaSetDevice(cur);
+        if (!ok) {
+            (void) cudaGetLastError();
+            front_failed = true;
+            std::fprintf(stderr, "ds4: MAYA_DS4_FRONT_SIDE: side stream or buffers unavailable (%s) - stays off\n",
+                         err.c_str());
+            err.clear();
+            return false;
+        }
+        front_ready = true;
+        std::fprintf(stderr, "ds4: MAYA_DS4_FRONT_SIDE ready\n");
+        return true;
+    }
 
 #if !defined(MAYA_USE_HIP)
     // Only the post is a graph. Its producer publishes into the current
@@ -31012,10 +31241,13 @@ struct Model::Impl {
         init_pre(d.pre, T, s);
         if (tr) tr->mark(tr->events[1], s);
         x3::WinArgs pending[2];
+        // (MAYA_DS4_FRONT_SIDE) the layer whose front each side already queued on d.fr_st (-1: none)
+        int front_il[2] = {-1, -1};
         auto post_launch = [&](int il, int side, bool handoff) {
             const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
             const int64_t pos0 = wp.nrow ? wp.rpos[part.row] : p0 + part.row;
             LaneRows rows(d, part.row, D, H, topk_stride(), cand_stride());
+            FrontSet swap(d, wp.front_side && side == 1);   // (the second half: its own front buffers, every layer)
             if (!mi && !tap(d, il, part.n, err, part.row)) return false;
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Post], s);
 #if !defined(MAYA_USE_HIP)
@@ -31046,8 +31278,11 @@ struct Model::Impl {
 #endif
             // The previous combine has already enqueued its wait on dma_post[1-side].
             // This new recording gates its reduction, after our attention collective.
+            FrontCall fc;
+            fc.done = d.fr_done[side];
+            const bool fronted = wp.front_side && front_il[side] == il;
             if (!layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, &pending[side],
-                       handoff ? d.dma_post[1-side] : nullptr)) return false;
+                       handoff ? d.dma_post[1-side] : nullptr, fronted ? &fc : nullptr)) return false;
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
             return true;
         };
@@ -31101,10 +31336,27 @@ struct Model::Impl {
             cudaStream_t stream = wp.multi_finish ? d.dma_st : s;
             if (handoff) CK(cudaStreamWaitEvent(stream, d.dma_post[side], 0));
             float* out = pending[side].out;
-            window_allreduce(d, out, part.n * D, mi, groups[0].ar, stream);
+            // Fold the residual into the last AR2 summation. Keep a single
+            // collective generation even when allreduce_post falls back.
+            const auto& ag = groups[0].ar;
+            bool fused = false;
+            if (wp.multi_finish && multi_moe_post && ag.ar2 > 0 && !window_peer(d, part.n * D)) {
+                HcPost hp;
+                hp.res = d.h2 + r * H * D;
+                hp.post = d.f_post + r * 8;
+                hp.comb = d.f_comb + r * 64;
+                hp.dim = D;
+                hp.hc = H;
+                hp.out = d.h + r * H * D;
+                dma_add(d.id, 3, (size_t) part.n * D * sizeof(float) * (ag.nm - 1));
+                fused = allreduce_post(out, part.n * D, ag, mi, ++d.ar_seq, d.xcnt, stream, hp);
+            } else {
+                window_allreduce(d, out, part.n * D, mi, ag, stream);
+            }
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Reduced], stream);
-            hc_post(out, d.h2 + r * H * D, d.f_post + r * 8, d.f_comb + r * 64,
-                    D, H, part.n, d.h + r * H * D, stream);
+            if (!fused)
+                hc_post(out, d.h2 + r * H * D, d.f_post + r * 8, d.f_comb + r * 64,
+                        D, H, part.n, d.h + r * H * D, stream);
             if (wp.multi_finish) CK(cudaEventRecord(d.dma_done[side], stream));
             return true;
         };
@@ -31135,8 +31387,28 @@ struct Model::Impl {
             if (tr) tr->mark(m[ds4_trace::Done], s);
             return true;
         };
+        // (MAYA_DS4_FRONT_SIDE) side's rows for layer il are final when its queued reduction ends (dma_done): its
+        // front - Engram, HC, Q-A / KV - goes on d.fr_st now, beside the other half's routing and experts on st.
+        // Not on a DSpark tap layer (the tap reads the rows before Engram). No collective, no spin wait.
+        auto front = [&](int il, int side) {
+            front_il[side] = -1;
+            if (!wp.front_side || std::find(g.d_targets.begin(), g.d_targets.end(), il) != g.d_targets.end())
+                return true;
+            const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
+            const int64_t pos0 = wp.nrow ? wp.rpos[part.row] : p0 + part.row;
+            LaneRows rows(d, part.row, D, H, topk_stride(), cand_stride());
+            FrontSet swap(d, side == 1);
+            CK(cudaStreamWaitEvent(d.fr_st, d.dma_done[side], 0));
+            FrontCall fc;
+            fc.only = true;
+            fc.stream = d.fr_st;
+            if (!layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, nullptr, nullptr, &fc)) return false;
+            CK(cudaEventRecord(d.fr_done[side], d.fr_st));
+            front_il[side] = il;
+            return true;
+        };
         if (wp.multi_finish) {
-            if (!ds4_lane_pipe::run_overlapped(g.nl, post_launch, combine_side, reduce, join)) return false;
+            if (!ds4_lane_pipe::run_overlapped(g.nl, post_launch, combine_side, reduce, join, front)) return false;
         } else if (!ds4_lane_pipe::run(g.nl, post, finish)) return false;
         if (tr) tr->mark(tr->events[tr->events.size()-3], s);
         if (!head_rows_dev(di, T, err)) return false;
@@ -31758,12 +32030,10 @@ struct Model::Impl {
         }
         return true;
     }
-    bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err,
-                    const ds4_lane_pipe::Half* half = nullptr) {
+    bool attn_multi_kv(Layer& L0, int mi, const MaPlan& mp, cudaStream_t s, std::string& err) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
-        cudaStream_t s = d.st;
-        const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD, T = mp.T, ts = (int) topk_stride();
+        const int HD = g.hd, T = mp.T;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         RingRuns rr;
         rr.runs = mp.nrun;
@@ -31775,7 +32045,6 @@ struct Model::Impl {
             rr.e0[k] = u.e0;
             rr.T[k] = u.n;
         }
-        ring_to_ext_runs(rr, d.mext, g.win, HD, s);
         Finish fk;
         fk.w = l.kv_norm;
         fk.eps = g.eps;
@@ -31784,16 +32053,31 @@ struct Model::Impl {
         fk.quant = 1;
         fk.dst = d.mext;
         fk.dst_stride = HD;
-        FinishRows fr;
-        for (int t = 0; t < T; ++t) {
-            fr.pos[t] = mp.pos[t];
-            fr.dst[t] = mp.dst[t];
+        if (!multi_kv || l.mtp || !kv_rows_runs(rr, g.win, HD, d.kvr, fk, s)) {
+            ring_to_ext_runs(rr, d.mext, g.win, HD, s);
+            FinishRows fr;
+            for (int t = 0; t < T; ++t) {
+                fr.pos[t] = mp.pos[t];
+                fr.dst[t] = mp.dst[t];
+            }
+            if (!finish_rows(d.kvr, T, HD, HD, fk, fr, s)) {
+                err = "DS4_MULTI_ATTN: the KV rows' finish refused";
+                return false;
+            }
+            if (!l.mtp) ext_to_ring_runs(rr, d.mext, g.win, HD, s);
         }
-        if (!finish_rows(d.kvr, T, HD, HD, fk, fr, s)) {
-            err = "DS4_MULTI_ATTN: the KV rows' finish refused";
-            return false;
-        }
-        if (!l.mtp) ext_to_ring_runs(rr, d.mext, g.win, HD, s);
+        return true;
+    }
+    bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err,
+                    const ds4_lane_pipe::Half* half = nullptr, bool side_kv = false) {
+        Layer& l = member(L0, mi);
+        Dev& d = devs[(size_t) l.dev];
+        cudaStream_t s = d.st;
+        const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD, T = mp.T, ts = (int) topk_stride();
+        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        if (side_kv) {
+            CK(cudaStreamWaitEvent(s, d.ol_done, 0));
+        } else if (!attn_multi_kv(L0, mi, mp, s, err)) return false;
         AttnRows ar;
         AttnCkv ck;
         for (int t = 0; t < T; ++t) {
@@ -31974,13 +32258,21 @@ struct Model::Impl {
 
     // layer L0 for the window, as group member mi (its share of the heads, of the output projection and of the FFNs;
     // the partial sums all-reduced across the group)
+    // (MAYA_DS4_FRONT_SIDE) only: the front (Engram, the attention's HC mix / split / pre-norm and its Q-A / KV
+    // projection) on `stream`, then return; or done: that front already ran there - wait for `done` instead
+    struct FrontCall {
+        bool only = false;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t done = nullptr;
+    };
     bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err,
                const ds4_lane_pipe::Half* half = nullptr, x3::WinArgs* pending = nullptr,
-               cudaEvent_t after_attention_ar = nullptr) {
+               cudaEvent_t after_attention_ar = nullptr, const FrontCall* front = nullptr) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);
-        cudaStream_t s = d.st;
+        const bool f_only = front && front->only, f_skip = front && !front->only;
+        cudaStream_t s = f_only ? front->stream : d.st;
         const int nm = L0.nm;
         // (DS4_HC_FUSE: a decoded token's split and norm in one launch on st, so its mixes are not beside it; =2 a
         // window's rows too)
@@ -31989,10 +32281,15 @@ struct Model::Impl {
         // alter compressor backups or record events before the TP barrier.
         const bool dry = half && graphs::t_mode == graphs::Mode::kFill;
         const bool hs = hc_side() && !fuse;   // (the mixes on st2)
+        if (front && (fuse || hs || l.mtp || !half || graphs::t_mode != graphs::Mode::kEager || gpu_trace.active ||
+                      prof_window || (f_only && front->stream == nullptr) || (f_skip && front->done == nullptr))) {
+            err = "MAYA_DS4_FRONT_SIDE: a front outside its eligible layout";
+            return false;
+        }
         cudaStream_t hcs = hs ? d.st2 : s;
         const bool n8_mix = n8_hc && half && g.hc == 4 && T >= 2 && T <= 8 && T <= kWin;
         const bool ms = !fuse && (n8_mix || hc_mix_split_on(hs, T));   // (DS4_HC_MIX_SPLIT: hc_mix + hc_split in one launch)
-        unsigned* hcc = d.hc_cnt + (hs ? kWin : 0);         // (its counters: the stream's own)
+        unsigned* hcc = f_only ? d.fr_cnt : d.hc_cnt + (hs ? kWin : 0);   // (its counters: the stream's own)
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ag = groups[(size_t) L0.grp].ar;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
@@ -32014,22 +32311,40 @@ struct Model::Impl {
                                                           // queues, beside these streams: it may run beside this)
         prof_mark(d, 0);
         if (!trace_sub(l, half, -1, s, true)) return false;   // (GPU trace: this half's attention parts from here)
+        gg::PreQ8 xq8;
+        // (DS4_HC_MSN: the mix, split and norm below in one launch - fuse, so on st with no mix-split launch)
+        const bool msn = fuse && hc_msn_on && T <= kWin;
+        if (!f_skip) {   // (MAYA_DS4_FRONT_SIDE: the front, here or on the side stream - the same launches)
         // Engram
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
             const size_t per = (size_t) cols * (ehd + ehd / 32);
-            eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
-            uint8_t* src = h_eg + ((size_t) l.eg * eg_cap + (half ? half->row : 0)) * per;
-            for (int t = 0; !dry && t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
-                CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per, (size_t) cols * ehd,
-                                   cudaMemcpyHostToDevice, s));
-            uint8_t* sc = d.eg_rows + (size_t) T * cols * ehd;
-            for (int t = 0; !dry && t < T; ++t)
-                CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * ehd,
-                                   (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
-            engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
-            if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
-            engram_gate(d.h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
+            // (MAYA_DS4_EG_JOINT: the first half's launch covers the window's rows - each row's copy, dequant and
+            //  GEMV column as alone; the second half finds its rows in eg_kv and only gates)
+            const bool joint = half && wp.eg_joint && !dry;
+            const int rows = joint ? wp.nrow : T, r0 = joint ? 0 : (half ? half->row : 0);
+            if (!joint || half->row == 0) {
+                eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
+                uint8_t* src = h_eg + ((size_t) l.eg * eg_cap + r0) * per;
+                uint8_t* sc = d.eg_rows + (size_t) rows * cols * ehd;
+                if (joint) {   // the same bytes in the same places, two copies instead of two a row
+                    CK(cudaMemcpy2DAsync(d.eg_rows, (size_t) cols * ehd, src, per, (size_t) cols * ehd, (size_t) rows,
+                                         cudaMemcpyHostToDevice, s));
+                    CK(cudaMemcpy2DAsync(sc, (size_t) cols * (ehd / 32), src + (size_t) cols * ehd, per,
+                                         (size_t) cols * (ehd / 32), (size_t) rows, cudaMemcpyHostToDevice, s));
+                } else {
+                    for (int t = 0; !dry && t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
+                        CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per,
+                                           (size_t) cols * ehd, cudaMemcpyHostToDevice, s));
+                    for (int t = 0; !dry && t < T; ++t)
+                        CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * ehd,
+                                           (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
+                }
+                engram_dequant(d.eg_rows, sc, rows * cols, ehd, d.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
+                const x3::MvJob eg = job(l.eg_wkv, d.eg_x, d.eg_kv, rows, (size_t) cols * ehd, (size_t) (H + 1) * D);
+                if (!(f_only ? mv_s(s, {eg}, err) : mv(d, {eg}, err))) return false;
+            }
+            engram_gate(d.h, d.eg_kv + (joint ? (size_t) half->row * (H + 1) * D : 0), l.eg_w, H, D, T, g.eps, s);
         }
         if (!trace_sub(l, half, ds4_trace::SubEngram, s)) return false;
         // attention
@@ -32039,8 +32354,6 @@ struct Model::Impl {
             CK(cudaEventRecord(d.hc_go, s));
             CK(cudaStreamWaitEvent(d.st2, d.hc_go, 0));
         }
-        // (DS4_HC_MSN: the mix, split and norm below in one launch - fuse, so on st with no mix-split launch)
-        const bool msn = fuse && hc_msn_on && T <= kWin;
         if (msn) {
             HcMsn ma;
             ma.fn = l.hca_fn;
@@ -32054,7 +32367,6 @@ struct Model::Impl {
                          g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, hcs);
         else
             hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcs);
-        gg::PreQ8 xq8;
         if (fuse) {   // (d.xq8 / d.xd8 null without hc_q8: x alone)
             if (!msn)
                 hc_split_pre_norm(
@@ -32076,10 +32388,25 @@ struct Model::Impl {
         {
             x3::MvJob j[4];
             const int nj = attn_in_jobs(l, d.x, d.qr, d.kvr, d.ckr, d.cgr, T, j);
-            if (!mv_n(d, j, nj, err, fuse && hc_q8 ? &xq8 : nullptr)) return false;
+            if (!mv_n(d, j, nj, err, fuse && hc_q8 ? &xq8 : nullptr, s)) return false;
         }
+        }   // (the front)
+        if (f_only) return true;   // (the caller records its end on the side stream)
+        if (f_skip) CK(cudaStreamWaitEvent(s, front->done, 0));
         if (!trace_sub(l, half, ds4_trace::SubQa, s)) return false;   // (q_a + kv: one Q6_K call)
         if (ol) CK(cudaEventRecord(d.ol_go, s));   // (MAYA_DS4_ATTN_OL: the attention's inputs done, st2 may start)
+        // Eager triples: the two-run half has independent KV and Q buffers.
+        // Only the KV ring and its backups move to st2, after any HC work.
+        // The indexer and both ranks' collectives stay ordered on st.
+        const bool paired = hruns && wp.paired_attn && wp.paired_attn->first_row == half->row;
+        const bool paired_side = multi_kv_side && paired && wp.multi_finish && NHL > 0 && d.st2 &&
+                                 graphs::t_mode == graphs::Mode::kEager && !l.mtp;
+        if (paired_side) {
+            CK(cudaEventRecord(d.ol_go, s));
+            CK(cudaStreamWaitEvent(d.st2, d.ol_go, 0));
+            if (!attn_multi_kv(L0, mi, *wp.paired_attn, d.st2, err)) return false;
+            CK(cudaEventRecord(d.ol_done, d.st2));
+        }
         Finish fq;
         fq.w = l.q_norm;
         fq.eps = g.eps;
@@ -32093,6 +32420,14 @@ struct Model::Impl {
             qrp.d = d.qrd8;
             qrp.k = g.q_lora;
             qrp.rows = T;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            // Q-B is the only consumer of these INT8 rows. The indexer
+            // still reads the same normalized FP32 qr values.
+            qrp.qb_planes = qb_reuse && NHL > 0 && g.q_lora == 1280 &&
+                            l.wq_b.fmt == gg::kFmtGG && l.wq_b.gg_type == gg::iq::kQ6_KR &&
+                            gg::q8_batch() && q6r::x_planes.on();
+            fq.q8_planes = qrp.qb_planes;
+#endif
         }
         finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
         if (ol) CK(cudaEventRecord(d.ol_q, s));   // (MAYA_DS4_ATTN_OL: q's norm done, the indexer's i_wq_b may read)
@@ -32138,10 +32473,10 @@ struct Model::Impl {
         }
         prof_mark(d, 9);   // (DS4_PROF: the attention's input GEMVs, q's norm, wq_b and its rotation)
         if (!trace_sub(l, half, ds4_trace::SubProj, s)) return false;
-        if (hruns && wp.paired_attn && wp.paired_attn->first_row == half->row) {
+        if (paired) {
             // LaneRows already offsets topk/cand. Positions, backup rows and snapshots
             // still refer to the full window. This split has only one TP group.
-            if (!attn_multi(L0, mi, *wp.paired_attn, wp, err, half)) return false;
+            if (!attn_multi(L0, mi, *wp.paired_attn, wp, err, half, paired_side)) return false;
         } else if (hruns) {   // (DS4_MULTI_PIPE: the half's conversations a run each, as the multi step's loop below)
             const int* rs = wp.rseq + half->row;
             for (int t = 0, k = half->snapshot; t < T; ++k) {
@@ -32765,6 +33100,9 @@ struct Model::Impl {
         int q_offset = -1;   // DSpark order, independent of the trunk's physical row
         bool no_bonus = false;
         bool open = false;   // (its verdict not taken yet: verify_multi)
+        bool qcal = false;   // (MAYA_DS4_DSPARK_QCAL: its target lists come back with the prepared picks)
+        float qs0[kWin] = {};   // (... the scale each proposal row was drawn at)
+        std::vector<maya::ds4::QcalRow> qcal_rows;
     };
     std::vector<MRun> mruns;
     int pair_picks[kWin];   // survives per-slot rollback, logprobs and drafter seeding
@@ -32780,6 +33118,10 @@ struct Model::Impl {
         }
         r.q_offset = full && full->sampled() ? full->offset : -1;
         r.no_bonus = full && full->no_bonus();
+        r.qcal = qcal_on && r.q_offset >= 0 && d_specp != nullptr;
+        r.qcal_rows.clear();
+        for (int t = 0; t < kWin; ++t)
+            r.qs0[t] = full && t < FullDraft::kScales && full->qs[t] > 0.0f ? full->qs[t] : q_default();
         Dev& hd = devs[head_dev];
         CK(cudaSetDevice(hd.id));
         maya::kernels::SamplerParams sp;
@@ -32805,14 +33147,23 @@ struct Model::Impl {
             std::copy(drafts.begin(), drafts.end(), h_idx + 32 + base);
             CK(cudaMemcpyAsync(d_ints + 32 + base, h_idx + 32 + base, n * sizeof(int), cudaMemcpyHostToDevice, hd.st));
             const auto* q = r.q_offset < 0 ? nullptr : d_specq + r.q_offset;
+            auto* target = r.qcal ? d_specp + base : nullptr;
             if (r.no_bonus)
-                maya::kernels::sample_verify(lg, n, g.vocab, sp, q, d_ints + 32 + base, d_ints + 16 + base, hd.st, hr, h);
+                maya::kernels::sample_verify(lg, n, g.vocab, sp, q, d_ints + 32 + base, d_ints + 16 + base, hd.st, hr, h,
+                                             target);
             else
                 maya::kernels::sample_verify_window(lg, n, g.vocab, sp, q, q ? n : 0, d_ints + 32 + base,
-                                                    d_ints + 16 + base, hd.st, hr, h);
+                                                    d_ints + 16 + base, hd.st, hr, h, target);
         }
         if (i + 1 == (int) mruns.size()) {
             const int rows = base + r.n;
+            if (std::any_of(mruns.begin(), mruns.end(), [](const MRun& x) { return x.qcal; })) {
+                // (MAYA_DS4_DSPARK_QCAL: ~25 KB with the picks' own sync; read in verify_multi)
+                CK(cudaMemcpyAsync(h_specp, d_specp, (size_t) rows * sizeof(maya::kernels::SpecList),
+                                   cudaMemcpyDeviceToHost, hd.st));
+                CK(cudaMemcpyAsync(h_specq_cal, d_specq, (size_t) kWin * sizeof(maya::kernels::SpecList),
+                                   cudaMemcpyDeviceToHost, hd.st));
+            }
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, rows * sizeof(int), cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             std::copy_n(h_idx, rows, pair_picks);
@@ -33277,6 +33628,8 @@ struct Model::Impl {
             st.tokens += T;
             if (wp.lane_cut && n == 2) ++st.lane_pipe_pairs;
             if (wp.multi_finish) ++st.multi_finish_steps;
+            if (wp.front_side) ++st.front_side_steps;
+            if (wp.eg_joint) ++st.eg_joint_steps;
             if (wp.paired_attn) ++st.multi_pipe_attn_steps;
             if (wp.lane_cut && n > 2) ++st.multi_pipe_steps;
             if (wp.lane_cut) lane_finish(T, wp.rpos[0], wp, now_ms() - tl);
@@ -33347,6 +33700,13 @@ struct Model::Impl {
         if (r.prepared && !DS4_OPT15(CHECK)) {
             const int* result = pair_picks + r.r0;
             while (m < n && result[m] == drafts[m]) ++m;
+            // (MAYA_DS4_DSPARK_QCAL: the exact rule's prefix, before any FLy extension; a no-bonus run's last row is
+            //  verified as a proposal too)
+            if (r.qcal) {
+                int raw = m;
+                while (raw < offered && result[raw] == drafts[(size_t) raw]) ++raw;
+                qcal_collect(raw, offered, r.r0, r.q_offset, r.qs0, r.qcal_rows);
+            }
             if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, result, drafts.data(), temperature, lg, hd, q.toks, r.p0);
             next = result[m];
         } else if (temperature <= 0.0f) {
@@ -33914,7 +34274,9 @@ bool Model::marks_inside(int n, const std::vector<int64_t>& rel) const {
     return on && p.inner_cost(n, rel) <= p.chunk;
 }
 void Model::set_window_ok(bool ok) { p_->window_ok = ok; }
-void Model::engram_hint(int64_t at, const int* toks, int n) { p_->hint_tokens(at, toks, n); }
+void Model::engram_hint(int64_t at, const int* toks, int n, bool beside_decode) {
+    p_->hint_tokens(at, toks, n, beside_decode);
+}
 int Model::feed_unit() const { return p_->chunk > 0 ? std::max(p_->chunk, (int) p_->o.max_context) : kWin; }
 bool Model::feed_plan(int n, int logits_rows, int slot, FeedPlan& plan) {
     Impl& p = *p_;
@@ -34068,11 +34430,11 @@ bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string
     });
 }
 bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
-                   int& accepted, int& next, std::string& err, int point_tail) {
+                   int& accepted, int& next, std::string& err, int point_tail, bool strict_suffix) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
     return pool_guard(p, p0, false, err,
-                      [&] { return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, point_tail); });
+                      [&] { return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, point_tail, strict_suffix); });
 }
 int Model::verify_max() const { return kWin; }
 // A second prefill need not produce the same state. Restore the exact
@@ -34223,6 +34585,9 @@ bool Model::can_sample_drafts(float temperature) const {
 bool Model::can_extend_sampled() const {
     return p_->drafts_q && p_->verify_fused && p_->lookup_sampled && !p_->part_srv && !p_->part_link();
 }
+bool Model::can_extend_full() const {
+    return !p_->part_srv && !p_->part_link();
+}
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }
 int Model::vocab() const { return p_->g.vocab; }
@@ -34296,6 +34661,16 @@ bool Model::prepare_verify_multi(int i, const std::vector<int>& d, float t, floa
 bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed,
                          uint64_t counter, int& accepted, int& next, std::string& err) {
     return p_->verify_multi(i, d, t, tp, tk, mp, seed, counter, accepted, next, err);
+}
+void Model::set_qcal(bool on) { p_->qcal_on = on; }
+const std::vector<QcalRow>& Model::qcal_last(int i) const {
+    static const std::vector<QcalRow> none;
+    if (i < 0) return p_->qcal_solo;
+    return i < (int) p_->mruns.size() ? p_->mruns[(size_t) i].qcal_rows : none;
+}
+void Model::set_draft_scales(const float* scales, int n) {
+    std::fill(p_->solo_qs, p_->solo_qs + kWin, 0.0f);
+    for (int t = 0; scales && t < n && t < kWin; ++t) p_->solo_qs[t] = scales[t] > 0.0f ? scales[t] : 0.0f;
 }
 void Model::reset() {
     p_->reset();

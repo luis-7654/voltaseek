@@ -58,7 +58,7 @@ struct Finish {
     uint16_t* dst = nullptr;
     long long dst_stride = 0;
     int dst_f16 = 0;
-    int pad1_ = 0;
+    int q8_planes = 0;   // Q6_K_R: store the two 16-byte halves in separate planes
     uint8_t* pdst = nullptr;
     long long pdst_stride = 0;
     // (DS4_DECODE_TRIM 2) non-null: the values written to x also rounded to int8 as gguf mv rounds a Q8_0 job's input
@@ -365,6 +365,9 @@ struct RingRuns {
 };
 void ring_to_ext_runs(const RingRuns& r, uint16_t* ext, int n, int d, cudaStream_t s);
 void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cudaStream_t s);
+/// Fuse the three KV launches for disjoint, consecutive trunk runs. No launch
+/// on an unsupported layout. The drafter uses a different ring origin.
+bool kv_rows_runs(const RingRuns& r, int n, int d, float* x, const Finish& f, cudaStream_t s);
 /// (DS4_MULTI_ATTN) finish over the rows of several conversations: vector v is row v / f.vpp's, which takes the rope
 /// position pos[row] (f.pos and f.pos_step not read) and with f.dst writes to f.dst + (dst[row] f.vpp + v % f.vpp)
 /// f.dst_stride - each vector finish's own code.  No pdst, no q8 (false, nothing launched; also more than kWin rows)

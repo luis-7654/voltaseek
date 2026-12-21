@@ -6,6 +6,7 @@
 #include "ds4_pdl.cuh"
 #include "ds4_numerics.cuh"
 #include "ds4_q6k.cuh"
+#include "ds4_q6k_repack.hpp"
 #include "ds4_pool.hpp"
 
 #include <cuda_fp16.h>
@@ -406,7 +407,8 @@ __device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, i
             for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
             if (e >= len) continue;
             const float sc = am / 127.0f;
-            q[e] = (int8_t) (am > 0.0f ? __float2int_rn(r[j] / sc) : 0);
+            const int at = f.q8_planes ? q6r::x_index(len, e / 32, e & 31) : e;
+            q[at] = (int8_t) (am > 0.0f ? __float2int_rn(r[j] / sc) : 0);
             if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
         }
     }
@@ -3314,6 +3316,22 @@ __global__ void __launch_bounds__(kThreads) kv_rows_kernel(uint8_t* ring, uint16
     __syncthreads();   // (ext row n + r written before it is read)
     ext_row_to_ring(ext + (size_t) (n + r) * d, ring, p0, n, T, r, d, backup);
 }
+// Every block owns exactly the ring slot it may replace. p0-n+r and
+// p0+r coincide modulo n. No other run shares this conversation's ring.
+__global__ void __launch_bounds__(kThreads) kv_rows_runs_kernel(RingRuns rr, int n, int d, float* x, Finish f) {
+    pdl_wait();
+    pdl_trigger();
+    const int r = blockIdx.x, k = blockIdx.y;
+    uint16_t* ext = f.dst + (size_t) rr.e0[k] * d;
+    ring_row_to_ext(rr.ring[k], ext + (size_t) r * d, rr.p0[k] - n + r, n, d);
+    if (r >= rr.T[k]) return;
+    __syncthreads();
+    const int t = rr.e0[k] - k * n + r;   // packed inputs exclude the rings
+    uint16_t* dst = ext + (size_t) (n + r) * d;
+    finish_vec<false>(x + (size_t) t * d, d, f, (int) (rr.p0[k] + r), dst, t);
+    __syncthreads();
+    ext_row_to_ring(dst, rr.ring[k], rr.p0[k], n, rr.T[k], r, d, rr.bak[k]);
+}
 // (DS4_MULTI_ATTN) block (t, k): run k's row t (past its rows: nothing)
 __global__ void __launch_bounds__(kThreads) ext_to_ring_runs_kernel(const RingRuns rr, const uint16_t* __restrict__ ext,
                                                                     int n, int d) {
@@ -6112,6 +6130,19 @@ void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, c
 }
 void ring_to_ext_runs(const RingRuns& r, uint16_t* ext, int n, int d, cudaStream_t s) {
     if (r.runs > 0) pdl_launch(ring_to_ext_runs_kernel, dim3(n, r.runs), kThreads, 0, s, r, ext, n, d);
+}
+bool kv_rows_runs(const RingRuns& r, int n, int d, float* x, const Finish& f, cudaStream_t s) {
+    if (r.runs < 2 || r.runs > kWin || n < 1 || d < 1 || d % 32 || d > kFinMax * kThreads ||
+        !x || !f.dst || f.dst_stride != d || f.vpp != 1 || f.pdst || f.q8) return false;
+    int rows = 0;
+    for (int k = 0; k < r.runs; ++k) {
+        if (!r.ring[k] || r.p0[k] < 0 || r.T[k] < 1 || r.T[k] > n || r.e0[k] != k * n + rows) return false;
+        for (int j = 0; j < k; ++j) if (r.ring[j] == r.ring[k]) return false;
+        rows += r.T[k];
+    }
+    if (rows > kWin) return false;
+    pdl_launch(kv_rows_runs_kernel, dim3(n, r.runs), kThreads, 0, s, r, n, d, x, f);
+    return true;
 }
 void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cudaStream_t s) {
     if (d % 32 != 0) {

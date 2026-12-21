@@ -80,6 +80,62 @@ static void check_layout() {
     } while (std::next_permutation(perm.begin(), perm.end()));
 }
 
+static void check_prefixes() {
+    VerifyHistory easy, hard, fresh;
+    for (int i = 0; i < 31; ++i) {
+        easy.observe(5, 5);
+        hard.observe(5, 1);
+    }
+    assert(!hard.probe() && !easy.probe() && fresh.probe());
+    // The positions beyond a successful short verification are censored.
+    const float tail = hard.reach[2];
+    hard.observe(2, 2);
+    assert(hard.probe() && hard.reach[2] == tail);
+    hard.observe(5, 0);
+    VerifyHistory recovering = hard;
+    recovering.observe(2, 2);
+    recovering.observe(2, 2);
+    assert(!recovering.probe());
+    recovering.observe(2, 2);
+    assert(recovering.probe());
+    recovering.observe(5, 5);
+    assert(!recovering.probe() && recovering.reach[2] > hard.reach[2]);
+    const VerifyHistory* hist[3];
+    for (int n : {2, 3}) {
+        for (int code = 0; code < (n == 3 ? 27 : 9); ++code) {
+            for (unsigned turn = 0; turn < 3; ++turn) {
+                FullDraft original[3], runs[3];
+                int h = code;
+                for (int i = 0; i < n; ++i, h /= 3) {
+                    hist[i] = h % 3 == 0 ? &hard : h % 3 == 1 ? &easy : &fresh;
+                    original[i] = {(i + 1) % n, .7f, .9f, .01f, 20, 77u + i, 100u + i, 5};
+                }
+                assert(draft_layout(original, n, 5, 16, turn));
+                std::copy_n(original, n, runs);
+                plan_verify(runs, hist, n, 5, 16, turn);
+                int total = 0;
+                for (int i = 0; i < n; ++i) {
+                    const auto& d = runs[i];
+                    assert(original[i].count == 5 && d.offset == i * 5);
+                    assert(d.count >= 2 && d.count <= 5 && d.rows >= d.count && d.rows <= d.count + 1);
+                    assert(d.matches(original[i].seq, d.rows, d.count, 16, .7f, .9f, 20, .01f, 77u + i, 100u + i));
+                    if (hist[i] == &fresh) assert(d.count == 5);
+                    if (code == 0) assert(d.count == 2);
+                    if (code == (n == 3 ? 13 : 4)) assert(d.count == 5);
+                    check_tokens(d);
+                    total += d.rows;
+                }
+                assert(total <= 16);
+            }
+        }
+    }
+    FullDraft tails[3];
+    for (int i = 0; i < 3; ++i) tails[i].count = i ? 5 : 1, hist[i] = &hard;
+    assert(draft_layout(tails, 3, 5, 16, 0));
+    plan_verify(tails, hist, 3, 5, 16, 0);
+    assert(tails[0].count == 1 && tails[1].count == 5 && tails[2].count == 5);
+}
+
 int main() {
     for (int n = 1; n <= 8; ++n) {
         for (int left = n; left;) {
@@ -106,5 +162,6 @@ int main() {
     bad[0].count = 6;
     assert(!draft_layout(bad, 1, 5, 16, 0));
     check_layout();
+    check_prefixes();
     std::puts("ds4_full_draft_test: ok");
 }

@@ -102,6 +102,71 @@ static void overlapped(int layers) {
     }
 }
 
+// MAYA_DS4_FRONT_SIDE: a side's next attention front is offered right after
+// its reduction is queued and before its next post. Every (layer, side) gets
+// exactly one offer except both sides' first layer, and the collective order
+// does not change.
+static void overlapped_front(int layers) {
+    std::vector<int> reference, actual;
+    auto attention = [&](int l, int b) { reference.push_back(4*l + 2*b); return true; };
+    auto moe = [&](int l, int b) { reference.push_back(4*l + 2*b + 1); return true; };
+    REQUIRE(lp::run(layers, attention, moe));
+    int posted[2] = {-1,-1}, reduced[2] = {-1,-1}, joined[2] = {-1,-1}, fronted[2] = {0,0};
+    std::vector<int> offers(2 * layers, 0);
+    auto launch = [&](int l, int b, bool) {
+        // The front of this post, if any, was offered before it.
+        REQUIRE(l == 0 || fronted[b] == l);
+        actual.push_back(2*(2*l+b));
+        posted[b] = l;
+        return true;
+    };
+    auto combine = [&](int, int) { return true; };
+    auto reduce = [&](int l, int b, bool) {
+        actual.push_back(2*(2*l+b)+1);
+        reduced[b] = l;
+        return true;
+    };
+    auto join = [&](int l, int b) {
+        joined[b] = l;
+        return true;
+    };
+    auto front = [&](int l, int b) {
+        REQUIRE(l >= 1 && l < layers && reduced[b] == l-1 && posted[b] == l-1 && joined[b] <= l-2);
+        ++offers[2*l+b];
+        fronted[b] = l;
+        return true;
+    };
+    REQUIRE(lp::run_overlapped(layers, launch, combine, reduce, join, front));
+    REQUIRE(actual == reference);
+    for (int l = 0; l < layers; ++l)
+        for (int b = 0; b < 2; ++b) REQUIRE(offers[2*l+b] == (l ? 1 : 0));
+    // A refused front stops the traversal like any other step.
+    int calls = 0;
+    auto refuse = [&](int l, int b) { fronted[b] = l; return ++calls < 2; };
+    posted[0] = posted[1] = reduced[0] = reduced[1] = joined[0] = joined[1] = -1;
+    fronted[0] = fronted[1] = 0;
+    if (layers > 1) REQUIRE(!lp::run_overlapped(layers, launch, combine, reduce, join, refuse));
+}
+
+// MAYA_DS4_HALF_SHARE_STATS: distinct experts per half and those both halves use.
+static void half_share() {
+    lp::HalfShare h;
+    lp::HalfShare::Layer layer;
+    auto vram = [](int e) { return e % 2 == 0; };
+    const int k = 2, stride = 3;
+    const int a[] = {4, 5, -1, 4, 7, -1};    // rows {4,5}, {4,7}: VRAM 4; CPU 5, 7
+    const int b[] = {7, 8, -1, 9, 4, -1};    // rows {7,8}, {9,4}: VRAM 8, 4; CPU 7, 9
+    h.add(layer, false, 10, 16, 2, k, a, stride, vram);
+    h.add(layer, true, 12, 16, 2, k, b, stride, vram);   // not the request right after: ignored
+    REQUIRE(h.pairs == 0);
+    h.add(layer, false, 20, 16, 2, k, a, stride, vram);
+    h.add(layer, true, 21, 16, 2, k, b, stride, vram);
+    REQUIRE(h.pairs == 1 && h.vram[0] == 1 && h.cpu[0] == 2 && h.vram[1] == 2 && h.cpu[1] == 2);
+    REQUIRE(h.vram_both == 1 && h.cpu_both == 1);
+    h.add(layer, true, 22, 16, 2, k, b, stride, vram);   // a second half without a first: ignored
+    REQUIRE(h.pairs == 1);
+}
+
 static void balance_three() {
     // Enumerate all positive triples that fit in a verification window.
     for (int a = 1; a <= 14; ++a) for (int b = 1; a+b <= 15; ++b) for (int c = 1; a+b+c <= 16; ++c) {
@@ -515,6 +580,8 @@ int main() {
     slot_rates();
     balance_three();
     for (int n : {0, 1, 2, 40, 64}) overlapped(n);
+    for (int n : {0, 1, 2, 3, 40}) overlapped_front(n);
+    half_share();
     early_combine_test();
     multi_test();
     trace_test();

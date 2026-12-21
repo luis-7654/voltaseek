@@ -60,8 +60,36 @@ class MissingCounters(Exception):
     pass
 
 
+def stream_gaps(timestamps):
+    """Gaps between non-empty SSE deltas. One delta may contain several tokens."""
+    gaps = sorted((b - a) * 1000 for a, b in zip(timestamps, timestamps[1:]))
+    return dict(events=len(timestamps),
+                gap_max_ms=round(gaps[-1], 2) if gaps else None,
+                gap_p95_ms=round(gaps[(95 * len(gaps) - 1) // 100], 2) if gaps else None,
+                gaps_over_750ms=sum(ms > 750 for ms in gaps))
+
+
+def edit_code():
+    lines = ["def fields(record):", "    return {"]
+    lines += [f'        "field_{i:03d}": record.get("field_{i:03d}"),' for i in range(80)]
+    return "\n".join(lines + ["    }"])
+
+
+def edit_prompt():
+    return ("Return the entire Python function below, changing only the output key field_040 to "
+            "renamed_040. Preserve all other characters. Output only code.\n\n" + edit_code())
+
+
+def edit_exact(output):
+    expected = edit_code().replace('"field_040":', '"renamed_040":', 1)
+    return output.removesuffix("\n") == expected
+
+
 def request_counters(log, clients):
     anatomy = {}
+    lookup = {}
+    for m in re.finditer(r"ds4 serve: lookup rid=(\d+) ([^\r\n]+)", log):
+        lookup[int(m[1])] = {k: int(v) for k, v in re.findall(r"\b(ext_[a-z]+)=(\d+)", m[2])}
     for match in re.finditer(r"anatomy rid=(\d+) ((?:[a-z_]+=[\d.]+ )+)", log):
         anatomy[int(match[1])] = {k: float(v) for k, v in re.findall(r"([a-z_]+)=([\d.]+)", match[2])
                                   if k in ("rounds", "wall_ms", "cpu_lane_ms", "routing_wait_ms",
@@ -76,7 +104,7 @@ def request_counters(log, clients):
         request_ids.add(rid)
         reqs.append(dict(prompt=int(prompt), reused=int(reused), read=int(read), read_ms=int(read_ms), gen=int(gen), ms=int(ms),
                          tps=round(1000*gen/ms, 2) if ms else None, running=int(running), kept=int(kept), offered=int(offered),
-                         anatomy=anatomy.get(rid)))
+                         anatomy=anatomy.get(rid), lookup=lookup.get(rid)))
     if len(reqs) != clients:
         raise MissingCounters(f"expected {clients} request counters, found {len(reqs)}")
     if len(request_ids) != clients or request_ids != anatomy.keys():
@@ -84,7 +112,18 @@ def request_counters(log, clients):
     return reqs
 
 
+def step_stats(log, name):
+    return [dict((k, float(v)) for k, v in re.findall(r"([a-z0-9_]+)=([0-9.]+)", row))
+            for row in re.findall(r"ds4: " + re.escape(name) + r" [^\r\n]+", log)]
+
+
 def probe(a):
+    if a.edit and (a.code or a.think or a.prefill or a.stagger or a.clients != 1):
+        raise RuntimeError("--edit requires one client and no other prompt mode")
+    if a.stagger_tag and (a.stagger <= 0 or a.prefill or a.clients < 2):
+        raise RuntimeError("--stagger-tag requires a staggered group without --prefill")
+    if a.temperature is not None and not 0 <= a.temperature <= 2:
+        raise RuntimeError("--temperature must be between 0 and 2")
     if a.lines is not None and (a.lines < 1 or not a.prefill):
         raise RuntimeError("--lines requires a positive count and --prefill")
     key = Path(a.key_file).read_text().strip()
@@ -96,6 +135,8 @@ def probe(a):
         receipt = secrets.token_urlsafe(32)
         path = url + "/tllx/receipts/" + receipt
         prompt = (CODE if a.code else PROMPTS)[(i + a.offset) % len(PROMPTS)]
+        if a.edit:
+            prompt = edit_prompt()
         if a.think:
             prompt = [
                 "Design a thread-safe disk-backed task scheduler in Rust. Analyze races, starvation and crashes carefully, then supply a complete implementation with property tests.",
@@ -104,8 +145,11 @@ def probe(a):
             ][i]
         if a.stagger and i == a.clients - 1:
             prompt = ("Notes on rehearsal, tempo and dynamics. " * 480) + "\n" + prompt
+            if a.stagger_tag:
+                prompt = a.stagger_tag + "\n" + prompt
+        temperature = a.temperature if a.temperature is not None else (1.0 if a.think else 0)
         data = dict(model="TLLX/DeepSeek-V4.1-Flash-1214", stream=True,
-                    temperature=1.0 if a.think else 0, seed=4242 + i if a.think else 4242,
+                    temperature=temperature, seed=a.seed + i if a.think else a.seed,
                     reasoning_effort="high" if a.think else "none", max_tokens=a.tokens, messages=[dict(role="user", content=prompt)])
         if a.prefill:
             # Fresh leading tag keeps the body out of cross-arm prefix reuse.
@@ -129,7 +173,7 @@ def probe(a):
             if a.stagger and i == a.clients - 1:
                 time.sleep(a.stagger)
             start = time.monotonic()
-            first = None
+            timestamps = []
             with urllib.request.urlopen(req, timeout=150) as response:
                 for raw in response:
                     if not raw.startswith(b"data:"):
@@ -145,20 +189,23 @@ def probe(a):
                     ch = event["choices"][0]
                     delta = ch.get("delta") or {}
                     if delta.get("content") or delta.get("reasoning_content"):
-                        first = first or time.monotonic()
+                        timestamps.append(time.monotonic())
                     text.append(delta.get("content") or "")
                     thinking.append(delta.get("reasoning_content") or "")
                     probs.extend((ch.get("logprobs") or {}).get("content") or [])
                 else:
                     raise RuntimeError("incomplete stream")
-            if first is None:
+            if not timestamps:
                 raise RuntimeError("empty response")
             body = "".join(thinking) + "".join(text)
             if not body.strip() or "\x00" in body:
                 raise RuntimeError("empty or invalid stream")
             result = dict(client=i, reasoning_chars=sum(map(len, thinking)), answer_chars=sum(map(len, text)),
-                          ttft_ms=round((first-start)*1000), wall_ms=round((time.monotonic()-start)*1000),
+                          ttft_ms=round((timestamps[0]-start)*1000), wall_ms=round((time.monotonic()-start)*1000),
+                          **stream_gaps(timestamps),
                           output=fingerprint(["".join(thinking), "".join(text)]))
+            if a.edit:
+                result["edit_exact"] = edit_exact("".join(text))
             if a.parity:
                 if not probs or any(len(p.get("top_logprobs") or []) != 5 for p in probs):
                     raise RuntimeError("missing probabilities")
@@ -183,11 +230,10 @@ def probe(a):
     fair = [list(map(int, x)) for x in re.findall(
         r"ds4: draft_fair slot=(\d+) rounds=(\d+) probes=(\d+) committed=(\d+)", log)]
 
-    def stats(name):
-        return [dict((k, float(v)) for k,v in re.findall(r"([a-z0-9_]+)=([0-9.]+)", row))
-                for row in re.findall(r"ds4: "+name+r" [^\r\n]+", log)]
     trace = re.findall(r"ds4: gpu_trace step=[a-zA-Z0-9._=:+/ -]+", log)
-    print(json.dumps(dict(label=a.label, trace=trace, steps=stats("multi_stats"), slow=stats("slow_multi"),
+    print(json.dumps(dict(label=a.label, trace=trace, steps=step_stats(log, "multi_stats"),
+                          busy_reads=step_stats(log, "busy_read"),
+                          slow=step_stats(log, "slow_multi"), hints=step_stats(log, "decode_hint"),
                           clients=clients, requests=reqs, windows=windows, schedules=schedules, fair=fair)))
 
 
@@ -197,8 +243,12 @@ if __name__ == "__main__":
     parser.add_argument("--clients", type=int, choices=(1, 2, 3), required=True)
     parser.add_argument("--tokens", type=int, default=512)
     parser.add_argument("--stagger", type=float, default=0)
+    parser.add_argument("--stagger-tag", help="fresh prefix for the delayed client's long input")
+    parser.add_argument("--temperature", type=float, help="override the prompt mode's default sampling temperature")
+    parser.add_argument("--seed", type=int, default=4242, help="base sampling seed")
     parser.add_argument("--think", action="store_true")
     parser.add_argument("--code", action="store_true")
+    parser.add_argument("--edit", action="store_true", help="solo Python edit with a long reusable suffix")
     parser.add_argument("--offset", type=int, choices=(0, 1, 2), default=0)
     parser.add_argument("--prefill")
     parser.add_argument("--lines", type=int, help="prefill records per client, with a client-specific leading tag")

@@ -170,6 +170,57 @@ static float q6r_dot(const RSub& s, const int* xa, const int* xb) {
 }
 static int pow2(int n) { return n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : n <= 8 ? 8 : 16; }
 
+// Emulate the K=1280 four-row warp, including the two partial scatters
+// above eight columns. old_mv independently reads the original GGUF bytes.
+static void qb8_mv(const Job& b) {
+    for (int base = 0; base < b.n; base += 4) {
+        float acc[32][16] = {};
+        for (int lane = 0; lane < 32; ++lane) {
+            float odd[16] = {};
+            for (int step = 0; step < 5; ++step) {
+                const int kb = q6r::qb8_block(step, lane);
+                RSub sub;
+                q6r_load_dec(b, base + lane / 8, kb, sub);
+                for (int c = 0; c < b.ncol; ++c) {
+                    int xa[4], xb[4];
+                    float xd;
+                    xwords(b, c, kb, xa, xb, xd);
+                    float& a = acc[lane][c];
+                    const float v = std::fma(xd, q6r_dot(sub, xa, xb), step == 1 ? a : 0.0f);
+                    if (step <= 1) a = v;
+                    if (step == 2) a += v;
+                    if (step == 3) odd[c] = v;
+                    if (step == 4) a += odd[c] + v;
+                }
+            }
+        }
+        for (int first = 0; first < b.ncol; first += 8) {
+            const int width = std::min(8, b.ncol - first), count = pow2(width);
+            float v[32][8] = {};
+            for (int lane = 0; lane < 32; ++lane)
+                std::copy_n(acc[lane] + first, width, v[lane]);
+            for (int st = 0; st < 3; ++st) {
+                const int mask = 4 >> st, half = count >> (st + 1);
+                float next[32][8] = {};
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int peer = lane ^ mask;
+                    for (int i = 0; i < std::max(1, half); ++i) {
+                        const int keep = (lane & mask) ? i + half : i;
+                        const int sent = (peer & mask) ? i : i + half;
+                        next[lane][i] = v[lane][keep] + v[peer][sent];
+                    }
+                }
+                std::memcpy(v, next, sizeof(v));
+            }
+            for (int lane = 0; lane < 32; ++lane) {
+                const int row = base + lane / 8, col = (lane & 7) * count / 8;
+                if ((lane & (8 / count - 1)) == 0 && col < width)
+                    b.y[(first + col) * b.n + row] = epilogue(b, v[lane][0], row);
+            }
+        }
+    }
+}
+
 // q6r_kernel<NC, R, TAIL> for one warp (rows row0 .. row0 + R), lane by lane
 static void q6r_warp(const Job& b, int NC, int R, bool TAIL, int row0) {
     const int nr = std::min(R, b.n - row0), nsb = b.k / 32, ncol = b.ncol;
@@ -366,13 +417,17 @@ static bool dispatch_check() {
         jobs[0] = {114, 1280, width};
         jobs[1] = {114, 4096, width};
         if (!ok(1) || ok(2) != (width != 12 && width != 13)) return false;
+        if (!q6r::can_qb8(1, 1280, 16384, width) || q6r::can_qb8(2, 1280, 16384, width) ||
+            q6r::can_qb8(1, 4096, 16384, width) || q6r::can_qb8(1, 1280, 70, width)) return false;
     }
+    if (q6r::can_qb8(1, 1280, 0, 1) || q6r::can_qb8(1, 1280, 8, 0) || q6r::can_qb8(1, 1280, 8, 17)) return false;
     return true;
 }
 
 int main(int argc, char** argv) {
     if (!dispatch_check()) return 1;
-    const bool full = argc > 1 && std::strcmp(argv[1], "--full") == 0;   // (all rows of every shape: slow)
+    const bool full_qb = argc > 1 && std::strcmp(argv[1], "--full-qb") == 0;
+    const bool full = full_qb || (argc > 1 && std::strcmp(argv[1], "--full") == 0);
     std::mt19937_64 rng(20261219);
     struct Shape {
         const char* name;
@@ -386,10 +441,11 @@ int main(int argc, char** argv) {
                             // (not decode shapes: the general path's part step - 24 of 32 lanes - and the 16-tail, R = 2)
                             {"k768", 768, 1, {64}},
                             {"k1536", 1536, 1, {64}}};
-    long long checked = 0, planar = 0, halves = 0;
+    long long checked = 0, planar = 0, halves = 0, qb8 = 0;
     int fails = 0;
     for (const Shape& sh : shapes) {
         const int k = sh.k, nsb = k / 32;
+        if (full_qb && k != 1280) continue;
         const int fails0 = fails;
         const size_t ld = q6r::row_bytes(k);
         const int G = q6r::group_rows(k);
@@ -451,6 +507,15 @@ int main(int argc, char** argv) {
                         ++fails;
                     }
                     planar += y1.size();
+                    if (q6r::can_qb8(sh.jobs, k, n, B)) {
+                        std::fill(y1.begin(), y1.end(), std::nanf(""));
+                        qb8_mv(jp);
+                        if (std::memcmp(y0.data(), y1.data(), y0.size() * sizeof(float))) {
+                            std::printf("%s B=%d bias=%d: eight-lane Q-B differs\n", sh.name, B, withb);
+                            ++fails;
+                        }
+                        qb8 += y1.size();
+                    }
                     if (B > 8) continue;
                     // (a shape with a tail: TAIL (R fixed), then DS4_Q6K_REPACK_TAIL=0's general path, R = 1 / 2 / 4)
                     const bool tshape = (k / 32) % 32 == 8 || (k / 32) % 32 == 16;
@@ -489,7 +554,8 @@ int main(int argc, char** argv) {
                     fails > fails0 ? "FAIL" : "bit-identical (GEMV B=1..8 x bias/alpha, simple, f16 rows, round trip, ",
                     fails > fails0 ? "" : tsh ? "TAIL R=32/tail + tail off R=1/2/4)" : "R=1/2/4)");
     }
-    std::printf("%lld legacy, %lld plane outputs (B=1..16), %lld FP16 weights compared, %d failures\n",
-                checked, planar, halves, fails);
+    std::printf("%lld legacy, %lld plane outputs, %lld eight-lane Q-B (B=1..16), %lld FP16 weights compared, %d failures\n",
+                checked, planar, qb8, halves, fails);
+    if (full_qb && qb8 != 16384LL * 2 * (16 * 17 / 2)) return 2;
     return fails ? 1 : 0;
 }

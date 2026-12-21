@@ -40,19 +40,104 @@ struct Shape {
     int k, jobs, rows[4], inputs;
 };
 
+enum class Trial { planes, qb8, qb8_reused };
+
+template<class Run>
+static void compare(const Shape& sh, int width, cudaStream_t s, void* out, size_t bytes, Run run,
+                    Trial trial = Trial::planes);
+
+// Compare the Q-B consumer with an independently packed copy of the
+// ordinary Q8 rounding. The producer is checked in ds4_multi_attn_test.
+static void check_qb(const x3::MvJob& job, cudaStream_t s, bool qb8) {
+    const int k = job.m->k, count = k * job.ncol;
+    const size_t bytes = (size_t) job.m->n * job.ncol * sizeof(float);
+    int8_t* q;
+    float* d;
+    CU(cudaMalloc(&q, count));
+    CU(cudaMalloc(&d, count / 32 * sizeof(float)));
+    for (int i = 0; i < job.ncol; ++i)
+        gg::q8_round(job.xf + i * k, k, q + i * k, d + i * (k / 32), s);
+    std::vector<int8_t> plain(count), packed(count);
+    CU(cudaStreamSynchronize(s));
+    CU(cudaMemcpy(plain.data(), q, count, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < count; ++i)
+        packed[(i / k) * k + q6r::x_index(k, (i % k) / 32, i % 32)] = plain[i];
+    CU(cudaMemcpy(q, packed.data(), count, cudaMemcpyHostToDevice));
+    gg::PreQ8 pre{job.xf, q, d, k, job.ncol, true};
+    q6r::x_planes.live.store(1);
+    q6r::qb8.live.store(0);
+    std::vector<uint8_t> ref(bytes), result(bytes);
+    require(gg::mv(&job, 1, s), "Q-B reference refused");
+    CU(cudaStreamSynchronize(s));
+    CU(cudaMemcpy(ref.data(), job.y, bytes, cudaMemcpyDeviceToHost));
+    if (qb8) {
+        const Shape reused{"qb_reused", k, 1, {job.m->n}, 1};
+        compare(reused, job.ncol, s, job.y, bytes, [&]() {
+            require(gg::mv(&job, 1, s, &pre), "Q-B reuse refused");
+        }, Trial::qb8_reused);
+    }
+    q6r::qb8.live.store(qb8);
+    for (int mode : {0, 1, 2}) {
+        if (mode == 1) {   // mismatch: stale bytes must not be used
+            pre.x = job.xf + 1;
+            CU(cudaMemsetAsync(q, 0, count, s));
+        }
+        if (mode == 2) {
+            pre.x = job.xf;
+            q6r::x_planes.live.store(0);
+        }
+        CU(cudaMemsetAsync(job.y, 0xa5, bytes, s));
+        require(gg::mv(&job, 1, s, &pre), "Q-B reuse refused");
+        CU(cudaStreamSynchronize(s));
+        CU(cudaMemcpy(result.data(), job.y, bytes, cudaMemcpyDeviceToHost));
+        require(result == ref, "Q-B result changed");
+    }
+    CU(cudaFree(q));
+    CU(cudaFree(d));
+}
+
 static void reserve_check(size_t need = 0) {
     size_t f, t;
     CU(cudaMemGetInfo(&f, &t));
     require(f >= need + (300u << 20), "Insufficient VRAM for this shape and the 300 MiB reserve");
 }
 
+// A silent dispatch fallback would compare a kernel with itself. Also check
+// that only the fresh-input arm pays for a Q8 conversion.
+static void check_qb_graph(cudaGraph_t g, Trial trial, int arm, int rows, int width) {
+    size_t count = 0;
+    CU(cudaGraphGetNodes(g, nullptr, &count));
+    require(count == (trial == Trial::qb8_reused ? 1u : 2u), "Unexpected Q-B graph size");
+    cudaGraphNode_t nodes[2];
+    CU(cudaGraphGetNodes(g, nodes, &count));
+    int projections = 0;
+    for (size_t i = 0; i < count; ++i) {
+        cudaKernelNodeParams p{};
+        CU(cudaGraphKernelNodeGetParams(nodes[i], &p));
+        if (p.gridDim.x != (unsigned) rows / (arm ? 16 : 8) || p.blockDim.x != (arm ? 128u : 256u)) continue;
+        ++projections;
+        if (trial == Trial::qb8) {
+            cudaFuncAttributes attr{};
+            int blocks = 0;
+            CU(cudaFuncGetAttributes(&attr, p.func));
+            CU(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, p.func, p.blockDim.x, p.sharedMemBytes));
+            std::fprintf(stderr, "Q-B B=%d arm=%d regs=%d local_bytes=%zu max_warps_per_sm=%u\n",
+                         width, arm, attr.numRegs, attr.localSizeBytes, blocks * p.blockDim.x / 32);
+        }
+    }
+    require(projections == 1, "Q-B launch geometry differs from the selected arm");
+}
+
 template<class Run>
-static void compare(const Shape& sh, int width, cudaStream_t s, void* out, size_t bytes, Run run) {
-    const bool graph = width == 3;
+static void compare(const Shape& sh, int width, cudaStream_t s, void* out, size_t bytes, Run run, Trial trial) {
+    const bool qb8 = trial != Trial::planes;
+    const bool graph = width == 3;   // time the other widths on the eager multi-client path
+    const bool check_graph = graph || qb8;
     std::vector<uint8_t> ref(bytes), result(bytes);
     cudaGraphExec_t exec[2]{};
     auto select = [&](int arm) {
-        q6r::x_planes.live.store(width ? arm : 0);
+        q6r::x_planes.live.store(qb8 ? 1 : (width ? arm : 0));
+        q6r::qb8.live.store(qb8 ? arm : 0);
         q6r::f16_warp.live.store(width ? 0 : arm);
     };
     for (int arm : {0, 1}) {
@@ -60,13 +145,14 @@ static void compare(const Shape& sh, int width, cudaStream_t s, void* out, size_
         CU(cudaMemsetAsync(out, arm ? 0x5a : 0xa5, bytes, s));
         run();
         CU(cudaStreamSynchronize(s));
-        if (graph) {
+        if (check_graph) {
             std::vector<uint8_t> eager(bytes);
             CU(cudaMemcpy(eager.data(), out, bytes, cudaMemcpyDeviceToHost));
             cudaGraph_t g;
             CU(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
             run();
             CU(cudaStreamEndCapture(s, &g));
+            if (qb8) check_qb_graph(g, trial, arm, sh.rows[0], width);
             CU(cudaGraphInstantiate(&exec[arm], g, 0));
             CU(cudaGraphDestroy(g));
             CU(cudaMemsetAsync(out, arm ? 0x33 : 0xcc, bytes, s));
@@ -107,13 +193,14 @@ static void compare(const Shape& sh, int width, cudaStream_t s, void* out, size_
     }
     CU(cudaEventDestroy(start));
     CU(cudaEventDestroy(stop));
-    if (graph) for (auto instance : exec) CU(cudaGraphExecDestroy(instance));
+    if (check_graph) for (auto instance : exec) CU(cudaGraphExecDestroy(instance));
     std::fflush(stdout);
 }
 
 int main(int argc, char** argv) {
     const bool small = argc == 2 && std::strcmp(argv[1], "--compact") == 0;
-    require(argc == 1 || small, "usage: ds4_q6k_paths_bench [--compact]");
+    const bool qb8 = argc == 2 && std::strcmp(argv[1], "--qb8") == 0;
+    require(argc == 1 || small || qb8, "usage: ds4_q6k_paths_bench [--compact | --qb8]");
     int devices = 0;
     CU(cudaGetDeviceCount(&devices));
     require(devices == 1, "Select a single GPU with CUDA_VISIBLE_DEVICES");
@@ -122,6 +209,7 @@ int main(int argc, char** argv) {
     reserve_check(32u << 20);
     require(gg::prepare(s), "Cannot allocate GGUF scratch");
     gg::q8_mode(3);
+    require(!qb8 || gg::q8_batch(), "Q-B activation planes require Q8 batching");
     iq::q6k_repack_set(1);
     iq::q6k_repack_rows_set(1);
     iq::q6k_repack_tail_set(0);
@@ -133,6 +221,7 @@ int main(int argc, char** argv) {
     size_t decode = 0, prompt = 0;
     for (const auto& sh : shapes) {
         const int k = sh.k, rows = sh.rows[0] + sh.rows[1] + sh.rows[2] + sh.rows[3];
+        if (qb8 && k != 1280) continue;
         const size_t ld = q6r::row_bytes(k);
         const int fr = std::min(sh.rows[0], 1024);
         const size_t x_len = (size_t) sh.inputs * k * 16;
@@ -159,7 +248,7 @@ int main(int argc, char** argv) {
         auto expand = [&]() {
             require(iq::f16_rows(iq::kQ6_KR, dw, k, fr, (uint16_t*) out, k, s), "FP16 rows refused");
         };
-        if (&sh == shapes) {
+        if (&sh == shapes || qb8) {
             // Let the GPU leave its idle clock before the first timed shape.
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
             do {
@@ -167,9 +256,12 @@ int main(int argc, char** argv) {
                 CU(cudaStreamSynchronize(s));
             } while (std::chrono::steady_clock::now() < deadline);
         }
-        compare(sh, 0, s, out, (size_t) fr * k * 2, expand);
-        prompt += (size_t) fr * k;
+        if (!qb8) {
+            compare(sh, 0, s, out, (size_t) fr * k * 2, expand);
+            prompt += (size_t) fr * k;
+        }
         for (int width = 1; width <= 16; ++width) {
+            if (qb8) require(q6r::can_qb8(sh.jobs, k, rows, width), "Ineligible Q-B benchmark shape");
             x3::Mat mats[4]{};
             x3::MvJob jobs[4]{};
             int off = 0;
@@ -193,8 +285,9 @@ int main(int argc, char** argv) {
             }
             compare(sh, width, s, out, (size_t) rows * width * 4, [&]() {
                 require(gg::mv(jobs, sh.jobs, s), "GGUF quantization / GEMV refused");
-            });
-            decode += (size_t) rows * width;
+            }, qb8 ? Trial::qb8 : Trial::planes);
+            if (k == 1280 && sh.jobs == 1) check_qb(jobs[0], s, qb8);
+            decode += (size_t) rows * width * (qb8 ? 2 : 1);
         }
         CU(cudaFree(out));
         CU(cudaFree(dx));

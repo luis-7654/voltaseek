@@ -119,12 +119,24 @@ bool run(int layers, Post post, Finish finish) {
 // MoE reduction can overlap routing and experts without crossing another
 // collective. Both ranks still see exactly run()'s collective generations.
 // Join the residual before reusing the rows. The last B has no successor.
-template<class Launch, class Combine, class Reduce, class Join>
-bool run_overlapped(int layers, Launch launch, Combine combine, Reduce reduce, Join join) {
+//
+// Front (MAYA_DS4_FRONT_SIDE): right after a reduction is queued, the reduced
+// side's rows for its next layer are final once it ends. front(l, side) may
+// queue that side's next attention front on another stream; it runs beside
+// the current post's routing and experts. It never adds a collective.
+struct NoFront {
+    bool operator()(int, int) const { return true; }
+};
+template<class Launch, class Combine, class Reduce, class Join, class Front = NoFront>
+bool run_overlapped(int layers, Launch launch, Combine combine, Reduce reduce, Join join, Front front = {}) {
     auto post = [&](int l, int b) {
         const bool previous = l > 0 || b != 0;
         if (!launch(l, b, previous)) return false;
-        if (previous && !reduce(b ? l : l - 1, 1 - b, true)) return false;
+        if (previous) {
+            const int rl = b ? l : l - 1, rs = 1 - b;
+            if (!reduce(rl, rs, true)) return false;
+            if (rl + 1 < layers && !front(rl + 1, rs)) return false;
+        }
         return combine(l, b);
     };
     auto finish = [&](int l, int b) {
@@ -186,6 +198,47 @@ struct Sharing {
             entries += (a + b + cap - 1) / cap;
             split_entries += (a + cap - 1) / cap + (b + cap - 1) / cap;
         }
+    }
+};
+
+// MAYA_DS4_HALF_SHARE_STATS: the distinct experts each half of a split window
+// routes to in one layer and how many of them both halves use, separately for
+// VRAM and the CPU lane. A layer's first-half request is remembered with its
+// sequence number. The second half counts only against the request issued
+// right before it (the same window and layer). This bounds the weight reads a
+// grouping across the two halves could save.
+struct HalfShare {
+    struct Layer {
+        unsigned seq = 0;
+        std::vector<uint8_t> mark;   // 1: VRAM, 2: CPU lane, for the remembered first half
+    };
+    long long pairs = 0, vram[2] = {0, 0}, cpu[2] = {0, 0}, vram_both = 0, cpu_both = 0;
+
+    template<class InVram>
+    void add(Layer& layer, bool second, unsigned seq, int n_exp, int rows, int k, const int* ids, int stride,
+             InVram in_vram) {
+        if (n_exp <= 0 || rows <= 0) return;
+        std::vector<uint8_t> mine((size_t) n_exp, 0);
+        for (int t = 0; t < rows; ++t)
+            for (int i = 0; i < k; ++i) {
+                const int e = ids[t * stride + i];
+                if (e >= 0 && e < n_exp) mine[(size_t) e] = in_vram(e) ? 1 : 2;
+            }
+        if (!second) {
+            layer.seq = seq;
+            layer.mark = std::move(mine);
+            return;
+        }
+        const bool paired = layer.seq + 1 == seq && (int) layer.mark.size() == n_exp;
+        if (!paired) return;
+        ++pairs;
+        for (int e = 0; e < n_exp; ++e) {
+            const uint8_t a = layer.mark[(size_t) e], b = mine[(size_t) e];
+            if (a) ++(a == 1 ? vram[0] : cpu[0]);
+            if (b) ++(b == 1 ? vram[1] : cpu[1]);
+            if (a && b) ++(b == 1 ? vram_both : cpu_both);
+        }
+        layer.seq = 0;
     }
 };
 

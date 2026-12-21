@@ -13,7 +13,60 @@ does.  The cut used is the last such one."""
 from __future__ import annotations
 
 import bisect
+import hashlib
+import json
 import threading
+import time
+
+
+class PreflightIds:
+    """Single-use text encodings between a bridge preflight and a registered run.
+
+    Only the encoder's output is transferable. Never retain messages, receipts,
+    generation settings, image paths or a mutable list owned by another request.
+    """
+
+    def __init__(self, keep=4, ttl=10.0):
+        if keep < 1:
+            raise ValueError("preflight cache capacity must be positive")
+        self.keep, self.ttl = keep, ttl
+        self.entries = {}
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def key(boot, inputs, suffix):
+        # Preserve dict order: tool schemas and arguments can render in that order.
+        try:
+            data = json.dumps((inputs, suffix), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            return boot, hashlib.sha256(data.encode("utf-8")).digest()
+        except (ValueError, TypeError, RecursionError):
+            return None
+
+    def _expire(self, now):
+        # Called under the lock. Abandoned preflights should not sit behind active slots.
+        while self.entries:
+            oldest = next(iter(self.entries))
+            if self.entries[oldest][0] > now:
+                break
+            del self.entries[oldest]
+
+    def put(self, key, ids):
+        if key is None or len(ids) > 262144:
+            return
+        snapshot = tuple(ids)
+        with self.lock:
+            now = time.monotonic()
+            self._expire(now)
+            self.entries.pop(key, None)
+            if len(self.entries) >= self.keep:
+                self.entries.pop(next(iter(self.entries)))
+            self.entries[key] = now + self.ttl, snapshot
+
+    def take(self, key):
+        with self.lock:
+            self._expire(time.monotonic())
+            entry = self.entries.pop(key, None)
+        return list(entry[1]) if entry is not None else None
 
 
 def _common_prefix(a: str, b: str, block: int = 1 << 16) -> int:

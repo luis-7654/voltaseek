@@ -103,4 +103,20 @@ inline int fly_extend(int m, int n, const int* pick, const int* drafts, const Fl
     return m;
 }
 
+// A literal suffix is verified exactly even when the caller uses FLy
+// on the DSpark portion. Never use copied tokens as lookahead for FLy.
+template<class Defer>
+inline int verified_prefix(const int* picks, const int* drafts, int count, int fly_count, Defer defer,
+                           int* exact_prefix = nullptr) {
+    int kept = 0;
+    while (kept < count && picks[kept] == drafts[kept]) ++kept;
+    if (exact_prefix) *exact_prefix = kept;
+    if (kept < fly_count) {
+        kept = defer(kept, fly_count);
+        if (kept == fly_count)
+            while (kept < count && picks[kept] == drafts[kept]) ++kept;
+    }
+    return kept;
+}
+
 }  // namespace maya::ds4
