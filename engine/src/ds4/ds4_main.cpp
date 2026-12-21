@@ -678,6 +678,7 @@ struct SoloStats {
         long long routed = 0, routed_ds_off = 0, routed_ds_acc = 0;
         long long cut_ext = 0, cut_ext_off = 0, cut_ext_acc = 0;
         long long branches = 0, branch_wins = 0, branch_extra = 0;
+        long long widths[6] = {}, copied = 0, copy_kept = 0;
         double round_ms = 0, draft_ms = 0;
 
         void print(long long rid, const char* phase) const {
@@ -693,6 +694,9 @@ struct SoloStats {
             if (branches)
                 std::fprintf(stderr, "maya ds4 branches: rid=%lld phase=%s rounds=%lld wins=%lld extra=%lld\n",
                              rid, phase, branches, branch_wins, branch_extra);
+            if (widths[2] + widths[3] + widths[5] || copied)
+                std::fprintf(stderr, "maya ds4 solo plan: rid=%lld phase=%s n2=%lld n3=%lld n5=%lld "
+                             "copied=%lld kept=%lld\n", rid, phase, widths[2], widths[3], widths[5], copied, copy_kept);
         }
     } think, other;
     Phase* phase(bool thinking) {
@@ -807,13 +811,23 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             } else if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err,
                                  ext, ext > 0))
                 return false;
-            if (qcal.cal)
+            if (qcal.cal) {
+                const auto before = qcal.cal->rows;
                 for (const auto& row : m.qcal_last(-1)) qcal.cal->observe(row);
+                if (stats && before / 128 != qcal.cal->rows / 128)
+                    qcal.cal->print(qcal.apply ? "solo_apply" : "solo_measure");
+            }
             const int ds_acc = alternate.empty() ? std::min(accepted, ds_keep) : primary;
-            if (adaptive && ds_keep == cap)
+            if (adaptive && ds_keep == cap) {
+                if (stats) ++stats->widths[ds_keep];
                 solo_verify->observe(ds_keep, ds_acc, !ext && alternate.empty() && temperature <= 0 ? now_ms() - t0 : 0);
+            }
             if (ext) {
                 if (copy) copy->observe(ds_keep, ext, accepted);
+                if (copy && stats) {
+                    stats->copied += ext;
+                    stats->copy_kept += accepted - ds_acc;
+                }
                 lk->record_extension(ext, ds_keep, accepted);
                 if (stats && temperature > 0) {
                     ++stats->mixed_rounds;
@@ -3371,7 +3385,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n",
                              dc->text().c_str());
             if (lk && a.r.lookup != 0)
-                lookup_stats_line(a.r.rid, a.lkt, a.lk_blocked, full_suffix || lookup_cfg().per_slot != 0);
+                lookup_stats_line(a.r.rid, a.lkt, a.lk_blocked, full_suffix || solo_branch || lookup_cfg().per_slot != 0);
             prof_line(a.sd, se);   // DS4_PROF: this request's decode (the multi windows', as a single request's are)
             {   // the decode's anatomy by the host's own timers (always kept, no events): what the windows waited for -
                 // the CPU lane's experts, the routing sync, the drafter, the verify windows - per round, over the
@@ -5219,8 +5233,9 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
     // the chosen history, the next step's logits and the drafter's seed.
     const char* branch = ds4_env("DS4_SOLO_BRANCH");
     if (branch && !std::strcmp(branch, "1") && bench_rows < 0) {
-        if (N < 2 || n < 8 || !m.has_drafter() || m.verify_max() < 12) {
-            std::fprintf(stderr, "branch check requires --parallel 2 or more, --n >= 8 and DSpark\n");
+        if (N < 2 || n < 8 || !m.has_drafter() || m.verify_max() < 12 ||
+            m.max_context() - (int64_t) ids.size() < 6 + m.draft_block()) {
+            std::fprintf(stderr, "branch check requires --parallel 2 or more, --n >= 8 and space for DSpark\n");
             return 2;
         }
         const auto& ref = alone[0];
@@ -5249,7 +5264,7 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
                     return 1;
                 }
             }
-            if (kept != 5 || next != ref[6] || m.pos() != (int64_t) ids.size() + 6 ||
+            if (kept != 5 || next != ref[6] || m.pos() != (int64_t) ids.size() + 6 || m.tokens().size() < 6 ||
                 !std::equal(ref.begin(), ref.begin() + 6, m.tokens().end() - 6) ||
                 m.logprobs().size() != 6 || expected_lp.size() != 6) return 1;
             for (int t = 0; t < 6; ++t) {

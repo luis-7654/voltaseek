@@ -142,7 +142,8 @@ static void check_triplet_graph(cudaGraph_t g, const Shape& sh, int arm) {
         if (type != cudaGraphNodeTypeKernel) continue;
         cudaKernelNodeParams p{};
         CU(cudaGraphKernelNodeGetParams(node, &p));
-        if (p.gridDim.x != (unsigned) sh.rows[0] / (qb ? 16 : 8) || p.gridDim.y != (unsigned) sh.jobs ||
+        const unsigned tile = qb ? 16 : 8;
+        if (p.gridDim.x != ((unsigned) sh.rows[0] + tile - 1) / tile || p.gridDim.y != (unsigned) sh.jobs ||
             p.blockDim.x != (qb ? 128u : 256u)) continue;
         cudaFuncAttributes attr{};
         CU(cudaFuncGetAttributes(&attr, p.func));
@@ -247,12 +248,15 @@ int main(int argc, char** argv) {
     iq::q6k_repack_tail_set(0);
     const Shape shapes[] = {{"qa_kv", 5120, 2, {1280, 512}, 1}, {"qb", 1280, 1, {16384}, 1},
                             {"oa", 4096, 4, {1024, 1024, 1024, 1024}, 4}, {"ob", 4096, 1, {5120}, 1},
-                            {"engram", 6144, 1, {small ? 4096 : 25600}, 1}};
+                            {"engram", 6144, 1, {small ? 4096 : 25600}, 1},
+                            {"qb_partial", 1280, 1, {72}, 1}, {"qa_partial", 5120, 1, {70}, 1}};
     std::mt19937 rng(4711);
     std::printf("shape,rows0,B,launch,round,position,candidate,us\n");
     size_t decode = 0, prompt = 0;
     for (const auto& sh : shapes) {
         const int k = sh.k, rows = sh.rows[0] + sh.rows[1] + sh.rows[2] + sh.rows[3];
+        const bool partial = rows < 128;
+        if (partial && !triplet) continue;
         if (qb8 && k != 1280) continue;
         const size_t ld = q6r::row_bytes(k);
         const int fr = std::min(sh.rows[0], 1024);
@@ -313,7 +317,7 @@ int main(int argc, char** argv) {
                 job.ncol = width;
                 job.y = out + off * width;
                 job.y_cs = m.n;
-                if (width % 4 == 0) { job.alpha = 0.70710677f; job.bias = dx; }
+                if (width % 4 == 0 || partial) { job.alpha = 0.70710677f; job.bias = dx; }
                 off += m.n;
             }
             compare(sh, width, s, out, (size_t) rows * width * 4, [&]() {
