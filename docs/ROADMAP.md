@@ -31,13 +31,16 @@ On short reasoning requests with two / three clients the shared round took
 17.69 tok/s. Solo Python averaged 51.97 tok/s on a different continuation
 from the morning. The short trials leave the throughput targets open.
 
-1. Measure late arrivals and existing streams together. Nine of 90 shared
+1. Recheck CPU expert completion and GPU 0 arrival at the all-reduce
+   under sustained concurrency. The [short C profile](data/2026-12-21-profile-c/)
+   shows visible waits on GPU 0 that the Dec 19 solo result cannot predict.
+2. Measure late arrivals and existing streams together. Nine of 90 shared
    rounds took 47% of shared decode time during release. Correlate Engram
    waits with I/O latency. Isolate decode priority before reconsidering it.
-2. Use [20–30 paired prompts](WINDOW.md#paired-workloads-and-decode-rates)
+3. Use [20–30 paired prompts](WINDOW.md#paired-workloads-and-decode-rates)
    per setting, including solo reasoning, complete edits, and long agent
    turns with matched cache reuse. Check where the solo responses diverge.
-3. Measure bridge preflight reuse separately on warm agent turns. The
+4. Measure bridge preflight reuse separately on warm agent turns. The
    earlier cold reads alone do not measure the warm target.
 
 ## Status (Dec 19, 2026)

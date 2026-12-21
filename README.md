@@ -28,8 +28,9 @@ These December 2026 measurements used different workloads and routing settings.
 The early Maya build already included local CPU optimizations. Voltaseek decoded Python
 code in the solo test. The cold prompts were about 3,700 tokens for Maya and 2,510 for Voltaseek.
 
-The [latest V100 measurements](docs/data/2026-12-21-verify-prefix/) cover adaptive
-verification with concurrent users and explain how draft acceptance affected solo speed.
+The [adaptive verification results](docs/data/2026-12-21-verify-prefix/) explain how
+draft acceptance affected solo speed. The [latest GPU and CPU profile](docs/data/2026-12-21-profile-c/)
+covers Python and reasoning with one to three clients.
 
 ## How it works
 

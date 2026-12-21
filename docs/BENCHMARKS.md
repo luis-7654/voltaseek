@@ -2,6 +2,14 @@
 
 **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## Configuration C, Dec 21 · CPU and GPU trace
+
+[Raw trace, charts and method](data/2026-12-21-profile-c/). In three short
+reasoning runs with one, two and three clients, the visible wait for CPU
+results occupied 10.4%, 14.5% and 17.0% of the final GPU synchronization
+interval. Each run covered 32 steps at its requested concurrency. The
+report separates these percentages from full GPU times and CPU counters.
+
 ## Adaptive verification on two V100s, Dec 21
 
 [Raw counters, charts, limits and release checks](data/2026-12-21-verify-prefix/).

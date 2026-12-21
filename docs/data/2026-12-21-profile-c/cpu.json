@@ -1,0 +1,22 @@
+{
+  "title": "Exposed CPU wait on GPU 0",
+  "kind": "2 × V100",
+  "subtitle": "Full stream time per step · same build, different load · Dec 21",
+  "before": "One active client",
+  "after": "Three active clients",
+  "unit": " ms",
+  "decimals": 2,
+  "lower_is_better": true,
+  "rows": [
+    [
+      "Reasoning",
+      6.140234375,
+      14.57309375
+    ],
+    [
+      "Python",
+      4.162786486486486,
+      15.131938461538462
+    ]
+  ]
+}
