@@ -1,0 +1,14 @@
+{
+  "title": "Solo code edits",
+  "kind": "CPU simulation",
+  "subtitle": "Totals for 80 synthetic edits · fixed proposals · all 6,400 output tokens identical",
+  "before": "5 draft tokens",
+  "after": "5 drafts + up to 8 copied tokens",
+  "unit": "",
+  "decimals": 0,
+  "lower_is_better": true,
+  "rows": [
+    ["Decode rounds", 1134, 621],
+    ["Rows to verify", 6596, 6876]
+  ]
+}

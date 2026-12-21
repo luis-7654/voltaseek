@@ -1,0 +1,15 @@
+{
+  "title": "Tool request preparation",
+  "kind": "CPU benchmark",
+  "subtitle": "Median time to count and prepare a request · 24 trials per setting · mock engine",
+  "before": "Preflight reuse off",
+  "after": "Preflight reuse on",
+  "unit": " ms",
+  "decimals": 1,
+  "lower_is_better": true,
+  "rows": [
+    ["24,407 input tokens", 48.5406675, 40.297621],
+    ["61,767 input tokens", 90.7907265, 62.2099725],
+    ["99,127 input tokens", 156.512973, 98.191658]
+  ]
+}
