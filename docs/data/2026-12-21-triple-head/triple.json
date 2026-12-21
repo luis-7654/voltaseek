@@ -1,0 +1,42 @@
+{
+  "title": "Slowest of three active slots",
+  "kind": "2 × V100",
+  "subtitle": "Shared reasoning rounds only · one run per row · final control reused prompts",
+  "before": "first control",
+  "after": "indicated run",
+  "unit": " tok/s",
+  "decimals": 2,
+  "lower_is_better": false,
+  "rows": [
+    [
+      "Triple head",
+      15.319239632871092,
+      16.005693453814285
+    ],
+    [
+      "NUMA HQ",
+      15.319239632871092,
+      16.520163937487702
+    ],
+    [
+      "Q6_K triplet",
+      15.319239632871092,
+      14.995451851160237
+    ],
+    [
+      "IQ1x direct",
+      15.319239632871092,
+      15.076134479119554
+    ],
+    [
+      "IQ1x pair",
+      15.319239632871092,
+      15.859387390146399
+    ],
+    [
+      "Control again",
+      15.319239632871092,
+      16.3855693985366
+    ]
+  ]
+}

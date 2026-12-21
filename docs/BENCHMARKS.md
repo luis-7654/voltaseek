@@ -11,6 +11,12 @@ Keep solo tails, first-token delay and pauses separate. A short screen
 can reject an experiment. Use the [paired set](WINDOW.md#paired-workloads-and-decode-rates)
 to confirm gains.
 
+In the [Dec 21 screen](data/2026-12-21-triple-head/) the slowest slot
+reached 15.32 and 16.39 tok/s in the two controls. NUMA HQ reached
+16.52 tok/s. The compact head made 540 draws for 540 offers and reached
+16.01 tok/s. All seven complete five-second windows missed the target.
+The controls differed in prefix reuse. None of the trials went live.
+
 `MAYA_DS4_TRIPLE_HEAD=1` (default off) only affects three full five-token
 DSpark blocks with `DSPARK_FULL` and `VERIFY_PREFIX` enabled. All 15 rows
 still pass through the drafter layers. The preselected prefixes alone
@@ -28,6 +34,11 @@ top-five parity with FLy off, then measure reasoning with production
 sampling. See [the recorded baseline](data/2026-12-21-verify-prefix/).
 
 ## Solo decode experiments, Dec 21
+
+The [short solo trials](data/2026-12-21-triple-head/#one-request) found
+92 of 92 copied tokens accepted on a partial edit. The same 160 tokens
+took 11 rounds with copying and 27 in the control. Complete edits still
+need testing. The branch and QCAL counters did not confirm activity.
 
 The [configuration C traces](data/2026-12-21-profile-c/) motivated these
 experiments. All switches default to off. Startup reads the `MAYA_DS4_`

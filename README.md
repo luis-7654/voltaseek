@@ -31,6 +31,9 @@ code in the solo test. The cold prompts were about 3,700 tokens for Maya and 2,5
 The [adaptive verification results](docs/data/2026-12-21-verify-prefix/) explain how
 draft acceptance affected solo speed. The [latest GPU and CPU profile](docs/data/2026-12-21-profile-c/)
 covers Python and reasoning with one to three clients.
+In the [three-slot test](docs/data/2026-12-21-triple-head/), the slowest
+slot reached 15.00–16.52 tok/s across five experimental settings.
+No five-second interval reached 40 tok/s on all three slots.
 
 ## How it works
 

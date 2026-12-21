@@ -2,6 +2,11 @@
 
 Times in UTC, 2026.
 
+**Dec 21, 19:05 UTC.** [Screened ten switches](data/2026-12-21-triple-head/)
+on both V100s. No five-second interval reached 40 tok/s on all three
+slots. Copying accepted 92 of 92 tokens on one partial edit. The service
+reopened on configuration C after 11 min 31 s with all trials off.
+
 **Dec 21, 17:45 UTC.** [Profiled configuration C](data/2026-12-21-profile-c/)
 with separate host and GPU passes. The six short traces captured 210
 steps at the requested concurrency. CPU waits were visible on GPU 0,

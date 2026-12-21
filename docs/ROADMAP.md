@@ -32,6 +32,11 @@ On short reasoning requests with two / three clients the shared round took
 17.69 tok/s. Solo Python averaged 51.97 tok/s on a different continuation
 from the morning. The short trials leave the throughput targets open.
 
+The [ten-switch screen](data/2026-12-21-triple-head/) left production
+unchanged. The slowest of three active slots peaked at 16.52 tok/s with
+NUMA HQ. The last control reached 16.39 tok/s. Retest NUMA with matched
+cache state and check suffix copying on complete edits.
+
 1. Recheck CPU expert completion and GPU 0 arrival at the all-reduce
    under sustained concurrency. The [short C profile](data/2026-12-21-profile-c/)
    shows visible waits on GPU 0 that the Dec 19 solo result cannot predict.
