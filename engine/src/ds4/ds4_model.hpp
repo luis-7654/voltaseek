@@ -295,6 +295,11 @@ public:
     /// Local sampler can verify point proposals after the full sampled prefix.
     bool can_extend_sampled() const;
     bool can_extend_full() const;
+    /// Two greedy paths in one multi-window pass. The caller owns the
+    /// only active request and must supply a vacant, uncached sequence.
+    bool can_branch(int spare) const;
+    bool verify_branch(int spare, int y, const std::vector<int>& primary, const std::vector<int>& alternate,
+                       int& primary_kept, int& accepted, int& next, std::string& err);
 
     /// The parallel scheduler permits cross-chunk windows only while this prompt reads alone.
     void set_window_ok(bool ok);

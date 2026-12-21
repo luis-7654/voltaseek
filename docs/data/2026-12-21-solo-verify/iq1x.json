@@ -1,0 +1,27 @@
+{
+  "title": "IQ1x gate and up",
+  "kind": "CPU microbenchmark",
+  "subtitle": "Broadwell AVX2 · one thread · median of four run medians · lower is better",
+  "before": "Packed separately",
+  "after": "Direct (1) or shared (2–3)",
+  "unit": " ns/block",
+  "decimals": 2,
+  "lower_is_better": true,
+  "rows": [
+    [
+      "1 token per expert",
+      11.6395,
+      11.461
+    ],
+    [
+      "2 tokens per expert",
+      18.8955,
+      20.0685
+    ],
+    [
+      "3 tokens per expert",
+      24.704,
+      27.5365
+    ]
+  ]
+}

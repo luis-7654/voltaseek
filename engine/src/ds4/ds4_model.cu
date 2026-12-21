@@ -13,6 +13,7 @@
 #include "ds4_opt15.hpp"
 #include "ds4_model.hpp"
 #include "ds4_iq_stats.hpp"
+#include "ds4_numa_quant.hpp"
 #include "ds4_lane_pipe.hpp"
 #include "ds4_multi_graphs.hpp"
 #include "ds4_adaptive.hpp"
@@ -2065,6 +2066,7 @@ struct Model::Impl {
     };
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
     int sq_bound = 0;
+    bool branch_broken = false;
     std::vector<int> sq_base;
     std::vector<int> mrows;      // the last multi step's rows' conversations (sample_multi)
     std::vector<uint32_t> prof;       // [nl][n_exp] routed-expert hits
@@ -2270,6 +2272,7 @@ struct Model::Impl {
     int multi_graphs = ds4_multi_graphs::env_mode();
     ds4_multi_graphs::Seen multi_seen;
     bool solo_graph_reuse = lane_flag("DS4_SOLO_GRAPH_REUSE");
+    bool solo_graph_hot = lane_flag("DS4_SOLO_GRAPH_HOT");
     ds4_multi_graphs::SoloReuse solo_history;
     // DS4_MULTI_PIPE / TLLX_LIVE_multi_pipe=1 (off by default): a step of three or more conversations through the TP2
     // pipeline too, cut at the most even conversation boundary (ds4_lane_pipe::cut_multi); its split windows run
@@ -2978,6 +2981,7 @@ struct Model::Impl {
         bool sv2_new = lane_flag("DS4_SPARSE_V2");   // (w7sparse: TLLX_LIVE_sparse_v2)
         bool combine_new = lane_flag("DS4_LANE_COMBINE_SIDE");
         bool reuse_new = lane_flag("DS4_SOLO_GRAPH_REUSE");
+        bool hot_solo_new = lane_flag("DS4_SOLO_GRAPH_HOT");
         bool multi_finish_new = lane_flag("DS4_MULTI_FINISH");
         bool multi_balance_new = lane_flag("DS4_MULTI_BALANCE");
         bool pipe_attn_new = lane_flag("DS4_MULTI_PIPE_ATTN");
@@ -3153,6 +3157,8 @@ struct Model::Impl {
                 combine_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_solo_graph_reuse") == 0)
                 reuse_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_solo_graph_hot") == 0)
+                hot_solo_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_finish") == 0)
                 multi_finish_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_balance") == 0)
@@ -3222,6 +3228,7 @@ struct Model::Impl {
         const bool old_planes = q6r::x_planes.on(), old_warp = q6r::f16_warp.on(), old_qb8 = q6r::qb8.on();
         q6r::x_planes.live.store(iq_override("DS4_Q6K_X_PLANES"), std::memory_order_relaxed);
         q6r::qb8.live.store(iq_override("DS4_Q6K_QB8"), std::memory_order_relaxed);
+        q6r::triplet.live.store(iq_override("DS4_Q6K_TRIPLET"), std::memory_order_relaxed);
         if (old_qb8 != q6r::qb8.on())
             std::fprintf(stderr, "ds4: DS4_Q6K_QB8=%d\n", int(q6r::qb8.on()));
         q6r::f16_warp.live.store(iq_override("DS4_Q6K_F16_WARP"), std::memory_order_relaxed);
@@ -3388,6 +3395,7 @@ struct Model::Impl {
             if (solo_graph_reuse != reuse_new)
                 std::fprintf(stderr, "ds4: TLLX_LIVE_solo_graph_reuse=%d\n", int(reuse_new));
             solo_graph_reuse = reuse_new;
+            solo_graph_hot = hot_solo_new;
             solo_history.clear();   // the split key includes the live-tune generation
             const bool mp = mp_new >= 0 ? mp_new != 0 : multi_pipe_env();
             if (mp != multi_pipe) std::fprintf(stderr, "ds4: TLLX_LIVE_multi_pipe=%d\n", int(mp));
@@ -4128,7 +4136,7 @@ struct Model::Impl {
     // allocation, a bad argument - is not one.  The helper is not asked: an error there already hands its picks to the
     // CPU lane (helper_dead) and the layer devices go on
     bool broken() {
-        if (lend_broken || front_dead) return true;
+        if (lend_broken || front_dead || branch_broken) return true;
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         // A timed-out peer collective can leave valid GPU streams but invalid model state.
         // Its error stays set for this process, so reset cannot make a later request safe.
@@ -16610,6 +16618,9 @@ struct Model::Impl {
         for (int j = 0; j < ne; ++j) fc[j].gu.store(0, std::memory_order_relaxed), fc[j].q.store(0, std::memory_order_relaxed);
         std::function<void(int)> f[4];
         const int xq_n = xq_tickets ? nq : 0;   // (the rows' own tickets ahead of the wave, DS4_LANE_XQ)
+        static const bool numa_hq = lane_flag("DS4_NUMA_HQ");
+        const int blocks = fm.d_blk > 0 && fm.d_blk_bytes && FF % fm.d_blk == 0 ? FF / fm.d_blk : 0;
+        const int writers = numa_hq && NH > 1 && blocks >= NH ? NH : 1;
         const int tickets = xq_n + J0 + ne + J2;
         if (sample) sample->reserve_rows(NH, tickets);
         // Compile the ordinary path without per-ticket branches or clock reads.
@@ -16645,20 +16656,32 @@ struct Model::Impl {
                     return;
                 }
                 j -= J0;
-                if (j < ne) {   // (the entry's h quantized once, node 0's pool alone: the serial loop's one entry)
-                    if (X == 0) {
+                if (j < ne) {
+                    if (X < writers) {
                         if constexpr (decltype(timed)::value) rec->begin(ds4_iq_stats::HQ);
                         flow_until(fc[j].gu, NH * GB);
                         if constexpr (decltype(timed)::value) rec->run();
-                        step1(j);
+                        if (writers == 1) {
+                            step1(j);
+                        } else {
+                            const auto band = quant_band(blocks, writers, X);
+                            const Ent& en = ents[(size_t) (ord ? ord[j] : j)];
+                            for (int i = 0; i < en.n; ++i) {
+                                const int slot = en.slot0 + i;
+                                gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) slot * FF + band.first * fm.d_blk,
+                                                 band.count * fm.d_blk, aq + (size_t) (kWin + slot) * E * 4 +
+                                                     (size_t) band.first * fm.d_blk_bytes);
+                            }
+                        }
                         if constexpr (decltype(timed)::value) rec->done();
-                        fc[j].q.store(1, std::memory_order_release);
+                        if (writers == 1) fc[j].q.store(1, std::memory_order_release);
+                        else fc[j].q.fetch_add(1, std::memory_order_acq_rel);
                     }
                     return;
                 }
                 j -= ne;   // (a down job: its entry's h quantized, which took its gate / up jobs all done)
                 if constexpr (decltype(timed)::value) rec->begin(ds4_iq_stats::DOWN);
-                flow_until(fc[j / DB].q, 1);
+                flow_until(fc[j / DB].q, writers);
                 if constexpr (decltype(timed)::value) rec->run();
                 step2(X, j);
                 if constexpr (decltype(timed)::value) rec->done();
@@ -31123,15 +31146,19 @@ struct Model::Impl {
         if (!hit) {
             // A solo miss can run the same split eagerly. Keep pipefill on
             // hits, including after a skipped capture. Never change multi admission.
-            if (solo_graph_reuse && !wp.nrow && lane_pf_ok() && gwins.size() >= (size_t) wins_max()) {
-                GraphWin* spare = solo_history.spare(gwins, key.tune, lane_active);
-                if (spare && !spare->mem.empty()) {
-                    ++st.lane_graph_evictions;
-                    drop_graph(*spare);   // new_graph will use the empty bucket
-                }
-                if (!solo_history.admit(key, spare == nullptr)) {
+            if ((solo_graph_reuse || solo_graph_hot) && !wp.nrow && lane_pf_ok()) {
+                const bool full = gwins.size() >= (size_t) wins_max();
+                GraphWin* spare = full ? solo_history.spare(gwins, key.tune, lane_active) : nullptr;
+                if (!solo_history.capture(key, full && !spare, solo_graph_hot)) {
                     lane_skip = true;
                     return nullptr;
+                }
+                // LANE_HOT applies its own four-split quota in new_graph.
+                if (solo_graph_hot && full && !spare && !lane_hot)
+                    spare = solo_history.victim(gwins, graph_clock, lane_active);
+                if (spare && !spare->mem.empty()) {
+                    ++st.lane_graph_evictions;
+                    drop_graph(*spare);
                 }
             }
             if (wp.nrow && multi_graphs == ds4_multi_graphs::kSeen) {   // (DS4_MULTI_GRAPHS=2: a shape that came back,
@@ -33697,7 +33724,7 @@ struct Model::Impl {
     // rows from the backups at its rows, its compressors from its snapshot and its kept rows) and its drafter rings
     // seeded with the kept rows' taps.  drafts: run i's tokens after y (its rows - 1 of them)
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
-                      uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err) {
+                      uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, bool alternate = false) {
         if (i < 0 || i >= (int) mruns.size() || !mruns[(size_t) i].open) {
             err = "verify_multi: no verify window " + std::to_string(i);
             return false;
@@ -33742,7 +33769,8 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd, q.toks, r.p0);
+            if (!alternate && fly_cfg().window > 0 && m < n)
+                m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd, q.toks, r.p0);
             next = h_idx[m];
         } else {   // Check prepared DSpark with its own q. Legacy argmax uses points.
             maya::kernels::SamplerParams sp;
@@ -33818,6 +33846,7 @@ struct Model::Impl {
         seq_unpark();
         if (!ok) return false;
         accepted = m;   // prefix before next, including for a no-bonus run
+        if (alternate) return true;   // keep the DSpark counters about the primary only
         const int kept = FullDraft::kept(r.no_bonus, r.n, m, next, drafts.data());
         st.drafts_offered += offered;
         st.drafts_accepted += kept;
@@ -33825,6 +33854,102 @@ struct Model::Impl {
             ++st.draft_reached[k];
             if (k < kept) ++st.draft_kept[k];
         }
+        return true;
+    }
+
+    // D2D copies keep captured graph pointers and checkpoint ownership
+    // stable. On promotion the old compressed prefix is already identical.
+    bool branch_cache(int from, int to, int64_t begin, int64_t end, std::string& err) {
+        const auto& a = sqs[(size_t) from];
+        const auto& b = sqs[(size_t) to];
+        for (size_t di = 0; di < devs.size(); ++di) {
+            Dev& d = devs[di];
+            CK(cudaSetDevice(d.id));
+            for (size_t i = 0; i < L.size(); ++i)
+                for (int m = 0; m < L[i].nm; ++m) {
+                    Layer& l = member(L[i], m);
+                    if (l.dev != (int) di) continue;
+                    const size_t k = (size_t) sq_base[i] + m;
+                    CK(cudaMemcpyAsync(b.win[k], a.win[k], (size_t) g.win * win_rb(), cudaMemcpyDeviceToDevice, d.st));
+                    const size_t bytes = (size_t) l.ratio * g.hd * sizeof(float);
+                    if (a.c_kv[k])
+                        CK(cudaMemcpyAsync(b.c_kv[k], a.c_kv[k], bytes, cudaMemcpyDeviceToDevice, d.st));
+                    if (a.c_score[k])
+                        CK(cudaMemcpyAsync(b.c_score[k], a.c_score[k], bytes, cudaMemcpyDeviceToDevice, d.st));
+                }
+            for (size_t j = 0; j < srcs.size(); ++j) {
+                const int ratio = std::max(1, srcs[j].ratio);
+                const size_t first = begin / ratio, count = end / ratio - first;
+                if (!count) continue;
+                if (a.ckv[j][di])
+                    CK(cudaMemcpyAsync(b.ckv[j][di] + first * ckv_rb(), a.ckv[j][di] + first * ckv_rb(),
+                                       count * ckv_rb(), cudaMemcpyDeviceToDevice, d.st));
+                if (a.ik[j][di])
+                    CK(cudaMemcpyAsync(b.ik[j][di] + first * ik_rb(), a.ik[j][di] + first * ik_rb(),
+                                       count * ik_rb(), cudaMemcpyDeviceToDevice, d.st));
+            }
+        }
+        for (Dev& d : devs) {
+            CK(cudaSetDevice(d.id));
+            CK(cudaStreamSynchronize(d.st));
+        }
+        return true;
+    }
+
+    bool can_branch(int spare) const {
+        if (spare < 0 || spare >= (int) sqs.size() || spare == sq_bound || branch_broken ||
+            part_srv || part_link() || !abl_on.empty() || !spec_bufs() || drafts_q) return false;
+        const auto& q = sqs[(size_t) spare];
+        return !q.pos && !q.slot_held && q.toks.empty() && q.ctoks.empty() && q.mk.empty() &&
+               q.ck[0].pos < 0 && q.ck[1].pos < 0 && q.ck[2].pos < 0;
+    }
+
+    bool verify_branch(int spare, int y, const std::vector<int>& primary, const std::vector<int>& alternate,
+                       int& primary_kept, int& accepted, int& next, std::string& err) {
+        if (!can_branch(spare) || primary.empty() || alternate.empty() || primary.size() + alternate.size() + 2 > kWin) {
+            err = "invalid solo branch";
+            return false;
+        }
+        // A failed copy can leave rings partially overwritten. Prevent any
+        // further request from observing such state, even on a healthy GPU.
+        branch_broken = true;
+        const double start = now_ms();
+        const int64_t base = pos;
+        const int seq[2] = {sq_bound, spare};
+        if (!branch_cache(seq[0], spare, 0, base, err)) return false;
+        SeqState& q = sqs[(size_t) spare];
+        q.toks = toks;
+        q.ctoks = ctoks;
+        q.pos = pos;
+        q.swa = swa;
+        std::vector<int> a{y}, b{y};
+        a.insert(a.end(), primary.begin(), primary.end());
+        b.insert(b.end(), alternate.begin(), alternate.end());
+        const int* ids[] = {a.data(), b.data()};
+        const int lengths[] = {(int) a.size(), (int) b.size()};
+        if (!step_runs(seq, ids, lengths, 2, true, err)) return false;
+        if (!verify_multi(0, primary, 0, 1, 0, 0, 0, 0, primary_kept, next, err)) return false;
+        auto primary_lp = std::move(lp_rows);
+        int other = 0, bonus = -1;
+        if (!verify_multi(1, alternate, 0, 1, 0, 0, 0, 0, other, bonus, err, true)) return false;
+        accepted = primary_kept;
+        if (prefer_alternative(primary, primary_kept, next, alternate, other)) {
+            if (!branch_cache(spare, seq[0], base, q.pos, err)) return false;
+            pos = q.pos;
+            toks.swap(q.toks);
+            ctoks.swap(q.ctoks);
+            swa.swap(q.swa);
+            accepted = other;
+            next = bonus;
+        } else {
+            lp_rows = std::move(primary_lp);
+        }
+        q.toks.clear();
+        q.ctoks.clear();
+        q.pos = 0;
+        q.swa.clear();
+        st.verify_ms += now_ms() - start;
+        branch_broken = false;
         return true;
     }
 
@@ -34609,6 +34734,11 @@ bool Model::can_extend_sampled() const {
 }
 bool Model::can_extend_full() const {
     return !p_->part_srv && !p_->part_link();
+}
+bool Model::can_branch(int spare) const { return p_->can_branch(spare); }
+bool Model::verify_branch(int spare, int y, const std::vector<int>& primary, const std::vector<int>& alternate,
+                          int& primary_kept, int& accepted, int& next, std::string& err) {
+    return p_->verify_branch(spare, y, primary, alternate, primary_kept, accepted, next, err);
 }
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }

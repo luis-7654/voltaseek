@@ -153,4 +153,12 @@ struct QcalUse {
     double min_obs = 64;
     bool apply = false;
 };
+
+// Isolate solo thinking trials, including a measurement-only arm.
+// The general QCAL setting retains precedence when the two coexist.
+inline int solo_qcal_mode(int trial, bool alone, bool thinking, float temperature, int general) {
+    if (!(temperature > 0)) return 0;
+    if (general) return general;
+    return alone && thinking && (trial == 1 || trial == 2) ? trial : 0;
+}
 }  // namespace maya::ds4

@@ -2,6 +2,65 @@
 
 **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## Solo decode experiments, Dec 21
+
+The [configuration C traces](data/2026-12-21-profile-c/) motivated these
+experiments. All switches default to off. Startup reads the `MAYA_DS4_`
+name first, then its `DS4_` alias. Use one switch at a time. The
+[Broadwell test](data/2026-12-21-solo-verify/) shows a regression on
+multi-token IQ1x gate/up jobs. GPU parity and throughput remain unmeasured.
+
+| Switch | Behavior at 1 |
+|---|---|
+| `MAYA_DS4_SOLO_GRAPH_HOT` | With split graph pipefill, defer the first non-3+3 miss even with space left. Use the existing 16-miss history when full. Prefer evicting an older narrow solo split if the LRU is a recently used 3+3, subject to the existing lane quota. The pool size stays fixed. Live key `TLLX_LIVE_solo_graph_hot`. |
+| `MAYA_DS4_Q6K_TRIPLET` | For three planar Q6_K columns up to K=6144, stage Q8 activations in shared memory once per block. Requires `Q6K_X_PLANES`. With `Q6K_QB8` the eight-lane path stages 120 groups. Applies to any matching projection, including multi-client windows. |
+| `MAYA_DS4_SOLO_VERIFY` | Use earlier acceptance in this request and phase to choose two, three or five proposals before a full DSpark draw. Score expected output per round cost. Greedy learns costs per width after first use, sampling uses a fixed prior. Probe the full width after short successes and periodically. |
+| `MAYA_DS4_SOLO_COPY` | Enable the full-block suffix path with a cap of two, six or ten extra tokens for matches containing at least three, six or twelve committed tokens. Reduce the cap after an observed miss, recover after successful copies. An explicit `LOOKUP_EXTEND_MAX` is honored. |
+| `MAYA_DS4_SOLO_QCAL` | Calibrate sampled reasoning on its own per-chain history. Use 2 for measurement only. The existing `DSPARK_QCAL` takes precedence in parallel serving. Leave it off to isolate this experiment. |
+| `MAYA_DS4_SOLO_BRANCH` | Run greedy DSpark and a different request-local suffix in one batched trunk pass in parallel serving. Requires an empty, unreserved conversation, at least six matching committed tokens and no queued request. A successful full-block copy takes precedence. |
+| `MAYA_DS4_IQ1X_DIRECT` | Read Q8_K activations directly for one-token AVX2 IQ1x jobs. Live key `TLLX_LIVE_iq1x_direct`. |
+| `MAYA_DS4_IQ1X_PAIR` | Share Q8 packing and block sums between IQ1x gate and up for two or three tokens. Live key `TLLX_LIVE_iq1x_pair`. Leave off given the regression. |
+| `MAYA_DS4_NUMA_HQ` | On the IQ flow lane, quantize contiguous bands of the gate/up result on the corresponding socket pools. Split at independent block boundaries, then wait for every writer. The 2304-wide row splits into four and five Q8_K blocks on two sockets. Startup only. |
+
+The four DSpark policies need local full-block serving with
+`MAYA_DS4_DSPARK_FULL=1`. Copy and branch also need a positive
+`--suffix-draft` and request lookup enabled. Both operate outside thinking.
+The branch reuses allocated rings and copies the live compressed prefix
+on each device. It keeps separate attention and rollback state for both
+paths. It can promote the second path only if that path verified the
+entire accepted prefix and the correction. No sampled branch or FLy
+acceptance on the copied path. Copy cost grows with context and the
+second path adds rows. With no empty slot, serving keeps its normal path.
+
+### Isolated verification
+
+Build with tests enabled, then run on isolated V100s with a read-only
+profile. The triplet harness checks dispatch, eager vs graph replay and
+byte parity with planes and QB8 enabled in both arms. The branch check
+forces either winner at each of five divergence positions, checks
+top-5, the next draft and the following logits, and fails on a mismatch.
+
+```bash
+cmake --build build --target maya-ds4 ds4_q6k_paths_bench ds4_q6k_repack_cpu_test
+build/ds4_q6k_repack_cpu_test
+CUDA_VISIBLE_DEVICES=0 build/ds4_q6k_paths_bench --triplet
+common=(--pack "$PACK" --gpus 0,1 --tp 2 --ids "@$IDS" --profile-readonly)
+MAYA_DS4_SOLO_BRANCH=1 MAYA_DS4_FLY_WINDOW=0 DS4_LANE_PIPE=1 \
+  build/maya-ds4 "${common[@]}" --no-expert-cache --parallel 2 --multi-check --dspark on --n 128
+```
+
+Compare against C, warm ABBA with one change per comparison. Use the
+same set of 20–30 prompts, budgets, seeds, sampler, cache state and slots
+per arm. Separate code, complete edits and reasoning, with one, two and
+three clients. Include a late arrival and a long-context case. Record
+round time, accepted proposals and emitted tokens per directly counted
+round, output tokens/s, first-token delay and maximum stream gap. Use
+`MAYA_DS4_SOLO_STATS=1` for widths, copy counts, branch wins and sampled
+overlap statistics. Check greedy tokens, top-5 and rollback first. For
+sampling, keep the target chain fixed and report changes in answers and
+acceptance separately. Check NUMA with `DS4_CPU_FLOW_CHECK=1` for parity,
+then unset that diagnostic for timing. No production switch was changed.
+
 ## Configuration C, Dec 21 · CPU and GPU trace
 
 [Raw trace, charts and method](data/2026-12-21-profile-c/). In three short

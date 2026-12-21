@@ -75,6 +75,7 @@ void iq_cpu_switches(int lut, int fast) {
 //  DS4_IQ1S_ROWS=1; -1 = its default, on)
 namespace {
 std::atomic<int> live_iq1_fast{-1}, live_iq1_one{-1}, live_iq2_one{-1};
+std::atomic<int> live_iq1x_direct{-1}, live_iq1x_pair{-1};
 struct LiveSwitch {
     const char* name;
     std::atomic<int>* live;
@@ -85,6 +86,8 @@ const LiveSwitch kLive[] = {{"iq1_lut", &live_iq1_lut, nullptr}, {"iq2_fast", &l
                             {"iq1_one", &live_iq1_one, nullptr}, {"iq2_one", &live_iq2_one, nullptr},
                             {"iq1_pf", &live_iq1_variant[kIq1Pf], nullptr},
                             {"iq1x_pf", &live_iq1_variant[kIq1xPf], nullptr},
+                            {"iq1x_direct", &live_iq1x_direct, nullptr},
+                            {"iq1x_pair", &live_iq1x_pair, nullptr},
                             {"iq1_fast8", &live_iq1_variant[kIq1Fast8], nullptr},
                             {"iq1s_rows", nullptr, [](int v) { iq_cpu_iq1s_rows(v != 0); }}};
 }  // namespace
@@ -107,7 +110,8 @@ namespace {
 std::atomic<long long> g_live_next_ns{0};
 std::atomic<bool> g_live_busy{false};
 std::atomic<unsigned> g_live_set_mask{0};
-constexpr const char* kTllxLive[] = {"iq1_fast", "iq1_pf", "iq1x_pf", "iq1_fast8", "iq2_fast2", "iq1_one", "iq2_one"};
+constexpr const char* kTllxLive[] = {"iq1_fast", "iq1_pf", "iq1x_pf", "iq1_fast8", "iq2_fast2", "iq1_one", "iq2_one",
+                                     "iq1x_direct", "iq1x_pair"};
 constexpr int kLiveCount = sizeof kTllxLive / sizeof kTllxLive[0];
 void tllx_live_poll() {
     const long long now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1441,9 +1445,9 @@ IQ_F16C void iq1x_convert_row(const uint8_t* src, int n, uint8_t* dst) {
 // PFD > 0 (MAYA_DS4_IQ1X_PF, PFD = 1): as iq1s_rows_avx2's. The recode is DRAM bound already at one token (80 B a block,
 // ~36 GB/s from 8 threads): -2 % there, -3.5 / -4 / -6 % at 2 / 3 / 4 tokens on 14 threads, nothing from 6. Distance
 // 2 / 3 were no better. E5-2699 v3.
-template <int NT, int PFD = 0>
-IQ_F16C void iq1x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
-                            int r1) {
+template <int NT, int PFD, bool DIRECT, bool PAIR>
+IQ_F16C void iq1x_rows_core(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
+                           int r1, const uint8_t* up, float* const* up_out) {
     const bool fa = (g_iq1x_fma & 1) != 0, ff = (g_iq1x_fma & 2) != 0;
     const __m256i m_c0 = _mm256_set1_epi8((char) 0xC0);
     thread_local std::vector<int16_t> pbuf;
@@ -1454,59 +1458,86 @@ IQ_F16C void iq1x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
             _mm_storeu_si128((__m128i*) (P + 8 * (t * nb + i)),
                              _mm_hadd_epi16(_mm_loadu_si128((const __m128i*) y[t][i].bsums),
                                             _mm_loadu_si128((const __m128i*) (y[t][i].bsums + 8))));
-    const auto* buf = iq_pack_chunks<NT>(y, nb, _mm256_setzero_si256());
-    for (int r = r0; r < r1; ++r) {
-        const BlockIq1x* x = (const BlockIq1x*) (w + (size_t) r * rb);
-        __m256 accf[NT];
-        float acc1[NT];
-        for (int t = 0; t < NT; ++t) {
-            accf[t] = _mm256_setzero_ps();
-            acc1[t] = 0.0f;
-        }
-        [[maybe_unused]] const bool pf = PFD > 0 && r + PFD < r1;
-        for (int i = 0; i < nb; ++i) {
-            if constexpr (PFD > 0) {
-                if (pf) {
-                    const char* const ahead = (const char*) x + (size_t) PFD * rb;
-                    _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x), _MM_HINT_T0);
-                    _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x) + sizeof(BlockIq1x) - 1, _MM_HINT_T0);
-                }
+    // At most three Q8 pointers stay live in the direct loop. Skip
+    // copying 5 KiB per token and job for the 5120-wide gate and up.
+    const auto* buf = DIRECT ? nullptr : iq_pack_chunks<NT>(y, nb, _mm256_setzero_si256());
+    // Both matrices have the same K, activations, scales and row bounds.
+    // Reuse the two scratch arrays only inside this call.
+    for (int pass = 0; pass < (PAIR ? 2 : 1); ++pass) {
+        if (pass) w = up, out = up_out;
+        for (int r = r0; r < r1; ++r) {
+            const BlockIq1x* x = (const BlockIq1x*) (w + (size_t) r * rb);
+            __m256 accf[NT];
+            float acc1[NT];
+            for (int t = 0; t < NT; ++t) {
+                accf[t] = _mm256_setzero_ps();
+                acc1[t] = 0.0f;
             }
-            const BlockIq1x& b = x[i];
-            const __m128i sl16 = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*) b.sl));
-            // Accumulate scaled pairs as int16, then widen once.
-            // Even the sum of all 8 chunks fits: 8 * 2 * 128 * 15 = 30720.
-            const __m256i mag = _mm256_abs_epi8(_mm256_broadcastsi128_si256(_mm_loadl_epi64((const __m128i*) b.sl)));
-            __m256i pairs[NT] = {};
-#pragma GCC unroll 2
-            for (int h = 0; h < 2; ++h) {
-                __m256i bits = _mm256_loadu_si256((const __m256i*) (b.w2 + h * 32));
-#pragma GCC unroll 4
-                for (int j = 0; j < 4; ++j) {
-                    const int k = h * 4 + j;
-                    const __m256i g = _mm256_and_si256(bits, m_c0);
-                    bits = _mm256_slli_epi16(bits, 2);
-                    const __m256i scale = _mm256_shuffle_epi8(mag, _mm256_set1_epi8((char) k));
-                    for (int t = 0; t < NT; ++t) {
-                        const __m256i q = buf[i * 8 + k].q[t];
-                        const __m256i dot = _mm256_maddubs_epi16(scale, _mm256_sign_epi8(q, g));
-                        pairs[t] = _mm256_add_epi16(pairs[t], dot);
+            [[maybe_unused]] const bool pf = PFD > 0 && r + PFD < r1;
+            for (int i = 0; i < nb; ++i) {
+                if constexpr (PFD > 0) {
+                    if (pf) {
+                        const char* const ahead = (const char*) x + (size_t) PFD * rb;
+                        _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x), _MM_HINT_T0);
+                        _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x) + sizeof(BlockIq1x) - 1, _MM_HINT_T0);
                     }
                 }
+                const BlockIq1x& b = x[i];
+                const __m128i sl16 = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*) b.sl));
+                // Accumulate scaled pairs as int16, then widen once.
+                // Even the sum of all 8 chunks fits: 8 * 2 * 128 * 15 = 30720.
+                const __m256i mag = _mm256_abs_epi8(_mm256_broadcastsi128_si256(_mm_loadl_epi64((const __m128i*) b.sl)));
+                __m256i pairs[NT] = {};
+#pragma GCC unroll 2
+                for (int h = 0; h < 2; ++h) {
+                    __m256i bits = _mm256_loadu_si256((const __m256i*) (b.w2 + h * 32));
+#pragma GCC unroll 4
+                    for (int j = 0; j < 4; ++j) {
+                        const int k = h * 4 + j;
+                        // Extract each ternary sign independently of the
+                        // previous chunk, leaving the signed dot unchanged.
+                        const __m256i g = _mm256_and_si256(DIRECT ? _mm256_slli_epi16(bits, 2 * j) : bits, m_c0);
+                        if constexpr (!DIRECT) bits = _mm256_slli_epi16(bits, 2);
+                        const __m256i scale = _mm256_shuffle_epi8(mag, _mm256_set1_epi8((char) k));
+                        for (int t = 0; t < NT; ++t) {
+                            const __m256i q = DIRECT ? _mm256_loadu_si256((const __m256i*) (y[t][i].qs + k * 32))
+                                                     : buf[i * 8 + k].q[t];
+                            const __m256i dot = _mm256_maddubs_epi16(scale, _mm256_sign_epi8(q, g));
+                            pairs[t] = _mm256_add_epi16(pairs[t], dot);
+                        }
+                    }
+                }
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i tot = _mm256_madd_epi16(pairs[t], _mm256_set1_epi16(1));
+                    __m128i ps = _mm_madd_epi16(sl16, _mm_loadu_si128((const __m128i*) (P + 8 * (t * nb + i))));
+                    ps = _mm_add_epi32(ps, _mm_shuffle_epi32(ps, 0x4E));
+                    ps = _mm_add_epi32(ps, _mm_shuffle_epi32(ps, 0xB1));
+                    const float s1v = (float) _mm_cvtsi128_si32(ps), d = y[t][i].d * b.d;
+                    accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(tot), accf[t]);
+                    acc1[t] = fa ? std::fma(d, s1v, acc1[t]) : acc1[t] + mul_exact(d, s1v);
+                }
             }
-            for (int t = 0; t < NT; ++t) {
-                const __m256i tot = _mm256_madd_epi16(pairs[t], _mm256_set1_epi16(1));
-                __m128i ps = _mm_madd_epi16(sl16, _mm_loadu_si128((const __m128i*) (P + 8 * (t * nb + i))));
-                ps = _mm_add_epi32(ps, _mm_shuffle_epi32(ps, 0x4E));
-                ps = _mm_add_epi32(ps, _mm_shuffle_epi32(ps, 0xB1));
-                const float s1v = (float) _mm_cvtsi128_si32(ps), d = y[t][i].d * b.d;
-                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(tot), accf[t]);
-                acc1[t] = fa ? std::fma(d, s1v, acc1[t]) : acc1[t] + mul_exact(d, s1v);
-            }
+            for (int t = 0; t < NT; ++t)
+                out[t][r - r0] = ff ? std::fma(IQ1S_DELTA, acc1[t], hsum_ggml(accf[t])) : hsum_ggml(accf[t]) + mul_exact(IQ1S_DELTA, acc1[t]);
         }
-        for (int t = 0; t < NT; ++t)
-            out[t][r - r0] = ff ? std::fma(IQ1S_DELTA, acc1[t], hsum_ggml(accf[t])) : hsum_ggml(accf[t]) + mul_exact(IQ1S_DELTA, acc1[t]);
     }
+}
+
+template <int NT, int PFD = 0, bool DIRECT = false>
+IQ_F16C void iq1x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
+                           int r1) {
+    iq1x_rows_core<NT, PFD, DIRECT, false>(w, rb, nb, y, out, r0, r1, nullptr, nullptr);
+}
+
+template <int NT>
+static void iq1x_pair(const uint8_t* gate, const uint8_t* up, size_t rb, int nb, const void* const* act,
+                      float* const* go, float* const* uo, int r0, int r1) {
+    const block_q8_K* y[NT];
+    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
+    if (iq_cpu_iq1_variant(kIq1xPf))
+        iq1x_rows_core<NT, 1, false, true>(gate, rb, nb, y, go, r0, r1, up, uo);
+    else
+        iq1x_rows_core<NT, 0, false, true>(gate, rb, nb, y, go, r0, r1, up, uo);
 }
 
 // DS4_IQ1_FAST=1 / MAYA_DS4_IQ1_FAST=1 (off by default): IQ1_S decode rows for 1-4 tokens that pack each call's
@@ -1653,7 +1684,7 @@ void iq1_fast8_rows(const uint8_t* w, size_t rb, int n, const void* const* act, 
     }
 }
 
-template <int PFD>
+template <int PFD, bool DIRECT = false>
 void iq1x_short_rows_t(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += 6) {
@@ -1665,9 +1696,9 @@ void iq1x_short_rows_t(const uint8_t* w, size_t rb, int n, const void* const* ac
             o[i] = out[t0 + i];
         }
         switch (m) {
-            case 1: iq1x_rows_avx2<1, PFD>(w, rb, nb, y, o, r0, r1); break;
-            case 2: iq1x_rows_avx2<2, PFD>(w, rb, nb, y, o, r0, r1); break;
-            case 3: iq1x_rows_avx2<3, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 1: iq1x_rows_avx2<1, PFD, DIRECT>(w, rb, nb, y, o, r0, r1); break;
+            case 2: iq1x_rows_avx2<2, PFD, DIRECT>(w, rb, nb, y, o, r0, r1); break;
+            case 3: iq1x_rows_avx2<3, PFD, DIRECT>(w, rb, nb, y, o, r0, r1); break;
             case 4: iq1x_rows_avx2<4, PFD>(w, rb, nb, y, o, r0, r1); break;
             case 5: iq1x_rows_avx2<5, PFD>(w, rb, nb, y, o, r0, r1); break;
             default: iq1x_rows_avx2<6, PFD>(w, rb, nb, y, o, r0, r1); break;
@@ -1679,6 +1710,14 @@ void iq1x_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act,
 }
 
 void iq1x_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    if (nt == 1) {
+        static const bool env = iq_switch("MAYA_DS4_IQ1X_DIRECT", "DS4_IQ1X_DIRECT");
+        const int live = live_iq1x_direct.load(std::memory_order_relaxed);
+        if (live < 0 ? env : live != 0) {
+            if (iq_cpu_iq1_variant(kIq1xPf)) return iq1x_short_rows_t<1, true>(w, rb, n, act, nt, out, r0, r1);
+            return iq1x_short_rows_t<0, true>(w, rb, n, act, nt, out, r0, r1);
+        }
+    }
     if (iq_cpu_iq1_variant(kIq1xPf)) {
         if (iq_wide_enabled(nt))
             return iq_wide_passes<iq1x_rows_avx2<7, 1>, iq1x_rows_avx2<8, 1>, iq1x_short_rows_t<1>>(
@@ -3739,8 +3778,14 @@ static void iq1_recode_gate_up(bool lut, const IqCpu& f, const uint8_t* gate, co
         go[(size_t) t] = buf.data() + (size_t) t * nr;
         uo[(size_t) t] = buf.data() + (size_t) (nt + t) * nr;
     }
+    static const bool pair_env = iq_switch("MAYA_DS4_IQ1X_PAIR", "DS4_IQ1X_PAIR");
+    const int pair = live_iq1x_pair.load(std::memory_order_relaxed);
     if (lut) {
         iq1_lut_rows(gate, up, f.n_embd, act, nt, go.data(), uo.data(), r0, r1);
+    } else if ((nt == 2 || nt == 3) && (pair < 0 ? pair_env : pair != 0)) {
+        const int nb = f.n_embd / QK_K;
+        if (nt == 2) iq1x_pair<2>(gate, up, rb, nb, act, go.data(), uo.data(), r0, r1);
+        else iq1x_pair<3>(gate, up, rb, nb, act, go.data(), uo.data(), r0, r1);
     } else {
         iq1x_rows_n(gate, rb, f.n_embd, act, nt, go.data(), r0, r1);
         iq1x_rows_n(up, rb, f.n_embd, act, nt, uo.data(), r0, r1);

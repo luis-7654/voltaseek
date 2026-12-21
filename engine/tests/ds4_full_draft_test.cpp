@@ -28,6 +28,32 @@ static void check_tokens(const FullDraft& run) {
     }
 }
 
+static void check_solo() {
+    SoloVerify hard, easy;
+    for (int i = 0; i < 80; ++i) {
+        const int n = hard.choose(5, false);
+        if (i < 8 || i % 16 == 0) assert(n == 5);
+        if (i > 32 && i % 16) assert(n == 2);
+        hard.observe(n, 0, 0);
+        assert(easy.choose(5, true) == 5);
+        easy.observe(5, 5, 45);
+        assert(hard.choose(4, false) == 4);
+    }
+    const float unseen = hard.history.reach[4];
+    for (int i = 0; i < 3; ++i) hard.observe(2, 2, 0);
+    assert(hard.history.reach[4] == unseen && hard.choose(5, false) == 5);
+    SoloVerify timed;
+    for (int i = 0; i < 48; ++i) {
+        timed.observe(5, 0, i ? 40 : 2000);
+        timed.observe(3, 0, 44);
+        timed.observe(2, 0, 45);
+    }
+    timed.observe(5, 0, 40);
+    assert(timed.choose(5, true) == 5);   // a slower narrow kernel
+    assert(timed.choose(5, false) == 2);  // sampling ignores elapsed time
+    assert(timed.ms[5] == 40);
+}
+
 static void check_layout() {
     std::array<int, 3> perm{0, 1, 2};
     do {
@@ -162,6 +188,7 @@ int main() {
     bad[0].count = 6;
     assert(!draft_layout(bad, 1, 5, 16, 0));
     check_layout();
+    check_solo();
     check_prefixes();
     std::puts("ds4_full_draft_test: ok");
 }

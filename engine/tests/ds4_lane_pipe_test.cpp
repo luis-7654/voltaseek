@@ -587,7 +587,7 @@ static void solo_graph_reuse() {
     };
     const auto a = shape(60), b = shape(64);
     REQUIRE(!(a == b));
-    struct Bucket { lp::GraphKey key; std::vector<int> mem; };
+    struct Bucket { lp::GraphKey key; std::vector<int> mem; uint64_t used = 0; };
     std::vector<Bucket> pool{{a, {1}}, {b, {1}}, {a, {1}}};
     const auto spare = [&](const Bucket* active) { return history.spare(pool, a.tune, active); };
     REQUIRE(!spare(nullptr));   // every key is current
@@ -599,6 +599,25 @@ static void solo_graph_reuse() {
     REQUIRE(spare(nullptr) == &pool[1]);
     pool[2].mem.clear();
     REQUIRE(spare(nullptr) == &pool[2]);   // empty beats stale
+    auto wide = a;
+    wide.rows = 6;
+    wide.split = 3;
+    REQUIRE(history.capture(wide, false, true));
+    REQUIRE(history.capture(a, false, false));
+    REQUIRE(!history.capture(a, false, true));
+    REQUIRE(!history.capture(b, false, true));
+    REQUIRE(history.capture(a, true, true));
+    std::vector<Bucket> live{{wide, {1}, 2}, {b, {1}, 5}, {a, {1}, 4}};
+    const Bucket* pinned = nullptr;
+    REQUIRE(history.victim(live, 6, pinned) == &live[2]);
+    pinned = &live[2];
+    REQUIRE(history.victim(live, 6, pinned) == &live[1]);
+    REQUIRE(!history.victim(live, 18, pinned));
+    live[1].key.multi = true;
+    REQUIRE(!history.victim(live, 6, pinned));
+    live[1].used = 1;
+    REQUIRE(!history.victim(live, 6, pinned));
+    history.clear();
     REQUIRE(history.admit(a, false));   // free bucket
     REQUIRE(!history.admit(a, true));   // full, first encounter
     auto multi = a;
