@@ -13,6 +13,7 @@
 #include "ds4_opt15.hpp"
 #include "ds4_model.hpp"
 #include "ds4_iq_stats.hpp"
+#include "ds4_numa_quant.hpp"
 #include "ds4_lane_pipe.hpp"
 #include "ds4_multi_graphs.hpp"
 #include "ds4_adaptive.hpp"
@@ -16617,6 +16618,9 @@ struct Model::Impl {
         for (int j = 0; j < ne; ++j) fc[j].gu.store(0, std::memory_order_relaxed), fc[j].q.store(0, std::memory_order_relaxed);
         std::function<void(int)> f[4];
         const int xq_n = xq_tickets ? nq : 0;   // (the rows' own tickets ahead of the wave, DS4_LANE_XQ)
+        static const bool numa_hq = lane_flag("DS4_NUMA_HQ");
+        const int blocks = fm.d_blk > 0 && fm.d_blk_bytes && FF % fm.d_blk == 0 ? FF / fm.d_blk : 0;
+        const int writers = numa_hq && NH > 1 && blocks >= NH ? NH : 1;
         const int tickets = xq_n + J0 + ne + J2;
         if (sample) sample->reserve_rows(NH, tickets);
         // Compile the ordinary path without per-ticket branches or clock reads.
@@ -16652,20 +16656,32 @@ struct Model::Impl {
                     return;
                 }
                 j -= J0;
-                if (j < ne) {   // (the entry's h quantized once, node 0's pool alone: the serial loop's one entry)
-                    if (X == 0) {
+                if (j < ne) {
+                    if (X < writers) {
                         if constexpr (decltype(timed)::value) rec->begin(ds4_iq_stats::HQ);
                         flow_until(fc[j].gu, NH * GB);
                         if constexpr (decltype(timed)::value) rec->run();
-                        step1(j);
+                        if (writers == 1) {
+                            step1(j);
+                        } else {
+                            const auto band = quant_band(blocks, writers, X);
+                            const Ent& en = ents[(size_t) (ord ? ord[j] : j)];
+                            for (int i = 0; i < en.n; ++i) {
+                                const int slot = en.slot0 + i;
+                                gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) slot * FF + band.first * fm.d_blk,
+                                                 band.count * fm.d_blk, aq + (size_t) (kWin + slot) * E * 4 +
+                                                     (size_t) band.first * fm.d_blk_bytes);
+                            }
+                        }
                         if constexpr (decltype(timed)::value) rec->done();
-                        fc[j].q.store(1, std::memory_order_release);
+                        if (writers == 1) fc[j].q.store(1, std::memory_order_release);
+                        else fc[j].q.fetch_add(1, std::memory_order_acq_rel);
                     }
                     return;
                 }
                 j -= ne;   // (a down job: its entry's h quantized, which took its gate / up jobs all done)
                 if constexpr (decltype(timed)::value) rec->begin(ds4_iq_stats::DOWN);
-                flow_until(fc[j / DB].q, 1);
+                flow_until(fc[j / DB].q, writers);
                 if constexpr (decltype(timed)::value) rec->run();
                 step2(X, j);
                 if constexpr (decltype(timed)::value) rec->done();

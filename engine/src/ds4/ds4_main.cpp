@@ -5215,6 +5215,66 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
         }
         ms_alone += now_ms() - t0;
     }
+    // Force both winners without relying on prompt repetition. Compare
+    // the chosen history, the next step's logits and the drafter's seed.
+    const char* branch = ds4_env("DS4_SOLO_BRANCH");
+    if (branch && !std::strcmp(branch, "1") && bench_rows < 0) {
+        if (N < 2 || n < 8 || !m.has_drafter() || m.verify_max() < 12) {
+            std::fprintf(stderr, "branch check requires --parallel 2 or more, --n >= 8 and DSpark\n");
+            return 2;
+        }
+        const auto& ref = alone[0];
+        const std::vector<int> good(ref.begin() + 1, ref.begin() + 6);
+        std::vector<int> expected_draft;
+        std::vector<float> expected_logits;
+        std::vector<maya::ds4::LogprobRow> expected_lp;
+        for (int pass = -1; pass < 10; ++pass) {
+            m.seq_bind(1);
+            m.reset();
+            if (!prompt(0)) return 1;
+            m.set_logprobs(5);
+            int kept = -1, next = -1, primary = -1;
+            if (pass < 0) {
+                if (!m.verify(ref[0], good, 0, 1, 0, 0, 0, 0, kept, next, err)) return 1;
+                expected_lp = m.logprobs();
+            } else {
+                auto bad = good;
+                const int cut = pass / 2;
+                bad[cut] = (bad[cut] + 1) % V;
+                const bool promote = pass % 2;
+                if (!m.verify_branch(1, ref[0], promote ? bad : good, promote ? good : bad,
+                                     primary, kept, next, err) || primary != (promote ? cut : 5) ||
+                    !m.can_branch(1) || m.seq_bound() != 0) {
+                    std::fprintf(stderr, "branch check failed at pass %d, primary=%d %s\n", pass, primary, err.c_str());
+                    return 1;
+                }
+            }
+            if (kept != 5 || next != ref[6] || m.pos() != (int64_t) ids.size() + 6 ||
+                !std::equal(ref.begin(), ref.begin() + 6, m.tokens().end() - 6) ||
+                m.logprobs().size() != 6 || expected_lp.size() != 6) return 1;
+            for (int t = 0; t < 6; ++t) {
+                const auto& x = m.logprobs()[t];
+                const auto& y = expected_lp[t];
+                if (x.id != y.id || x.lp != y.lp || x.n != y.n || x.n != 5 ||
+                    !std::equal(x.top, x.top + x.n, y.top) || !std::equal(x.top_lp, x.top_lp + x.n, y.top_lp)) {
+                    std::fprintf(stderr, "branch check: top-5 mismatch at pass %d row %d\n", pass, t);
+                    return 1;
+                }
+            }
+            m.set_logprobs(-1);
+            std::vector<int> drafts;
+            std::vector<float> conf;
+            if (!m.draft(next, drafts, conf, err) || drafts.empty() || !m.step(next, true, err) || !m.logits(lg))
+                return 1;
+            if (pass < 0) expected_logits = lg, expected_draft = drafts;
+            else if (drafts != expected_draft || lg.size() != expected_logits.size() ||
+                     std::memcmp(lg.data(), expected_logits.data(), lg.size() * sizeof(float))) {
+                std::fprintf(stderr, "branch check: next step or drafter mismatch at pass %d\n", pass);
+                return 1;
+            }
+        }
+        std::puts("branch check: both paths at all five branch positions matched the solo reference");
+    }
     for (int i = 0; i < N; ++i) {
         if (!prompt(i)) {
             std::fprintf(stderr, "multi check: %s\n", err.c_str());

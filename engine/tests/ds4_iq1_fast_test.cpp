@@ -8,6 +8,7 @@
 //   numactl -N0 -m0 ./ds4_iq1_fast_test --bench --threads 18
 #include "../src/ds4/ds4_iq_cpu.cpp"
 #include "../src/ds4/ds4_pool.hpp"
+#include "../src/ds4/ds4_numa_quant.hpp"
 
 #include <functional>
 #include <random>
@@ -15,6 +16,30 @@
 #if defined(IQ_X86) && defined(MAYA_NATIVE_EXPERTS)
 namespace gg = maya::ds4::gguf;
 namespace {
+
+static bool check_quant_bands() {
+    std::mt19937 rng(309);
+    std::uniform_real_distribution<float> dist(-5.0f, 5.0f);
+    for (int blocks : {1, 2, 3, 4, 8, 9, 20, 21, 33}) {
+        std::vector<float> x(blocks * QK_K);
+        for (auto& f : x) f = dist(rng);
+        std::vector<block_q8_K> whole(blocks), split(blocks);
+        gg::iq_cpu_quant(GGML_TYPE_Q8_K, x.data(), blocks * QK_K, whole.data());
+        for (int nodes = 1; nodes <= 4 && nodes <= blocks; ++nodes) {
+            std::memset(split.data(), 0x5a, split.size() * sizeof(block_q8_K));
+            int cursor = blocks;
+            for (int i = nodes - 1; i >= 0; --i) {
+                const auto band = maya::ds4::quant_band(blocks, nodes, i);
+                if (band.count < 1 || band.first + band.count != cursor) return false;
+                gg::iq_cpu_quant(GGML_TYPE_Q8_K, x.data() + band.first * QK_K, band.count * QK_K,
+                                 split.data() + band.first);
+                cursor = band.first;
+            }
+            if (cursor || std::memcmp(whole.data(), split.data(), split.size() * sizeof(block_q8_K))) return false;
+        }
+    }
+    return true;
+}
 
 struct Rows {
     int n, rows, mode;   // mode 1: boundary values
@@ -146,6 +171,12 @@ struct Rows {
         };
         v.push_back({"iq1x rows_n (switch off)", true, gg::kIq1xPf, 0, recode});
         v.push_back({"iq1x rows_n (IQ1X_PF)", true, gg::kIq1xPf, 1, recode});
+        v.push_back({"iq1x direct", true, -1, 0, [](const Rows& R, int nt, float* const* o, int r0, int r1) {
+                         gg::iq1x_short_rows_t<0, true>(R.rec.data(), R.xb, R.n, R.act, nt, o, r0, r1);
+                     }});
+        v.push_back({"iq1x direct PF", true, -1, 0, [](const Rows& R, int nt, float* const* o, int r0, int r1) {
+                         gg::iq1x_short_rows_t<1, true>(R.rec.data(), R.xb, R.n, R.act, nt, o, r0, r1);
+                     }});
         return v;
     }
 
@@ -247,20 +278,25 @@ struct Rows {
                         }
                         ref[t * half + r] = (g / (1.f + std::exp(-g))) * u;
                     }
-                for (int path = 0; path < 7; ++path) {
+                for (int path = 0; path < 9; ++path) {
                     std::vector<float> got(16 * half, -7.f);
                     float* fp[16];
                     for (int t = 0; t < 16; ++t) fp[t] = got.data() + t * half;
                     // 0 / 1: raw rows, IQ1_PF off / on; 2 / 3: iq1x, IQ1X_PF off / on; 4: iq1_lut; 5: iq1x with the raw
                     // switches on too; 6: raw rows with IQ1_PF and IQ1_FAST8 on
                     gg::iq_cpu_iq1_variant_set(gg::kIq1Pf, path == 1 || path >= 5 ? 1 : 0);
-                    gg::iq_cpu_iq1_variant_set(gg::kIq1xPf, path == 3 || path == 5 ? 1 : 0);
+                    gg::iq_cpu_iq1_variant_set(gg::kIq1xPf, path == 3 || path == 5 || path == 8 ? 1 : 0);
                     gg::iq_cpu_iq1_variant_set(gg::kIq1Fast8, path >= 5 ? 1 : 0);
+                    // 7/8 exercise both small-row switches without/with prefetch.
+                    if (!gg::iq_cpu_live_set("iq1x_direct", path >= 7) ||
+                        !gg::iq_cpu_live_set("iq1x_pair", path >= 7)) return false;
                     if (path < 2 || path == 6) gg::iq_cpu_gate_up(f, raw.data(), raw.data() + (size_t) half * rb, act, nt, fp, r0, g1, limit);
                     else if (path == 4)
                         gg::iq_cpu_iq1_lut_gate_up(f, lut.data(), lut.data() + (size_t) half * gg::iq_cpu_iq1_lut_row_bytes(n), act, nt,
                                                    fp, r0, g1, limit);
                     else gg::iq_cpu_iq1x_gate_up(f, rec.data(), rec.data() + (size_t) half * xb, act, nt, fp, r0, g1, limit);
+                    gg::iq_cpu_live_set("iq1x_direct", -1);
+                    gg::iq_cpu_live_set("iq1x_pair", -1);
                     for (int v = 0; v < gg::kIq1Variants; ++v) gg::iq_cpu_iq1_variant_set(v, -1);
                     if (std::memcmp(ref.data(), got.data(), got.size() * sizeof(float))) {
                         std::fprintf(stderr, "gate/up path %d mismatch n=%d nt=%d limit=%g mode=%d\n", path, n, nt, limit, mode);
@@ -369,6 +405,20 @@ struct Rows {
         add("iq1x", rec, xb, [&](int nt, const uint8_t* w, size_t rbytes, const void* const* a, float* const* out, int r0, int r1) {
             gg::iq1x_rows_n(w, rbytes, n, a, nt, out, r0, r1);
         });
+        if (o.fused) {
+            Kind k;
+            k.name = "iq1x_gate_up";
+            k.w = &rec;
+            k.fused = [&](int nt, float* const* out, int r0, int r1) {
+                float* base[16];
+                for (int t = 0; t < nt; ++t) base[t] = out[t] - r0;
+                gg::iq_cpu_iq1x_gate_up(f, rec.data(), rec.data() + (size_t) half * xb, act, nt, base, r0, r1, 10.f);
+            };
+            kinds.push_back(std::move(k));
+        }
+        add("iq1x_direct", rec, xb, [&](int nt, const uint8_t* w, size_t rbytes, const void* const* a, float* const* out, int r0, int r1) {
+            gg::iq1x_short_rows_t<0, true>(w, rbytes, n, a, nt, out, r0, r1);
+        }, 1, 3);
         add("iq1x_pf", rec, xb, [&](int nt, const uint8_t* w, size_t rbytes, const void* const* a, float* const* out, int r0, int r1) {
             if (gg::iq_wide_enabled(nt))
                 return gg::iq_wide_passes<gg::iq1x_rows_avx2<7, 1>, gg::iq1x_rows_avx2<8, 1>, gg::iq1x_short_rows_t<1>>(w, rbytes, n, a, nt, out, r0, r1);
@@ -445,6 +495,10 @@ int main(int argc, char** argv) {
         if (gg::iq_cpu_iq1_variant(v)) return 1;
         gg::iq_cpu_iq1_variant_set(v, -1);
         if (gg::iq_cpu_iq1_variant(v) != env) return 1;
+    }
+    if (!check_quant_bands()) {
+        std::fprintf(stderr, "NUMA quantization differs from the original Q8_K row\n");
+        return 1;
     }
     for (int mode : {0, 1})
         for (int n : {256, 2304, 5120, 5376})
