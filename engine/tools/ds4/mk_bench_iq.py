@@ -1,7 +1,7 @@
 # tools/ds4/mk_bench_iq.py (w3q6k) - writes tests/ds4_iq_bench.cu for the ds4_q6k_bench target:
 #   python3 tools/ds4/mk_bench_iq.py src/ds4/ds4_iq.cu tests/ds4_iq_bench.cu
-# The committed tests/ds4_iq_bench.cu is the copy production's tree carries (made from the w3q6k ds4_iq.cu, before
-# the runtime plugin hooks); regenerate it after a change to the Q6_K kernels.
+# Both Q6_K benchmarks use the generated copy with DS4_Q6_BENCH to skip the runtime plugin hooks.
+# Regenerate it after any change to ds4_iq.cu. CI checks the committed copy.
 # q6k_bench's copy of ds4_iq.cu: the dispatch macros reduced to Q6_K / Q6_K_R (the ds4-ref-build container's 6 GB
 # cgroup cannot hold ptxas for the whole file while other builds run).  The Q6_K kernels' templates are unchanged.
 import re, sys

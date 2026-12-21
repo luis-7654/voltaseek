@@ -52,6 +52,15 @@ ms per decode round** (tok/s moves ±20 % with the draft acceptance alone): thin
 3.0 tokens per round. How changes are measured and rolled out: [WINDOW.md](docs/WINDOW.md) ·
 [window results](docs/results/2026-12-19-claude24/README.md) · [exact production configuration and build](docs/PRODUCTION.md).
 
+**Dec 21, isolated V100 test.** Both Q6_K_R changes are off by default. These
+[kernel measurements and raw data](docs/data/2026-12-21-q6k-paths/) leave the
+production throughput figures unchanged.
+
+| Work sampled on one GPU | Less time in the tested kernels |
+|---|---:|
+| Decode projections, solo 3+3 / pair 6+6 / balanced triple 6+10 | 8.81% / 27.95% / 20.72% |
+| Prefill, unpacking weights to FP16 only | 53.58% |
+
 **Where help counts now** · faster V100 (sm_70) kernels for attention, VRAM experts and the all-reduce ([Phase 4](docs/ROADMAP.md#phase-4-gpu-side-and-drafting-current-priority-since-dec-19)). The CPU-lane project ([#13](https://github.com/luis-7654/voltaseek/issues/13)) is parked: since the decode pipeline the lane is no longer on the critical path.
 
 The model is ~140 GB at ~1.7 bits/weight (unsloth `UD-IQ1_M`). Only 32 GB fit in VRAM, so most experts live in system RAM and are computed by a **CPU expert lane** on two 2016 Xeons, while the GPUs run attention, the shared expert and the hottest ~10 % of routed experts. Since Dec 17 a decode pipeline overlaps the two: the lane runs while the GPUs work, so the GPU side sets the step today. Everything else in this repo is about making that split fast: kernels, placement, overlap, speculative decoding, caching for agent workloads, and correctness under two concurrent users.
