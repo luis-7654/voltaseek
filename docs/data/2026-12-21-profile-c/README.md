@@ -50,7 +50,8 @@ and [triple guard](../../../engine/src/ds4/ds4_model.cu#L33591-L33594).
 | 3 | 30 | 147.35 | 1.59 | 2.56 | 17.34 | 44.52 / 45.21 / 41.52 |
 
 CPU lane numbers are the engine's per-request anatomy counters, including
-overlapping intervals and tails. Their denominator is the change in the
+overlapping intervals and tails. A shared round counts one draft round per
+client, so with three clients the lane worked about 131 ms per shared round. Their denominator is the change in the
 engine-wide draft-round counter during that request. They measure elapsed
 work on the CPU expert path. They do not measure per-core utilization.
 For two and three clients the other columns use only shared rounds and

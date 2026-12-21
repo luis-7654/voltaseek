@@ -1,0 +1,52 @@
+name: device-test
+# The kernel tests that need a V100 (built here, run by hand in a measurement window): ds4_gguf_test for sm_70 with the
+# production flags. No model, no GPU on the runner. Artifact: ds4-gguf-test-sm70-<sha>.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['perf/**']
+    paths: ['.github/workflows/device-test.yml', 'engine/tests/ds4_gguf_test.cu', 'engine/src/ds4/ds4_gguf*', 'engine/src/ds4/ds4_dflow.*']
+
+permissions:
+  contents: read
+
+jobs:
+  ds4-gguf-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates cmake ninja-build git curl unzip python3 ccache g++-13
+      - uses: actions/checkout@v4
+      - name: llama.cpp (ggml CPU backend, commit pinned in engine/setup.py)
+        run: |
+          commit=$(python3 -c "import re;print(re.search(r'LLAMA_CPP_COMMIT = \"([0-9a-f]+)\"', open('engine/setup.py').read()).group(1))")
+          curl -fsSL -o /tmp/llama.zip "https://github.com/ggml-org/llama.cpp/archive/${commit}.zip"
+          unzip -q /tmp/llama.zip -d /tmp && mv "/tmp/llama.cpp-${commit}" /tmp/llama.cpp
+      - uses: actions/cache@v4
+        with:
+          path: /root/.cache/ccache
+          key: ccache-ds4-devtest-${{ github.sha }}
+          restore-keys: |
+            ccache-ds4-devtest-
+            ccache-ds4-prod-
+      - name: Build
+        env:
+          CCACHE_DIR: /root/.cache/ccache
+        run: |
+          cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 \
+            -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13 -DCMAKE_CXX_COMPILER=/usr/bin/g++-13 \
+            -DCMAKE_C_FLAGS="-march=broadwell -mtune=broadwell" -DCMAKE_CXX_FLAGS="-march=broadwell -mtune=broadwell" \
+            -DMAYA_GGML_DIR=/tmp/llama.cpp -DMAYA_BUILD_TESTS=ON -DMAYA_ENABLE_CUDA=ON -DMAYA_PORTABLE=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          cmake --build build --target ds4_gguf_test -j 4
+          mkdir -p out && cp "$(find build -name ds4_gguf_test -type f | head -1)" out/ && cd out && sha256sum ds4_gguf_test | tee ds4_gguf_test.sha256
+          ldd ds4_gguf_test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ds4-gguf-test-sm70-${{ github.sha }}
+          path: out/
+          retention-days: 30

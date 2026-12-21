@@ -6,7 +6,8 @@
 // on random blocks), and layers that put MXFP4 beside a low-bit role; the large codebooks' persistent grids (bit for
 // bit the full grids'); the PCIe lane's streamed experts (bit for bit the VRAM ones'); and the KV caches' packed rows
 // (ds4_kernels.cu) against the BF16 rows bit for bit.  Needs a GPU, no model.
-// ds4_gguf_test [n_embd n_ff] | --kv (the caches alone) | --lane (the PCIe lane alone) | --ar <device> <device> [rows]
+// ds4_gguf_test [n_embd n_ff] | --kv (the caches alone) | --lane (the PCIe lane alone) | --flow (decode flow alone) |
+// --ar <device> <device> [rows]
 // (a group of two's chunk all-reduce: DS4_AR2 against the old one, then their times) | --trims (the decode trims alone:
 // test_decode_trims) | --persist (the persistent grids alone) | --devices (every GPU in one process: each one's default
 // stream and its own, bit for bit).  MAYA_DS4_BF16_TC=2 ds4_gguf_test runs the BF16 GEMVs on the tensor cores
@@ -18,9 +19,11 @@
 #include "../src/ds4/ds4_lane_parity.hpp"
 #include "../src/ds4/ds4_markov_q8.hpp"
 #include "../src/ds4/ds4_par_exp.h"
+#include "../src/ds4/ds4_dflow.cuh"
 #include "../src/ds4/ds4_pcie.cuh"
 #include "../src/ds4/ds4_q6k.cuh"
 
+#include "maya/kernels/glm_fast.hpp"
 #include "ggml.h"   // (the low-bit types' reference values: ggml's own dequantize_row_*)
 
 #include <cuda_fp16.h>
@@ -29,6 +32,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
 #include <string>
 #include <cstdio>
 #include <functional>
@@ -2900,6 +2905,213 @@ void test_lanes(cudaStream_t s) {   // MXFP4 and every low-bit pair (unsloth's U
     for (const auto& pr : kUDPairs) test_lane_q(pr, s);
 }
 
+// ---------------------------------------------------------------- decode flow (ds4_dflow.cuh)
+// A half of T tokens, its picks partly off this GPU: some stay the CPU lane's, some stream.  The host's pull is written
+// 20 ms after the kernels went in, from another thread, as serve_lane writes it; the experts' pieces lie in a pinned
+// buffer a part, as the RAM copies' NUMA parts.  The slots byte for byte the experts, the plan their entries alone, the
+// rows they cover, then win_experts on them bit for bit the same experts' sums from VRAM.  A half whose picks are all in
+// VRAM waits for no pull and covers no row.
+void test_decode_flow(int D, int F, int tg, int td, int parts, int T, cudaStream_t s) {
+    namespace df = maya::ds4::dflow;
+    namespace glmf = maya::kernels::glmf;
+    char what[112];
+    std::snprintf(what, sizeof(what), "decode flow %s/%s (D %d, F %d, %d parts, T %d)", tn(tg), tn(td), D, F, parts, T);
+    const int n_exp = 8, k = 6, n_slots = 3;
+    const float lim = 10.0f;
+    QExperts E = make_q(D, F, n_exp, tg, td);
+    const int rows[3] = {F, F, D};
+    df::Mats m;
+    m.parts = parts;
+    for (int r = 0; r < 3; ++r) {
+        m.tr[r] = E.lay.trellis[r];
+        m.nb[r] = df::part_bytes(rows[r], E.rb(r), parts);
+    }
+    if (!df::mats_ok(m, E.blob)) {
+        ++g_fail;
+        std::printf("%-60s FAIL (the pieces)\n", what);
+        cudaFree(E.dev);
+        return;
+    }
+    size_t at[3], part_b = 0;
+    for (int r = 0; r < 3; ++r) {
+        at[r] = part_b;
+        part_b += (m.nb[r] + 63) / 64 * 64;
+    }
+    std::vector<uint8_t*> ram((size_t) parts, nullptr);
+    for (int X = 0; X < parts; ++X) {
+        CU(cudaHostAlloc(&ram[(size_t) X], part_b * n_exp, cudaHostAllocMapped | cudaHostAllocPortable));
+        for (int e = 0; e < n_exp; ++e)
+            for (int r = 0; r < 3; ++r)
+                std::memcpy(ram[(size_t) X] + (size_t) e * part_b + at[r], E.mat(e, r) + (size_t) X * m.nb[r], m.nb[r]);
+    }
+    // experts 0, 1 in VRAM, 2..4 with a RAM copy, 5..7 the CPU lane's alone
+    std::vector<unsigned long long> plan((size_t) T * 8, 0ull), all((size_t) T * 8, 0ull), want((size_t) T * 8, 0ull);
+    std::vector<float> w((size_t) T * 8, 0.0f), x((size_t) T * D);
+    for (auto& v : x) v = frand();
+    std::vector<int> id((size_t) T * 8, -1);
+    std::vector<std::pair<int, int>> picks;
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> ids{0, 2, 3, 5, 6, 7, 1, 4};
+        if (t > 0) std::shuffle(ids.begin(), ids.end(), rng);
+        for (int i = 0; i < k; ++i) {
+            const int e = ids[(size_t) i];
+            const size_t j = (size_t) t * 8 + i;
+            id[j] = e;
+            w[j] = 0.05f + 0.3f * std::fabs(frand());
+            all[j] = (unsigned long long) (E.dev + (size_t) e * E.blob);
+            if (e < 2) plan[j] = all[j];
+            else picks.push_back({e, (int) j});
+        }
+    }
+    std::sort(picks.begin(), picks.end());
+    df::Pull* P = nullptr;
+    CU(cudaHostAlloc(&P, sizeof(df::Pull), cudaHostAllocMapped));
+    std::memset(P, 0, sizeof(df::Pull));
+    int n_rows = 0;
+    const int took = df::take(*P, picks, T, parts, df::Costs{}, (double) E.blob / 1e6, n_slots, 1, 1e9,
+                              [&](int e, int r, int X) {
+                                  return e >= 2 && e <= 4 ? (unsigned long long) (ram[(size_t) X] + (size_t) e * part_b + at[r])
+                                                          : 0ull;
+                              },
+                              &n_rows);
+    const size_t stride = (E.blob + 255) / 256 * 256;
+    uint8_t* slots = nullptr;
+    CU(cudaMalloc(&slots, stride * n_slots));
+    std::vector<int> row((size_t) T, 0);
+    std::vector<unsigned long long> p2((size_t) T * 8, 0ull);
+    for (int j = 0; j < T * 8; ++j)
+        for (int q = 0; q < took; ++q)
+            if (id[(size_t) j] == P->exp[q] && plan[(size_t) j] == 0ull) {
+                want[(size_t) j] = all[(size_t) j];
+                p2[(size_t) j] = (unsigned long long) (slots + (size_t) q * stride);
+                row[(size_t) (j / 8)] = 1;
+            }
+    unsigned long long *dplan = dev(plan), *dall = dev(all), *dwant = dev(want);
+    unsigned long long* dp2 = dev(std::vector<unsigned long long>((size_t) T * 8, ~0ull));
+    int *drow = dev(std::vector<int>((size_t) T, -1)), *did = dev(id);
+    unsigned* dfl = dev(std::vector<unsigned>(df::kFlagWords, 0u));
+    float *dx = dev(x), *dw = dev(w), *da = dev(std::vector<float>((size_t) T * D)), *db = dev(std::vector<float>((size_t) T * D));
+    float* dh = dev(std::vector<float>((size_t) T * 8 * F));
+    float* dpart = dev(std::vector<float>((size_t) T * 8 * D));
+    unsigned long long* dgp = dev(std::vector<unsigned long long>((size_t) T * 8));
+    int *dgs = dev(std::vector<int>((size_t) T * 8 + 1)), *dge = dev(std::vector<int>((size_t) T * 8)), *dng = dev(std::vector<int>(4));
+    const auto sums = [&](const unsigned long long* pl, float* out) {
+        glmf::MoeWin mw;
+        mw.plan_ptr = pl;
+        mw.T = T;
+        mw.k = k;
+        mw.grp_ptr = dgp;
+        mw.grp_start = dgs;
+        mw.grp_ent = dge;
+        mw.n_groups = dng;
+        glmf::moe_win_group(mw, s);
+        x3::WinArgs a;
+        a.grp_ptr = dgp;
+        a.grp_start = dgs;
+        a.grp_ent = dge;
+        a.n_groups = dng;
+        a.plan_ptr = pl;
+        a.plan_w = dw;
+        a.x = dx;
+        a.x_stride = (size_t) D;
+        a.h = dh;
+        a.part = dpart;
+        a.out = out;
+        a.out_stride = (size_t) D;
+        a.lay = E.lay;
+        a.T = T;
+        a.k = k;
+        a.n_embd = D;
+        a.n_ff = F;
+        a.limit = lim;
+        if (!gg::win_experts(a, s)) ++g_fail;
+    };
+    sums(dwant, da);
+    df::Fetch f{};
+    f.pull = P;
+    f.seq = 77;
+    f.plan = dplan;
+    f.ids = did;
+    f.T = T;
+    f.k = k;
+    f.flags = dfl;
+    f.slots = slots;
+    f.stride = stride;
+    f.n_slots = n_slots;
+    f.m = m;
+    f.plan2 = dp2;
+    f.row = drow;
+    df::fetch(f, 16, s);
+    sums(dp2, db);
+    std::mutex mu;
+    std::condition_variable cv;
+    bool over = false;
+    std::thread dog([&] {   // (a pull never seen would wait forever)
+        std::unique_lock<std::mutex> lk(mu);
+        if (!cv.wait_for(lk, std::chrono::seconds(30), [&] { return over; })) {
+            std::printf("%-60s FAIL (hangs)\n", what);
+            std::fflush(stdout);
+            std::_Exit(1);
+        }
+    });
+    std::thread host_side([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::atomic_thread_fence(std::memory_order_release);
+        *(volatile unsigned*) &P->seq = 77u;
+    });
+    CU(cudaStreamSynchronize(s));
+    host_side.join();
+    const double ms = (double) (P->t_end - P->t_beg) / 1e6;
+    bool ok = took > 0 && took <= n_slots && P->done == 77u && P->t_end > P->t_beg;
+    for (int j = 0; j < took && ok; ++j) {
+        const int e = P->exp[j];
+        for (int r = 0; r < 3 && ok; ++r) {
+            const size_t nb = (size_t) rows[r] * E.rb(r);
+            const std::vector<uint8_t> got = host(slots + (size_t) j * stride + m.tr[r], nb);
+            ok = e >= 2 && e <= 4 && std::memcmp(got.data(), E.mat(e, r), nb) == 0;
+        }
+    }
+    const bool plan_ok = host(dp2, (size_t) T * 8) == p2 && host(drow, (size_t) T) == row;
+    const std::vector<float> ya = host(da, (size_t) T * D), yb = host(db, (size_t) T * D);
+    const bool sum_ok = std::memcmp(ya.data(), yb.data(), ya.size() * 4) == 0;
+    // every pick in VRAM: the host's pull for it may come much later - nothing waits, nothing is covered
+    df::Fetch g = f;
+    g.seq = 78;
+    g.plan = dall;
+    df::fetch(g, 16, s);
+    CU(cudaStreamSynchronize(s));
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        over = true;
+    }
+    cv.notify_all();
+    dog.join();
+    const bool idle_ok = host(dp2, (size_t) T * 8) == std::vector<unsigned long long>((size_t) T * 8, 0ull) &&
+                         host(drow, (size_t) T) == std::vector<int>((size_t) T, 0) && P->done == 77u;
+    if (!(ok && plan_ok && sum_ok && idle_ok)) ++g_fail;
+    std::printf("%-60s %s  %d of %zu CPU-lane experts, %d entries; pull %.2f ms, %.1f GB/s\n", what,
+                !ok        ? "FAIL (bytes)"
+                : !plan_ok ? "FAIL (plan)"
+                : !sum_ok  ? "FAIL (sums)"
+                : !idle_ok ? "FAIL (idle half)"
+                           : "ok",
+                took, picks.size() + (size_t) n_rows, n_rows, ms, ms > 0 ? (double) took * E.blob / 1e6 / ms : 0.0);
+    for (void* v : {(void*) dplan, (void*) dall, (void*) dwant, (void*) dp2, (void*) drow, (void*) dfl, (void*) dx,
+                    (void*) dw, (void*) da, (void*) db, (void*) dh, (void*) dpart, (void*) dgp, (void*) dgs, (void*) dge,
+                    (void*) dng, (void*) did, (void*) slots, (void*) E.dev})
+        cudaFree(v);
+    for (uint8_t* b : ram) cudaFreeHost(b);
+    cudaFreeHost(P);
+}
+void test_decode_flows(cudaStream_t s) {
+    const std::pair<int, int> prs[] = {{gg::iq::kIQ1_S, gg::iq::kIQ1_S},     {gg::iq::kIQ2_XXS, gg::iq::kIQ2_XXS},
+                                       {gg::iq::kIQ2_XS, gg::iq::kIQ2_XS},   {gg::iq::kIQ2_S, gg::iq::kIQ2_S},
+                                       {gg::iq::kIQ2_XXS, gg::iq::kIQ2_XS}};
+    for (const auto& pr : prs) test_decode_flow(512, 256, pr.first, pr.second, 1, 2, s);
+    for (const auto& pr : prs)
+        for (int T : {1, 3, 8}) test_decode_flow(5120, 2304, pr.first, pr.second, 2, T, s);
+}
+
 // ---------------------------------------------------------------- Engram rows in Q6_K
 __global__ void q6k_rows_kernel(const uint8_t* rows, int hd, float* out) {   // (engram_dequant's Q6_K branch)
     const int r = blockIdx.x;
@@ -3735,6 +3947,12 @@ int main(int argc, char** argv) {
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--flow") == 0) {   // decode flow's pulls and sums alone
+        test_decode_flows(s);
+        if (gg::launch_errors() != 0) ++g_fail;
+        std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--ud") == 0) {   // unsloth's UD layer pairs alone: the token, window,
         for (const auto& pr : kUDPairs) test_experts_q(512, 256, pr.first, pr.second, s);   // prompt and CPU lane
         for (const auto& pr : kUDPairs) test_lane_q(pr, s);   // paths, then the PCIe lane's streamed experts
@@ -3845,6 +4063,7 @@ int main(int argc, char** argv) {
     for (const auto& pr : kUDPairs) test_experts_q(512, 256, pr.first, pr.second, s);
     test_persist(s);
     test_lanes(s);
+    test_decode_flows(s);
     test_lane_parity_all(s);
     if (argc >= 3) {
         test_experts(std::atoi(argv[1]), std::atoi(argv[2]), s);
