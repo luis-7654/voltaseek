@@ -1,0 +1,11 @@
+--- a/probe_slots.py
++++ b/probe_slots.py
+@@ -233,3 +233,8 @@
+     trace = re.findall(r"ds4: gpu_trace step=[a-zA-Z0-9._=:+/ -]+", log)
++    def metrics(what):
++        return [{k: float(v) for k,v in re.findall(r"([a-z0-9_]+)=([0-9.]+)", line) if k != 'rid'}
++                for line in re.findall(r"ds4 " + re.escape(what) + r": [^\r\n]+", log)]
+     print(json.dumps(dict(label=a.label, trace=trace, steps=step_stats(log, "multi_stats"),
++                          solo=metrics("solo"), plans=metrics("solo plan"), branches=metrics("branches"),
++                          qcal=step_stats(log, "dspark_qcal"),
+                           busy_reads=step_stats(log, "busy_read"),

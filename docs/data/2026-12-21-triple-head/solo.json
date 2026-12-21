@@ -1,0 +1,37 @@
+{
+  "title": "Single request decode",
+  "kind": "2 × V100",
+  "subtitle": "One short run per case · partial edit · branch and QCAL effects unconfirmed",
+  "before": "workload control",
+  "after": "one switch on",
+  "unit": " tok/s",
+  "decimals": 2,
+  "lower_is_better": false,
+  "rows": [
+    [
+      "Edit · branch",
+      77.70762506070908,
+      85.06113769271664
+    ],
+    [
+      "Edit · copy",
+      77.70762506070908,
+      104.71204188481676
+    ],
+    [
+      "Code · graph",
+      45.283018867924525,
+      47.96802131912059
+    ],
+    [
+      "Code · width",
+      45.283018867924525,
+      46.317143776133804
+    ],
+    [
+      "Reasoning · QCAL",
+      33.86691361291176,
+      37.17148250326702
+    ]
+  ]
+}
