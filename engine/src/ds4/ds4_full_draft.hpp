@@ -42,6 +42,25 @@ struct FullDraft {
     }
 };
 
+// The three five-row DSpark blocks attend in full. Only the independent
+// vocabulary projection and Markov chains may drop unused suffixes. A
+// packed head row is *not* a q row: q always uses the original stride.
+struct TripleHead {
+    int start[3] = {};
+    int rows = 0;
+
+    static TripleHead plan(const FullDraft* r, int n, int block) {
+        TripleHead p;
+        if (!r || n != 3 || block != 5) return {};
+        for (int i = 0; i < n; ++i) {
+            if (r[i].count < 2 || r[i].count > block || r[i].offset != i * block) return {};
+            p.start[i] = p.rows;
+            p.rows += r[i].count;
+        }
+        return p.rows < n * block ? p : TripleHead{};
+    }
+};
+
 // Bound both the DSpark activation rows and its token scratch (one y per run).
 // Avoid a singleton tail for e.g. four or seven active slots when possible.
 inline int draft_group(int left, int block, int win) {

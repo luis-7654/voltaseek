@@ -18,7 +18,8 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 | Cold read, 20K | ~690 tok/s | not re-measured | **≥ 1,200 tok/s** | engine read time |
 | Unexpected full re-reads | several per day | not re-measured | **0** | reuse-check event log |
 | Pause of user B while user A's prompt is read | up to ~7 s | not re-measured | **≤ 2 s** | gaps between stream events |
-| Context per slot | 262K, 2 slots | 262K, 2 slots | **4 slots × 350K** | engine start |
+| Three active slots | — | — | **40–50 tok/s each** | slowest slot and simultaneous five-second windows |
+| Context per slot | 262K, 2 slots | 262K, 2 slots | **3 slots × 262K** | engine start |
 | Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | ~10 GB available | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
 | Correctness | — | — | pair = solo bit-exact, needle test passes | pair check, `--opt15-check`, needle |
 
@@ -144,7 +145,7 @@ The one remaining way to hide the lane. Split each decode step into two halves (
 - [ ] Adaptive CPU/GPU split in prefill (`k_eff`, cost-based cut)
 
 ### Phase 6: more users, more context
-- [ ] 4 slots × 350K at unchanged single-user speed
+- [ ] Sustain 40–50 tok/s on each of the three active slots at the current context limit.
 - [ ] Scheduling: time-budgeted reads, never pause the other answer longer than 2 s
 - [ ] Cheaper shared steps: paired verification, shared expert groups across conversations, pipelining (Phase 3) across the two conversations
 

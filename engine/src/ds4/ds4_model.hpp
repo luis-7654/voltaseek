@@ -417,7 +417,8 @@ public:
     /// Full-block mode. Runs in draft order retain disjoint q rows until
     /// prepare_verify_multi consumes them in physical verification order.
     bool draft_full(const FullDraft* runs, const int* ys, int n, std::vector<std::vector<int>>& out,
-                    std::string& err);
+                    std::string& err, bool pack = false);
+    bool check_triple_head(const int* ys, std::string& err);
     bool draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
                      std::vector<std::vector<float>>& conf, std::string& err);
     // After step_multi_spec, queue in run order with each request's penalties/bias set.
