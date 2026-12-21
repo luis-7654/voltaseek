@@ -223,6 +223,71 @@ __global__ void __launch_bounds__(kThreads) q6r_kernel(const Jobs J) {
         b.y[c * b.ycs + row0 + r] = b.alpha * v[0] + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
 }
 
+// K=1280: four independent sets of eight lanes. For each column, reproduce
+// the original 0/32 FMA chain, then the XOR-16 and XOR-8 sums locally.
+// Only XOR 4/2/1 need shuffles. The four rows read the same activation lanes.
+template <int NC>
+__global__ void __launch_bounds__(128) q6r_qb8_kernel(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const MvJob& b = J.j[0];
+    const int row = blockIdx.x * 16 + (threadIdx.x >> 3), lane = threadIdx.x & 7;
+    if (row >= b.n) return;   // whole warps only, n is a multiple of eight
+    constexpr int K = 1280, G = 8;
+    const auto o = q6r::row_off(K, G, row & 7);
+    const uint8_t* base = b.w + (size_t) (row & ~7) * q6r::row_bytes(K);
+    const Q6rRow w{base + o.qa, base + o.qb, base + o.sc, base + o.d};
+    // Keep the five steps in a loop for wide batches. On sm_70 a fully
+    // unrolled B=10 uses 78 registers and exceeds the 64-register tier.
+    float acc[NC], odd[NC];
+#pragma unroll (NC <= 8 ? 5 : 1)
+    for (int step = 0; step < 5; ++step) {
+        const int kb = q6r::qb8_block(step, lane);
+        Q6rRaw raw;
+        Q6rSub sub;
+        q6r_load(w, kb, raw);
+        q6r_dec(raw, sub);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            int4 xa, xb;
+            float xd;
+            q6r_x<true>(b, c, kb, K / 32, xa, xb, xd);
+            const float dot = q6r_dot(sub, xa, xb);
+            const float v = __fmaf_rn(xd, dot, step == 1 ? acc[c] : 0.0f);
+            if (step <= 1) acc[c] = v;
+            if (step == 2) acc[c] = __fadd_rn(acc[c], v);
+            if (step == 3) odd[c] = v;
+            if (step == 4) acc[c] = __fadd_rn(acc[c], __fadd_rn(odd[c], v));
+        }
+    }
+    // At most eight columns per scatter. Each pair of lanes exchanges the
+    // half its peer owns, preserving the original tree for ragged widths.
+#pragma unroll
+    for (int first = 0; first < NC; first += 8) {
+        const int width = min(8, NC - first), count = q6r_pow2(width);
+        float v[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) v[c] = c < width ? acc[first + c] : 0.0f;
+#pragma unroll
+        for (int st = 0; st < 3; ++st) {
+            const int mask = 4 >> st, half = count >> (st + 1);
+            if (half) {
+                const bool up = (lane & mask) != 0;
+#pragma unroll
+                for (int i = 0; i < half; ++i) {
+                    const float send = up ? v[i] : v[i + half], keep = up ? v[i + half] : v[i];
+                    v[i] = __fadd_rn(keep, __shfl_xor_sync(0xffffffffu, send, mask, 8));
+                }
+            } else {
+                v[0] = __fadd_rn(v[0], __shfl_xor_sync(0xffffffffu, v[0], mask, 8));
+            }
+        }
+        const int col = lane * count / 8;
+        if ((lane & (8 / count - 1)) == 0 && col < width)
+            b.y[(first + col) * b.ycs + row] = b.alpha * v[0] + (b.bias ? b.bias[row] : 0.0f);
+    }
+}
+
 // mv_kernel's shape on the repacked layout: a warp a row, warp_sum (TLLX_LIVE_q6k_repack=0; 9..16 columns)
 template <int NC>
 __global__ void __launch_bounds__(kThreads) q6r_simple_kernel(const Jobs J) {
@@ -330,6 +395,17 @@ static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, 
     }
     const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
     if (planes) {
+        if (q6r::qb8.on() && q6r::can_qb8(nj, J.j[0].k, max_n, max_c)) {
+            const dim3 grid((unsigned) ((max_n + 15) / 16));
+#define QB8_(N) case N: pdl_launch(q6r_qb8_kernel<N>, grid, 128, 0, s, J); break
+            switch (max_c) {
+                QB8_(1); QB8_(2); QB8_(3); QB8_(4); QB8_(5); QB8_(6); QB8_(7); QB8_(8);
+                QB8_(9); QB8_(10); QB8_(11); QB8_(12); QB8_(13); QB8_(14); QB8_(15); QB8_(16);
+                default: return false;
+            }
+#undef QB8_
+            return true;
+        }
         // All jobs have the same NC. Keep the production R=1 chain even
         // for K=1280 and for the wider half of a three-conversation split.
 #define Q6P_(N) case N: pdl_launch(q6r_kernel<N, 1, false, true>, g1, kThreads, 0, s, J); break

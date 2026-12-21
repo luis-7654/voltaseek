@@ -16,6 +16,7 @@ request groups. Remove overrides and restore the starting environment to revert.
 | `MAYA_DS4_MULTI_KV_SIDE` | In eager three-client split attention with multi-finish, overlap the two-run half's KV work with Q-B. Join the side stream before attention uses the ring. |
 | `MAYA_DS4_MULTI_MOE_POST` | Fold the split expert residual into the existing AR2 reduction on the multi-finish stream, keeping rank order and transport. One fewer kernel per half and layer when eligible. |
 | `MAYA_DS4_QB_REUSE` | Reuse the normalized query's INT8 output for the single Q6_K_R projection at K=1280 with decode trim bit 2, Q8 batching and X planes. Mismatched inputs take the original conversion. |
+| `MAYA_DS4_Q6K_QB8` | Assign eight lanes per Q-B row. Requires Q8 batching, X planes, a single repacked K=1280 job, complete eight-row groups and B=1…16. Works with fresh or reused Q8 inputs. |
 | `MAYA_DS4_PROMPT_SPARSE_ROWS` | Schedule only selected input rows for masked CPU prompt experts with compact output. Group sparse reductions by touched token in the original per-token sum order. |
 | `MAYA_DS4_EG_HINT_DECODE` | With Engram hints and cache enabled, prefetch the first bounded text piece after prefix selection while a peer decodes and no other reader is queued. |
 | `MAYA_DS4_PREFLIGHT_REUSE` | Reuse the raw text token IDs once for matching resolved 1214 inputs in the same bridge boot. Four entries per service, ten seconds of validity. Media, missing admission, disabled memo and memo verification follow the usual path. |
@@ -30,6 +31,10 @@ distribution. A different width can change a seeded stochastic continuation.
 
 ### Measurements and release checks
 
+- [Q-B on Volta](data/2026-12-21-qb8/) covers the full CPU comparison
+  and sm_70 register usage. Run `ds4_q6k_paths_bench --qb8` separately
+  to compare against the existing activation planes on one free V100.
+  Measure the switch with `QB_REUSE` fixed before testing their interaction.
 - [Synthetic CPU preparation](data/2026-12-21-preflight/) saved 37.3% at
   99,127 tokens across two runs. GPU parity, decode rate, prefill and
   end-to-end time to first token are still unmeasured for these switches.

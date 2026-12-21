@@ -55,6 +55,16 @@ struct Switch {
 };
 inline Switch x_planes{"MAYA_DS4_Q6K_X_PLANES", "DS4_Q6K_X_PLANES"};
 inline Switch f16_warp{"MAYA_DS4_Q6K_F16_WARP", "DS4_Q6K_F16_WARP"};
+inline Switch qb8{"MAYA_DS4_Q6K_QB8", "DS4_Q6K_QB8"};
+
+// Each 8-lane group owns a full Q-B row. The original 32-lane chains
+// have five groups of eight sub-blocks. Visit them in reduction order.
+Q6R_HD int qb8_block(int step, int lane) {
+    return (step == 0 ? 0 : step == 1 ? 32 : step == 2 ? 16 : step == 3 ? 8 : 24) + (lane & 7);
+}
+inline bool can_qb8(int jobs, int k, int rows, int cols) {
+    return jobs == 1 && k == 1280 && rows > 0 && rows % 8 == 0 && cols >= 1 && cols <= 16;
+}
 
 // One column still takes k bytes. All low 16-byte halves come first, then all
 // high halves. The activation scales and the DP4A word order are unchanged.

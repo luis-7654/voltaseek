@@ -3165,8 +3165,11 @@ struct Model::Impl {
         multi_moe_post = feature_on("DS4_MULTI_MOE_POST");
         qb_reuse = feature_on("DS4_QB_REUSE");
         prompt_sparse_rows = feature_on("DS4_PROMPT_SPARSE_ROWS");
-        const bool old_planes = q6r::x_planes.on(), old_warp = q6r::f16_warp.on();
+        const bool old_planes = q6r::x_planes.on(), old_warp = q6r::f16_warp.on(), old_qb8 = q6r::qb8.on();
         q6r::x_planes.live.store(iq_override("DS4_Q6K_X_PLANES"), std::memory_order_relaxed);
+        q6r::qb8.live.store(iq_override("DS4_Q6K_QB8"), std::memory_order_relaxed);
+        if (old_qb8 != q6r::qb8.on())
+            std::fprintf(stderr, "ds4: DS4_Q6K_QB8=%d\n", int(q6r::qb8.on()));
         q6r::f16_warp.live.store(iq_override("DS4_Q6K_F16_WARP"), std::memory_order_relaxed);
         if (old_planes != q6r::x_planes.on() || old_warp != q6r::f16_warp.on())
             std::fprintf(stderr, "ds4: DS4_Q6K_X_PLANES=%d DS4_Q6K_F16_WARP=%d\n",

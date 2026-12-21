@@ -91,6 +91,45 @@ Two cost blocks, neither limited by HBM bandwidth.
 
 On sparse attention: [lxe] runs the same MQA structure (many heads share one 512-wide KV row used as K and V) as `[heads×512]·[512×rows]` on `mma.m8n8k4`: 797 → 292 µs per layer at 32 tokens per GPU, but at one token the kernel is **latency-bound** (index load then row load in series cost ~16 dependent latencies per block). For T=5 the FP32 ideal is 0.58 ms, so HMMA is only worth it if the measured sparse time is clearly above 1 ms. Measure partial times first. The FP32 indexer is compute-bound (102 FLOP/B, 6–8× above the FP32 ridge) but runs in 8 of 40 layers: ideal 0.34–0.52 ms at T=5, low priority.
 
+#### A2 on the activation planes (Dec 21)
+
+The [Q-B candidate](../engine/src/ds4/ds4_q6k_repack.cuh) targets the
+one-row-per-warp path used with `DS4_Q6K_X_PLANES=1`. The older TAIL kernel
+already handles the remainder differently on ordinary Q8 inputs. The estimate
+in the table predates activation planes and needs a new measurement.
+
+* **Scheduling.** [NVIDIA's Volta Tuning Guide, §§1.4.1.1–4](https://docs.nvidia.com/cuda/volta-tuning-guide/index.html)
+  describes four warp schedulers per SM, separate INT32 and FP32 pipes,
+  64 warps and 65,536 32-bit registers. A 128-thread block provides four
+  warps. Each warp now handles four output rows using four groups of eight
+  lanes. They read the same eight activation vectors and independent weights.
+  The existing signed [DP4A](https://docs.nvidia.com/cuda/cuda-math-api/cuda_math_api/group__CUDA__MATH__INTRINSIC__INT.html)
+  dot products and FP32 scales stay intact.
+* **Work per four rows.** Each row has 40 sub-blocks. The current kernel
+  executes four full warp iterations and four with only eight useful lanes.
+  QB8 executes five full iterations. That is 5 instead of 8 warp iterations
+  of the dot product, with the same 160 useful sub-blocks and 4,200 weight
+  bytes. Activation addresses repeat within each warp. Weight scales are
+  more scattered, so the change in actual memory traffic needs measurement.
+* **Independent scheduling.** For lane `i` within each group, accumulate
+  sub-blocks `i` and `i+32` with the original FMAs. Add `i+16`, then the
+  separately rounded sum of `i+8` and `i+24`. This evaluates the first two
+  levels of the original XOR tree locally. Only XOR 4, 2 and 1 use
+  [synchronized shuffles](https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/)
+  with width eight. All 32 lanes participate. The row guard can only drop
+  complete warps. Widths above eight use a second output tile.
+* **Register budget.** The [CUDA 12.9.1 Best Practices Guide](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-c-best-practices-guide/index.html#calculating-occupancy)
+  gives a 256-register allocation unit per warp on sm_70. At B=10 a first
+  fully unrolled prototype used 78 registers per thread. That rounds to 80,
+  leaving room for six 128-thread blocks per SM. A forced eight-block
+  minimum introduced spills. Keeping the five steps in a loop above B=8
+  gave 62 registers, rounded to 64, or up to eight blocks. The current
+  one-row kernel also fits 32 warps at B=10. Higher occupancy alone does
+  not predict performance.
+
+[Compiler records, CPU parity and the GPU test protocol](data/2026-12-21-qb8/).
+No on-device result is available for QB8 yet.
+
 ### 3.2 VRAM experts at 2–8 rows (12.2 ms, 21 %)
 
 INT-issue-bound (section 2). Decode ~1.8 INT/weight, +0.6 per extra row.
