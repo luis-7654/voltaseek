@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **21 December 2026, after the adaptive verification rollout (17:27 UTC)**, and how to build the engine binary. Keys,
+What the production box runs, read on **21 December 2026, after the expert exchange rollout (23:16 UTC)**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -17,13 +17,15 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:main-a8b3e5fd023b`, image ID `sha256:cacb1f7af88ce3d6c0d62fc34485b9eed7ec068f56b210748a73286ac16fb998`. Updated the engine and Python bridge together. |
-| Binary | `/opt/maya/build/maya-ds4`, SHA256 `d8422b587f1c74868620e5dacf139d0403b9ae60b0071f7dc9f90e83cd695f3f`, build ID `ee53614-sf3` |
-| Source | [a8b3e5f](https://github.com/luis-7654/voltaseek/commit/a8b3e5fd023bd586021246c15d21f4fa7cae81fc) has the same tree as the [production build of 5d55b10](https://github.com/luis-7654/voltaseek/actions/runs/50823986522). |
+| Image | `tllx-ds4-bridge:main-0aaf1684e4bf`, image ID `sha256:e9746e4e743f076efa09eb38fd7893cab273e05518db88d675a9eccd57733f5a`. The same image as `pr71-96c24d26f063`. |
+| Binary | `/opt/maya/build/maya-ds4`, SHA256 `22030ea7cea2b638dbcc30dc1c9826600f76608306d3fffc06025eb7aecd4b09`, build ID `ee53614-sf3` |
+| Source | [0aaf168](https://github.com/luis-7654/voltaseek/commit/0aaf1684e4bf4b84a395b7a50d9ab467a7636008) has the same tree as the production build of [96c24d2](https://github.com/luis-7654/voltaseek/pull/71). |
 | Concurrent slots | Three in the engine, bridge, readiness check, backend and Console worker. The launch file is mounted read-only. |
 | Container cpuset | `0-12,14-26,28-40,42-54` (52 logical CPUs; 13, 27, 41, 55 stay free for the host's ZFS ARC threads) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
-| Command line | `maya-ds4 --serve --pack /data/UD-IQ1_M/maya-ds4 --gpus 0,1 --tp 2 --cpu-threads 38 --mmap-experts off --dspark on --dspark-conf 0.30 --vision on --max-context 262144 --parallel 3 --serve --layer-split auto --profile-readonly --no-expert-cache` (started by the image's `serve.py`) |
+| Command line | `maya-ds4 --serve --pack /data/UD-IQ1_M/maya-ds4 --gpus 0,1 --tp 2 --cpu-threads 38 --mmap-experts off --dspark on --dspark-conf 0.30 --vision on --max-context 262144 --parallel 3 --serve --layer-split auto --profile-readonly` (started by the image's `serve.py`). Without `--no-expert-cache` since 21 Dec, 23:16 UTC. |
+| CPU priority | `cpu_shares: 262144` in Compose since 21 Dec, 22:24 UTC. The other containers keep the default weight and share 40 of the 52 CPUs. |
+| Expert pages | The least used experts lie in the slow memory range, physical 66–82 GB on node 0 and 146–162 GB on node 1. [Why and how](data/2026-12-21-expert-exchange/#the-slow-part-of-the-memory). Repeat after every restart of the host. |
 | Model | unsloth DeepSeek-V4.1-Flash `UD-IQ1_M` GGUF, packed for maya-ds4 (`tools/ds4/pack_gguf.py`), Engram table mounted read-only |
 
 The host pins CPUs with a minutely timer (`homelab-cpu-pinning`): the engine gets the cpuset above, the four spare CPUs
@@ -86,12 +88,12 @@ DS4_RING_MB=26,392
 DS4_ROUTE_FUSE=2
 DS4_ROUTE_PRIOR=0.25
 DS4_ROUTE_WARP=1
-DS4_SESSION_SWAP=0
+DS4_SESSION_SWAP=1
 DS4_SESSION_SWAP_BURST=4
 DS4_SESSION_SWAP_DECAY=0.88
 DS4_SESSION_SWAP_INFLIGHT=2
 DS4_SESSION_SWAP_MS=40
-DS4_SESSION_SWAP_PREFILL=0
+DS4_SESSION_SWAP_PREFILL=1
 DS4_SESSION_SWAP_RATIO=1.30
 DS4_SOLO_STATS=1
 DS4_SPARSE_V2_SPLITS=16
@@ -247,14 +249,16 @@ MAYA_DS4_MULTI_MOE_POST=1
 MAYA_DS4_EG_HINT_DECODE=1
 MAYA_DS4_PROMPT_SPARSE_ROWS=1
 MAYA_DS4_VERIFY_PREFIX=1
+MAYA_DS4_SOLO_COPY=1
 ```
 
-The final eight entries select [configuration C](data/2026-12-21-verify-prefix/).
+The eight entries before the last one select [configuration C](data/2026-12-21-verify-prefix/).
+`MAYA_DS4_SOLO_COPY=1` copies unchanged text in solo requests outside of reasoning.
 DSpark draws a full block. During shared decode the engine adapts how much
 of each block to verify. Solo keeps the original width. Bridge preflight
 reuse and the extra switches in D stay off. Restore the earlier live settings
 between request groups to disable these eight. A full rollback also restores
-the previous image `main-8a9a6fc1f9fd` and its matching configuration.
+the previous image `main-a8b3e5fd023b` with `--no-expert-cache` and its matching configuration.
 
 After the [Dec 21 comparison](data/2026-12-21-q6k-production/), production runs with both Q6_K_R switches enabled.
 Set either live key to `0` to restore its original path. Full DSpark and the cache identity are unchanged.

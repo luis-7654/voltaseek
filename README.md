@@ -28,6 +28,18 @@ These December 2026 measurements used different workloads and routing settings.
 The early Maya build already included local CPU optimizations. Voltaseek decoded Python
 code in the solo test. The cold prompts were about 3,700 tokens for Maya and 2,510 for Voltaseek.
 
+## Current speed
+
+Production since Dec 21, 23:16 UTC. Tokens/s per user on the [same prompts](docs/data/2026-12-21-expert-exchange/) as the version before.
+
+| | Before | Now | Goal |
+|---|---:|---:|---:|
+| Solo code | 64.9 | **69.4** | 100 |
+| Solo reasoning | 41.8 | **42.4** | 100 |
+| Complete solo edits | 92.9 | **142.1** | 100 |
+| Two reasoning users | 27.9 | **30.9** | 45 |
+| Three users | 21.9 | **23.3** | 40–50 |
+
 The [adaptive verification results](docs/data/2026-12-21-verify-prefix/) explain how
 draft acceptance affected solo speed. The [latest GPU and CPU profile](docs/data/2026-12-21-profile-c/)
 covers Python and reasoning with one to three clients.

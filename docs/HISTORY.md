@@ -2,6 +2,12 @@
 
 Times in UTC, 2026.
 
+**Dec 21, 23:16 UTC.** [Expert exchange and copying in solo edits](data/2026-12-21-expert-exchange/)
+went live on `0aaf168`. On the same prompts two reasoning users went from
+27.9 to 30.9 tok/s each, three from 21.9 to 23.3 and complete solo edits from
+92.9 to 142.1. Earlier that evening the engine got CPU priority over the other
+containers, and its least used experts moved to the slow part of the memory.
+
 **Dec 21, 19:05 UTC.** [Screened ten switches](data/2026-12-21-triple-head/)
 on both V100s. No five-second interval reached 40 tok/s on all three
 slots. Copying accepted 92 of 92 tokens on one partial edit. The service
