@@ -287,6 +287,8 @@ class Refusals(unittest.TestCase):
         self.assertIn("12 GB of VRAM or more", F.unsupported("hip", False, 1, [amd("gfx1200", 8)], 192.0, model="small-iq1s"))
 
     def test_engine_check_matches_8gb_new_amd_floor(self):
+        if not (ROOT / "src/ik2/ik2_main.cu").is_file():
+            self.skipTest("Inkling CLI source absent")
         src = (ROOT / "src/ik2/ik2_main.cu").read_text(encoding="utf-8")
         self.assertIn('const bool vram_8g_ok = !p.integrated && n_gpu == 1 && (arch == "gfx1031" || arch == "gfx1200");', src)
         self.assertIn("const uint64_t min_vram = p.integrated ? (22ull << 30) : vram_8g_ok ? (7ull << 30) : (11ull << 30);", src)

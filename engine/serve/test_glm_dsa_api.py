@@ -522,6 +522,8 @@ class MonitorFigures(_Glm53Api):
     makes of them (/metrics).  The GPU day compares /metrics of GLM-5.3-Flash and GLM-5.3 on the real engine."""
 
     def test_the_engine_source_prints_them(self):
+        if not (Path(__file__).resolve().parents[1] / "src/program/generate.cpp").is_file():
+            self.skipTest("GLM CLI source absent")
         src = (Path(__file__).resolve().parents[1] / "src/program/generate.cpp").read_text(encoding="utf-8")
         self.assertEqual(printf_keys(src, "INFO context=", "engine_kind=glm-fast"), [REAL_INFO])
         stats = printf_keys(src, "STAT tok_s=", " ram_slots=")  # (the GLM engine's: the Qwen path's has no RAM tier)

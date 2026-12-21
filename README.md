@@ -59,6 +59,10 @@ To serve the model, prepare the [GGUF pack](engine/tools/ds4/pack_gguf.py) and
 [DSpark drafter](engine/tools/ds4/drafter_from_gguf.py). The [production recipe](docs/PRODUCTION.md#building-the-binary)
 includes the compiler flags for Broadwell.
 
+This fork targets `maya-ds4`. The upstream setup menus and guides still mention
+the retired GLM/Qwen, Inkling, Hy4 and MiniMax launchers. Use the explicit
+DeepSeek build above.
+
 ---
 
 [Contributing](CONTRIBUTING.md) · [Roadmap](docs/ROADMAP.md) · [MIT license](LICENSE) · [Notices](NOTICE) · [Model license](engine/LICENSE.deepseek-v41) · [Engine licenses](engine/LICENSES.md)

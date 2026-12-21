@@ -51,6 +51,8 @@ jobs:
       - name: Checksum
         run: |
           cd build && sha256sum maya-ds4 | tee maya-ds4.sha256
+          objcopy --dump-section .text=host.bin --dump-section .nv_fatbin=device.bin maya-ds4 section-copy
+          sha256sum host.bin device.bin
           ./maya-ds4 --version || true
       - uses: actions/upload-artifact@v4
         with:
