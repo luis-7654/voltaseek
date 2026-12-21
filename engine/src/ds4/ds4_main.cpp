@@ -33,6 +33,8 @@
 #include "ds4_step_trace.hpp"
 #include "ds4_adaptive.hpp"
 #include "ds4_fair.hpp"
+#include "ds4_full_suffix.hpp"
+#include "ds4_decode_first.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_prefix_disk.hpp"
@@ -451,6 +453,18 @@ struct Lookup {
         ext_ok = 0.97 * ext_ok + accepted_;
         ext_bad = 0.97 * ext_bad + (accepted_ < offered_ ? 1.0 : 0.0);
     }
+    void record_extension(int extra, int ds_keep, int acc) {
+        const int ext_acc = std::max(0, acc - ds_keep);
+        ++ext_rounds;
+        ext_offered += extra;
+        ext_accepted += ext_acc;
+        offered += extra;
+        accepted += ext_acc;
+        if (acc >= ds_keep) {
+            ++ext_reached;
+            ext_observe(extra, ext_acc);
+        }
+    }
     LookupTally tally() const {
         LookupTally t;
         t.windows = windows, t.trusted = trusted, t.offered = offered, t.accepted = accepted;
@@ -755,16 +769,34 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         offered = std::min({made_count, room - 1, m.verify_max() - 1});
         if (offered > 0) {
             drafts.resize(offered);
+            // An optional continuation only sees a complete DSpark prefix.
+            const int ds_keep = offered;
+            int ext = 0;
+            if (lk && m.can_extend_full())
+                ext = maya::ds4::append_full_suffix(lk->cur(), drafts, m.draft_block(), room, m.verify_max(),
+                                                    m.max_context() - m.pos(), lookup_cfg().ext_min, lookup_cfg().ext_max);
+            offered += ext;
             int next = -1;
-            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err))
+            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err,
+                          ext, ext > 0))
                 return false;
             if (qcal.cal)
                 for (const auto& row : m.qcal_last(-1)) qcal.cal->observe(row);
-            if (rl.on()) rl.note(pos0, false, made_count, offered, accepted, conf);
+            const int ds_acc = std::min(accepted, ds_keep);
+            if (ext) {
+                lk->record_extension(ext, ds_keep, accepted);
+                if (stats && temperature > 0) {
+                    ++stats->mixed_rounds;
+                    stats->mixed_reached += accepted >= ds_keep;
+                    stats->mixed_off += ext;
+                    stats->mixed_acc += accepted - ds_acc;
+                }
+            }
+            if (rl.on()) rl.note(pos0, false, made_count, ds_keep, ds_acc, conf);
             counter += accepted + 1;
             out.assign(drafts.begin(), drafts.begin() + accepted);
             out.push_back(next);
-            return done(offered, accepted);
+            return done(ds_keep, ds_acc);
         }
         // At the context boundary a complete DSpark block cannot be built.
     } else if (drafter) {
@@ -968,16 +1000,9 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
                             stats->cut_ext_acc += ext_acc;
                         }
                     }
-                    ++lk->ext_rounds;
-                    lk->ext_offered += ext;
-                    lk->ext_accepted += ext_acc;
-                    lk->offered += ext;   // (the lookup's drafts: DONE's split counts them as its own)
-                    lk->accepted += ext_acc;
-                    if (acc >= ds_keep) {   // (reached: DSpark's drafts all held)
-                        ++lk->ext_reached;
-                        lk->ext_observe(ext, ext_acc);
-                        if (dc && lookup_cfg().rates) dc->alone.observe_extension(ext_match, ext, ext_acc);
-                    }
+                    lk->record_extension(ext, ds_keep, acc);
+                    if (acc >= ds_keep && dc && lookup_cfg().rates)
+                        dc->alone.observe_extension(ext_match, ext, ext_acc);
                 }
             }
             return from_lk ? done() : done(ds_keep, ds_acc);
@@ -987,7 +1012,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     // no drafter this round (DSpark not loaded or off, or resting after a round of drafts below its confidence): the
     // lookup's drafts alone, where the policy expects more committed tokens a millisecond from them than from a plain
     // step - each a point to verify(), as beside DSpark
-    if (lk != nullptr && !drafter && room > 1) {
+    if (!full && lk != nullptr && !drafter && room > 1) {
         const int k = lk->cur().propose(std::min(room, m.verify_max()) - 1, lk->buf.data());
         match = lk->cur().last_match();
         maya::spec::DraftPolicy::Pick pk;
@@ -1291,10 +1316,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // (MAYA_MIXED_FRONT: the first layers here, the rest in a second engine - pictures and log-probabilities are not
     //  carried through it: the server is told there are none, and a request that asks is refused below)
     const bool mixed = m.pool_front();
+    const auto enabled = [&](const char* key) {
+        const char* v = ds4_env(key);
+        return m.live_knob((std::string("MAYA_") + key).c_str(), v && !std::strcmp(v, "1") ? 1 : 0) == 1;
+    };
     const auto full_setting = [&] {
-        const char* v = ds4_env("DS4_DSPARK_FULL");
-        return !mixed && m.draft_block() > 0 &&
-               m.live_knob("MAYA_DS4_DSPARK_FULL", v && !std::strcmp(v, "1") ? 1 : 0) == 1;
+        return !mixed && m.draft_block() > 0 && enabled("DS4_DSPARK_FULL");
     };
     // (serve/mixed_gpus.py runs a request with pictures or log-probabilities on the AMD GPU alone, whose INFO lines
     //  these are - one that reaches this engine anyway is refused below)
@@ -2736,6 +2763,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const double tr_parsed = now_ms();
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
         const bool full = full_setting();
+        const bool full_suffix = full && enabled("DS4_FULL_SUFFIX");
         if (dma_trace_on) m.dma_trace_reset();   // DS4_DSTEST_DMA_TRACE: the turn's counters start here
         if (dc != nullptr) {
             dc->sync(m.live_tune_gen());
@@ -2842,7 +2870,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (lk != nullptr) lk->trust_req = r.trust;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : live_conf(m, conf_min), r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
-                           off, acc, err, r.cum, full || r.lookup == 0 ? nullptr : lk, full ? nullptr : dc,
+                           off, acc, err, r.cum, r.lookup == 0 || (full && (!full_suffix || in_think)) ? nullptr : lk,
+                           full ? nullptr : dc,
                            solo.phase(in_think), full ? nullptr : feedback.get(in_think), full)) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err + " - after " + std::to_string(produced) + " tokens, at position " +
@@ -3027,7 +3056,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::vector<maya::ds4::LogprobRow> got_lp;
         };
         bool full = false;
-        bool adapt_verify = false, hint_on_decode = false;
+        bool adapt_verify = false, hint_on_decode = false, full_suffix = false;
         // MAYA_DS4_VERIFY_COST=1 (with VERIFY_PREFIX): price layouts by measured round times
         // per slot count and pipeline split instead of the static seven-row intercept.
         bool measured_verify = false;
@@ -3107,42 +3136,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // answers wait for a shorter piece (a piece of 8,704 paused another user's answer ~7 s), the reading prompt
         // pays a run's fixed cost more often. Read at each turn
         size_t read_piece_busy = 0;
-        // A read cannot be preempted inside the piece. Track a decaying upper
-        // cost per row by context, reuse and size (including restream overhead).
-        struct ReadBudget {
-            double cost[4][2][5] = {};
-            static int context(size_t p) { return p < 8192 ? 0 : p < 32768 ? 1 : p < 131072 ? 2 : 3; }
-            static int width(size_t q) { return q <= 512 ? 0 : q <= 1024 ? 1 : q <= 2048 ? 2 : q <= 4096 ? 3 : 4; }
-            void record(size_t p, bool reused, size_t q, double ms) {
-                if (q < 128 || ms <= 0) return;
-                double& c = cost[context(p)][reused][width(q)];
-                c = std::max(ms / q, c * 0.94);
-            }
-            double estimate(size_t p, bool reused, size_t q) const {
-                const auto& c = cost[context(p)][reused];
-                int b = width(q);
-                // Conservative bootstrap for unmeasured shapes, then measured
-                // wall time with 10% margin. Smaller sizes can cost more per row.
-                double rate = c[b];
-                if (!rate) {
-                    rate = (b < 2 ? 2.7 : 1.6) * (1.0 + 0.2 * context(p));
-                    for (int j = 0; j < 5; ++j) rate = std::max(rate, c[j]);
-                }
-                return 1.10 * q * rate;
-            }
-            size_t choose(size_t p, bool reused, size_t remaining, size_t limit, double target) const {
-                const size_t cap = std::min(limit, remaining);
-                if (estimate(p, reused, cap) <= target) return cap;
-                for (size_t q = cap / 64 * 64; q >= 128; q -= 64) {
-                    if (estimate(p, reused, q) > target) continue;
-                    const size_t pieces = (remaining + q - 1) / q;
-                    const size_t even = (remaining + pieces - 1) / pieces;
-                    if (remaining % q < 512 && even >= 128 && estimate(p, reused, even) <= target) return even;
-                    return q;
-                }
-                return std::min<size_t>(cap, 128);   // best effort at the minimum
-            }
-        } read_budget;
+        maya::ds4::ReadBudget read_budget;
+        maya::ds4::DecodeFirst pacing;
+        bool decode_first = false;
+        const double gap_ms = env_count("MAYA_DS4_DECODE_GAP_MS", 750);
         const bool time_reads = DS4_OPT15(READ_TIME) && m.prompt_chunk() > 0;
         const double pause_ms = env_count("MAYA_DS4_OPT15_PAUSE_MS", 2500);
         const auto read_knobs = [&] {
@@ -3187,6 +3184,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const auto answering_n = [&] {
             return (size_t) std::count_if(acts.begin(), acts.end(),
                                           [](const std::unique_ptr<Act>& x) { return !x->reading; });
+        };
+        const auto read_target = [&](size_t answering) {
+            if (!decode_first) return pause_ms;
+            const double budget = pacing.budget(answering, gap_ms);
+            return time_reads ? std::min(pause_ms, budget) : budget;
+        };
+        const auto busy_cap = [&](size_t from, bool reused, size_t remaining, size_t answering) {
+            const size_t limit = read_piece_busy ? read_piece_busy : read_piece;
+            if (!time_reads && !decode_first) return std::min(limit, remaining);
+            return read_budget.choose(from, reused, remaining, limit, read_target(answering));
         };
         const auto turns_text = [&] {
             std::string out;
@@ -3307,7 +3314,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (dc != nullptr && a.d_off > 0)
                 std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n",
                              dc->text().c_str());
-            if (lk && a.r.lookup != 0) lookup_stats_line(a.r.rid, a.lkt, a.lk_blocked, lookup_cfg().per_slot != 0);
+            if (lk && a.r.lookup != 0)
+                lookup_stats_line(a.r.rid, a.lkt, a.lk_blocked, full_suffix || lookup_cfg().per_slot != 0);
             prof_line(a.sd, se);   // DS4_PROF: this request's decode (the multi windows', as a single request's are)
             {   // the decode's anatomy by the host's own timers (always kept, no events): what the windows waited for -
                 // the CPU lane's experts, the routing sync, the drafter, the verify windows - per round, over the
@@ -3399,7 +3407,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         // a prompt whole in one piece joins the line ahead of the longer reads, behind the other one-piece prompts: it
         // is through in its turn, so a short question does not wait a round of long reads' pieces
-        const auto one_piece = [&](const Act* a) { return a->r.ids.size() - a->P.done <= read_piece; };
+        const auto one_piece = [&](const Act* a) {
+            const size_t remaining = a->r.ids.size() - a->P.done;
+            const size_t answering = decode_first ? answering_n() : 0;
+            return remaining <= (answering ? busy_cap(a->P.done, a->P.from != 0, remaining, answering) : read_piece);
+        };
         // the prompts of more than a piece reading at once (the turn's long members, READ_SLOTS's count)
         const auto multi_reading = [&] {
             return (int) std::count_if(read_line.begin(), read_line.end(),
@@ -3482,10 +3494,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (acts.empty()) {
                 m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
                 full = full_setting();
-                const auto enabled = [&](const char* key) {
-                    const char* v = ds4_env(key);
-                    return m.live_knob((std::string("MAYA_") + key).c_str(), v && !std::strcmp(v, "1") ? 1 : 0) == 1;
-                };
+                full_suffix = full && enabled("DS4_FULL_SUFFIX");
+                decode_first = m.prompt_chunk() > 0 && enabled("DS4_DECODE_FIRST");
                 adapt_verify = full && enabled("DS4_VERIFY_PREFIX");
                 measured_verify = adapt_verify && enabled("DS4_VERIFY_COST");
                 {
@@ -3525,8 +3535,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (hint_on_decode && !acts.empty() && read_line.empty() && read_bench.empty() &&
                 a->P.pics.empty() && a->P.from < r.ids.size() && answering_n() > 0 && !in.stopped(rid)) {
                 const size_t from = a->P.from, rest = r.ids.size() - from;
-                size_t cap = std::min(rest, read_piece_busy ? read_piece_busy : read_piece);
-                if (time_reads) cap = read_budget.choose(from, from != 0, rest, cap, pause_ms);
+                size_t cap = busy_cap(from, from != 0, rest, answering_n());
                 if (a->P.next_cut < a->P.cuts.size()) {
                     const size_t end = (size_t) a->P.cuts[a->P.next_cut].pos;
                     cap = end > from ? std::min(cap, end - from) : 0;
@@ -3585,6 +3594,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         //  piece_ms 0 - else after the share as a long read's piece)
         const auto share_due = [&] { return rounds_ms >= piece_ms * read_share / (1.0 - read_share); };
         const auto piece_due = [&] {
+            if (decode_first)
+                return pacing.due(rounds, rounds_ms, piece_ms, read_rounds, read_share, gap_ms);
             if (read_share <= 0) return rounds >= read_rounds;
             if (rounds > 0 && !read_line.empty() && one_piece(read_line.front()) && (!read_share_all || piece_ms <= 0))
                 return true;
@@ -3822,62 +3833,42 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // each running request writes its next token; those whose next one the model must make go below (with
         // several running, a round's tokens all at once: every one then needs the model in the same step, so
         // their rounds go through it together)
-        const auto round_turn = [&] {
+        const auto round_turn = [&](bool publish_only, bool& computed) {
             std::vector<Act*> need;
             const long long n0 = busy_n;
             const bool several = acts.size() > 1;
+            const auto emit = [&](Act& a) {
+                if (a.tok < 0) {   // (a sample's CUDA error, printed by the sampler: no T -1 to the client)
+                    std::fprintf(stderr, "ds4: the sample failed\n");
+                    a.finish = "cancel";
+                    a.done = true;
+                    return;
+                }
+                std::printf("T %lld %d\n", a.r.rid, a.tok);
+                if (a.r.logprobs >= 0) lp_out(a.r.rid, a.tok, a.tok_lp);
+                beat();
+                ++a.produced;
+                ++busy_n;
+                if (lk && lk_owner == a.r.rid) lk->sfx.append(a.tok);
+                if (a.sfx) a.sfx->append(a.tok);   // (DS4_LOOKUP_PER_SLOT: its own history)
+                if (a.in_think && a.tok == a.r.think_end) a.in_think = false;
+                else if (a.in_think && a.r.soft_check(a.tok, a.produced)) a.r.soft_hit = true;
+                bool eos_tok = false;
+                for (int e : eos) eos_tok = eos_tok || a.tok == e;
+                if (eos_tok) {
+                    a.finish = "stop";
+                    a.done = true;
+                    return;
+                }
+                if (a.produced >= a.limit || m.seq_pos(a.seq) >= m.max_context()) {
+                    a.done = true;
+                    return;
+                }
+            };
             for (auto& ap : acts) {
                 Act& a = *ap;
-                if (a.reading || a.inflight) continue;
-                if (a.held) {   // (its token written last round: its step now)
-                    a.held = false;
-                    if (in.stopped(a.r.rid)) {
-                        a.finish = "cancel";
-                        a.done = true;
-                    } else
-                        need.push_back(&a);
-                    continue;
-                }
-                for (;;) {
-                    if (in.stopped(a.r.rid)) {
-                        a.finish = "cancel";
-                        a.done = true;
-                        break;
-                    }
-                    if (a.tok < 0) {   // (a sample's CUDA error, printed by the sampler: no T -1 to the client)
-                        std::fprintf(stderr, "ds4: the sample failed\n");
-                        a.finish = "cancel";
-                        a.done = true;
-                        break;
-                    }
-                    std::printf("T %lld %d\n", a.r.rid, a.tok);
-                    if (a.r.logprobs >= 0) lp_out(a.r.rid, a.tok, a.tok_lp);
-                    beat();
-                    ++a.produced;
-                    ++busy_n;
-                    if (lk && lk_owner == a.r.rid) lk->sfx.append(a.tok);
-                    if (a.sfx) a.sfx->append(a.tok);   // (DS4_LOOKUP_PER_SLOT: its own history)
-                    if (a.in_think && a.tok == a.r.think_end) a.in_think = false;
-                    else if (a.in_think && a.r.soft_check(a.tok, a.produced)) a.r.soft_hit = true;
-                    bool eos_tok = false;
-                    for (int e : eos) eos_tok = eos_tok || a.tok == e;
-                    if (eos_tok) {
-                        a.finish = "stop";
-                        a.done = true;
-                        break;
-                    }
-                    if (a.produced >= a.limit || m.seq_pos(a.seq) >= m.max_context()) {
-                        a.done = true;
-                        break;
-                    }
-                    if (!a.got.empty()) {
-                        next_tok(a);
-                        if (several) continue;
-                        break;
-                    }
+                if (maya::ds4::write_ready(a, several, publish_only, [&] { return in.stopped(a.r.rid); }, emit, next_tok))
                     need.push_back(&a);
-                    break;
-                }
             }
             if (busy_n / 8 != n0 / 8) {   // the Monitor's line, every 8 tokens of all of them
                 std::string st = stat_text(busy_t1, busy_s, busy_io, busy_n, 0, 0);
@@ -3890,6 +3881,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 for (const auto& ap : acts) if (!ap->reading && !ap->done) counts[ap->seq] = ap->produced;
                 windows.sample(now_ms(), counts, report_rates);
             }
+            if (publish_only) return;
+            computed = !need.empty();
             // pipelined rounds (MAYA_DS4_PIPE, above): this round's ready conversations submitted, the older group taken
             size_t in_air = 0;
             for (const PipeGroup& pg : pipe_q) in_air += pg.acts.size();
@@ -3938,8 +3931,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     room = (int) a.r.soft_room(std::min<long long>(room, a.r.think_budget - a.produced), a.produced);
                 // (the prompt lookup alone only: its history follows one request - DS4_LOOKUP_PER_SLOT: each request's
                 //  own history, so beside others too)
-                const bool per_slot = lookup_cfg().per_slot != 0;
-                Lookup* L = full || a.r.lookup == 0 || (acts.size() > 1 && !per_slot) ? nullptr : lk;
+                // Build this request's own history when it becomes solo.
+                // Never grow the window beside a waiting prefill or a peer.
+                const bool per_slot = full_suffix || lookup_cfg().per_slot != 0;
+                const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && (full || !a.cool);
+                const bool allow_lookup = full ? full_suffix && try_spec && !a.in_think && acts.size() == 1 &&
+                                                    room > m.draft_block() + 1
+                                               : acts.size() == 1 || per_slot;
+                Lookup* L = a.r.lookup != 0 && allow_lookup ? lk : nullptr;
                 if (lk && a.r.lookup != 0 && L == nullptr) ++a.lk_blocked;   // (DS4_LOOKUP_STATS)
                 if (L != nullptr && per_slot) {
                     lookup_own(a);
@@ -3954,7 +3953,6 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 penalties(a.r);
                 m.set_logprobs(a.r.logprobs, closing ? a.r.think_end : -1);
                 int off = 0, acc = 0;
-                const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && (full || !a.cool);
                 if (L != nullptr) L->trust_req = a.r.trust;
                 const long long lw0 = L ? L->windows : 0, lo0 = L ? L->offered : 0, la0 = L ? L->accepted : 0;
                 const bool round_ok = round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : live_conf(m, conf_min), a.r.temperature,
@@ -4384,14 +4382,24 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const size_t start = a->P.done;
                 size_t cap = alone ? a->r.ids.size() : answering && read_piece_busy > 0 ? read_piece_busy : read_piece;
                 const bool reused = a->P.from != 0;
-                if (time_reads && answering) {
-                    cap = read_budget.choose(start, reused, a->r.ids.size() - start, cap, pause_ms);
-                    if (read_prof) std::fprintf(stderr, "opt15 read context=%zu rows=%zu predicted=%.1f target=%.1f ms\n",
-                                                start, cap, read_budget.estimate(start, reused, cap), pause_ms);
-                }
+                const size_t active = answering && (read_prof || time_reads || decode_first) ? answering_n() : 0;
+                if ((time_reads || decode_first) && active)
+                    cap = busy_cap(start, reused, a->r.ids.size() - start, active);
+                if (read_prof && active && time_reads)
+                    std::fprintf(stderr, "opt15 read context=%zu rows=%zu predicted=%.1f target=%.1f ms\n",
+                                 start, cap, read_budget.estimate(start, reused, cap), read_target(active));
                 read_turn(*a, cap, alone);
-                if (time_reads && !a->ended && a->P.done > start)
-                    read_budget.record(start, reused, a->P.done - start, now_ms() - tp);
+                if (!a->ended && a->P.done > start && (time_reads || active)) {
+                    const double elapsed = now_ms() - tp;
+                    const size_t rows = a->P.done - start;
+                    if (read_prof && active)
+                        std::fprintf(stderr, "ds4: busy_read users=%zu decode_first=%d reused=%d rows=%zu "
+                                     "budget_ms=%.2f predicted_ms=%.2f elapsed_ms=%.2f\n",
+                                     active, int(decode_first), int(reused), rows,
+                                     time_reads || decode_first ? read_target(active) : 0.0,
+                                     read_budget.estimate(start, reused, rows), elapsed);
+                    if (time_reads || (decode_first && answering)) read_budget.record(start, reused, rows, elapsed);
+                }
             }
             if (read_prof)
                 std::fprintf(stderr, "maya ds4 serve: read turn: request %lld %s, %zu of %zu read (%.1f ms this turn, "
@@ -4416,8 +4424,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 read_knobs();   // (DS4_LIVE_TUNE's read share and busy piece, as they stand)
                 const bool answering = std::any_of(acts.begin(), acts.end(),
                                                    [](const std::unique_ptr<Act>& a) { return !a->reading; });
-                if (read_share_all && read_share > 0 && !answering) piece_ms = 0;   // (no answer a piece pauses)
-                if (!read_line.empty() && (!answering || piece_due())) {
+                if (!answering && (decode_first || (read_share_all && read_share > 0))) piece_ms = 0;
+                const bool read_due = !read_line.empty() && (!answering || piece_due());
+                const bool publish = decode_first && read_due && answering &&
+                    std::any_of(acts.begin(), acts.end(), [](const auto& a) {
+                        return maya::ds4::DecodeFirst::ready(*a);
+                    });
+                if (read_due && !publish) {
                     const double t = now_ms();
                     read_turn_next(answering);
                     if (answering) piece_ms = now_ms() - t;
@@ -4427,12 +4440,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     const size_t n = answering_n();   // (#1352: the round's tokens and time, by the answers in it)
                     const long long n0 = busy_n;
                     const double t = now_ms();
-                    round_turn();
+                    bool computed = false;
+                    round_turn(publish, computed);
                     const double dt = now_ms() - t;
-                    rounds_ms += dt;
+                    if (!publish) {
+                        rounds_ms += dt;
+                        if (decode_first && computed) pacing.record(n, dt);
+                        ++rounds;
+                    }
                     dec_ms[n] += dt;
                     dec_tok[n] += busy_n - n0;
-                    ++rounds;
                     // (MAYA_DS4_READ_SHARE_ALL: the answers had their share and no prompt waits - the next one-piece
                     //  prompt after a round again)
                     if (read_share_all && read_share > 0 && piece_ms > 0 && read_line.empty() && share_due())

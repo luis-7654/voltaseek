@@ -22,6 +22,7 @@
 #include "ds4_ablate.hpp"
 #include "ds4_fly.hpp"
 #include "ds4_qcal.hpp"
+#include "ds4_full_suffix.hpp"
 #include "ds4_step_trace.cuh"
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #if !defined(MAYA_USE_HIP)
@@ -24256,20 +24257,29 @@ struct Model::Impl {
     // it was drawn from (the drafter's argmax: a point at d, so p(d)), a rejected one is replaced by a draw from the
     // residual max(0, p - q) - so each kept token is distributed as the trunk's own draw.
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
-                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, int point_tail = 0) {
+                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, int point_tail = 0,
+                bool strict_suffix = false) {
         qcal_solo.clear();
         const bool own = drafts_q && dq_temp == temperature && dq_top_p == top_p && dq_top_k == top_k &&
                          dq_min_p == min_p && dq_seed == seed && dq_counter == counter;
         // Reject inconsistent mixed windows before advancing model state.
         // The distributed protocol does not carry a prefix length.
-        if (point_tail && (point_tail < 0 || !own || !verify_fused || !lookup_sampled || part_srv || part_link() ||
-                           temperature <= 0.f || drafts.size() >= kWin || (size_t) point_tail >= drafts.size() ||
-                           (int) drafts.size() - point_tail > dq_count)) {
-            err = "invalid sampled DSpark prefix for lookup extension";
-            return false;
+        if (point_tail || strict_suffix) {
+            const bool valid = strict_suffix
+                ? maya::ds4::valid_full_suffix((int) drafts.size(), point_tail, g.d_block, temperature > 0.f,
+                                                drafts_q, own, dq_count)
+                : own && verify_fused && lookup_sampled && temperature > 0.f && point_tail > 0 &&
+                      (size_t) point_tail < drafts.size() && (int) drafts.size() - point_tail <= dq_count;
+            if (!valid || part_srv || part_link() || drafts.size() >= kWin) {
+                err = "invalid DSpark prefix for lookup extension";
+                return false;
+            }
         }
         if (part_link()) return part_verify(y, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err);
         const int n = (int) std::min<size_t>(drafts.size(), (size_t) kWin - 1);
+        // A copied token can neither excuse a mismatching DSpark proposal
+        // nor be accepted itself by FLy. The ordinary verifier checks it.
+        const int fly_n = fly_cfg().window > 0 ? (strict_suffix ? n - point_tail : n) : 0;
         const int T = n + 1, V = g.vocab;
         const int64_t p0 = pos;
         int tk[kWin];
@@ -24315,8 +24325,9 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
-            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, hd.logits, hd, toks, p0);
+            m = maya::ds4::verified_prefix(h_idx, drafts.data(), n, fly_n, [&](int first, int end) {
+                return fly_apply(first, end, h_idx, drafts.data(), 0.0f, hd.logits, hd, toks, p0);
+            });
             next = h_idx[m];
         } else {
             // row i keeps draft i with probability min(1, p(d) / q(d)), else draws from the residual max(0, p - q)
@@ -24326,7 +24337,9 @@ struct Model::Impl {
             // The fused grid draws the bonus row speculatively, before we know
             // whether the entire prefix held. No extra synchronization on a hit.
             // Keep the original distributed protocol and its sampler unchanged.
-            const bool fused = verify_fused && !part_srv;
+            // The same verifier as full multi-slot sampling. It reads q only
+            // for the original block and treats each copied token as a point.
+            const bool fused = (verify_fused || strict_suffix) && !part_srv;
             if (!own && !fused) {   // the drafter's argmax: q a point at each draft
                 for (int i = 0; i < n; ++i) {
                     h_specq[(size_t) i].n = 1;
@@ -24374,10 +24387,13 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) rows * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
-            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            qcal_solo.clear();
-            if (cal_rows > 0) qcal_collect(m, cal_rows, 0, 0, dq_scale, qcal_solo);   // (before any FLy extension)
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd, toks, p0);
+            // Train only on original proposal distributions through the first
+            // exact rejection. FLy can defer it and the suffix can add rows.
+            int exact = 0;
+            m = maya::ds4::verified_prefix(h_idx, drafts.data(), n, fly_n, [&](int first, int end) {
+                return fly_apply(first, end, h_idx, drafts.data(), temperature, hd.logits, hd, toks, p0);
+            }, &exact);
+            if (cal_rows > 0) qcal_collect(exact, cal_rows, 0, 0, dq_scale, qcal_solo);
             next = fused || m < n
                        ? h_idx[m]
                        : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, cur_bias,
@@ -34414,11 +34430,11 @@ bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string
     });
 }
 bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
-                   int& accepted, int& next, std::string& err, int point_tail) {
+                   int& accepted, int& next, std::string& err, int point_tail, bool strict_suffix) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
     return pool_guard(p, p0, false, err,
-                      [&] { return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, point_tail); });
+                      [&] { return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, point_tail, strict_suffix); });
 }
 int Model::verify_max() const { return kWin; }
 // A second prefill need not produce the same state. Restore the exact
@@ -34568,6 +34584,9 @@ bool Model::can_sample_drafts(float temperature) const {
 }
 bool Model::can_extend_sampled() const {
     return p_->drafts_q && p_->verify_fused && p_->lookup_sampled && !p_->part_srv && !p_->part_link();
+}
+bool Model::can_extend_full() const {
+    return !p_->part_srv && !p_->part_link();
 }
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }

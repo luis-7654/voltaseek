@@ -18,6 +18,65 @@ Measure in this order: sampler unit test on one V100, greedy parity for
 `EG_JOINT` and `FRONT_SIDE`, then `HALF_SHARE_STATS=1` with `DSPARK_QCAL=2`
 for statistics, then warm ABBA one switch at a time. `VERIFY_COST` last.
 
+## Solo code edits and prefill during decode, Dec 21
+
+These are **unmeasured on the V100**. Both switches default to off and
+accept live overrides between request groups. Set either to `0` to go back
+to the existing path. The bare `DS4_` alias also works.
+
+- `MAYA_DS4_FULL_SUFFIX=1` requires `MAYA_DS4_DSPARK_FULL=1`, speculation
+  and prompt lookup (`--suffix-draft` positive). In a solo answer, after
+  DSpark proposes all five tokens, the engine looks for the same sequence
+  preceded by at least three matching committed tokens in this request.
+  It adds up to `MAYA_DS4_LOOKUP_EXTEND_MAX` tokens (default 8) within the
+  context, generation and 16-row verifier limits. Increase
+  `MAYA_DS4_LOOKUP_EXTEND_MIN` to require a longer match. Thinking, other
+  active requests, partitioned verification and partial blocks disable
+  the extension. The sampled verifier keeps the original five proposal
+  distributions. It checks each copied token as a point proposal. FLy
+  cannot accept a copied token or use one as lookahead. Wider windows
+  cost time even when the first proposals fail.
+- `MAYA_DS4_DECODE_FIRST=1` applies to chunked prefill in parallel serving.
+  Flush ready tokens before a competing read and reserve the recent decode
+  cost for that number of active answers. The remaining time sets the
+  prefill piece size. `MAYA_DS4_DECODE_GAP_MS` at startup sets the target
+  interval (default 750 ms). A piece is non-preemptible and can overrun,
+  even at the 128-row floor. Existing read limits and an explicit
+  `MAYA_DS4_READ_SHARE` still apply, including for consecutive short reads.
+  Without a share, require the configured round count and repay the previous
+  piece in decode time up to one target interval. Smaller pieces can increase
+  expert reads and time to first token for the arriving request.
+
+The CPU test `ds4_serve_turn_test` covers edit corrections, verifier limits,
+all mismatch patterns at widths 5–15, publication, cancellation and read
+pacing. GPU parity and performance require a separate measurement window.
+
+### Measuring the two switches independently
+
+In an isolated bridge with three slots, enable `MAYA_DS4_LOOKUP_STATS=1`,
+`MAYA_DS4_READ_PROF=1` and `MAYA_DS4_SLOT_RATES=1` for diagnostics. Run
+the [slot probe](../engine/tools/window/probe_slots.py) in A/B/B/A order,
+matching placement, starting state and reused-token counts. Change only
+one switch at a time. Use a fresh, equal-length stagger tag for each cold
+trial. Repeat with warm prefixes separately.
+
+```sh
+python3 -I probe_slots.py edit-a --clients 1 --edit --tokens 2048 --parity
+python3 -I probe_slots.py sampled-a --clients 1 --edit --tokens 2048 --temperature 1 --seed 4242
+python3 -I probe_slots.py fresh-a --clients 1 --code --tokens 768
+python3 -I probe_slots.py busy-a --clients 3 --code --stagger 3 --stagger-tag run001 --tokens 768
+```
+
+With FLy off, check greedy output and logprob fingerprints, token IDs and
+`edit_exact` before timing without `--parity`. Compare sampled quality over
+multiple seeds separately. A wider window can change a seeded continuation.
+Check `ext_rounds`, `ext_reached`, `ext_kept` and `ext_offered` alongside
+wall time and solo TPS. For staggered runs, verify that `busy_reads` shows
+the overlap. Report each active slot's worst and p10 full five-second TPS,
+the new client's time to first token, and the p95, maximum and count over
+750 ms of gaps between nonempty stream events. One event may carry several
+tokens. Repeat with `--think` and with three simultaneous arrivals.
+
 ## Full drafts, attention and prompt preparation candidates, Dec 21
 
 All switches below default to off. Set one to `1` at a time. The `MAYA_` spelling
