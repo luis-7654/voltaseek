@@ -18,6 +18,11 @@ Comment on the issue before you start, so two people do not build the same thing
 3. **Target Broadwell AVX2.** No AVX-512 on the box. Other paths may exist but are not measured.
 4. **CI green** (`server`, `cpu-lane`, `maya-ds4` for sm_70).
 5. **Document the switch** and how to measure it in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+6. **Show before and after in the PR body.** Embed a [comparison chart](docs/pr-charts/)
+   with units, a source and a short takeaway. Include regressions. Label simulations
+   and projections explicitly. When a change has no comparable measurements, show
+   the old and new behavior in a diagram or paired screenshots. Update the comparison
+   when matched results arrive. This also applies to PRs opened via API or CLI.
 
 ## How changes reach production
 
