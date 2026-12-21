@@ -2,6 +2,11 @@
 
 Times in UTC, 2026.
 
+**Dec 21, 17:45 UTC.** [Profiled configuration C](data/2026-12-21-profile-c/)
+with separate host and GPU passes. The six short traces captured 210
+steps at the requested concurrency. CPU waits were visible on GPU 0,
+especially with three active clients. Both instruments are off again.
+
 **Dec 21, 17:27 UTC.** [Adaptive DSpark verification](data/2026-12-21-verify-prefix/)
 went live on `a8b3e5f` with seven other switches. Compared with those seven
 alone, request decode rates rose 15.3% per user on the two- and three-client
