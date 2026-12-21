@@ -22,9 +22,19 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 | Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | ~10 GB available | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
 | Correctness | — | — | pair = solo bit-exact, needle test passes | pair check, `--opt15-check`, needle |
 
+## Status (Dec 21, 2026)
+
+The [production A/B](data/2026-12-21-q6k-production/) on `8a9a6fc` measured
+70.08 ms per solo code round and 116.30 / 164.62 ms per shared reasoning round
+with two / three clients. Production has three 262144-token slots and both
+Q6_K_R overrides enabled for this trial. Prioritize a longer three-client
+test with matched prompt reuse and draft acceptance, then repeat the isolated
+prefill test on warm agent turns. Cold 2,510-token reads alone do not measure
+the warm target. The two-client and three-client throughput goals remain open.
+
 ## Status (Dec 19, 2026)
 
-Production runs `pr14live-57e4305`: fixed placement, selective IQ2, IQ1x, XS2, pipeline, FLy 1, eight graph buckets,
+Production ran `pr14live-57e4305`: fixed placement, selective IQ2, IQ1x, XS2, pipeline, FLy 1, eight graph buckets,
 persistent shared starts with learned reminders (PR #15) and `MAYA_DS4_IQ1_PF=1` (PR #16). The current numbers are in
 the [README table](../README.md#current-speed-vs-goal). Decode for one user has barely moved since the Dec 17 baseline.
 The big steps below (leaner GPU path first, then the lane again, and better drafting) are still open.

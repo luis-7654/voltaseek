@@ -6,7 +6,7 @@ Times in UTC, 2026.
 covered one through sixteen columns. The bit-exact Q6_K_R candidates saved
 8.81% / 27.95% / 20.72% of isolated projection time for the solo / pair /
 balanced triple splits and 53.58% of sampled prompt unpacking time. Both
-remain off pending a full-engine comparison.
+were off until the full-engine comparison later that morning.
 
 ## Dec 15: getting it running
 
@@ -104,3 +104,10 @@ remain off pending a full-engine comparison.
   balancing, shared finish and per-slot draft planning. The production
   Python probes reached 84.73 simultaneous tok/s and 59.90 solo. The
   40–50 tok/s floor per user remains unmet. Left TP balance mode 2 off.
+
+## Dec 21
+
+* 08:10 UTC. Reopened production with both Q6_K_R switches on in `8a9a6fc`.
+  [Two-GPU results and rollbacks](data/2026-12-21-q6k-production/).
+  Solo and paired decode rounds were shorter in both repeats. Three-client
+  timing varied, and testing prefill on its own showed no consistent gain.

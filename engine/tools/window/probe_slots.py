@@ -39,7 +39,54 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:20]
 
 
+def read_group(stream, clients, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while True:
+        data.extend(stream.read())
+        finished = re.findall(rb"anatomy rid=(\d+) [^\r\n]*[\r\n]", data)
+        if re.search(rb"opt15 verify mismatch|failed to verify|CUDA error|illegal memory|out of memory", data, re.I):
+            raise RuntimeError("engine error in group")
+        if len(set(finished)) >= clients:
+            if len(finished) != clients:
+                raise MissingCounters("duplicate or overlapping anatomy counters")
+            return data.decode(errors="replace")
+        if time.monotonic() >= deadline:
+            raise MissingCounters(f"expected {clients} anatomy counters, found {len(set(finished))}")
+        time.sleep(.05)
+
+
+class MissingCounters(Exception):
+    pass
+
+
+def request_counters(log, clients):
+    anatomy = {}
+    for match in re.finditer(r"anatomy rid=(\d+) ((?:[a-z_]+=[\d.]+ )+)", log):
+        anatomy[int(match[1])] = {k: float(v) for k, v in re.findall(r"([a-z_]+)=([\d.]+)", match[2])
+                                  if k in ("rounds", "wall_ms", "cpu_lane_ms", "routing_wait_ms",
+                                           "layers_ms", "head_ms", "draft_ms", "verify_ms")}
+    reqs = []
+    request_ids = set()
+    for m in re.finditer(r"request (\d+): prompt (\d+) tokens = (\d+) reused \+ (\d+) read in (\d+) ms .*?, "
+                         r"(\d+) generated in (\d+) ms \(([\d.]+) tok/s, (\d+) conversations running"
+                         r"(?:; drafts (\d+) of (\d+) kept)?", log):
+        rid = int(m[1])
+        prompt, reused, read, read_ms, gen, ms, _, running, kept, offered = map(float, m.groups("0")[1:])
+        request_ids.add(rid)
+        reqs.append(dict(prompt=int(prompt), reused=int(reused), read=int(read), read_ms=int(read_ms), gen=int(gen), ms=int(ms),
+                         tps=round(1000*gen/ms, 2) if ms else None, running=int(running), kept=int(kept), offered=int(offered),
+                         anatomy=anatomy.get(rid)))
+    if len(reqs) != clients:
+        raise MissingCounters(f"expected {clients} request counters, found {len(reqs)}")
+    if len(request_ids) != clients or request_ids != anatomy.keys():
+        raise MissingCounters("request and anatomy IDs disagree")
+    return reqs
+
+
 def probe(a):
+    if a.lines is not None and (a.lines < 1 or not a.prefill):
+        raise RuntimeError("--lines requires a positive count and --prefill")
     key = Path(a.key_file).read_text().strip()
     url = "http://127.0.0.1:8080/v1"
     base = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
@@ -62,8 +109,10 @@ def probe(a):
                     reasoning_effort="high" if a.think else "none", max_tokens=a.tokens, messages=[dict(role="user", content=prompt)])
         if a.prefill:
             # Fresh leading tag keeps the body out of cross-arm prefix reuse.
-            body = "".join(f"Item {i:04d} for review. Status open, category hardware.\n" for i in range(320))
-            data["messages"] = [dict(role="user", content=a.prefill + "\n" + body + "Reply with OK.")]
+            tag = a.prefill if a.lines is None else f"{a.prefill} batch {i}"
+            body = "".join(f"Item {line:04d} for review. Status open, category hardware.\n"
+                           for line in range(320 if a.lines is None else a.lines))
+            data["messages"] = [dict(role="user", content=tag + "\n" + body + "Reply with OK.")]
             if a.follow:
                 data["messages"].extend([dict(role="assistant", content="OK"),
                                          dict(role="user", content="New records from a tool.\n" +
@@ -123,23 +172,10 @@ def probe(a):
         f.seek(0, os.SEEK_END)
         with concurrent.futures.ThreadPoolExecutor(a.clients) as pool:
             clients = list(pool.map(send, range(a.clients)))
-        time.sleep(.25)
-        log = f.read().decode(errors="replace")
-    anatomy = {}
-    for match in re.finditer(r"anatomy rid=(\d+) ((?:[a-z_]+=[\d.]+ )+)", log):
-        anatomy[int(match[1])] = {k: float(v) for k, v in re.findall(r"([a-z_]+)=([\d.]+)", match[2])
-                                  if k in ("rounds", "wall_ms", "cpu_lane_ms", "routing_wait_ms",
-                                           "layers_ms", "head_ms", "draft_ms", "verify_ms")}
-    reqs = []
-    for m in re.finditer(r"request (\d+): prompt (\d+) tokens = (\d+) reused \+ (\d+) read in (\d+) ms .*?, "
-                         r"(\d+) generated in (\d+) ms \(([\d.]+) tok/s, (\d+) conversations running"
-                         r"(?:; drafts (\d+) of (\d+) kept)?", log):
-        rid, prompt, reused, read, read_ms, gen, ms, _, running, kept, offered = map(float, m.groups("0"))
-        reqs.append(dict(prompt=int(prompt), reused=int(reused), read_ms=int(read_ms), gen=int(gen), ms=int(ms),
-                         tps=round(1000*gen/ms, 2), running=int(running), kept=int(kept), offered=int(offered),
-                         anatomy=anatomy.get(int(rid))))
-    if len(reqs) != a.clients:
-        raise RuntimeError("incomplete or overlapping log slice")
+        # DONE reaches the bridge before the engine writes request and anatomy
+        # counters on stderr. Wait for the complete group before parsing.
+        log = read_group(f, a.clients)
+    reqs = request_counters(log, a.clients)
     windows = [dict((k, int(v)) for k, v in re.findall(r"(s\d+)=(\d+)", row))
                for row in re.findall(r"ds4: slot_rates ms=5000((?: s\d+=\d+)+)", log)]
     schedules = [dict((k, int(v)) for k, v in re.findall(r"(pipe3|multi_finish|pipe_attn)=(\d+)", row))
@@ -150,9 +186,8 @@ def probe(a):
     def stats(name):
         return [dict((k, float(v)) for k,v in re.findall(r"([a-z0-9_]+)=([0-9.]+)", row))
                 for row in re.findall(r"ds4: "+name+r" [^\r\n]+", log)]
-    if re.search(r"opt15 verify mismatch|failed to verify|CUDA error|illegal memory|out of memory", log, re.I):
-        raise RuntimeError("engine error in group")
-    print(json.dumps(dict(label=a.label, steps=stats("multi_stats"), slow=stats("slow_multi"),
+    trace = re.findall(r"ds4: gpu_trace step=[a-zA-Z0-9._=:+/ -]+", log)
+    print(json.dumps(dict(label=a.label, trace=trace, steps=stats("multi_stats"), slow=stats("slow_multi"),
                           clients=clients, requests=reqs, windows=windows, schedules=schedules, fair=fair)))
 
 
@@ -166,12 +201,16 @@ if __name__ == "__main__":
     parser.add_argument("--code", action="store_true")
     parser.add_argument("--offset", type=int, choices=(0, 1, 2), default=0)
     parser.add_argument("--prefill")
+    parser.add_argument("--lines", type=int, help="prefill records per client, with a client-specific leading tag")
     parser.add_argument("--follow", action="store_true")
     parser.add_argument("--parity", action="store_true")
     parser.add_argument("--log", default="/tmp/maya-ds4-engine.log")
     parser.add_argument("--key-file", default="/run/secrets/strata-api-key")
     try:
         probe(parser.parse_args())
+    except MissingCounters as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(75)
     except Exception as exc:
         if type(exc) is RuntimeError:
             sys.exit(str(exc))

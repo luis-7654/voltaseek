@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **20 December 2026, after the full-DSpark rollout (21:48 UTC)**, and how to build the engine binary. Keys,
+What the production box runs, read on **21 December 2026, after the Q6_K_R window (08:10 UTC)**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -17,9 +17,9 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:main-660e1767e490`, image ID `sha256:28a96d6bc486fad68aab75ac506dcdf90c8973ec94be45d00b0dfaacde7a08b8`. Only the engine binary changed relative to `main-93cb04c09a43`. |
-| Binary | `/opt/maya/build/maya-ds4`, SHA256 `08db628f73ea5667fc1067c5696b250af87393549a50eea8df22cb3eb49c6fad`, build ID `ee53614-sf3` |
-| Source | [660e176](https://github.com/luis-7654/voltaseek/commit/660e1767e49023ce438a8cbeacdc5b3b445f43a2), [production build](https://github.com/luis-7654/voltaseek/actions/runs/50682528519) |
+| Image | `tllx-ds4-bridge:main-8a9a6fc1f9fd`, image ID `sha256:51aeaf9ab4131db72479b7f018c15b927238263c6f80daf6e70155b8c0cd4751`. Only the engine binary changed relative to `main-660e1767e490`. |
+| Binary | `/opt/maya/build/maya-ds4`, SHA256 `9e55328efb37f88e4f7bd50501149ba10be716a83159cf120055c8c2c2628a2c`, build ID `ee53614-sf3` |
+| Source | [8a9a6fc](https://github.com/luis-7654/voltaseek/commit/8a9a6fc1f9fde6deb2df510e617d48ad46f1c678), [production build](https://github.com/luis-7654/voltaseek/actions/runs/50750430342) |
 | Concurrent slots | Three in the engine, bridge, readiness check, backend and Console worker. The launch file is mounted read-only. |
 | Container cpuset | `0-12,14-26,28-40,42-54` (52 logical CPUs; 13, 27, 41, 55 stay free for the host's ZFS ARC threads) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
@@ -237,7 +237,12 @@ TLLX_LIVE_multi_finish=1
 TLLX_LIVE_multi_pipe=1
 TLLX_LIVE_multi_pipe_attn=1
 TLLX_LIVE_multi_balance=1
+MAYA_DS4_Q6K_X_PLANES=1
+MAYA_DS4_Q6K_F16_WARP=1
 ```
+
+After the [Dec 21 comparison](data/2026-12-21-q6k-production/), production runs with both Q6_K_R switches enabled.
+Set either live key to `0` to restore its original path. Full DSpark and the cache identity are unchanged.
 
 Live since 19 Dec 2026 (see [the windows' results](results/2026-12-19-claude24/README.md)):
 `TLLX_LIVE_index_tile128=1` (indexer −0.19 ms a step) and `TLLX_LIVE_n8_hc=1` (combine −0.27 ms a step) since 15:40 UTC,

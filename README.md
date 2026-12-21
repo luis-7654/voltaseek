@@ -14,15 +14,33 @@ Two Tesla V100 16 GB · two Xeon E5-2680 v4 (Broadwell) · 160 GB DDR4 · one HP
 ---
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
-  <img alt="December 17 baseline vs. goal. Decode one user: stock engine 20–23 tok/s, voltaseek 42–45, goal 75–90. Decode two users total: voltaseek 76.3 tok/s in the warm benchmark, goal 2 × 45. Prefill on an agent turn with a cache hit: ~720 tok/s, goal at least 1,000. Long read of ~180K tokens: ~1,000 tok/s, goal at least 1,500." src="assets/speed-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/data/2026-12-21-q6k-production/speed-dark.svg">
+  <img alt="December 21 production measurements for Q6_K_R, with both switches off and on. See the table below." src="docs/data/2026-12-21-q6k-production/speed-light.svg" width="780">
 </picture>
 
-The chart shows the Dec 17 baseline and goals. [Dec 18 measurements and CSVs](docs/results/2026-12-18/README.md) cover 20 warm blocks, 12 fixed-token traces and 24 greedy checks. At 8k the fixed XS2 controls reached **46.41 and 50.91 tok/s** solo. The combined policy reached **53.05 tok/s** across two warm requests versus **41.96** for the warm control, including prompt reads. Repeat this pair comparison before rollout.
+[Dec 17 baseline](assets/speed-light.svg) · [Dec 18 measurements and CSVs](docs/results/2026-12-18/README.md) · [Dec 21 raw data and method](docs/data/2026-12-21-q6k-production/)
 
 ## Current speed vs. goal
 
-**Dec 20, 21:48 UTC.** Production runs [660e176](docs/PRODUCTION.md) with full DSpark blocks for every request
+**Dec 21, 08:10 UTC.** Production runs [8a9a6fc](docs/PRODUCTION.md) with both Q6_K_R switches enabled.
+The [warm A/B](docs/data/2026-12-21-q6k-production/) kept full DSpark blocks throughout.
+Rates below compare both paths off and on in one process. Two short runs per
+setting give a sample of the workload. The multi-user rate covers shared rounds.
+
+| Workload | ms/round off → on | Tokens/round off → on | Tokens/s off → on | Goal |
+|---|---:|---:|---:|---:|
+| Solo Python | 78.3 → 70.1 | 4.39 → 4.39 | 56.1 → 62.7 | 75–90 |
+| Two reasoning clients, per client | 122.3 → 116.3 | 3.01 → 3.01 | 24.6 → 25.8 | 40–50 |
+| Three reasoning clients, per client | 163.4 → 164.6 | 2.82 → 2.79 | 17.3 → 16.9 | 40–50 |
+| New solo prompt, read rate | — | — | 983 → 1,144 | ≥1,000 on warm agent turns |
+
+Three-client round times moved in opposite directions between repeats. No
+full five-second interval reached 40 tok/s on every active slot. The first
+cold read skewed the solo prefill comparison. With decode held on, toggling
+only prefill gave 1,112 → 1,101 tok/s on new 2,510-token prompts. The warm
+agent-turn target still needs a comparable test.
+
+**Dec 20, 21:48 UTC.** Production ran [660e176](docs/PRODUCTION.md) with full DSpark blocks for every request
 (`MAYA_DS4_DSPARK_FULL=1`, live switch). The [window](docs/data/2026-12-20-dspark-full/README.md) measured
 solo code **60.2 tok/s** (+13 % against the adaptive scheduler), two thinking agents 24.1 tok/s each
 (−7.5 %, 119 vs 83 ms per round) and three thinking agents 18.4 tok/s each (−8 %, 158 vs 98 ms).
@@ -60,9 +78,7 @@ ms per decode round** (tok/s moves ±20 % with the draft acceptance alone): thin
 3.0 tokens per round. How changes are measured and rolled out: [WINDOW.md](docs/WINDOW.md) ·
 [window results](docs/results/2026-12-19-claude24/README.md) · [exact production configuration and build](docs/PRODUCTION.md).
 
-**Dec 21, isolated V100 test.** Both Q6_K_R changes are off by default. These
-[kernel measurements and raw data](docs/data/2026-12-21-q6k-paths/) leave the
-production throughput figures unchanged.
+**Dec 21, isolated V100 test.** These earlier [kernel measurements](docs/data/2026-12-21-q6k-paths/) cover individual operations on one card.
 
 | Work sampled on one GPU | Less time in the tested kernels |
 |---|---:|

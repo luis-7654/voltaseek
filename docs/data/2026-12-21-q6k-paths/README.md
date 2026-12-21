@@ -2,7 +2,8 @@
 
 Three synthetic runs on GPU 0 from 07:05:14 to 07:05:34 UTC. The server stayed
 idle and kept its allocation. These are isolated projection and weight expansion
-times. Production throughput, acceptance, TTFT and model output remain untested.
+times. The [later two-GPU run](../2026-12-21-q6k-production/) covers production
+throughput, acceptance, first-token latency and model output.
 
 | Work in the sum | Control µs | Candidate µs | Time saved | Per-run savings |
 |---|---:|---:|---:|---:|
