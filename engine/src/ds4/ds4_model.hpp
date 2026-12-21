@@ -293,7 +293,7 @@ public:
     /// The parallel scheduler permits cross-chunk windows only while this prompt reads alone.
     void set_window_ok(bool ok);
     /// toks starts at position zero, n counts available tokens from the indicated position onward.
-    void engram_hint(int64_t at, const int* toks, int n);
+    void engram_hint(int64_t at, const int* toks, int n, bool beside_decode = false);
     /// Tokens a feed call takes at a time to use the chunked prompt path (all of a prompt: its chunks run as a
     /// pipeline; 16 without it).
     int feed_unit() const;

@@ -7,6 +7,7 @@
 // Needs a GPU, no model (built by name: ds4_multi_attn_test)
 #include "../src/ds4/ds4_kernels.cuh"
 #include "../src/ds4/ds4_multi_attn.hpp"
+#include "../src/ds4/ds4_q6k_repack.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -140,7 +141,7 @@ void per_run(const Case& c, const MaPlan& p, const int* nsel, Bufs& b, const int
 
 // attn_multi's launches (layer()'s q rotation with it)
 bool shared(const Case& c, const MaPlan& p, const int* nsel, Bufs& b, const int64_t* rpos, cudaStream_t s,
-            int* spans_out = nullptr) {
+            int* spans_out = nullptr, bool fused = false) {
     const int T = p.T;
     CK(cudaMemcpyAsync(b.qb, b.q0, (size_t) T * H * HD * 4, cudaMemcpyDeviceToDevice, s));
     CK(cudaMemcpyAsync(b.selb, b.sel0, (size_t) T * TS * 4, cudaMemcpyDeviceToDevice, s));
@@ -161,7 +162,6 @@ bool shared(const Case& c, const MaPlan& p, const int* nsel, Bufs& b, const int6
         rr.e0[k] = u.e0;
         rr.T[k] = u.n;
     }
-    ring_to_ext_runs(rr, b.mext, kWinRows, HD, s);
     Finish fk;
     fk.w = b.kvw;
     fk.eps = 1e-6f;
@@ -175,8 +175,13 @@ bool shared(const Case& c, const MaPlan& p, const int* nsel, Bufs& b, const int6
         fr2.pos[t] = p.pos[t];
         fr2.dst[t] = p.dst[t];
     }
-    if (!finish_rows(b.kvr, T, HD, HD, fk, fr2, s)) return false;
-    if (!c.mtp) ext_to_ring_runs(rr, b.mext, kWinRows, HD, s);
+    if (fused && !c.mtp) {
+        if (!kv_rows_runs(rr, kWinRows, HD, b.kvr, fk, s)) return false;
+    } else {
+        ring_to_ext_runs(rr, b.mext, kWinRows, HD, s);
+        if (!finish_rows(b.kvr, T, HD, HD, fk, fr2, s)) return false;
+        if (!c.mtp) ext_to_ring_runs(rr, b.mext, kWinRows, HD, s);
+    }
     AttnRows ar;
     AttnCkv ck;
     for (int t = 0; t < T; ++t) {
@@ -277,6 +282,59 @@ int same(const char* what, const void* a, const void* b, size_t n) {
     return 1;
 }
 
+// Exercise the exact AR2 kernels on one GPU with a pre-published peer
+// contribution. This tests the arithmetic, not cross-device progress.
+int check_moe_post(cudaStream_t s) {
+    constexpr int D = 5120, hc = 4, max_n = kWin * D;
+    std::mt19937 rng(20261221);
+    ArGroup ag;
+    ag.nm = 2;
+    ag.slots = 1;
+    ag.stride = max_n;
+    ag.data = dev<float>(2 * max_n);
+    ag.pflags = dev<unsigned>(2 * kAr2Blocks * 16);
+    auto* a = dev<float>(max_n);
+    auto* b = dev<float>(max_n);
+    auto* ra = dev<float>(max_n * hc);
+    auto* rb = dev<float>(max_n * hc);
+    auto* res = dev<float>(max_n * hc);
+    auto* post = dev<float>(kWin * 8);
+    auto* comb = dev<float>(kWin * 64);
+    put(res, rng, max_n * hc, -3, 3);
+    put(post, rng, kWin * 8, -1, 1);
+    put(comb, rng, kWin * 64, -1, 1);
+    for (int wire : {1, 2}) for (int rank : {0, 1}) for (int rows = 1; rows <= kWin; ++rows) {
+        const int n = rows * D;
+        ag.ar2 = wire;
+        float* peer = ag.data + (1 - rank) * ag.stride;
+        if (wire == 1) put(peer, rng, n, -1, 1);
+        else {
+            std::vector<uint16_t> halfs(n);
+            for (auto& h : halfs) h = (uint16_t) ((rng() & 0x83ff) | 0x3800);
+            CK(cudaMemcpy(peer, halfs.data(), n * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        }
+        // 0x01010101 is ready for all pieces of both sequence numbers.
+        CK(cudaMemset(ag.pflags, 1, 2 * kAr2Blocks * 16 * sizeof(unsigned)));
+        put(a, rng, n, -2, 2);
+        CK(cudaMemcpyAsync(b, a, n * sizeof(float), cudaMemcpyDeviceToDevice, s));
+        CK(cudaMemsetAsync(rb, 0xa5, n * hc * sizeof(float), s));
+        allreduce(a, n, ag, rank, 1, nullptr, s);
+        hc_post(a, res, post, comb, D, hc, rows, ra, s);
+        HcPost hp{res, post, comb, D, hc, rb};
+        if (!allreduce_post(b, n, ag, rank, 2, nullptr, s, hp)) return 1;
+        CK(cudaStreamSynchronize(s));
+        if (same("AR2 sum", host(a, n).data(), host(b, n).data(), n * sizeof(float)) ||
+            same("MoE residual", host(ra, n * hc).data(), host(rb, n * hc).data(), n * hc * sizeof(float))) {
+            std::printf("wire=%d rank=%d rows=%d\n", wire, rank, rows);
+            return 1;
+        }
+    }
+    for (float* p : {ag.data, a, b, ra, rb, res, post, comb}) CK(cudaFree(p));
+    CK(cudaFree(ag.pflags));
+    std::puts("ok  AR2 and MoE residual, FP16/FP32, both ranks");
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -286,6 +344,7 @@ int main(int argc, char** argv) {
     std::printf("device %s sm_%d%d\n", prop.name, prop.major, prop.minor);
     cudaStream_t s;
     CK(cudaStreamCreate(&s));   // (a blocking stream: after fill's work on the default one)
+    if (check_moe_post(s)) return 1;
     const size_t rb = kv_row_bytes(kKvFp8, HD), cb = kv_row_bytes(kKvFp4, HD);
     Bufs b;
     b.q0 = dev<float>((size_t) kWin * H * HD);
@@ -326,6 +385,44 @@ int main(int argc, char** argv) {
         CK(cudaMemcpy(b.freqs, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
     }
 
+    // Both producers start from identical FP32 input. Check every packed
+    // byte and scale as well as the normalized rows used by the indexer.
+    {
+        constexpr int K = 1280;
+        float* w = dev<float>(K);
+        put(w, rng, K, .5f, 1.5f);
+        int8_t* q = dev<int8_t>(2 * K * kWin);
+        float* scales = dev<float>(2 * K * kWin / 32);
+        for (int rows = 1; rows <= kWin; ++rows) {
+            const int size = rows * K;
+            put(b.qa, rng, size, -2, 2);
+            CK(cudaMemset(b.qa, 0, 32 * sizeof(float)));
+            CK(cudaMemcpy(b.qb, b.qa, size * sizeof(float), cudaMemcpyDeviceToDevice));
+            for (int packed = 0; packed <= 1; ++packed) {
+                Finish f;
+                f.w = w;
+                f.eps = 1e-6f;
+                f.q8 = q + packed * size;
+                f.q8d = scales + packed * size / 32;
+                f.q8_planes = packed;
+                finish(packed ? b.qb : b.qa, rows, K, K, f, s);
+            }
+            CK(cudaStreamSynchronize(s));
+            const auto bytes = host(q, 2 * size);
+            const auto ds = host(scales, 2 * size / 32);
+            if (same("Q-B scales", ds.data(), ds.data() + size / 32, size / 32 * sizeof(float)) ||
+                same("Q-B normalized", host(b.qa, size).data(), host(b.qb, size).data(), size * sizeof(float))) return 1;
+            for (int r = 0; r < rows; ++r)
+                for (int j = 0; j < K; ++j)
+                    if (bytes[r * K + j] != bytes[size + r * K + q6r::x_index(K, j / 32, j % 32)]) {
+                        std::fprintf(stderr, "Q-B packed byte mismatch at %d/%d\n", r, j);
+                        return 1;
+                    }
+        }
+        CK(cudaFree(w));
+        CK(cudaFree(q));
+        CK(cudaFree(scales));
+    }
     std::vector<Case> cases = {
         {"decode 2", {1, 1}, {0, 300}},
         {"decode 4", {1, 1, 1, 1}, {5, 127, 128, 70000}},
@@ -333,6 +430,8 @@ int main(int argc, char** argv) {
         {"decode 16", std::vector<int>(16, 1), std::vector<long long>(16, 5000)},
         {"decode 4, no compressed rows", {1, 1, 1, 1}, {3, 130, 900, 20000}, false, false},
         {"verify 4 x 4", {4, 4, 4, 4}, {0, 125, 2000, 60000}, false, true, true},
+        {"verify 6 + 5 + 5", {6, 5, 5}, {126, 128, 65535}, false, true, true},
+        {"verify 3 + 6", {3, 6}, {0, 127}, false, true, true},
         {"verify 2 + 5 + 3", {2, 5, 3}, {126, 9, 777}, false, true, true},
         {"verify 9 + 1 (a long window alone)", {9, 1}, {120, 40}, false, true, true},
         {"verify 8 + 8 (both alone)", {8, 8}, {3000, 4}, false, true, true},
@@ -362,7 +461,7 @@ int main(int argc, char** argv) {
             fill(c, b, rng, T, nsel);
             per_run(c, p, nsel.data(), b, rpos, s);
             int spans = 0;
-            if (!shared(c, p, nsel.data(), b, rpos, s, &spans)) {
+            if (!shared(c, p, nsel.data(), b, rpos, s, &spans, rep == 1)) {
                 std::printf("FAIL %s: a launch refused\n", c.name.c_str());
                 ++bad;
                 continue;
@@ -398,19 +497,23 @@ int main(int argc, char** argv) {
             std::vector<int> nsel;
             fill(c, b, rng, N, nsel);
             for (int t = 0; t < N; ++t) nsel[(size_t) t] = TS;
-            float ms[2] = {0, 0};
-            for (int way = 0; way < 2; ++way) {
-                for (int w = 0; w < 20; ++w) way ? (void) shared(c, p, nsel.data(), b, rpos, s) : per_run(c, p, nsel.data(), b, rpos, s);
+            float ms[3] = {};
+            for (int way = 0; way < 3; ++way) {
+                auto run = [&] {
+                    if (!way) per_run(c, p, nsel.data(), b, rpos, s);
+                    else if (!shared(c, p, nsel.data(), b, rpos, s, nullptr, way == 2)) std::exit(2);
+                };
+                for (int w = 0; w < 20; ++w) run();
                 CK(cudaEventRecord(e0, s));
                 const int it = 200;
-                for (int w = 0; w < it; ++w) way ? (void) shared(c, p, nsel.data(), b, rpos, s) : per_run(c, p, nsel.data(), b, rpos, s);
+                for (int w = 0; w < it; ++w) run();
                 CK(cudaEventRecord(e1, s));
                 CK(cudaEventSynchronize(e1));
                 CK(cudaEventElapsedTime(&ms[way], e0, e1));
                 ms[way] = ms[way] * 1000.0f / it;
             }
-            std::printf("decode %2d conversations: a conversation at a time %.1f us, all in one launch a step %.1f us\n", N,
-                        ms[0], ms[1]);
+            std::printf("decode %2d conversations, separate %.1f us, shared %.1f us, shared with fused KV %.1f us\n",
+                        N, ms[0], ms[1], ms[2]);
         }
     }
     std::printf(bad ? "ds4_multi_attn_test: %d cases FAILED\n" : "ds4_multi_attn_test: ok\n", bad);

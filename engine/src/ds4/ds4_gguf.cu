@@ -2076,7 +2076,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
         max_n[f] = std::max(max_n[f], m.n);
         max_c[f] = std::max(max_c[f], q.ncol);
         const bool xa = ((uintptr_t) b.x & 15u) == 0 && (q.ncol == 1 || b.xcs % 4 == 0);
-        if (f == 2 && pre != nullptr && q.xf == pre->x && m.k == pre->k && q.ncol == pre->rows &&
+        if (f == 2 && pre != nullptr && !pre->qb_planes && q.xf == pre->x && m.k == pre->k && q.ncol == pre->rows &&
             (q.ncol == 1 || q.xf_cs == (size_t) m.k)) {
             b.xq = pre->q;   // (DS4_HC_FUSE: x rounded where it was made, q8_quant_block's bits)
             b.xd = pre->d;
@@ -2101,7 +2101,17 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     planes = q6r::x_planes.on() && q6r::can_plane(QR.batch, nj[2], IJ, nij, iq::kQ6_KR);
 #endif
-    QR.flush(s, planes);
+    // At this point both the Q6_K_R layout and the solitary reader are
+    // known. A disabled batch, different stride or other consumer keeps
+    // its original rounding. In particular HC's ordinary Q8 never aliases.
+    if (planes && n == 1 && pre && pre->qb_planes && pre->q && pre->d &&
+        jobs[0].xf == pre->x && IJ[0].k == pre->k && IJ[0].ncol == pre->rows &&
+        (pre->rows == 1 || jobs[0].xf_cs == (size_t) pre->k)) {
+        IJ[0].xq = pre->q;
+        IJ[0].xd = pre->d;
+    } else {
+        QR.flush(s, planes);
+    }
     for (int f = 0; f < 3; ++f) mv_set(f, J[f], nj[f], max_n[f], max_c[f], vec[f], s);
     if (nij > 0 && !(planes ? iq::mv_q6r_planes(IJ, nij, s) : iq::mv(IJ, nij, s))) {
         fail("mv: a low-bit job not covered");

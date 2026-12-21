@@ -2973,12 +2973,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // many slots drafted. Shared elapsed times must not be added across slots.
         struct StepStats {
             long long rounds = 0, committed = 0, offered = 0, accepted = 0, sampled = 0, compact = 0;
+            long long predicted = 0, verify_rows = 0;
             double ms = 0, peak = 0;
             void print(int slot, unsigned users, bool full) const {
                 if (!rounds) return;
                 std::fprintf(stderr, "ds4: multi_stats slot=%d users=%u full=%d rounds=%lld committed=%lld "
-                             "offered=%lld accepted=%lld sampled=%lld no_bonus=%lld total_ms=%.2f max_ms=%.2f\n",
-                             slot, users, int(full), rounds, committed, offered, accepted, sampled, compact, ms, peak);
+                             "offered=%lld accepted=%lld sampled=%lld no_bonus=%lld total_ms=%.2f max_ms=%.2f "
+                             "predicted=%lld verify_rows=%lld\n",
+                             slot, users, int(full), rounds, committed, offered, accepted, sampled, compact, ms, peak,
+                             predicted, verify_rows);
             }
         };
         struct Act {
@@ -2989,6 +2992,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             maya::ds4::Stats sd;
             SoloStats solo;
             StepStats steps[9];   // --parallel 1..8
+            maya::ds4::VerifyHistory verification[2];
             DraftFeedback feedback;
             ds4_fair::Phase phase[2];   // one request, answer and thinking calibrated independently
             long long planned = 0, probes = 0, planned_tokens = 0;
@@ -3013,6 +3017,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::vector<maya::ds4::LogprobRow> got_lp;
         };
         bool full = false;
+        bool adapt_verify = false, hint_on_decode = false;
         const char* multi_stats_env = ds4_env("DS4_MULTI_STATS");
         const bool multi_stats = multi_stats_env && !std::strcmp(multi_stats_env, "1");
         unsigned full_turn = 0;
@@ -3453,6 +3458,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (acts.empty()) {
                 m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
                 full = full_setting();
+                const auto enabled = [&](const char* key) {
+                    const char* v = ds4_env(key);
+                    return m.live_knob((std::string("MAYA_") + key).c_str(), v && !std::strcmp(v, "1") ? 1 : 0) == 1;
+                };
+                adapt_verify = full && enabled("DS4_VERIFY_PREFIX");
+                hint_on_decode = enabled("DS4_EG_HINT_DECODE");
                 if (dc != nullptr) {
                     dc->sync(m.live_tune_gen());
                     dc->prune_live((int) m.live_knob("DS4_DRAFT_PRUNE", -1));
@@ -3472,6 +3483,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             a->seq = best;
             a->reading = true;
+            // The chosen slot is still bound. Queue low-priority Engram reads
+            // while peers decode, even when this is the only prompt reader.
+            if (hint_on_decode && !acts.empty() && read_line.empty() && read_bench.empty() &&
+                a->P.pics.empty() && a->P.from < r.ids.size() && answering_n() > 0 && !in.stopped(rid)) {
+                const size_t from = a->P.from, rest = r.ids.size() - from;
+                size_t cap = std::min(rest, read_piece_busy ? read_piece_busy : read_piece);
+                if (time_reads) cap = read_budget.choose(from, from != 0, rest, cap, pause_ms);
+                if (a->P.next_cut < a->P.cuts.size()) {
+                    const size_t end = (size_t) a->P.cuts[a->P.next_cut].pos;
+                    cap = end > from ? std::min(cap, end - from) : 0;
+                }
+                if (cap) m.engram_hint((int64_t) from, r.ids.data(), (int) cap, true);
+            }
             {   // DS4_SESSION_MEMORY (opt10c): a conversation that goes on gets its own experts back on the card first
                 const size_t si = (size_t) std::clamp(best, 0, (int) seq_prof.size() - 1);
                 std::vector<float>& sp = seq_prof[si];
@@ -3652,7 +3676,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 run[i] = {a.seq, r.temperature, r.top_p, r.min_p, r.top_k, r.seed, a.counter};
                 run[i].count = FullDraft::available(r.spec < 0 ? spec : r.spec != 0, block, m.draft_limit(), left, room);
             }
-            if (!maya::ds4::draft_layout(run, n, block, m.verify_max(), full_turn++)) {
+            const unsigned turn = full_turn++;
+            if (!maya::ds4::draft_layout(run, n, block, m.verify_max(), turn)) {
                 err = "full DSpark group exceeds verification window";
                 return false;
             }
@@ -3661,13 +3686,28 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 active[nd] = run[i];
                 ys[nd++] = group[i]->tok;
             }
+            // Only the verifier is shortened. The independent, complete
+            // drafter layout retains the original draws and q offsets.
+            if (adapt_verify) {
+                const maya::ds4::VerifyHistory* history[8];
+                for (int i = 0; i < n; ++i) history[i] = &group[i]->verification[group[i]->in_think];
+                maya::ds4::plan_verify(run, history, n, block, m.verify_max(), turn);
+            }
             std::vector<std::vector<int>> proposed;
             if (nd && !m.draft_full(active, ys, nd, proposed, err)) return false;
             std::vector<int> drafts[8], inputs[8];
             const int* ptr[8];
             for (int i = 0, j = 0; i < n; ++i) {
-                if (run[i].count) drafts[i] = std::move(proposed[j++]);
-                if ((int) drafts[i].size() != run[i].count) { err = "short full DSpark block"; return false; }
+                if (run[i].count) {
+                    if (j >= (int) proposed.size() || (int) proposed[j].size() != active[j].count ||
+                        run[i].count > active[j].count || run[i].offset != active[j].offset) {
+                        err = "invalid full DSpark block";
+                        return false;
+                    }
+                    group[i]->steps[n].predicted += active[j].count;
+                    drafts[i] = std::move(proposed[j++]);
+                    drafts[i].resize(run[i].count);
+                }
                 slots[i] = run[i].seq;
                 lengths[i] = run[i].rows;
                 inputs[i].push_back(group[i]->tok);
@@ -3694,6 +3734,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (!m.verify_multi(order.run(i), drafts[i], d.temperature, d.top_p, d.top_k, d.min_p,
                                     d.seed, d.counter, prefix, next, err)) return false;
                 const int kept = d.kept(prefix, next, drafts[i].data());
+                if (adapt_verify) a.verification[a.in_think].observe(d.count, kept);
                 a.counter += prefix + 1;
                 a.d_off += d.count;
                 a.d_acc += kept;
@@ -3704,6 +3745,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
                 next_tok(a);
                 auto& stats = a.steps[n];
+                stats.verify_rows += d.rows;
                 stats.offered += d.count;
                 stats.accepted += kept;
                 stats.sampled += d.sampled();

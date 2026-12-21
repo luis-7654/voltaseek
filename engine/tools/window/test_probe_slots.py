@@ -7,6 +7,16 @@ import probe_slots
 
 
 class CounterTest(unittest.TestCase):
+    def test_prefetch_and_verification_counters_are_separate(self):
+        log = ("ds4: decode_hint slot=1 lookups=1800 reads=12 issue_ms=0.25 lead_ms=36.40 ready=1 join_ms=0.20\n"
+               "ds4: multi_stats slot=1 users=3 full=1 rounds=12 offered=48 accepted=26 predicted=60 verify_rows=55\n")
+        hint, = probe_slots.step_stats(log, "decode_hint")
+        self.assertEqual((hint["ready"], hint["lead_ms"], hint["join_ms"]), (1, 36.4, 0.2))
+        step, = probe_slots.step_stats(log, "multi_stats")
+        self.assertEqual((step["predicted"], step["offered"], step["verify_rows"]), (60, 48, 55))
+        self.assertNotIn("reads", step)
+        self.assertEqual(probe_slots.step_stats(log, "slow_multi"), [])
+
     def test_waits_for_unique_complete_records(self):
         chunks = [b'maya ds4 serve: anatomy rid=1 rounds=1\n',
                   b'',

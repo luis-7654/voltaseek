@@ -65,4 +65,69 @@ inline bool draft_layout(FullDraft* runs, int n, int block, int win, unsigned tu
     }
     return used <= win && offset <= win;
 }
+
+// Each request keeps separate histories for thinking and answering. A short
+// successful window says nothing about the unseen suffix. Never count those
+// positions as misses, and periodically measure the complete block again.
+struct VerifyHistory {
+    static constexpr int width = 5;
+    float reach[width] = {1, 1, 1, 1, 1};
+    unsigned rounds = 0, saturated = 0;
+
+    void observe(int offered, int kept) {
+        if (offered < 2 || offered > width || kept < 0 || kept > offered) return;
+        for (int j = 0; j < offered; ++j)
+            reach[j] += (float(j < kept) - reach[j]) * 0.125f;
+        saturated = offered < width && kept == offered ? saturated + 1 : 0;
+        ++rounds;
+    }
+
+    bool probe() const { return rounds < 8 || rounds % 16 == 0 || saturated >= 3; }
+    double expected(int rows) const {
+        double result = 1;   // first rejection, or the bonus token
+        float p = 1;
+        for (int j = 0; j < rows - 1; ++j) {
+            p = std::min(p, reach[j]);
+            result += p;
+        }
+        return result;
+    }
+};
+
+// Plan a prefix for the verifier *before* DSpark draws the complete block.
+// The product of predicted per-slot rates weights proportional changes equally.
+// Seven rows of fixed cost approximate the intercept/slope ratio of the two-
+// and three-client full/adaptive measurements. Prefer full on ties. Count the
+// actual rotated bonus rows, including a possible 6+5+5 compact window.
+inline void plan_verify(FullDraft* runs, const VerifyHistory* const* history,
+                        int n, int block, int win, unsigned turn) {
+    if ((n != 2 && n != 3) || block != VerifyHistory::width || win != 16) return;
+    for (int i = 0; i < n; ++i)
+        if (runs[i].count != block) return;   // stops, context limits, spec off
+    int options = 1;
+    for (int i = 0; i < n; ++i) if (!history[i]->probe()) options *= 4;
+    if (options == 1) return;
+    FullDraft candidate[3], best[3];
+    double high = 0;
+    for (int code = 0; code < options; ++code) {
+        int c = code;
+        for (int i = 0; i < n; ++i) {
+            candidate[i] = runs[i];
+            if (!history[i]->probe()) {
+                candidate[i].count -= c % 4;
+                c /= 4;
+            }
+        }
+        if (!draft_layout(candidate, n, block, win, turn)) continue;
+        int cost = 7;
+        for (int i = 0; i < n; ++i) cost += candidate[i].rows;
+        double score = 1;
+        for (int i = 0; i < n; ++i) score *= history[i]->expected(candidate[i].rows) / cost;
+        if (score > high) {
+            high = score;
+            std::copy_n(candidate, n, best);
+        }
+    }
+    if (high > 0) std::copy_n(best, n, runs);
+}
 }  // namespace maya::ds4

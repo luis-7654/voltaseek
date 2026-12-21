@@ -84,6 +84,11 @@ def request_counters(log, clients):
     return reqs
 
 
+def step_stats(log, name):
+    return [dict((k, float(v)) for k, v in re.findall(r"([a-z0-9_]+)=([0-9.]+)", row))
+            for row in re.findall(r"ds4: " + re.escape(name) + r" [^\r\n]+", log)]
+
+
 def probe(a):
     if a.lines is not None and (a.lines < 1 or not a.prefill):
         raise RuntimeError("--lines requires a positive count and --prefill")
@@ -183,11 +188,9 @@ def probe(a):
     fair = [list(map(int, x)) for x in re.findall(
         r"ds4: draft_fair slot=(\d+) rounds=(\d+) probes=(\d+) committed=(\d+)", log)]
 
-    def stats(name):
-        return [dict((k, float(v)) for k,v in re.findall(r"([a-z0-9_]+)=([0-9.]+)", row))
-                for row in re.findall(r"ds4: "+name+r" [^\r\n]+", log)]
     trace = re.findall(r"ds4: gpu_trace step=[a-zA-Z0-9._=:+/ -]+", log)
-    print(json.dumps(dict(label=a.label, trace=trace, steps=stats("multi_stats"), slow=stats("slow_multi"),
+    print(json.dumps(dict(label=a.label, trace=trace, steps=step_stats(log, "multi_stats"),
+                          slow=step_stats(log, "slow_multi"), hints=step_stats(log, "decode_hint"),
                           clients=clients, requests=reqs, windows=windows, schedules=schedules, fair=fair)))
 
 

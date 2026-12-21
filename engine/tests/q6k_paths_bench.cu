@@ -40,6 +40,48 @@ struct Shape {
     int k, jobs, rows[4], inputs;
 };
 
+// Compare the Q-B consumer with an independently packed copy of the
+// ordinary Q8 rounding. The producer is checked in ds4_multi_attn_test.
+static void check_qb(const x3::MvJob& job, cudaStream_t s) {
+    const int k = job.m->k, count = k * job.ncol;
+    const size_t bytes = (size_t) job.m->n * job.ncol * sizeof(float);
+    int8_t* q;
+    float* d;
+    CU(cudaMalloc(&q, count));
+    CU(cudaMalloc(&d, count / 32 * sizeof(float)));
+    for (int i = 0; i < job.ncol; ++i)
+        gg::q8_round(job.xf + i * k, k, q + i * k, d + i * (k / 32), s);
+    std::vector<int8_t> plain(count), packed(count);
+    CU(cudaStreamSynchronize(s));
+    CU(cudaMemcpy(plain.data(), q, count, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < count; ++i)
+        packed[(i / k) * k + q6r::x_index(k, (i % k) / 32, i % 32)] = plain[i];
+    CU(cudaMemcpy(q, packed.data(), count, cudaMemcpyHostToDevice));
+    gg::PreQ8 pre{job.xf, q, d, k, job.ncol, true};
+    q6r::x_planes.live.store(1);
+    std::vector<uint8_t> ref(bytes), result(bytes);
+    require(gg::mv(&job, 1, s), "Q-B reference refused");
+    CU(cudaStreamSynchronize(s));
+    CU(cudaMemcpy(ref.data(), job.y, bytes, cudaMemcpyDeviceToHost));
+    for (int mode : {0, 1, 2}) {
+        if (mode == 1) {   // mismatch: stale bytes must not be used
+            pre.x = job.xf + 1;
+            CU(cudaMemsetAsync(q, 0, count, s));
+        }
+        if (mode == 2) {
+            pre.x = job.xf;
+            q6r::x_planes.live.store(0);
+        }
+        CU(cudaMemsetAsync(job.y, 0xa5, bytes, s));
+        require(gg::mv(&job, 1, s, &pre), "Q-B reuse refused");
+        CU(cudaStreamSynchronize(s));
+        CU(cudaMemcpy(result.data(), job.y, bytes, cudaMemcpyDeviceToHost));
+        require(result == ref, "Q-B result changed");
+    }
+    CU(cudaFree(q));
+    CU(cudaFree(d));
+}
+
 static void reserve_check(size_t need = 0) {
     size_t f, t;
     CU(cudaMemGetInfo(&f, &t));
@@ -194,6 +236,7 @@ int main(int argc, char** argv) {
             compare(sh, width, s, out, (size_t) rows * width * 4, [&]() {
                 require(gg::mv(jobs, sh.jobs, s), "GGUF quantization / GEMV refused");
             });
+            if (k == 1280 && sh.jobs == 1) check_qb(jobs[0], s);
             decode += (size_t) rows * width;
         }
         CU(cudaFree(out));

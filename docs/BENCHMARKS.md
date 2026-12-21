@@ -2,6 +2,54 @@
 
 **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## Full drafts, attention and prompt preparation candidates, Dec 21
+
+All switches below default to off. Set one to `1` at a time. The `MAYA_` spelling
+takes precedence over the bare `DS4_` alias. The Python switch is read at
+service construction. The native switches also accept live tuning between
+request groups. Remove overrides and restore the starting environment to revert.
+
+| Switch | Work affected |
+|---|---|
+| `MAYA_DS4_VERIFY_PREFIX` | With full DSpark enabled, still draw five proposals per eligible slot. Choose 2–5 to verify before drawing, only on complete two- or three-client groups in a 16-row window. Solo and short tails keep the original layout. |
+| `MAYA_DS4_MULTI_KV` | Group independent trunk KV ring reads, normalization, backup and writes in one launch. Unsupported layouts and drafter rings keep the old path. |
+| `MAYA_DS4_MULTI_KV_SIDE` | In eager three-client split attention with multi-finish, overlap the two-run half's KV work with Q-B. Join the side stream before attention uses the ring. |
+| `MAYA_DS4_MULTI_MOE_POST` | Fold the split expert residual into the existing AR2 reduction on the multi-finish stream, keeping rank order and transport. One fewer kernel per half and layer when eligible. |
+| `MAYA_DS4_QB_REUSE` | Reuse the normalized query's INT8 output for the single Q6_K_R projection at K=1280 with decode trim bit 2, Q8 batching and X planes. Mismatched inputs take the original conversion. |
+| `MAYA_DS4_PROMPT_SPARSE_ROWS` | Schedule only selected input rows for masked CPU prompt experts with compact output. Group sparse reductions by touched token in the original per-token sum order. |
+| `MAYA_DS4_EG_HINT_DECODE` | With Engram hints and cache enabled, prefetch the first bounded text piece after prefix selection while a peer decodes and no other reader is queued. |
+| `MAYA_DS4_PREFLIGHT_REUSE` | Reuse the raw text token IDs once for matching resolved 1214 inputs in the same bridge boot. Four entries per service, ten seconds of validity. Media, missing admission, disabled memo and memo verification follow the usual path. |
+
+The verification planner tracks the fraction of rounds reaching each proposed
+position, separately for thinking and answers. It uses full blocks for the first
+eight observations, every 16 rounds and after three consecutive saturated
+short rounds. Its approximate cost is seven fixed rows plus the actual trunk
+row count, informed by the [full-block comparison](data/2026-12-20-dspark-full/).
+This is a heuristic. The sampler still verifies against the original proposal
+distribution. A different width can change a seeded stochastic continuation.
+
+### Measurements and release checks
+
+- [Synthetic CPU preparation](data/2026-12-21-preflight/) saved 37.3% at
+  99,127 tokens across two runs. GPU parity, decode rate, prefill and
+  end-to-end time to first token are still unmeasured for these switches.
+- Build `ds4_multi_attn_test` and `ds4_q6k_paths_bench` by name. Run the
+  former with `--time` and the latter with `--compact` on a single selected
+  GPU. The pre-published AR2 peer in the arithmetic test still requires a
+  separate two-device progress and parity check on the running model.
+- Check greedy token IDs and logprobs with FLy off against the baseline
+  for solo, pair and triple, including slot permutations and context restores.
+  Then run warmed ABBA blocks with matched workloads and cache states.
+  Measure per-slot p10 and minimum over full five-second intervals as well
+  as mean decode rate, accepted tokens, shared round time and GPU memory.
+  With `DS4_MULTI_STATS=1`, compare `predicted`, `offered`, `accepted` and
+  `verify_rows`. Time the final runs without the GPU trace.
+- Compare fresh and repeated tool results at fixed prefix length during
+  peer decode. Record client TTFT, peer stalls and CPU expert time.
+  The slot probe collects `decode_hint` issue time, lead time, reads,
+  readiness and join time including cache insertion. Separate the NVMe
+  comparison from software changes.
+
 ## Q6_K_R on the production engine, Dec 21
 
 [Results, sanitized data, both earlier attempts and recompute script](data/2026-12-21-q6k-production/).

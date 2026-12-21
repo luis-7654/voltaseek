@@ -28,7 +28,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define Q6R_HD __host__ __device__ __forceinline__
 #else
 #define Q6R_HD inline
