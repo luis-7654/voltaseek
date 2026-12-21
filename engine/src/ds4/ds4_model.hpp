@@ -161,6 +161,11 @@ struct Stats {
     int64_t eg_cache_row_bytes = 0;                   // each cached row's payload bytes
     int64_t swaps = 0;                // experts the cache moved into VRAM
     int64_t skipped = 0;              // routed experts MAYA_DS4_DISK_SKIP_W left out (light, not in RAM)
+    // (DS4_DECODE_FLOW) the CPU lane's experts the second GPU computed from their RAM copies: the halves that streamed,
+    // the experts and their rows, the timed pulls and their time on the device; the split's costs now, ms a MB (the CPU
+    // lane's, the pull's)
+    int64_t dflow_halves = 0, dflow_experts = 0, dflow_rows = 0, dflow_pulls = 0;
+    double dflow_ms = 0.0, dflow_c_mb = 0.0, dflow_p_mb = 0.0;
     int skip_on = -1;                 // DISK_SKIP_AUTO: 1 skipping, 0 off (warm), -1 not in use
     int64_t skip_switches = 0;        // ... the times it switched
     double skip_cold = 0.0;           // ... the cold share over its window (while skipping)

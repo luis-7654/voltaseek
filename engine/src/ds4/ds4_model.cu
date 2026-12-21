@@ -58,6 +58,8 @@
 #include "ds4_part_net.hpp"
 #include "ds4_pcie.cuh"
 #include "ds4_pcie.hpp"
+#include "ds4_dflow.cuh"
+#include "ds4_dflow.hpp"
 #include "../core/vram_late.hpp"
 #include "ds4_q6k.cuh"
 #include "ds4_pool.hpp"
@@ -1405,6 +1407,7 @@ struct WinPlan {
     bool multi_finish = false;   // eager split, one decision for both workers before dispatch
     bool eg_joint = false;       // (MAYA_DS4_EG_JOINT) the first half projects the window's Engram rows
     bool front_side = false;     // (MAYA_DS4_FRONT_SIDE) the next half's attention front beside the previous half
+    bool flow = false;           // (DS4_DECODE_FLOW) the second GPU pulls some of the halves' CPU-lane experts
     const MaPlan* paired_attn = nullptr;  // the two-run half of a triple, shared by both ranks
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
@@ -2230,11 +2233,17 @@ struct Model::Impl {
     // self-answers (throttled at kRing/2). Do not grow pinned allocations.
     static constexpr unsigned kTags = 4 * kRing;
     static_assert(kTags >= 2 * kMaxL + kRing);
-    struct LaneTag { short layer, cut; };
+    struct LaneTag {
+        short layer;
+        signed char cut;      // (stats) the second half's first row, or -2 / -1: the first / second half
+        unsigned char flow;   // (DS4_DECODE_FLOW) the second GPU waits for this request's pull
+    };
+    static_assert(sizeof(LaneTag) == 4 && kWin <= 127);
     std::atomic<LaneTag> layer_of[kTags];
-    unsigned reserve_lane(int il, int cut = 0) {
+    unsigned reserve_lane(int il, int cut = 0, bool flow = false) {
         const unsigned seq = ++seq_issued;
-        layer_of[seq % kTags].store({(short) il, (short) cut}, std::memory_order_release);
+        layer_of[seq % kTags].store({(short) il, (signed char) cut, (unsigned char) (flow ? 1 : 0)},
+                                    std::memory_order_release);
         return seq;
     }
     int lane_pipe = [] {
@@ -2990,6 +2999,7 @@ struct Model::Impl {
         int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
         int balance_new = tp_balance_start;
+        int dflow_new = dflow_slots, dflow_min_new = dflow_min0, dflow_slack_new = dflow_slack0;   // (TLLX_LIVE_decode_flow*)
         int mg_new = -1;          // (TLLX_LIVE_multi_graphs; -1: DS4_MULTI_GRAPHS)
         int mp_new = -1;          // (TLLX_LIVE_multi_pipe; -1: DS4_MULTI_PIPE)
         int mu_new = -1;          // (TLLX_LIVE_multi_unsplit; -1: DS4_MULTI_UNSPLIT)
@@ -3176,6 +3186,11 @@ struct Model::Impl {
             } else if (std::strcmp(k, "TLLX_LIVE_host_timing") == 0) ht_new = ds4_trace::interval(v);
             else if (std::strcmp(k, "TLLX_LIVE_tp_balance") == 0)
                 balance_new = ds4_lane_pipe::balance_mode(v);
+            else if (std::strcmp(k, "TLLX_LIVE_decode_flow") == 0) dflow_new = std::max(0, std::atoi(v));
+            else if (std::strcmp(k, "TLLX_LIVE_decode_flow_min") == 0)
+                dflow_min_new = std::max(1, std::min(dflow::kEnt, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_decode_flow_slack_us") == 0)
+                dflow_slack_new = std::max(0, std::min(100000, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_multi_graphs") == 0) mg_new = ds4_multi_graphs::parse(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_pipe") == 0)
                 mp_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0' ? 1 : 0;
@@ -3387,6 +3402,18 @@ struct Model::Impl {
             if (poll_new != head_poll_us) std::fprintf(stderr, "ds4: TLLX_LIVE_head_poll_us=%d\n", poll_new);
             head_poll_us = poll_new;
             if (tp_balance != balance_new) std::fprintf(stderr, "ds4: TLLX_LIVE_tp_balance=%d\n", balance_new);
+            // (the start's DS4_DECODE_FLOW sized the slots and pinned the copies: without it nothing to switch on)
+            if (dflow_new > dflow_slots) {
+                if (!dflow_said_off || dflow_slots > 0)
+                    std::fprintf(stderr, "ds4: TLLX_LIVE_decode_flow=%d: %s\n", dflow_new,
+                                 dflow_slots > 0 ? "capped at the start's slots" : "needs DS4_DECODE_FLOW at the start");
+                dflow_said_off = true;
+                dflow_new = dflow_slots;
+            }
+            if (dflow_new != dflow_cap.load()) std::fprintf(stderr, "ds4: TLLX_LIVE_decode_flow=%d\n", dflow_new);
+            dflow_cap.store(dflow_new);
+            dflow_min.store(dflow_min_new);
+            dflow_slack_us.store(dflow_slack_new);
             tp_balance = balance_new;   // live_tune_gen separates split graphs with different dependencies and publishers
             const int mg = mg_new >= 0 ? mg_new : ds4_multi_graphs::env_mode();
             if (mg != multi_graphs) {
@@ -3611,6 +3638,57 @@ struct Model::Impl {
 #endif
     static constexpr int kMaxNH = 4;               // (DS4_COPY_NUMA: up to a part per node of a 4-socket host)
     std::vector<std::array<uint8_t*, kMaxNH>> ram_part;   // slot -> its parts
+    // ---- decode flow (DS4_DECODE_FLOW, ds4_dflow.hpp): a split decode window's CPU-lane experts partly on the second
+    // GPU of a tensor-parallel pair, which pulls them from their RAM copies and adds them to its own sum.
+    //   DS4_DECODE_FLOW=<n>          at most n experts a half stream (0: off, the default - nothing pinned or allocated)
+    //   DS4_DECODE_FLOW_MIN=<n>      only halves of at least n CPU-lane experts (2)
+    //   DS4_DECODE_FLOW_SLACK_US=<n> a half may take n us longer than its best split to spare the CPU lane (100)
+    //   DS4_DECODE_FLOW_BLOCKS=<n>   the pull's blocks, one a multiprocessor (32)
+    // TLLX_LIVE_decode_flow (up to the start's n) / _min / _slack_us in the live-tune file.  Every RAM copy is pinned at
+    // the load (Dec 17: 122 GB in 42 s); the CPU lane and the first GPU run as before.
+    static_assert(kMaxNH == dflow::kMaxParts);
+    static int dflow_env(const char* name, int def, int lo, int hi) {
+        const char* v = ds4_env(name);
+        return v == nullptr || v[0] == '\0' ? def : std::max(lo, std::min(hi, std::atoi(v)));
+    }
+    static constexpr int kDflowRing = 8;   // halves whose buffers live at once (a combine is a few halves behind at most)
+    struct DflowBufs {
+        cudaStream_t s = nullptr;
+        cudaEvent_t go[kDflowRing] = {}, done[kDflowRing] = {};   // the half's inputs are ready; its streamed sum is
+        uint8_t* slots = nullptr;                               // [dflow_slots][stride]
+        size_t stride = 0;
+        unsigned* flags = nullptr;
+        unsigned long long *plan = nullptr, *grp_ptr = nullptr;
+        int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;
+        float *h = nullptr, *part = nullptr;
+        float *x[kDflowRing] = {}, *out[kDflowRing] = {};   // [kWin][dim]: the half's FFN input (d.x is the next half's
+                                                          // soon), the streamed experts' weighted sum
+        int* ids[kDflowRing] = {};                         // [kWin][kPicks]: the half's picks (d.ridx, likewise)
+        int* row[kDflowRing] = {};                         // [kWin]: the rows the sum covers
+        unsigned next = 0;                                // the ring index of the next half
+    } dflow_b;
+    const int dflow_slots = dflow_env("DS4_DECODE_FLOW", 0, 0, dflow::kMaxSlots);   // staging slots: the live cap's top
+    const int dflow_min0 = dflow_env("DS4_DECODE_FLOW_MIN", 2, 1, dflow::kEnt);
+    const int dflow_slack0 = dflow_env("DS4_DECODE_FLOW_SLACK_US", 100, 0, 100000);
+    std::atomic<int> dflow_cap{dflow_slots}, dflow_min{dflow_min0}, dflow_slack_us{dflow_slack0};   // (live: the main thread
+                                                                                              //  writes, serve_lane reads)
+    bool dflow_said_off = false;
+    const int dflow_blocks = dflow_env("DS4_DECODE_FLOW_BLOCKS", 32, 1, 128);
+    int dflow_dev = -1;                                   // the second member's device, once its buffers are there
+    bool dflow_ready = false;                             // the copies pinned, some layer streams
+    dflow::Pull* dflow_pull = nullptr;                    // host-mapped [kRing]
+    std::vector<char> dflow_layer;                        // layer -> its experts can stream
+    std::vector<dflow::Mats> dflow_mats;                  // layer -> its expert's pieces
+    std::vector<char> dflow_chunk;                        // ram_chunks -> pinned for the flow alone
+    std::vector<std::array<unsigned long long, kMaxNH>> dflow_src;   // ram_part slot -> its parts on dflow_dev (0: none)
+    std::vector<std::array<uint8_t*, kMaxNH>> dflow_host;            // the host addresses dflow_src was made from
+    dflow::Costs dflow_cost;                              // (serve_lane) decode's own times, from the start values on
+    dflow::Ema dflow_c, dflow_p;                           // ms a MB: the CPU lane's, the pull's
+    struct DflowMeta {
+        int n = 0;
+        double mb = 0;
+    };
+    std::vector<DflowMeta> dflow_meta;                     // (serve_lane) [kRing]: what each pull held
     std::vector<std::array<size_t, 4>> cp_lay;       // layer -> part offsets of gate, up, down rows; a part's bytes
     std::vector<int> copy_spare;                      // layer -> its spare slot (-1: none)
     // ---- Opt-in NUMA-split hot-expert recode cache: q4x (IQ2_XXS, 4-bit) + iq1x (IQ1_S, 2-bit ternary) + q4x16
@@ -4569,7 +4647,8 @@ struct Model::Impl {
                 c->sum_idx_pin = nullptr;
             }
         for (size_t i = 0; i < ram_chunks.size(); ++i) {
-            if (i < zc_chunk.size() && zc_chunk[i]) cudaHostUnregister(ram_chunks[i]);
+            if ((i < zc_chunk.size() && zc_chunk[i]) || (i < dflow_chunk.size() && dflow_chunk[i]))
+                cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
         }
         for (size_t di = 0; di < prof_pool.size(); ++di) {
@@ -6865,6 +6944,7 @@ struct Model::Impl {
                                        dalloc(d, d.shd8, (size_t) kWin * g.ff / 32, err)))
                 return false;
             if (!dalloc(d, d.pub_cnt, 1, err)) return false;   // (DS4_PUB_FOLD's count: zeroed)
+            if ((int) di == dflow_second() && !dflow_alloc((int) di, err)) return false;   // (DS4_DECODE_FLOW)
             {   // (DS4_LANE_RESP_DMA=1: a split window's CPU-lane answers copied in on their own stream - run_lane_pipe)
                 const char* e = ds4_env("DS4_LANE_RESP_DMA");
                 resp_dma = e != nullptr && std::atoi(e) != 0 && pk.gguf;
@@ -13475,6 +13555,7 @@ struct Model::Impl {
         ram_held = (int) selected;
         zc_pin();
         if (!cp_pin_last()) cp_pin();   // (else at the load's end: #589)
+        dflow_setup();
         double cb = 0;
         for (const Layer& l : L) cb += (double) n_copy[(size_t) l.il] * l.blob;
         char hp[64] = "";
@@ -13927,7 +14008,7 @@ struct Model::Impl {
         const size_t nc = ram_chunks.size();
         zc_chunk.resize(nc, 0);
         std::vector<char> mine(nc, 0);   // (1: this call pinned it, 2: it failed)
-        const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable);
+        const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable | (dflow_slots > 0 ? cudaHostRegisterMapped : 0u));
         std::atomic<size_t> next{0};
         std::vector<std::thread> th;
         for (int t = 0; t < 8; ++t)   // (pinning is the kernel's walk of the pages, ~0.6 GB/s a thread)
@@ -21839,6 +21920,7 @@ struct Model::Impl {
                     else lane_take_win(l, ln_cls[(size_t) lc], picks, lt, next, r.ids, T);
                 }
                 std::sort(picks.begin(), picks.end());
+                if (tag.flow) dflow_take(li, next, T, picks);
                 if (tag.cut > 0) {
                     sharing.add(picks, tag.cut * kPicks, kc::kExl3CpuMaxN);
                     if (sharing.requests % 1024 == 0) report_sharing();
@@ -21891,6 +21973,11 @@ struct Model::Impl {
                     else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po, sample);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
+                    if (tag.flow) {
+                        int n = 0;
+                        for (size_t q = 0; q < ents.size(); ++q) n += q == 0 || ents[q].e != ents[q - 1].e;
+                        dflow_cpu(l, n, lt.c_ms);
+                    }
                     if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
                     if (T > 1 && nslots != (int) ents.size()) lt.warm = false;   // (multi-token reuse: not a 1-tok/expert CPU sample)
                     const int D = g.dim;
@@ -21940,6 +22027,9 @@ struct Model::Impl {
                     std::sort(hpicks.begin(), hpicks.end());
                     helper_answer(l, r, rp, next, T, hpicks, hents);
                 }
+            } else if (tag.flow) {
+                std::vector<std::pair<int, int>> none;
+                dflow_take(-1, next, T, none);
             }
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
@@ -21948,6 +22038,218 @@ struct Model::Impl {
             last = std::chrono::steady_clock::now();
         }
         if (sharing.requests % 1024) report_sharing();
+    }
+
+    // ---- decode flow (ds4_dflow.hpp; its members beside ram_part)
+    // the second member of the one tensor-parallel pair a split decode runs on, -1: none (or the flow off)
+    int dflow_second() const {
+        return dflow_slots > 0 && pk.gguf && devs.size() == 2 && groups.size() == 1 && groups[0].mem.size() == 2
+                   ? groups[0].mem[1]
+                   : -1;
+    }
+    // (before place_experts: its VRAM experts take what this leaves) the staging slots, a ring of half buffers, the side
+    // stream with its expert kernels' scratch, the host's pulls
+    bool dflow_alloc(int di, std::string& err) {
+        Dev& d = devs[(size_t) di];
+        DflowBufs& f = dflow_b;
+        size_t stride = 0;
+        for (const Layer& l : L)
+            if (!l.mtp && l.nm == 2) stride = std::max(stride, align256(l.blob));
+        if (stride == 0) return true;
+        const size_t W = kWin, P = (size_t) kWin * kPicks, D = (size_t) g.dim;
+        CK(cudaSetDevice(d.id));
+        bool ok = dalloc(d, f.slots, (size_t) dflow_slots * stride, err) && dalloc(d, f.flags, dflow::kFlagWords, err) &&
+                  dalloc(d, f.plan, P, err) && dalloc(d, f.grp_ptr, P, err) && dalloc(d, f.grp_start, P + 1, err) &&
+                  dalloc(d, f.grp_ent, P, err) && dalloc(d, f.n_groups, 4, err) &&
+                  dalloc(d, f.h, P * (size_t) g.ff, err) && dalloc(d, f.part, P * D, err);
+        for (int i = 0; ok && i < kDflowRing; ++i)
+            ok = dalloc(d, f.x[i], W * D, err) && dalloc(d, f.out[i], W * D, err) && dalloc(d, f.ids[i], P, err) &&
+                 dalloc(d, f.row[i], W, err);
+        if (!ok) return false;
+        CK(cudaStreamCreateWithFlags(&f.s, cudaStreamNonBlocking));
+        for (int i = 0; i < kDflowRing; ++i) {
+            CK(cudaEventCreateWithFlags(&f.go[i], cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&f.done[i], cudaEventDisableTiming));
+        }
+        if (!gg::prepare(f.s)) {
+            err = "decode flow: no scratch for its stream";
+            return false;
+        }
+        if (!hmap(dflow_pull, (size_t) kRing, err)) return false;
+        f.stride = stride;
+        dflow_dev = di;
+        return true;
+    }
+    // (load_experts, the RAM copies in place) every copy pinned and mapped, each layer's pieces, each copy's address on
+    // the second GPU.  Anything missing: the flow stays off and says why; decode runs as before.
+    void dflow_setup() {
+        if (dflow_dev < 0 || dflow_ready) return;
+        const auto off = [](const char* why) {
+            std::fprintf(stderr, "ds4: decode flow: off (%s)\n", why);
+        };
+        if (!copy_mode || NH < 1 || NH > dflow::kMaxParts || ram_chunks.empty() || ram_part.empty())
+            return off("the CPU lane's experts are not copied into RAM");
+        dflow_layer.assign(L.size(), 0);
+        dflow_mats.assign(L.size(), dflow::Mats{});
+        int layers = 0, trunk = 0;
+        for (size_t il = 0; il < L.size(); ++il) {
+            const Layer& l = L[il];
+            if (l.mtp) continue;
+            ++trunk;
+            if (l.nm != 2 || l.grp != 0 || l.lay.fmt != gg::kFmtMXFP4 || l.n_cls > 1 || l.ram.empty() || l.blob == 0 ||
+                align256(l.blob) > dflow_b.stride || member(l, 1).dev != dflow_dev)
+                continue;
+            dflow::Mats m;
+            m.parts = NH;
+            for (int r = 0; r < 3; ++r) {
+                m.tr[r] = (unsigned long long) l.lay.trellis[r];
+                m.nb[r] = dflow::part_bytes(mx_n(r), mx_row_b(l, r), NH);
+            }
+            if (!dflow::mats_ok(m, l.blob)) continue;
+            dflow_layer[il] = 1;
+            dflow_mats[il] = m;
+            ++layers;
+        }
+        if (layers == 0) return off("no layer has a RAM copy the GPU can read");
+        // every copy pinned: cp_pin's share is mapped too while the flow is asked for
+        const double t0 = now_ms();
+        const size_t nc = ram_chunks.size();
+        dflow_chunk.assign(nc, 0);
+        const unsigned fl = copy_pin_flags(cudaHostRegisterPortable | cudaHostRegisterMapped);
+        std::atomic<size_t> next{0};
+        std::atomic<bool> bad{false};
+        std::vector<std::thread> th;
+        for (int t = 0; t < 8; ++t)   // (as cp_pin: ~0.6 GB/s a thread)
+            th.emplace_back([&] {
+                for (size_t c; !bad.load(std::memory_order_relaxed) && (c = next.fetch_add(1)) < nc;) {
+                    if (c < zc_chunk.size() && zc_chunk[c]) continue;
+                    if (cudaHostRegister(ram_chunks[c], ram_chunk_bytes[c], fl) == cudaSuccess) dflow_chunk[c] = 1;
+                    else bad.store(true, std::memory_order_relaxed);
+                }
+            });
+        for (auto& t : th) t.join();
+        const auto release = [&] {
+            for (size_t c = 0; c < nc; ++c)
+                if (dflow_chunk[c]) (void) cudaHostUnregister(ram_chunks[c]);
+            dflow_chunk.assign(nc, 0);
+            (void) cudaGetLastError();
+        };
+        if (bad.load()) {
+            release();
+            return off("the RAM copies could not be pinned");
+        }
+        // the chunks by address, each with its address on the second GPU
+        int cur = 0;
+        (void) cudaGetDevice(&cur);
+        (void) cudaSetDevice(devs[(size_t) dflow_dev].id);
+        struct Chunk1 {
+            uint8_t* p;
+            size_t n;
+            unsigned long long dev;
+        };
+        std::vector<Chunk1> ch;
+        double gb = 0;
+        for (size_t c = 0; c < nc; ++c) {
+            void* dp = nullptr;
+            if (cudaHostGetDevicePointer(&dp, ram_chunks[c], 0) != cudaSuccess || dp == nullptr) {
+                (void) cudaGetLastError();
+                continue;   // (its experts stay the CPU lane's)
+            }
+            ch.push_back({ram_chunks[c], ram_chunk_bytes[c], (unsigned long long) (uintptr_t) dp});
+            if (dflow_chunk[c]) gb += (double) ram_chunk_bytes[c] / 1e9;
+        }
+        (void) cudaSetDevice(cur);
+        std::sort(ch.begin(), ch.end(), [](const Chunk1& a, const Chunk1& b) { return a.p < b.p; });
+        dflow_src.assign(ram_part.size(), {});
+        dflow_host.assign(ram_part.size(), {});
+        size_t good = 0;
+        for (size_t sl = 0; sl < ram_part.size(); ++sl) {
+            bool all = true;
+            for (int X = 0; X < NH; ++X) {
+                uint8_t* p = ram_part[sl][(size_t) X];
+                dflow_host[sl][(size_t) X] = p;
+                auto it = std::upper_bound(ch.begin(), ch.end(), p, [](uint8_t* v, const Chunk1& c) { return v < c.p; });
+                if (it == ch.begin() || p == nullptr) {
+                    all = false;
+                    continue;
+                }
+                --it;
+                if (p >= it->p + it->n || (uintptr_t) p % 16 != 0) {
+                    all = false;
+                    continue;
+                }
+                dflow_src[sl][(size_t) X] = it->dev + (unsigned long long) (p - it->p);
+            }
+            if (!all) dflow_src[sl] = {};
+            else ++good;
+        }
+        if (good == 0) {
+            release();
+            return off("no RAM copy has an address on the second GPU");
+        }
+        dflow_meta.assign(kRing, DflowMeta{});
+        dflow_ready = true;
+        std::fprintf(stderr, "ds4: decode flow: CUDA%d takes up to %d CPU-lane experts a half of %d/%d layers "
+                             "(%zu of %zu RAM copies, %.1f GB pinned in %.1f s, %.0f MB VRAM)\n",
+                     devs[(size_t) dflow_dev].id, dflow_slots, layers, trunk, good, ram_part.size(), gb,
+                     (now_ms() - t0) / 1000.0, (double) dflow_slots * dflow_b.stride / 1e6);
+    }
+    // expert e of layer l has a RAM copy the second GPU can read, unchanged since dflow_setup
+    bool dflow_ok(const Layer& l, int e) const {
+        const int s = l.ram[(size_t) e];
+        if (s < 0 || (size_t) s >= dflow_src.size() || (size_t) s >= ram_part.size()) return false;
+        for (int X = 0; X < NH; ++X)
+            if (dflow_src[(size_t) s][(size_t) X] == 0 || dflow_host[(size_t) s][(size_t) X] != ram_part[(size_t) s][(size_t) X])
+                return false;
+        return true;
+    }
+    // (serve_lane) request seq, whose second GPU waits for its pull: the experts it takes leave picks (sorted by expert)
+    // and go into the pull before the CPU lane starts on the rest.  Without a layer: an empty pull, never none - a GPU
+    // must not wait for one that does not come.
+    void dflow_take(int li, unsigned seq, int T, std::vector<std::pair<int, int>>& picks) {
+        dflow::Pull& P = dflow_pull[seq % kRing];
+        DflowMeta& mt = dflow_meta[seq % kRing];
+        if (mt.n > 0 && *(volatile unsigned*) &P.done == P.seq && P.t_end > P.t_beg) {   // (the last pull in this slot)
+            const double ms = (double) (P.t_end - P.t_beg) / 1e6;
+            dflow_p.add(std::max(1e-3, ms - dflow_cost.op) / (mt.n * mt.mb));
+            if (dflow_p.n >= 16) dflow_cost.p = dflow_p.v;
+            st.dflow_ms += ms;
+            ++st.dflow_pulls;
+            st.dflow_p_mb = dflow_cost.p;
+        }
+        mt = DflowMeta{};
+        int rows = 0, m = 0;
+        if (li >= 0 && dflow_ready && T <= kWin && (size_t) li < dflow_layer.size() && dflow_layer[(size_t) li]) {
+            const Layer& l = L[(size_t) li];
+            const double mb = (double) l.blob / 1e6;
+            const auto src = [&](int e, int r, int X) -> unsigned long long {
+                return dflow_ok(l, e) ? dflow_src[(size_t) l.ram[(size_t) e]][(size_t) X] +
+                                           (unsigned long long) cp_lay[(size_t) l.il][(size_t) r]
+                                     : 0ull;
+            };
+            m = dflow::take(P, picks, T, NH, dflow_cost, mb,
+                            std::min(dflow_cap.load(std::memory_order_relaxed), dflow_slots),
+                            dflow_min.load(std::memory_order_relaxed),
+                            dflow_slack_us.load(std::memory_order_relaxed) / 1000.0, src, &rows);
+            if (m > 0) mt = DflowMeta{m, mb};
+        } else {
+            std::vector<std::pair<int, int>> none;
+            dflow::take(P, none, T, 1, dflow_cost, 0.0, 0, 1, 0.0, [](int, int, int) { return 0ull; });
+        }
+        if (m > 0) {
+            ++st.dflow_halves;
+            st.dflow_experts += m;
+            st.dflow_rows += rows;
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        *(volatile unsigned*) &P.seq = seq;
+    }
+    // (serve_lane) the CPU lane's time for n of layer l's experts, into the split's cost
+    void dflow_cpu(const Layer& l, int n, double ms) {
+        if (!dflow_ready || n <= 0 || l.blob == 0) return;
+        dflow_c.add(std::max(1e-3, ms - dflow_cost.oc) / (n * (double) l.blob / 1e6));
+        if (dflow_c.n >= 16) dflow_cost.c = dflow_c.v;
+        st.dflow_c_mb = dflow_cost.c;
     }
 
     // ---- the decode path's PCIe lane (ds4_pcie.hpp).  A decoded token's routed experts that VRAM does not hold were all
@@ -29417,6 +29719,9 @@ struct Model::Impl {
             else if (lane_balance) cut = lane_cost[lane_band(p0)][T].choose(T);
         }
         wp.lane_cut = lane_pipe == 1 ? cut : 0;
+        // (the flow's sum joins the second member's combine, which nothing else may feed)
+        wp.flow = wp.lane_cut && dflow_ready && dflow_cap.load(std::memory_order_relaxed) > 0 && !moe_late_part() &&
+                  lane_picks == nullptr && !rh_mir();
         wp.paired_attn = nullptr;
         // Triple splits are always eager. The two-run side can share launches but
         // never change the v2 reduction tree. Adaptive v2 stays on attn_core.
@@ -29454,8 +29759,9 @@ struct Model::Impl {
             if (wp.async && !host_free(l) && !away(il)) {
                 // (MAYA_DS4_HALF_SHARE_STATS: a split window's requests tagged -2 / -1, first / second half)
                 const bool hs_tag = half_share_stats && wp.lane_cut;
-                wp.seq[il] = reserve_lane(il, hs_tag ? -2 : lane_pipe == 2 ? cut : 0);
-                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il, hs_tag ? -1 : 0);
+                const bool fl = wp.flow && dflow_layer[(size_t) il] != 0;   // (run_lane_pipe asks the same)
+                wp.seq[il] = reserve_lane(il, hs_tag ? -2 : lane_pipe == 2 ? cut : 0, fl);
+                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il, hs_tag ? -1 : 0, fl);
             }
         }
     }
@@ -31308,6 +31614,83 @@ struct Model::Impl {
         x3::WinArgs pending[2];
         // (MAYA_DS4_FRONT_SIDE) the layer whose front each side already queued on d.fr_st (-1: none)
         int front_il[2] = {-1, -1};
+        // (DS4_DECODE_FLOW) the second member, right after a half's post (its LaneRows / FrontSet still in place): the
+        // half's FFN input and picks kept before the next post reuses d.x / d.ridx, then on the flow's stream the host's pull for this
+        // request, the streamed experts from their RAM copies in this GPU's slots and their weighted sum.  The half's
+        // combine waits for it and adds it as its CPU part - the lead adds the CPU lane's, so the all-reduce sums every
+        // expert once.  The host answers every flow request, so the pull always comes.
+        const bool dflow_on = wp.flow && mi == 1 && di == dflow_dev;
+        int dflow_ring[2] = {-1, -1};   // each side's buffers since its last post, -1: none
+        auto dflow_post = [&](int il, int side, int n) -> bool {
+            dflow_ring[side] = -1;
+            const unsigned sq = side ? wp.seq_b[il] : wp.seq[il];
+            if (!dflow_on || !dflow_layer[(size_t) il] || sq == 0) return true;
+            const Layer& l = L[(size_t) il];
+            DflowBufs& f = dflow_b;
+            const int r = (int) (f.next++ % (unsigned) kDflowRing);
+            CK(cudaMemcpyAsync(f.x[r], d.x, (size_t) n * D * sizeof(float), cudaMemcpyDeviceToDevice, s));
+            CK(cudaMemcpyAsync(f.ids[r], d.ridx, (size_t) n * kPicks * sizeof(int), cudaMemcpyDeviceToDevice, s));
+            CK(cudaEventRecord(f.go[r], s));
+            CK(cudaStreamWaitEvent(f.s, f.go[r], 0));
+            dflow::Fetch a{};
+            a.pull = dflow_pull + sq % kRing;
+            a.seq = sq;
+            a.plan = d.plan_ptr;
+            a.ids = f.ids[r];
+            a.T = n;
+            a.k = l.k_exp;
+            a.flags = f.flags;
+            a.slots = f.slots;
+            a.stride = f.stride;
+            a.n_slots = dflow_slots;
+            a.m = dflow_mats[(size_t) il];
+            a.plan2 = f.plan;
+            a.row = f.row[r];
+            dflow::fetch(a, dflow_blocks, f.s);
+            gf::MoeWin mw;
+            mw.plan_ptr = f.plan;
+            mw.T = n;
+            mw.k = l.k_exp;
+            mw.grp_ptr = f.grp_ptr;
+            mw.grp_start = f.grp_start;
+            mw.grp_ent = f.grp_ent;
+            mw.n_groups = f.n_groups;
+            gf::moe_win_group(mw, f.s);
+            x3::WinArgs wa;   // (whole experts, as the helper's: no shared expert, no other part, no wait)
+            wa.grp_ptr = f.grp_ptr;
+            wa.grp_start = f.grp_start;
+            wa.grp_ent = f.grp_ent;
+            wa.n_groups = f.n_groups;
+            wa.plan_ptr = f.plan;
+            wa.plan_w = d.rw;
+            wa.x = f.x[r];
+            wa.x_stride = (size_t) D;
+            wa.h = f.h;
+            wa.part = f.part;
+            wa.out = f.out[r];
+            wa.out_stride = (size_t) D;
+            wa.lay = l.lay;
+            wa.T = n;
+            wa.k = l.k_exp;
+            wa.n_embd = D;
+            wa.n_ff = g.ff;
+            wa.limit = g.lim;
+            if (!gg::win_experts(wa, f.s)) {
+                err = "decode flow: win_experts failed";
+                return false;
+            }
+            CK(cudaEventRecord(f.done[r], f.s));
+            pending[side].cpu_part = f.out[r];
+            pending[side].cpu_stride = (size_t) D;
+            pending[side].cpu_flag = f.row[r];
+            dflow_ring[side] = r;
+            return true;
+        };
+        // (its combine on stream c after the flow's sum)
+        auto dflow_join = [&](int side, cudaStream_t c) -> bool {
+            if (dflow_ring[side] >= 0) CK(cudaStreamWaitEvent(c, dflow_b.done[dflow_ring[side]], 0));
+            return true;
+        };
         auto post_launch = [&](int il, int side, bool handoff) {
             const auto part = ds4_lane_pipe::half(T, seq, wp.lane_cut, side);
             const int64_t pos0 = wp.nrow ? wp.rpos[part.row] : p0 + part.row;
@@ -31326,7 +31709,7 @@ struct Model::Impl {
                     if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
                     // (the fill advanced d.ar_seq past the post's attention reduction, as layer() does eager)
                     if (!mi) st.experts += (int64_t) part.n * L[(size_t) il].k_exp;
-                    return true;
+                    return dflow_post(il, side, part.n);
                 }
                 lane_pf_bad[di] = 1;   // (this post and the rest of this rank's: eager, below)
             } else if (lane_active && !pf) {
@@ -31338,7 +31721,7 @@ struct Model::Impl {
                 if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
                 ++d.ar_seq;   // the attention reduction inside the post
                 if (!mi) st.experts += (int64_t) part.n * L[(size_t) il].k_exp;
-                return true;
+                return dflow_post(il, side, part.n);
             }
 #endif
             // The previous combine has already enqueued its wait on dma_post[1-side].
@@ -31349,7 +31732,7 @@ struct Model::Impl {
             if (!layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, &pending[side],
                        handoff ? d.dma_post[1-side] : nullptr, fronted ? &fc : nullptr)) return false;
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
-            return true;
+            return dflow_post(il, side, part.n);
         };
         // A post has published the request and produced all combine inputs
         // in LaneRows. Only the ordinary mapped lead response can use DMA.
@@ -31385,6 +31768,7 @@ struct Model::Impl {
                 pa.cpu_flag = d.dma_flag[side];
             }
             if (early) {
+                if (!dflow_join(side, d.dma_st)) return false;
                 gg::win_combine(pa, d.dma_st, tr ? tr->half(il, side)[ds4_trace::Ready] : nullptr,
                                 tr ? &tr->valid : nullptr);
             }
@@ -31445,6 +31829,7 @@ struct Model::Impl {
                 tr->mark(m[ds4_trace::Finish], s);
             }
             if (forked[side]) CK(cudaStreamWaitEvent(s, d.dma_done[side], 0));
+            if (!combined && !dflow_join(side, s)) return false;
             if (!combined)
                 gg::win_combine(ca, s, tr && waited ? m[ds4_trace::Ready] : nullptr, tr ? &tr->valid : nullptr);
             if (tr) tr->mark(m[ds4_trace::Combined], s);

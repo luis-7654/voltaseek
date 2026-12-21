@@ -3416,6 +3416,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                  (long long) (se.multi_pipe_attn_steps - a.sd.multi_pipe_attn_steps),
                                  (long long) (se.front_side_steps - a.sd.front_side_steps),
                                  (long long) (se.eg_joint_steps - a.sd.eg_joint_steps));
+                // (DS4_DECODE_FLOW: the CPU lane's experts the second GPU computed over the request's decode - halves that
+                //  streamed, experts, their rows; a pull's mean ms; the split's costs now, ms a MB)
+                if (se.dflow_halves != a.sd.dflow_halves) {
+                    const long long fp = (long long) (se.dflow_pulls - a.sd.dflow_pulls);
+                    std::fprintf(stderr, "ds4: flow rid=%lld halves=%lld experts=%lld rows=%lld pulls=%lld pull_ms=%.3f "
+                                 "cpu_ms_mb=%.4f pull_ms_mb=%.4f\n", a.r.rid,
+                                 (long long) (se.dflow_halves - a.sd.dflow_halves),
+                                 (long long) (se.dflow_experts - a.sd.dflow_experts),
+                                 (long long) (se.dflow_rows - a.sd.dflow_rows), fp,
+                                 fp > 0 ? (se.dflow_ms - a.sd.dflow_ms) / (double) fp : 0.0, se.dflow_c_mb, se.dflow_p_mb);
+                }
                 const long long ex = (long long) (se.experts - a.sd.experts);
                 const long long cx = (long long) (se.cpu_experts - a.sd.cpu_experts);
                 std::fprintf(stderr, "maya ds4 serve: anatomy rid=%lld rounds=%.0f wall_ms=%.1f cpu_lane_ms=%.2f "

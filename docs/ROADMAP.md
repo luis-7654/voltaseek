@@ -116,13 +116,16 @@ Some knobs had an initial Dec 18 screen. Repeat the comparisons below with match
 - [ ] TP 4:5 on layers 0–19, once every path is verified to support it
 - [ ] Lossy, decision needed: `DS4_PROMPT_ROUTE_PRIOR=0.5` (+18 % prefill measured) with a needle test
 
-### Phase 2: a shorter CPU lane (parked since Dec 19)
-**Parked.** Since the pipeline (Phase 3, Dec 17) the lane runs hidden behind the GPU work: the GPUs wait for it only 2–4 ms a step (GPU step trace, Dec 19). Lane work only shortens the step again once the GPU side is under ~40 ms. The text below is the Dec 17 reasoning: In the Dec 17 baseline GPU0 waited ~27 of ~62 ms per step for the CPU lane. The lane is bound by unpacking 1–2-bit IQ weights, not by DDR4.
+### Phase 2: a shorter CPU lane (parked since Dec 19, reopened Dec 21 for several users)
+**Reopened for two and three users.** The anatomy line counts one draft round per client, so its CPU-lane time is a client's share. With three clients the lane worked about 115 ms of a 134 ms shared round on Dec 21, with one client 52–66 of 73–78 ms. [Decode flow](BENCHMARKS.md#decode-flow-dec-21) hands part of it to GPU 1.
+
+**Parked for one user.** Since the pipeline (Phase 3, Dec 17) the lane runs hidden behind the GPU work: the GPUs wait for it only 2–4 ms a step (GPU step trace, Dec 19). Lane work only shortens the step again once the GPU side is under ~40 ms. The text below is the Dec 17 reasoning: In the Dec 17 baseline GPU0 waited ~27 of ~62 ms per step for the CPU lane. The lane is bound by unpacking 1–2-bit IQ weights, not by DDR4.
 - [x] Per-format kernel timings on the real box (Dec 17): `iq1x` only 14–21 % faster than `iq1_s`; `q4x`/`q4x16` are not faster than IQ2 with the old kernels, 8–25 % faster with `DS4_Q4X_FAST`. Recode cache cut 7 → 2 GB (RAM pressure), live
 - [x] Lane census (#6), Dec 19 on the production box with benchmark traffic: 113 expert calls a step, 1.18 tokens a call; bytes IQ2_XXS 40 %, IQ1_S 36 %, IQ2_XS 14 %, IQ2_S 8 %; the lane is compute-bound (~41 ms measured vs ~20 ms bandwidth model); the 2 GB recode cache saves ~0 ms a step (decision: turn it off and free the RAM?)
 - [x] `iq1_pf` (#14) live since Dec 19 (−4.1 % lane, five ABAB pairs). Rejected on the box: IQ1_S rows + `IQ1_FAST` (+8.9 % lane), lane on physical cores only (+6.4 %), `iq2_fast2` (0 / +5.4 %)
 - [x] Faster one-token rows for IQ2_XXS and IQ1_S (#19): bit-exact, offline −0.4 / ±0 / −0.3 %, off. The lane was not on the critical path
 - [x] [IQ1 LUT and selective IQ2](CPU-WORK.md) implemented and tested (#10 and #11). Keep iq1x, enable IQ2 only for measured wins.
+- [ ] [Decode flow](BENCHMARKS.md#decode-flow-dec-21): GPU 1 computes part of a half's CPU-lane experts out of their pinned RAM copies over its x16 link. Implemented, off, GPU timing open
 - [ ] NUMA-local workers, each socket reads only its own row half; each socket feeds "its" GPU (socket 0 → GPU0 over x8, socket 1 → GPU1 over x16), matching the TP split (#7, draft)
 - [ ] Fewer CPU experts for the same VRAM: placement by real load, recode/LUT by time saved per byte
 

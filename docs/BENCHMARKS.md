@@ -33,6 +33,50 @@ layouts. Compare C and C with only this switch changed. Check output and
 top-five parity with FLy off, then measure reasoning with production
 sampling. See [the recorded baseline](data/2026-12-21-verify-prefix/).
 
+## Decode flow, Dec 21
+
+With three clients the CPU lane fills most of a shared round. The anatomy
+line divides its time by draft rounds, and a shared round counts one per
+client. The [NUMA run](data/2026-12-21-triple-head/) printed 37–41 ms per
+client round, about 115 ms in a 134 ms shared round. GPU 0 worked about
+105 ms per step in the [C profile](data/2026-12-21-profile-c/), waits
+excluded. Speeding up one side alone leaves the other in the way.
+
+Decode flow hands part of the CPU lane's experts to GPU 1. It waits at
+every all-reduce for GPU 0 and has the x16 link. After each half of a
+split window GPU 1 reads the chosen experts out of their pinned RAM
+copies on a side stream, runs its own expert kernels on them and adds
+their sum to its part before the MoE all-reduce. The CPU lane computes
+the rest. GPU 0, the experts in VRAM and their tensor-parallel shares
+stay as they are. Off by default. The throughput is unmeasured.
+
+| Switch | Behavior |
+|---|---|
+| `MAYA_DS4_DECODE_FLOW` | Startup. At most this many experts per half stream (0 off, 8 at most). Sizes GPU 1's staging slots, about 11 MB each, before the experts are placed. Pins every RAM copy at the load, on Dec 17 122 GB in 42 s. Live key `TLLX_LIVE_decode_flow`, up to the startup value. |
+| `MAYA_DS4_DECODE_FLOW_MIN` | Only halves with at least this many CPU-lane experts (2). Live key `TLLX_LIVE_decode_flow_min`. |
+| `MAYA_DS4_DECODE_FLOW_SLACK_US` | How much longer than its best split a half may take to spare the CPU lane (100). Live key `TLLX_LIVE_decode_flow_slack_us`. |
+| `MAYA_DS4_DECODE_FLOW_BLOCKS` | Startup. Blocks of the copy kernel (32). |
+
+Each half takes the slower of the two lanes: the CPU lane's remaining
+experts or the pulls. The engine measures both in ms per MB and streams
+the largest number of experts whose slower lane stays within the slack.
+Only whole-layer formats with pinned copies qualify. The request log adds
+`ds4: flow rid=… halves=… experts=… rows=… pull_ms=… cpu_ms_mb=…
+pull_ms_mb=…`. The anatomy line's CPU share then counts only the experts
+left on the CPU lane.
+
+GPU 1 computes the streamed experts from the same weights, routing and
+Q8_K activations, but adds the floating-point sums in another order than
+the CPU lane. Greedy text can part from a run without the flow, as after
+[a change of placement](BUGS.md#greedy-divergence). Compare answers and
+top-five log-probabilities, not text equality.
+
+`ds4_dflow_test` checks the split and the bookkeeping without a GPU: every
+CPU-lane pick ends up in exactly one place. `ds4_gguf_test --flow` needs a
+V100. It pulls random IQ1_S to IQ2_S experts out of two pinned parts while
+the host answers 20 ms late, compares the staged bytes and the sums with
+the same experts from VRAM bit for bit, and prints the pull rate.
+
 ## Solo decode experiments, Dec 21
 
 The [short solo trials](data/2026-12-21-triple-head/#one-request) found
