@@ -1697,9 +1697,21 @@ struct Model::Impl {
         return e != nullptr ? std::max(0, std::min(kPicks, std::atoi(e))) : 0;
     }();
     const int route_prior_from0 = route_prior_from;
+    // MAYA_DS4_SOLO_ROUTE_PRIOR / MAYA_DS4_SOLO_RAM_SKIP_W (live-tune file; unset: the common values): one conversation's
+    // decode windows route with these.  Alone it leaves the CPU lane room that two or three conversations do not have
+    float solo_prior = -1.0f, solo_skip = -1.0f;
+    float solo_prior_v() const { return solo_prior >= 0.0f ? solo_prior : route_prior; }
+    std::atomic<float> ram_skip_now{0.0f};   // (the window's, set by plan_window before its first request)
     // TLLX_LIVE_true_heat=1 (with a route prior): the expert exchange counts what the router asked for without the prior.
     // Counting the biased picks keeps VRAM's experts hot by the prior alone, and an expert it displaced never shows up
     std::atomic<bool> true_heat{false};
+    // TLLX_LIVE_skip_mean (CHANGES THE ANSWERS, with MAYA_DS4_RAM_SKIP_W): a light RAM expert the CPU lane leaves out is
+    // stood in for by its mean output so far instead of by nothing.  Bit 1: use the means, bit 2: learn them from the rows
+    // the lane computes (every fourth request).  One float row an expert, touched as they are learned
+    std::atomic<int> skip_mean{0};
+    std::unique_ptr<float[]> em_sum;      // [trunk layers][n_exp][dim]
+    std::vector<uint32_t> em_n;           // ... rows seen (at most kMeanRows count)
+    static constexpr uint32_t kMeanRows = 512, kMeanMin = 4;
     // TLLX_LIVE_prior_norm=1 (with a route prior, CHANGES THE ANSWERS): a pick's weight is its share of the scores of the
     // router's own picks, so an expert that stands in for a heavier one gets no more than the router gives it
     bool prior_norm = false;
@@ -3041,6 +3053,8 @@ struct Model::Impl {
         int defer_new = -1;
         int prior_from_new = route_prior_from0;
         bool true_heat_new = false, prior_norm_new = false;
+        int skip_mean_new = 0;
+        float solo_prior_new = -1.0f, solo_skip_new = -1.0f;
         int fuse_new[4] = {-1, -1, -1, -1};   // (kv_one, fin_fold, ar_post, late_post_on)
         int keep_lend_new = -1;
         char line[256];
@@ -3190,6 +3204,9 @@ struct Model::Impl {
                 late_part_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_true_heat") == 0) true_heat_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_prior_norm") == 0) prior_norm_new = std::atoi(v) != 0;
+            else if (std::strcmp(k, "TLLX_LIVE_skip_mean") == 0) skip_mean_new = std::max(0, std::min(3, std::atoi(v)));
+            else if (std::strcmp(k, "MAYA_DS4_SOLO_ROUTE_PRIOR") == 0) solo_prior_new = std::max(0.0f, (float) std::atof(v));
+            else if (std::strcmp(k, "MAYA_DS4_SOLO_RAM_SKIP_W") == 0) solo_skip_new = std::max(0.0f, (float) std::atof(v));
             else if (std::strcmp(k, "TLLX_LIVE_moe_defer") == 0)
                 defer_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_gpu_trace") == 0) trace_every = ds4_trace::interval(v);
@@ -3331,6 +3348,21 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: TLLX_LIVE_true_heat=%d\n", int(true_heat_new));
         if (prior_norm != prior_norm_new) std::fprintf(stderr, "ds4: TLLX_LIVE_prior_norm=%d\n", int(prior_norm_new));
         prior_norm = prior_norm_new;
+        if (solo_prior != solo_prior_new || solo_skip != solo_skip_new)
+            std::fprintf(stderr, "ds4: one conversation: route prior %g, RAM skip %g (-1: the common ones)\n", solo_prior_new,
+                         solo_skip_new);
+        solo_prior = solo_prior_new, solo_skip = solo_skip_new;
+        if (skip_mean_new != 0 && !em_sum) {   // (no window runs here: the lane reads neither yet)
+            em_sum.reset(new (std::nothrow) float[(size_t) g.nl * (size_t) g.n_exp * (size_t) g.dim]);
+            if (em_sum) em_n.assign((size_t) g.nl * (size_t) g.n_exp, 0u);
+            else skip_mean_new = 0;
+        }
+        if (skip_mean.load() != skip_mean_new) {
+            size_t have = 0;
+            for (uint32_t x : em_n) have += x >= kMeanMin;
+            std::fprintf(stderr, "ds4: TLLX_LIVE_skip_mean=%d (%zu of %zu experts have a mean)\n", skip_mean_new, have, em_n.size());
+        }
+        skip_mean.store(skip_mean_new, std::memory_order_release);
         keep_lend_live.store(keep_lend_new);
         gg::iq::q6k_set(q6k_new);
         gg::iq::q6k_repack_set(q6r_new);   // (w3q6k; only matrices DS4_Q6K_REPACK=1 repacked at load read it)
@@ -21854,6 +21886,8 @@ struct Model::Impl {
                 int tok_of[kWin * kPicks], pick_of[kWin * kPicks];
                 int nslots = 0;
                 std::vector<std::pair<int, int>> picks;   // (expert, t * kPicks + i), CPU-lane only
+                const int smean = !l.mtp && li < g.nl && l.n_exp == g.n_exp ? skip_mean.load(std::memory_order_acquire) : 0;
+                std::vector<std::pair<int, int>> stand;   // (TLLX_LIVE_skip_mean) the picks left out that have a mean
                 // the helper's (DS4_HELPER: a layer with experts in its pool, while it works) - its own lane: not the
                 // CPU lane's cache hits, RAM tier, disk skip or stream
                 const bool hon = l.helper_tab != nullptr && !helper_dead.load(std::memory_order_relaxed);
@@ -21864,7 +21898,8 @@ struct Model::Impl {
                 //  on the CPU lane and not in RAM, of them on the CPU lane)
                 const bool aon = dsk_rule && disk_skip_auto && sk_auto.on.load(std::memory_order_relaxed);
                 const bool dsk = dsk_rule && (!disk_skip_auto || aon);
-                const bool rsk = ram_skip_w > 0.0f && in_range;
+                const float skip_w = ram_skip_now.load(std::memory_order_relaxed);
+                const bool rsk = skip_w > 0.0f && in_range;
                 int heavy = 0, cold = 0, heavy_cpu = 0;
                 const int asked = r.na[1] < 0 ? std::min(kPicks, -r.na[1]) : 0;   // (TLLX_LIVE_true_heat)
                 for (int t = 0; t < T; ++t) {
@@ -21921,8 +21956,10 @@ struct Model::Impl {
                                 continue;
                             }
                             l.cpu_hits.push_back(e);
-                            if (!force_keep[i] && ((light && !in_ram(l, e)) || (rsk && (r.w[t][i] < ram_skip_w * wsum || topp_drop[i])))) {
+                            if (!force_keep[i] && ((light && !in_ram(l, e)) || (rsk && (r.w[t][i] < skip_w * wsum || topp_drop[i])))) {
                                 ++st.skipped;
+                                if ((smean & 1) != 0 && em_n[(size_t) li * g.n_exp + (size_t) e] >= kMeanMin)
+                                    stand.push_back({e, t * kPicks + i});
                                 continue;
                             }
                             if (aon && !light) {   // (cold: not in RAM now, or not when the lookahead asked for it)
@@ -22077,12 +22114,36 @@ struct Model::Impl {
                         }
                         rp.cpu[t] = 1;
                     }
+                    if ((smean & 2) != 0 && (next & 3u) == 0 && !own) {   // (its running mean, the last 512 rows' weight at most)
+                        int sl = 0;
+                        for (const Ent& en : ents)
+                            for (int i = 0; i < en.n; ++i, ++sl) {
+                                uint32_t& n = em_n[(size_t) li * g.n_exp + (size_t) en.e];
+                                float* m = em_sum.get() + ((size_t) li * g.n_exp + (size_t) en.e) * (size_t) D;
+                                const float* y = c_yd.data() + (size_t) (en.slot0 + i) * D;
+                                if (n == 0) std::memcpy(m, y, (size_t) D * sizeof(float));
+                                else {
+                                    const float a = 1.0f / (float) std::min(n + 1, kMeanRows);
+                                    for (int e = 0; e < D; ++e) m[e] += a * (y[e] - m[e]);
+                                }
+                                ++n;
+                            }
+                    }
                     const double stop = now_ms();
                     st.cpu_ms += stop - tc;
                     if (sample) sample->report(l.il, nslots, (int) ents.size(), tc, stop);
                     st.cpu_experts += nslots;
                     if (l.mtp) st.draft_cpu += nslots;
                     dma_add(devs[(size_t) l.dev].id, 2, (size_t) T * (size_t) g.dim * 4);   // DS4_DSTEST_DMA_TRACE: the lane's answer
+                }
+                for (const auto& sk : stand) {   // (TLLX_LIVE_skip_mean)
+                    const int t = sk.second / kPicks, D = g.dim;
+                    const float w = r.w[t][sk.second % kPicks];
+                    const float* m = em_sum.get() + ((size_t) li * g.n_exp + (size_t) sk.first) * (size_t) D;
+                    float* o = rp.part[t];
+                    if (rp.cpu[t] == 0) for (int e = 0; e < D; ++e) o[e] = w * m[e];
+                    else for (int e = 0; e < D; ++e) o[e] += w * m[e];
+                    rp.cpu[t] = 1;
                 }
                 if (lc >= 0) lane_answer(ln_cls[(size_t) lc], lt);
                 if (hon) {
@@ -24769,7 +24830,7 @@ struct Model::Impl {
         const double tv = now_ms();
         bool ok;
         {
-            PriorScope ps(prior_now, route_prior);
+            PriorScope ps(prior_now, solo_prior_v());
             ok = forward(tk, T, T, err, 0);   // (a window streams nothing - the lane is a decoded token's)
         }
         graphs_step = false;
@@ -24909,7 +24970,7 @@ struct Model::Impl {
         spec_win = graphs_step = true;
         bool ok;
         {
-            PriorScope ps(prior_now, route_prior);
+            PriorScope ps(prior_now, solo_prior_v());
             ok = forward(tk, T, T, err, 0);
         }
         spec_win = graphs_step = false;
@@ -25025,7 +25086,7 @@ struct Model::Impl {
         tok_ab_begin();
         bool ok;
         {
-            PriorScope ps(prior_now, route_prior);
+            PriorScope ps(prior_now, solo_prior_v());
             graphs_step = true;   // (MAYA_DS4_GRAPHS: a decode step's window, not a prompt's, may replay a graph)
             ok = forward(&token, 1, want_logits ? 1 : 0, err);
             graphs_step = false;
@@ -29877,6 +29938,7 @@ struct Model::Impl {
         wp.vl = 0;
         for (int t = 0; t < T && !imgs.empty() && wp.nrow == 0; ++t)
             if (in_image(p0 + t)) wp.vl |= 1u << t;
+        ram_skip_now.store(graphs_step && wp.nrow == 0 && solo_skip >= 0.0f ? solo_skip : ram_skip_w, std::memory_order_relaxed);
         int cut = lane_pipe_cut(T, wp);
         if (cut && !wp.nrow && lane_pipe == 1 && T >= 4 && T <= 16) {
             if (lane_test_cut) cut = lane_test_cut;

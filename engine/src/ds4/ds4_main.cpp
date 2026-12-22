@@ -6486,6 +6486,35 @@ int main(int argc, char** argv) {
                 total += q.ids.size() - q.from;
                 seqs.push_back(std::move(q));
             }
+            // DS4_PPL_WARM=ids:arm - sequences run once before the arms under that arm's settings, not scored
+            if (const char* wv = ds4_env("DS4_PPL_WARM"); wv != nullptr && std::strchr(wv, ':') != nullptr) {
+                const std::string warm(wv);
+                const size_t c = warm.find(':');
+                {
+                    std::ifstream src(warm.substr(c + 1), std::ios::binary);
+                    std::ofstream dst(std::string(live) + ".arm", std::ios::binary | std::ios::trunc);
+                    dst << src.rdbuf() << "# warm\n";
+                }
+                std::rename((std::string(live) + ".arm").c_str(), live);
+                m.begin_request();
+                std::ifstream wf(warm.substr(0, c));
+                size_t fed = 0;
+                while (std::getline(wf, line)) {
+                    const std::vector<int> q = parse_ids(line);
+                    if (q.size() < 2) continue;
+                    m.reset();
+                    if (!m.feed(q.data(), 1, 1, err)) {
+                        std::fprintf(stderr, "maya-ds4: warm: %s\n", err.c_str());
+                        return 1;
+                    }
+                    for (size_t i = 1; i < q.size(); i += (size_t) W, fed += (size_t) W)
+                        if (!m.window(q.data() + i, (int) std::min<size_t>((size_t) W, q.size() - i), err)) {
+                            std::fprintf(stderr, "maya-ds4: warm: %s\n", err.c_str());
+                            return 1;
+                        }
+                }
+                std::fprintf(stderr, "maya-ds4: warm: about %zu tokens\n", fed);
+            }
             std::vector<float> ref(total * (size_t) V), row;
             struct Row {
                 double nll = 0, kl = 0, tv = 0;
