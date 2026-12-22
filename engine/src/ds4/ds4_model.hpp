@@ -418,8 +418,9 @@ public:
     int draft_limit() const;
     /// Full-block mode. Runs in draft order retain disjoint q rows until
     /// prepare_verify_multi consumes them in physical verification order.
+    /// conf (or null): each proposal's confidence, from the row and the token before it - never from the proposal.
     bool draft_full(const FullDraft* runs, const int* ys, int n, std::vector<std::vector<int>>& out,
-                    std::string& err, bool pack = false);
+                    std::string& err, bool pack = false, std::vector<std::vector<float>>* conf = nullptr);
     bool check_triple_head(const int* ys, std::string& err);
     bool draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
                      std::vector<std::vector<float>>& conf, std::string& err);

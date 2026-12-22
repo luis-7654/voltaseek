@@ -1,0 +1,32 @@
+{
+ "title": "Verify by the drafter's confidence",
+ "kind": "Simulation",
+ "subtitle": "Tokens/s of all users together \u00b7 model fitted on Dec 22 \u00b7 not measured yet",
+ "before": "today's planner",
+ "after": "by confidence",
+ "unit": "",
+ "decimals": 1,
+ "lower_is_better": false,
+ "rows": [
+  [
+   "Three users, reasoning",
+   69.43,
+   79.63
+  ],
+  [
+   "Three users, one writes code",
+   76.48,
+   85.65
+  ],
+  [
+   "Two users, reasoning",
+   63.75,
+   70.7
+  ],
+  [
+   "Two users, code",
+   83.09,
+   86.2
+  ]
+ ]
+}

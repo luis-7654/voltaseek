@@ -1741,6 +1741,7 @@ struct Model::Impl {
         }
     }
     bool drafts_q = false;
+    bool full_conf = false;   // (Model::draft_full: the confidences of full blocks are asked for)
     int dq_count = 0;   // actual returned prefix, including any second DSpark block
     bool verify_fused = prompt_env_f("DS4_VERIFY_FUSED", 0.f) != 0;
     bool lookup_sampled = prompt_env_f("DS4_LOOKUP_SAMPLED", 0.f) != 0;
@@ -24233,12 +24234,20 @@ struct Model::Impl {
         }
         if (full) {
             // Fixed before sampling. No confidence head, host copy or second
-            // selection pass over the sampled proposals.
+            // selection pass over the sampled proposals - except for MAYA_DS4_VERIFY_CONF: row i's confidence reads
+            // token i of [y, proposals ...], the one before proposal i, so it says nothing about that draw.
+            if (full_conf) {
+                for (int c = 0; c < n; ++c)
+                    confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R,
+                               d_confv + (size_t) c * T, hd.st);
+                CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
+            }
             CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             for (int c = 0; c < n; ++c) {
                 const int* ids = h_idx + (size_t) c * W + 1;
                 out[c].assign(ids, ids + full[c].count);
+                if (full_conf) conf[(size_t) c].assign(h_w + (size_t) c * T, h_w + (size_t) c * T + full[c].count);
             }
             return true;
         }
@@ -34941,7 +34950,7 @@ int Model::draft_limit() const {
     return p_->max_drafts > 0 ? std::min(p_->max_drafts, draft_block()) : draft_block();
 }
 bool Model::draft_full(const FullDraft* runs, const int* ys, int n, std::vector<std::vector<int>>& out,
-                       std::string& err, bool pack) {
+                       std::string& err, bool pack, std::vector<std::vector<float>>* conf) {
     if (!runs || n < 1 || n > kWin) { err = "invalid full draft group"; return false; }
     int slots[kWin];
     for (int j = 0; j < n; ++j) {
@@ -34957,7 +34966,10 @@ bool Model::draft_full(const FullDraft* runs, const int* ys, int n, std::vector<
         layout = TripleHead::plan(runs, n, draft_block());
         if (!layout.rows) { err = "invalid triple head layout"; return false; }
     }
-    return p_->draft_multi(slots, ys, n, out, unused, err, runs, pack ? &layout : nullptr);
+    p_->full_conf = conf != nullptr && !pack;
+    const bool ok = p_->draft_multi(slots, ys, n, out, conf ? *conf : unused, err, runs, pack ? &layout : nullptr);
+    p_->full_conf = false;
+    return ok;
 }
 // --multi-check: compare the logical prefix of each chain and the exact
 // proposal probabilities used to accept or reject it. A packed logit
