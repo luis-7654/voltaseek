@@ -165,6 +165,7 @@ struct WinArgs {
     // part arrives while the device computes the experts); cpu_flag may be null (no CPU part)
     const unsigned* wait_ptr = nullptr;
     unsigned wait_val = 0;
+    unsigned* wait_late = nullptr;   // (given, host-mapped) takes wait_val when the answer was not there yet
     int max_groups = 0;
     bool do_experts = true;
     bool do_combine = true;

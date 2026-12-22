@@ -2,6 +2,29 @@
 
 **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## How far the answers are from exact routing
+
+`maya-ds4 --ppl FILE` with `DS4_PPL_ARMS` scores several live-tune files on
+the same text in one process and prints KL, top-token agreement and the time
+per window for each. The first file is the reference.
+
+```sh
+DS4_PPL_STEP=1 DS4_PPL_WIN=6 DS4_LIVE_TUNE=/tmp/live.env \
+DS4_PPL_ARMS=exact.env:today.env:candidate.env \
+  maya-ds4 --pack ... --gpus 0,1 --tp 2 --ppl text.ids
+```
+
+- A line of the text file is `P|ids`. The first P ids are read as a prompt,
+  the rest is scored. Let the exact setting write that text, otherwise the
+  setting that wrote it looks too good or too bad.
+- `DS4_PPL_WIN=6` runs windows of six known tokens, the width of a solo
+  round, through the same code as a verify window.
+- `DS4_PPL_WARM=ids:file` runs text before the first arm.
+- With `--no-expert-cache` the experts stay where they are and the numbers
+  repeat to the last digit. With the exchange on, put the arms you compare
+  next to each other and run each twice.
+- Compare times within one process only.
+
 ## Expert exchange, solo copying and host tuning, Dec 21
 
 [Measurements and raw counters](data/2026-12-21-expert-exchange/). Live since 23:16 UTC.
