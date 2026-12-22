@@ -2271,6 +2271,9 @@ struct Model::Impl {
         return v && !std::strcmp(v, "1");
     }();
     bool lane_eager = false;   // resident bench control, retain graph cache
+    // TLLX_LIVE_solo_eager / MAYA_DS4_SOLO_EAGER=1 (off by default): one conversation's split windows launch their kernels
+    // one by one, as several conversations' do, instead of 80 small CUDA graphs a GPU; the graphs captured so far stay
+    bool solo_eager = lane_flag("DS4_SOLO_EAGER");
     bool lane_refuse = false;  // lane_pipe_check only, reject a fully refilled rank before dispatch
     // (w9host) TLLX_LIVE_lane_pipefill=1 (DS4_LANE_PIPEFILL=1 the start's value): a split-graph bucket hit is no
     // longer filled and re-fed for all 2 x layers posts on both ranks before the first launch (the GPUs idle the
@@ -3037,6 +3040,7 @@ struct Model::Impl {
         bool pipe_attn_new = lane_flag("DS4_MULTI_PIPE_ATTN");
         int sx_new = 0;         // (TLLX_LIVE_shared_side)
         bool room_new = lane_flag("DS4_ROOM_CACHE");
+        bool solo_eager_new = lane_flag("DS4_SOLO_EAGER");
         int one_new = one_stream_of(ds4_env("DS4_ONE_STREAM"));
         int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
@@ -3226,6 +3230,7 @@ struct Model::Impl {
                 pipe_attn_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_one_stream") == 0) one_new = one_stream_of(v);
             else if (std::strcmp(k, "TLLX_LIVE_room_cache") == 0) room_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_solo_eager") == 0) solo_eager_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_shared_side") == 0)
                 sx_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_pipefill") == 0)
@@ -3465,6 +3470,8 @@ struct Model::Impl {
         shared_side = sx_new;      // (the decode graphs recapture by live_tune_gen)
         if (one_stream != one_new) std::fprintf(stderr, "ds4: TLLX_LIVE_one_stream=%d\n", one_new);
         one_stream = one_new;
+        if (solo_eager != solo_eager_new) std::fprintf(stderr, "ds4: TLLX_LIVE_solo_eager=%d\n", int(solo_eager_new));
+        solo_eager = solo_eager_new;
         room_new = room_new && room_setup();   // (said there)
         if (room.on != room_new) {
             if (!room_new) (void) room_shut();   // (between requests: no window runs)
@@ -31356,7 +31363,7 @@ struct Model::Impl {
         lane_pf_win = false;
         lane_pf_bad[0] = lane_pf_bad[1] = 0;
         lane_pf_launched[0] = lane_pf_launched[1] = 0;
-        if (wplan.lane_cut && lane_graphs && !lane_eager) {
+        if (wplan.lane_cut && lane_graphs && !lane_eager && !(solo_eager && !wplan.nrow)) {
             lane_active = prepare_lane_graphs(p0, T, hit);
             if (lane_skip) ++st.lane_graph_skips;
             else if (!lane_active) ++st.lane_graph_fallbacks;
