@@ -2,6 +2,11 @@
 
 Times in UTC, 2026.
 
+**Dec 22, 05:05 UTC.** The owner switched on `TLLX_LIVE_skip_auto=60`,
+`TLLX_LIVE_skip_join=1` and `TLLX_LIVE_skip_size=1`. KL against exact routing
+falls from 0.111 to 0.092, rounds take 2 to 4 % longer.
+[Measurements](data/2026-12-22-routing-loss/).
+
 **Dec 22, 04:38 UTC.** [Win back light experts](https://github.com/luis-7654/voltaseek/pull/75)
 went live on `5a34eb0` with its switches off. The night before measured
 [how far the fast settings are from the model](data/2026-12-22-routing-loss/).

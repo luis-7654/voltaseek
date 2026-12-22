@@ -4,8 +4,8 @@
 
 **In short.** Today's settings sit at KL 0.111 from exact routing and pick
 another top token for 10 % of the tokens. Three new switches lower that to
-0.092, for rounds that take 2 to 4 % longer. They are in the production build
-since 04:38 UTC and off until Luis decides.
+0.092, for rounds that take 2 to 4 % longer. They are on in production since
+05:05 UTC.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="kl-dark.png">
