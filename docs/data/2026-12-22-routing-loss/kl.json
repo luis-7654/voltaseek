@@ -1,22 +1,14 @@
 {
   "title": "Distance from exact routing",
-  "kind": "2 \u00d7 V100",
-  "subtitle": "Mean KL in nats \u00b7 same 2,709 tokens \u00b7 window 94 \u00b7 Dec 22",
+  "kind": "2 × V100",
+  "subtitle": "Same 2,709 answer tokens, same speed · window 96 · Dec 22",
   "before": "today",
-  "after": "light experts in idle time",
+  "after": "with the three switches",
   "unit": "",
   "decimals": 3,
   "lower_is_better": true,
   "rows": [
-    [
-      "Mean KL",
-      0.10861,
-      0.09831
-    ],
-    [
-      "Tokens with another top token (share)",
-      0.1023,
-      0.0941
-    ]
+    ["Mean KL in nats", 0.11118, 0.09153],
+    ["Tokens with another top token (share)", 0.1011, 0.0945]
   ]
 }
