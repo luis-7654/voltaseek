@@ -1406,6 +1406,7 @@ struct WinPlan {
     bool multi_finish = false;   // eager split, one decision for both workers before dispatch
     bool eg_joint = false;       // (MAYA_DS4_EG_JOINT) the first half projects the window's Engram rows
     bool front_side = false;     // (MAYA_DS4_FRONT_SIDE) the next half's attention front beside the previous half
+    bool one_stream = false;     // (TLLX_LIVE_one_stream) no layer of this window puts anything on a second stream
     const MaPlan* paired_attn = nullptr;  // the two-run half of a triple, shared by both ranks
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
@@ -2885,6 +2886,14 @@ struct Model::Impl {
     // TLLX_LIVE_shared_side=0|1|2 (off by default): a decode layer's shared expert on its own stream (Dev::sx) beside
     // the routing and the routed experts - 1 from where it runs now, 2 from the FFN's norm on; the same bits (layer())
     int shared_side = 0;
+    // TLLX_LIVE_one_stream / DS4_ONE_STREAM (0, off): 1 - in steps of several conversations and their drafts nothing of a
+    // layer runs on a second stream (the HC mixes, the shared expert, the early combine, the KV side); 2 - in every
+    // decode window. A wait queued on any other stream of a GPU makes each kernel of the layers' stream start 5-11 us
+    // later on a V100 (ds4_launch_probe), and the host queues such waits half a window ahead. The same kernels on the
+    // same inputs in an order the streams allowed already: the same bits.
+    int one_stream = one_stream_of(ds4_env("DS4_ONE_STREAM"));
+    static int one_stream_of(const char* v) { return v && (*v == '1' || *v == '2') ? *v - '0' : 0; }
+    bool one_stream_for(int conversations) const { return one_stream == 2 || (one_stream == 1 && conversations > 1); }
     // DS4_LANE_RESP_DMA=1 (the start's; off by default): a split window's CPU-lane answer copied into GPU memory by the
     // lead while the other half computes, the combine reading it there (run_lane_pipe); the same bits
     bool resp_dma = false;
@@ -3025,6 +3034,7 @@ struct Model::Impl {
         bool multi_balance_new = lane_flag("DS4_MULTI_BALANCE");
         bool pipe_attn_new = lane_flag("DS4_MULTI_PIPE_ATTN");
         int sx_new = 0;         // (TLLX_LIVE_shared_side)
+        int one_new = one_stream_of(ds4_env("DS4_ONE_STREAM"));
         int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
         int balance_new = tp_balance_start;
@@ -3211,6 +3221,7 @@ struct Model::Impl {
                 multi_balance_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_multi_pipe_attn") == 0)
                 pipe_attn_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_one_stream") == 0) one_new = one_stream_of(v);
             else if (std::strcmp(k, "TLLX_LIVE_shared_side") == 0)
                 sx_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_pipefill") == 0)
@@ -3448,6 +3459,8 @@ struct Model::Impl {
         if (sx_new > 0 && !shared_side_streams()) sx_new = 0;   // (said there)
         if (shared_side != sx_new) std::fprintf(stderr, "ds4: TLLX_LIVE_shared_side=%d\n", sx_new);
         shared_side = sx_new;      // (the decode graphs recapture by live_tune_gen)
+        if (one_stream != one_new) std::fprintf(stderr, "ds4: TLLX_LIVE_one_stream=%d\n", one_new);
+        one_stream = one_new;
         {   // (w9host; between requests: no window runs)
             const bool pf = pf_new >= 0 ? pf_new != 0 : lane_pf_env();
             if (pf != lane_pf) std::fprintf(stderr, "ds4: TLLX_LIVE_lane_pipefill=%d\n", int(pf));
@@ -23819,6 +23832,7 @@ struct Model::Impl {
         embed(d.emb_rows, T, d.h, D, H, d.st);
         init_pre(d.pre, T, d.st);
         WinPlan dp;   // (window attention alone: the mailbox seqs)
+        dp.one_stream = one_stream_for(1);
         dp.async = !sync_decode && T <= async_max_t;
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
@@ -24148,6 +24162,7 @@ struct Model::Impl {
         embed(d.emb_rows, NR, d.h, D, H, d.st);
         init_pre(d.pre, NR, d.st);
         dp.async = par || (!sync_decode && NR <= async_max_t);   // (the trunk's rule for a window of NR rows)
+        dp.one_stream = one_stream_for(n);
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = 0;
@@ -29663,6 +29678,7 @@ struct Model::Impl {
             else if (lane_balance) cut = lane_cost[lane_band(p0)][T].choose(T);
         }
         wp.lane_cut = lane_pipe == 1 ? cut : 0;
+        wp.one_stream = one_stream_for(wp.nrow > 0 ? ds4_lane_pipe::runs(T, wp.rseq) : 1);
         wp.paired_attn = nullptr;
         // Triple splits are always eager. The two-run side can share launches but
         // never change the v2 reduction tree. Adaptive v2 stays on attn_core.
@@ -31062,7 +31078,7 @@ struct Model::Impl {
         // Graphs have no event at the attention/FFN boundary. Decide before
         // dispatch so the ranks can never choose different collective orders.
         const int runs = multi_finish && wplan.lane_cut && wplan.nrow ? ds4_lane_pipe::runs(T, wplan.rseq) : 0;
-        wplan.multi_finish = (runs == 2 || runs == 3) && !lane_active && multi_graphs == ds4_multi_graphs::kEager &&
+        wplan.multi_finish = (runs == 2 || runs == 3) && !wplan.one_stream && !lane_active && multi_graphs == ds4_multi_graphs::kEager &&
                              groups[0].ar.ar2 > 0 && groups[0].ar.pflags && !window_peer(devs[0], T * g.dim) &&
                              !lane_picks && !rh_mir() && devs[0].dma_st && devs[1].dma_st;
         if (wplan.multi_finish && gpu_trace.active) gpu_trace.mode = "finish";
@@ -31600,7 +31616,7 @@ struct Model::Impl {
         // A post has published the request and produced all combine inputs
         // in LaneRows. Only the ordinary mapped lead response can use DMA.
         // Multi finish runs both ranks' combines, including host-free layers.
-        const bool can_fork = (resp_dma || lane_combine_side) && !mi && d.dma_st && !rh_mir() &&
+        const bool can_fork = (resp_dma || lane_combine_side) && !wp.one_stream && !mi && d.dma_st && !rh_mir() &&
                               graphs::t_mode == graphs::Mode::kEager;
         const bool early = wp.multi_finish || (can_fork && lane_combine_side);
         bool forked[2] = {};
@@ -31651,7 +31667,8 @@ struct Model::Impl {
             // collective generation even when allreduce_post falls back.
             const auto& ag = groups[0].ar;
             bool fused = false;
-            if (wp.multi_finish && multi_moe_post && ag.ar2 > 0 && !window_peer(d, part.n * D)) {
+            if ((wp.multi_finish || (wp.one_stream && graphs::t_mode == graphs::Mode::kEager)) && multi_moe_post &&
+                ag.ar2 > 0 && !window_peer(d, part.n * D)) {
                 HcPost hp;
                 hp.res = d.h2 + r * H * D;
                 hp.post = d.f_post + r * 8;
@@ -32591,7 +32608,7 @@ struct Model::Impl {
         // A split fill journals launches, but must not submit copies,
         // alter compressor backups or record events before the TP barrier.
         const bool dry = half && graphs::t_mode == graphs::Mode::kFill;
-        const bool hs = hc_side() && !fuse;   // (the mixes on st2)
+        const bool hs = hc_side() && !fuse && !wp.one_stream;   // (the mixes on st2)
         if (front && (fuse || hs || l.mtp || !half || graphs::t_mode != graphs::Mode::kEager || gpu_trace.active ||
                       prof_window || (f_only && front->stream == nullptr) || (f_skip && front->done == nullptr))) {
             err = "MAYA_DS4_FRONT_SIDE: a front outside its eligible layout";
@@ -32907,7 +32924,7 @@ struct Model::Impl {
             //  is a later launch (a split window's post).  The same kernels on the same inputs into the same buffers,
             //  the mv scratch d.sx's own: the same bits.  A fill journals the launches and leaves the events to the
             //  graph its capture made, as the side stream's other users do)
-            const int sxm = shared_side > 0 && d.sx != nullptr && pk.gguf ? shared_side : 0;
+            const int sxm = shared_side > 0 && !wp.one_stream && d.sx != nullptr && pk.gguf ? shared_side : 0;
             const bool sxf = graphs::t_mode == graphs::Mode::kFill;
             bool sx_open = false;
             auto shared_go = [&](cudaStream_t ss) -> bool {

@@ -27,12 +27,40 @@ the socket link. Which one is up to the scheduler at each start.
 With two users the gap is the same at 3+3 and at 6+6 rows. The wait for the CPU lane differs by a factor of eight between
 those two, so the kernel that polls for its answer does not explain the gap by itself.
 
-## Not shown yet
+## The probe
 
-Whether the node causes the gap. 16–19 µs a kernel is more than a few reads across the socket link should cost. The side
-stream of steps with two and three users has a lower priority and runs the polling kernel, both on GPU 0 only.
-[ds4_launch_probe](../../../engine/tests/ds4_launch_probe.cu) varies the node, the priority and the kind of wait one at a
-time without a model.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="side-stream-dark.png">
+  <img width="720" src="side-stream-light.png" alt="In the decode step's launch pattern a kernel takes 33.3 us on GPU 0 with the driver's memory on node 1, 31.8 us with it on node 0 and 28.0 us on GPU 1, against 22.6 us on either without a second stream.">
+</picture>
+
+[ds4_launch_probe](../../../engine/tests/ds4_launch_probe.cu) on the empty cards, 06:48 UTC, [all lines](launch-probe.jsonl).
+A chain of 22.4 µs kernels, 8 of them a half layer, with the CPU lane's answer 700 µs after its request:
+
+| µs per kernel | GPU 0, node 0 | GPU 0, node 1 | GPU 1, node 0 | GPU 1, node 1 |
+|---|---:|---:|---:|---:|
+| No second stream | 22.7 | 22.7 | 22.7 | 22.7 |
+| Side stream with the polling kernel, as in production | 31.7 | 33.3 | 29.4 | 28.0 |
+| Side stream with a hardware wait | 30.5 | 32.8 | 28.9 | 27.3 |
+
+- **The second stream is the cost, not what it does.** Any wait queued on it, an event, the polling kernel or a hardware
+  wait, makes every kernel of the main stream 5–11 µs longer.
+- The node adds 1.4–1.5 µs a kernel, on both cards. GPU 0 stays 3.7 µs behind GPU 1 with both at home. It hangs on 8 PCIe
+  lanes instead of 16, the likely reason.
+- Without a second stream neither the node nor the card matters.
+
+A step of two or three users keeps waits queued on up to four side streams, half a window ahead: the HC mixes, the shared
+expert, the early combine and the KV side.
+
+## In the engine
+
+Window `w102`, 06:44–07:07 UTC, production's settings, temperature as served, the same prompts before and after the restart.
+
+- Trace: GPU 0's attention fell from 43.6 to 40.1 ms with two users and from 50.2 to 43.0 ms with three (fewer rows there,
+  11.5 instead of 12.2).
+- Rounds: 89.4 → 89.5 ms with two users, 109.9 → 107.0 ms with three. With the hardware wait on top 86.1 and 107.6 ms. Two
+  passes before, three after, 2–3 % of noise. One pass of three users is left out, its CPU lane took twice its usual time.
+- Less than the attention alone suggests: the rest of the round waits for other things.
 
 ## Switches
 
@@ -46,7 +74,9 @@ All off by default, the answers are the same. See [SETTINGS.md](../../../engine/
 | `TLLX_LIVE_wait_hw=1` | A hardware wait instead of the polling kernel |
 | `TLLX_LIVE_side_prio=1` | The side stream at the layers' priority |
 
-The first three add up, `7` is all of them.
+| `TLLX_LIVE_one_stream=1` | Steps of several users and their drafts keep a layer's work on one stream. `2`: every decode window |
+
+The first three add up, `7` is all of them. `one_stream` is not measured yet.
 
 ## Why not staggered rounds
 

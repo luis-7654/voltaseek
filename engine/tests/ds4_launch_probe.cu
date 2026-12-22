@@ -144,6 +144,39 @@ struct Probe {
         return true;
     }
 
+    // The same chain while `sides` other streams each wait for an event at its end.
+    void beside(int per, int n, int sides) {
+        std::vector<cudaStream_t> b((size_t) sides);
+        for (auto& s : b) CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+        cudaEvent_t t0, t1;
+        CK(cudaEventCreate(&t0));
+        CK(cudaEventCreate(&t1));
+        std::vector<double> v;
+        for (int r = 0; r < 7; ++r) {
+            const unsigned k = ++tick;
+            wait_flag<<<1, 32, 0, a>>>(flags, k);
+            CK(cudaEventRecord(t0, a));
+            for (int i = 0; i < n; ++i) work(per, a);
+            CK(cudaEventRecord(t1, a));
+            for (auto s : b) {
+                CK(cudaStreamWaitEvent(s, t1, 0));
+                tiny<<<1, 32, 0, s>>>(word + 8);
+            }
+            set(0, k);
+            CK(cudaStreamSynchronize(a));
+            for (auto s : b) CK(cudaStreamSynchronize(s));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, t0, t1));
+            if (r) v.push_back(ms * 1000 / n);
+        }
+        char more[24];
+        std::snprintf(more, sizeof more, ",\"sides\":%d", sides);
+        line("beside", "event", "low", median(v), more);
+        for (auto s : b) CK(cudaStreamDestroy(s));
+        CK(cudaEventDestroy(t0));
+        CK(cudaEventDestroy(t1));
+    }
+
     // n kernels in a row, all queued before the first one starts.
     void chain(int per, int n, Side side, bool same_prio) {
         cudaEvent_t t0, t1;
@@ -326,6 +359,7 @@ int main(int argc, char** argv) {
         for (Side s : {Poll, Hardware})
             for (bool same : {false, true}) p.chain(per, 300, s, same);
     }
+    for (int sides : {0, 1, 2, 3, 4, 6}) p.beside(32, 200, sides);
     for (int lane : {100, 700}) {
         p.pattern(32, Idle, false, lane);
         for (Side s : {Poll, Hardware})
