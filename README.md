@@ -30,15 +30,22 @@ code in the solo test. The cold prompts were about 3,700 tokens for Maya and 2,5
 
 ## Current speed
 
-Production since Dec 21, 23:16 UTC. Tokens/s per user on the [same prompts](docs/data/2026-12-21-expert-exchange/) as the version before.
+[Dec 22 production checks](docs/data/2026-12-22-v100-decode/), tokens/s per user.
+Solo compares graph replay with direct launches on the same build. Shared
+rates divide group throughput by the active users while all are decoding.
+The cache comparison ran under variable CPU load and both intervals include zero.
 
-| | Before | Now | Goal |
+| Workload | Before | Now | Goal |
 |---|---:|---:|---:|
-| Solo code | 64.9 | **69.4** | 100 |
-| Solo reasoning | 41.8 | **42.4** | 100 |
-| Complete solo edits | 92.9 | **142.1** | 100 |
-| Two reasoning users | 27.9 | **30.9** | 45 |
-| Three users | 21.9 | **23.3** | 40–50 |
+| Solo Python | 60.8 | **68.1** | 100 |
+| Solo reasoning | 41.5 | **48.0** | 100 |
+| Complete solo edits, 2/3 exact in both modes | 132.1 | **143.0** | 100 |
+| Two users, mixed, temporary cache off → on | 31.2 | **33.0** | 45 |
+| Three users, mixed, temporary cache off → on | 23.2 | **24.1** | 40–50 |
+
+In the earlier single-stream comparison, two users together rose from 66.0
+to 74.3 tok/s and three from 76.1 to 82.2. The two comparisons had different
+baselines and host loads.
 
 The [adaptive verification results](docs/data/2026-12-21-verify-prefix/) explain how
 draft acceptance affected solo speed. The [latest GPU and CPU profile](docs/data/2026-12-21-profile-c/)

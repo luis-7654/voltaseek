@@ -2,6 +2,19 @@
 
 **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## V100 kernel launches and temporary expert placement, Dec 22
+
+[Measurements, raw counters and analysis](data/2026-12-22-v100-decode/).
+Keep `MAYA_DS4_GPU_NEAR=7` at startup and alternate one live setting at a time.
+Compare full active groups separately from whole requests. Use the same
+prefix state and record background CPU load.
+
+| Live key | Comparison | Result |
+|---|---|---|
+| `TLLX_LIVE_one_stream` | 0 vs 1 for shared steps, 0 vs 2 solo | +12.6% for pairs, +8.0% for triples, −1.0% solo |
+| `TLLX_LIVE_room_cache` | 0 vs 1 with one stream and chunk 8,704 | Lower CPU share, uncertain throughput gain |
+| `TLLX_LIVE_solo_eager` | 0 vs 1 with both settings above enabled for solo | 49.3 → 56.3 tok/s, 80.7 → 69.8 ms per round |
+
 ## How far the answers are from exact routing
 
 [Measurements, Dec 22](data/2026-12-22-routing-loss/). KL against exact routing on

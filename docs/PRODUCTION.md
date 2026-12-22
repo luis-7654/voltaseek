@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **22 December 2026, after the rollout of 9083518 (05:49 UTC)**, and how to build the engine binary. Keys,
+What the production box runs, read on **22 December 2026, 08:20 UTC, after the rollout of 93773d2**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -17,9 +17,9 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:main-90835189b206`, image ID `sha256:8872cec129abb1b1741daf703e448cd263771ad8e473671a04b231e42cfcde2e`. The same image as `conf-dbc72dbeccab`. |
-| Binary | `/opt/maya/build/maya-ds4`, SHA256 `a90fd5ce2848fd69fc019351a8452a6856042b825c2c75429753d4ed6f7c8a6b`, build ID `ee53614-sf3` |
-| Source | [9083518](https://github.com/luis-7654/voltaseek/commit/90835189b2060085903b5a8da3545bafe602b6b0) has the same engine sources as the production build of [dbc72db](https://github.com/luis-7654/voltaseek/pull/77). |
+| Image | `tllx-ds4-bridge:main-93773d24f85d`, image ID `sha256:05f6e32285e2ed3b2452dfe9fc790c8821542011032b4006419924953a5a547e`. The same image as `raum-80f763eac6c9`. |
+| Binary | `/opt/maya/build/maya-ds4`, SHA256 `7db334103f620ee993eb3f8d3d9d88898b090edca1f2d50ac1ba1372f325c43e`, build ID `ee53614-sf3` |
+| Source | [93773d2](https://github.com/luis-7654/voltaseek/commit/93773d24f85d5f62817a2ffcd8a6a16a1979fb4b) has the same engine sources as the production build of [80f763e](https://github.com/luis-7654/voltaseek/pull/82). |
 | Concurrent slots | Three in the engine, bridge, readiness check, backend and Console worker. The launch file is mounted read-only. |
 | Container cpuset | `0-12,14-26,28-40,42-54` (52 logical CPUs; 13, 27, 41, 55 stay free for the host's ZFS ARC threads) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
@@ -114,6 +114,7 @@ MAYA_DS4_DSPARK_FULL=1
 MAYA_DS4_EG_RANDOM=1
 MAYA_DS4_EXPERT_PROFILE=/data/UD-IQ1_M/maya-ds4/slots/expert-profile.bin
 MAYA_DS4_FLOW_DOWN_PART=1
+MAYA_DS4_GPU_NEAR=7
 MAYA_DS4_FLY_MIN_P=0.02
 MAYA_DS4_FLY_NO_REPEAT=1
 MAYA_DS4_FLY_TOPK=8
@@ -173,7 +174,7 @@ TLLX_PREWARM=1
 ### Live-tune file
 
 `DS4_LIVE_TUNE` is read between requests. These are its active entries on
-21 December. The [Q6_K_R comparison](data/2026-12-21-q6k-production/) used FLy 0 for
+22 December. The [Q6_K_R comparison](data/2026-12-21-q6k-production/) used FLy 0 for
 the greedy response checks and the production value of 1 for timing.
 
 ```sh
@@ -254,7 +255,21 @@ TLLX_LIVE_skip_auto=60
 TLLX_LIVE_skip_join=1
 TLLX_LIVE_skip_size=1
 MAYA_DS4_VERIFY_CONF=1
+TLLX_LIVE_one_stream=2
+TLLX_LIVE_room_cache=1
+TLLX_LIVE_solo_eager=1
 ```
+
+Each V100 now allocates its command buffers on its local CPU socket
+(`MAYA_DS4_GPU_NEAR=7`). Decode uses one stream per GPU for all three
+concurrency levels. Between prompts the engine copies experts from RAM into
+1.94 GB of temporary prompt storage on each GPU. It returns that space
+before processing the next prompt. Placement can change greedy answers.
+Single conversations launch the split kernels directly. Remove the
+`TLLX_LIVE_solo_eager` line at an idle boundary to resume CUDA graph replay.
+Remove `TLLX_LIVE_room_cache` to stop temporary placement. Restore the
+graph path before disabling `TLLX_LIVE_one_stream`.
+[Measurements and limitations](data/2026-12-22-v100-decode/).
 
 The eight entries before `MAYA_DS4_SOLO_COPY` select [configuration C](data/2026-12-21-verify-prefix/).
 `MAYA_DS4_SOLO_COPY=1` copies unchanged text in solo requests outside of reasoning.
@@ -262,7 +277,7 @@ DSpark draws a full block. During shared decode the engine adapts how much
 of each block to verify. Solo keeps the original width. Bridge preflight
 reuse and the extra switches in D stay off. Restore the earlier live settings
 between request groups to disable these eight. A full rollback also restores
-the previous image `main-5a34eb0ddebb`.
+the previous image `main-d08d5e0e0ebc`.
 
 `MAYA_DS4_VERIFY_CONF=1` checks the proposals of two and three users only as far
 as the drafter's confidence [pays for a row](data/2026-12-22-conf-verify/). The

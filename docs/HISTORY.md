@@ -2,6 +2,13 @@
 
 Times in UTC, 2026.
 
+**Dec 22, 07:47–08:19 UTC.** [V100 decode measurements](data/2026-12-22-v100-decode/).
+With local GPU command buffers and one stream per card on `d08d5e0`,
+two users reached 74.3 tok/s together and three reached 82.2. On `93773d2`
+the prompt buffers began holding extra experts between prompts at 08:08.
+Direct solo launches went live at 08:19 after four pairs gained 14.2%
+overall and the short rollout check passed.
+
 **Dec 22, 05:49 UTC.** [Verify as far as the drafter is sure](data/2026-12-22-conf-verify/)
 went live on `9083518`. Two users together went from 65.5 to 70.0 tok/s,
 three from 72.5 to 74.3. The gain with three users is within the noise.
