@@ -6609,6 +6609,9 @@ int main(int argc, char** argv) {
                             wins ? lane / (double) wins : 0.0, ex ? 100.0 * (double) cx / (double) ex : 0.0,
                             ex ? 100.0 * (double) sk / (double) ex : 0.0,
                             (long long) (m.stats().swaps - swaps0));
+                std::printf("texts %zu:", a);   // (each sequence's KL: two arms compare text by text)
+                for (double x : text_kl) std::printf(" %.5f", x);
+                std::printf("\n");
                 std::fflush(stdout);
             }
             return 0;
