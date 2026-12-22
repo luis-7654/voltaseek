@@ -1707,8 +1707,9 @@ struct Model::Impl {
     // 2: only counted (Stats::asked: how many of the router's own picks VRAM holds), the heat as before
     std::atomic<int> true_heat{0};
     // TLLX_LIVE_skip_auto=<us> (with MAYA_DS4_RAM_SKIP_W; 0: off): the CPU lane computes the heaviest of the light experts
-    // that rule leaves out while it would otherwise wait for the next request.  The time it waited after a layer's half,
-    // less this margin, is what that half's extra experts may take the next time: closer answers, not longer rounds.
+    // that rule leaves out while it would otherwise wait for the next request.  It learns by layer and half when the next
+    // request comes in, and fills what the heavy experts leave of that time, less this margin: closer answers, not longer
+    // rounds.
     // Which experts that is depends on the timing, so two runs of one request can differ
     std::atomic<int> skip_auto{0};
     // TLLX_LIVE_skip_mean (CHANGES THE ANSWERS, with MAYA_DS4_RAM_SKIP_W): a light RAM expert the CPU lane leaves out is
@@ -21823,11 +21824,14 @@ struct Model::Impl {
                          sharing.distinct, sharing.shared, sharing.entries, sharing.split_entries);
         };
         auto last = std::chrono::steady_clock::now();
-        // (TLLX_LIVE_skip_auto) by layer and half: the time its light experts may take; the cost of one more expert; the
-        // request answered last
-        std::vector<float> fill_ms(2 * L.size(), 0.0f);
-        double fill_cost = 0.25;
-        int fill_at = -1;
+        // (TLLX_LIVE_skip_auto) by layer and half: how long after its request the next one comes in (ms), so how long an
+        // answer may take without holding the lane up; what one more expert costs, a call's fixed part aside; the request
+        // answered last and when the lane began it
+        std::vector<float> due_ms(2 * L.size(), 0.0f);
+        constexpr double kCallMs = 0.10;
+        double more_ms = 0.18;
+        int due_at = -1;
+        auto began = last;
         struct Light {
             float w;
             int e, at;
@@ -21898,13 +21902,19 @@ struct Model::Impl {
             const LaneTag tag = layer_of[next % kTags].load(std::memory_order_acquire);
             const int li = tag.layer;
             const int margin = skip_auto.load(std::memory_order_relaxed);
-            if (margin > 0 && fill_at >= 0) {   // (the wait since the last answer: that half's room for more, or none)
-                const double idle = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - last).count();
-                float& f = fill_ms[(size_t) fill_at];
-                const float e = (float) idle - 1e-3f * (float) margin;
-                if (idle < 1.5) f = std::max(0.0f, std::min(4.0f, e > 0.0f ? f + 0.3f * e : 0.85f * f + 0.3f * e));
+            const auto now = std::chrono::steady_clock::now();
+            if (margin > 0 && due_at >= 0) {   // (the request after the last one is in: when the last answer was due)
+                const double took = std::chrono::duration<double, std::milli>(last - began).count();
+                const double idle = std::chrono::duration<double, std::milli>(now - last).count();
+                float& d = due_ms[(size_t) due_at];
+                if (idle < 1.5 && took < 5.0) {   // (longer: the window ended there, or the lane slept)
+                    const float at = (float) (idle > 0.004 ? took + idle : took);   // (already in: due then or before)
+                    if (idle > 0.004) d += (d > 0.0f ? 0.2f : 1.0f) * (at - d);
+                    else if (at < d) d += 0.3f * (at - d);
+                }
             }
-            fill_at = margin > 0 && li >= 0 && li < g.nl && li < (int) L.size() ? 2 * li + ((tag.flow >> 1) & 1) : -1;
+            began = now;
+            due_at = margin > 0 && li >= 0 && li < g.nl && li < (int) L.size() ? 2 * li + ((tag.flow >> 1) & 1) : -1;
             lights.clear();
             Resp& rp = resps[next % kRing];
             const int T = std::max(1, std::min(kWin, r.T));
@@ -22067,7 +22077,14 @@ struct Model::Impl {
                     else lane_take_win(l, ln_cls[(size_t) lc], picks, lt, next, r.ids, T);
                 }
                 if (!lights.empty()) {   // (the light ones: the heaviest while the half has room, the rest left out)
-                    int room = fill_at >= 0 ? (int) (fill_ms[(size_t) fill_at] / fill_cost) : 0;
+                    int room = 0;
+                    if (due_at >= 0 && due_ms[(size_t) due_at] > 0.0f) {   // (what the heavy ones leave of the time)
+                        std::sort(picks.begin(), picks.end());
+                        int n = 0;
+                        for (size_t q = 0; q < picks.size(); ++q) n += q == 0 || picks[q].first != picks[q - 1].first;
+                        const double left = due_ms[(size_t) due_at] - 1e-3 * margin - (kCallMs + n * more_ms);
+                        room = left > 0 ? (int) (left / more_ms) : 0;
+                    }
                     if (room > 0)
                         std::stable_sort(lights.begin(), lights.end(), [](const Light& a, const Light& b) { return a.w > b.w; });
                     for (const Light& c : lights) {
@@ -22137,7 +22154,7 @@ struct Model::Impl {
                     else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po, sample);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
-                    fill_cost += 0.05 * (std::max(0.05, std::min(1.0, lt.c_ms / (double) ents.size())) - fill_cost);
+                    more_ms += 0.02 * (std::max(0.05, std::min(0.6, (lt.c_ms - kCallMs) / (double) ents.size())) - more_ms);
                     if (tag.flow & 1) {
                         int n = 0;
                         for (size_t q = 0; q < ents.size(); ++q) n += q == 0 || ents[q].e != ents[q - 1].e;
