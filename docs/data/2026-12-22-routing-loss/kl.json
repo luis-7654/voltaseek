@@ -1,7 +1,7 @@
 {
   "title": "Distance from exact routing",
   "kind": "2 × V100",
-  "subtitle": "Same 2,709 answer tokens, same speed · window 96 · Dec 22",
+  "subtitle": "Same 2,709 answer tokens · window 96 · rounds take 2 to 4 % longer",
   "before": "today",
   "after": "with the three switches",
   "unit": "",
