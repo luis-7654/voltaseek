@@ -40,6 +40,10 @@ jobs:
         env:
           CCACHE_DIR: /root/.cache/ccache
         run: cmake --build build --target maya-ds4 -j 4
+      - name: Launch probe (what a kernel launch costs beside a second stream, by NUMA node)
+        run: |
+          nvcc -O3 -std=c++17 -ccbin /usr/bin/g++-13 -gencode arch=compute_70,code=sm_70 -Wno-deprecated-gpu-targets \
+            engine/tests/ds4_launch_probe.cu -o build/ds4-launch-probe
       - name: No AVX-512 outside Maya's run-time-dispatched kernels
         run: |
           # ggml-cpu would be built for the runner's own CPU without MAYA_PORTABLE (AVX-512 on GitHub's hosts):
@@ -60,4 +64,5 @@ jobs:
           path: |
             build/maya-ds4
             build/maya-ds4.sha256
+            build/ds4-launch-probe
           retention-days: 30

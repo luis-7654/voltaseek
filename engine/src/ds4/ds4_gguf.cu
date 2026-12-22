@@ -9,6 +9,9 @@
 #include "ds4_numerics.cuh"
 #include "ds4_par_exp.h"   // (DS4_LANE_PARITY: the CPU lane's MXFP4 rows reproduce this SwiGLU bit for bit)
 
+#if !defined(MAYA_USE_HIP)
+#include <cuda.h>   // (cuStreamWaitValue32's types: the function itself from the driver at run time, stream_wait_eq)
+#endif
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
 #include <mma.h>
@@ -2317,9 +2320,52 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skinny) {
     return true;
 }
 
-void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* valid) {
+namespace {
+// The stream's own hardware waits until *p == v (host-mapped), so no kernel polls beside another stream's work. False
+// where the driver has no stream waits or refuses this one: nothing was queued, the caller launches its wait kernel.
+bool stream_wait_eq(const unsigned* p, unsigned v, cudaStream_t s) {
+#if !defined(MAYA_USE_HIP) && CUDART_VERSION >= 12050
+    using Wait = CUresult (*)(CUstream, CUdeviceptr, cuuint32_t, unsigned int);
+    static const Wait wait = []() -> Wait {
+        void* fp = nullptr;
+        cudaDriverEntryPointQueryResult q{};
+        if (cudaGetDriverEntryPointByVersion("cuStreamWaitValue32", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
+            q != cudaDriverEntryPointSuccess)
+            fp = nullptr;
+        return (Wait) fp;
+    }();
+    static std::atomic<int> refused{0};
+    if (wait == nullptr || refused.load(std::memory_order_relaxed)) return false;
+    const CUresult r = wait((CUstream) s, (CUdeviceptr) p, v, CU_STREAM_WAIT_VALUE_EQ);
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "ds4: TLLX_LIVE_wait_hw: the driver %s stream waits (%d)\n",
+                     r == CUDA_SUCCESS ? "takes" : "refuses", (int) r);
+    if (r != CUDA_SUCCESS) refused.store(1, std::memory_order_relaxed);
+    return r == CUDA_SUCCESS;
+#else
+    (void) p, (void) v, (void) s;
+    return false;
+#endif
+}
+// mx_wait_kernel's stamp alone, for a wait that the hardware takes over.
+__global__ void mx_late_kernel(const unsigned* p, unsigned v, unsigned* late) {
+    pdl_wait();
+    if (threadIdx.x == 0 && *(volatile const unsigned*) p != v) *(volatile unsigned*) late = v;
+    __threadfence_system();
+    pdl_trigger();
+}
+}  // namespace
+
+void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* valid, bool hw_wait) {
     graphs::Dyn dyn;
-    if (a.wait_ptr != nullptr) pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val, a.wait_late);
+    if (a.wait_ptr != nullptr) {
+        // (Never while a graph is captured. The stamp goes first: it must see whether the answer was there in time.)
+        const bool hw = hw_wait && graphs::t_mode == graphs::Mode::kEager;
+        if (hw && a.wait_late != nullptr) pdl_launch(mx_late_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val, a.wait_late);
+        if (!hw || !stream_wait_eq(a.wait_ptr, a.wait_val, s))
+            pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val, a.wait_late);
+    }
     if (ready && cudaEventRecord(ready, s) != cudaSuccess && valid) *valid = false;
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
