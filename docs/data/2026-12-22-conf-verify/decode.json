@@ -1,0 +1,22 @@
+{
+ "title": "Verify by the drafter's confidence",
+ "kind": "2 × V100",
+ "subtitle": "Tokens/s of all users together · 4 groups, 3 passes each · Dec 22",
+ "before": "earlier planner",
+ "after": "by confidence",
+ "unit": "",
+ "decimals": 1,
+ "lower_is_better": false,
+ "rows": [
+  [
+   "Two users",
+   65.45,
+   69.96
+  ],
+  [
+   "Three users",
+   72.48,
+   74.3
+  ]
+ ]
+}

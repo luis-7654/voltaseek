@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **22 December 2026, after the rollout of 5a34eb0 (04:38 UTC) and the three skip switches (05:05 UTC)**, and how to build the engine binary. Keys,
+What the production box runs, read on **22 December 2026, after the rollout of 9083518 (05:49 UTC)**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -17,9 +17,9 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:main-5a34eb0ddebb`, image ID `sha256:560f8897ebd60b3990b6ecca3da8bbf175f9f21c6ab10d50d186a3ace7f4f485`. The same image as `idle-d25ce363b939`. |
-| Binary | `/opt/maya/build/maya-ds4`, SHA256 `102516be0eb201951e22c8f609565a59fd722673681ff4429e8dd8905596f7aa`, build ID `ee53614-sf3` |
-| Source | [5a34eb0](https://github.com/luis-7654/voltaseek/commit/5a34eb0ddebb38286acd359d43ac28c71a449cd7) has the same tree as the production build of [d25ce36](https://github.com/luis-7654/voltaseek/pull/75). |
+| Image | `tllx-ds4-bridge:main-90835189b206`, image ID `sha256:8872cec129abb1b1741daf703e448cd263771ad8e473671a04b231e42cfcde2e`. The same image as `conf-dbc72dbeccab`. |
+| Binary | `/opt/maya/build/maya-ds4`, SHA256 `a90fd5ce2848fd69fc019351a8452a6856042b825c2c75429753d4ed6f7c8a6b`, build ID `ee53614-sf3` |
+| Source | [9083518](https://github.com/luis-7654/voltaseek/commit/90835189b2060085903b5a8da3545bafe602b6b0) has the same engine sources as the production build of [dbc72db](https://github.com/luis-7654/voltaseek/pull/77). |
 | Concurrent slots | Three in the engine, bridge, readiness check, backend and Console worker. The launch file is mounted read-only. |
 | Container cpuset | `0-12,14-26,28-40,42-54` (52 logical CPUs; 13, 27, 41, 55 stay free for the host's ZFS ARC threads) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
@@ -253,6 +253,7 @@ MAYA_DS4_SOLO_COPY=1
 TLLX_LIVE_skip_auto=60
 TLLX_LIVE_skip_join=1
 TLLX_LIVE_skip_size=1
+MAYA_DS4_VERIFY_CONF=1
 ```
 
 The eight entries before `MAYA_DS4_SOLO_COPY` select [configuration C](data/2026-12-21-verify-prefix/).
@@ -261,9 +262,11 @@ DSpark draws a full block. During shared decode the engine adapts how much
 of each block to verify. Solo keeps the original width. Bridge preflight
 reuse and the extra switches in D stay off. Restore the earlier live settings
 between request groups to disable these eight. A full rollback also restores
-the previous image `main-0aaf1684e4bf`.
+the previous image `main-5a34eb0ddebb`.
 
-The last three entries are on since 22 December, 05:05 UTC, on the owner's word.
+`MAYA_DS4_VERIFY_CONF=1` checks the proposals of two and three users only as far
+as the drafter's confidence [pays for a row](data/2026-12-22-conf-verify/). The
+three `skip` entries are on since 22 December, 05:05 UTC, on the owner's word.
 They bring the answers [closer to exact routing](data/2026-12-22-routing-loss/)
 for rounds that take 2 to 4 % longer. Removing the lines turns them off
 without a restart.
