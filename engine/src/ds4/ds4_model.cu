@@ -11468,8 +11468,8 @@ struct Model::Impl {
         return true;
     }
 
-    void set_vm(Layer& l, int e, int slot) {
-        uint8_t* b = sat(l, l, slot, l.blob);
+    void set_vm(Layer& l, int e, int slot) { set_vm_at(l, e, sat(l, l, slot, l.blob)); }
+    void set_vm_at(Layer& l, int e, uint8_t* b) {
         if (l.lay.fmt == gg::kFmtMXFP4) {
             for (int r = 0; r < 3; ++r) {
                 x3::Mat& m = l.vm[(size_t) e][(size_t) r];
@@ -18116,6 +18116,8 @@ struct Model::Impl {
     // few threads beside the decode, each member its part, and switched on at a window's end like a swap's.  Their RAM copies
     // stay: before the next run the table entries go to 0 and the room is cleared, nothing is copied back.  Where an
     // expert is computed changes, and which ones the routing prior favours, as with the expert cache's swaps.
+    // The drafter's blocks take part, each whole on its one GPU.  Nothing hides their wait for the CPU lane, where a split
+    // window hides much of the trunk's: a pick of theirs counts twice.
     // An expert here has the slot number n_slots + its place in the plan: past every slot of the layer's own.
     struct RoomCache {
         struct Stage {
@@ -18138,7 +18140,14 @@ struct Model::Impl {
         std::atomic<bool> broken{false};
         double t0 = 0;
     } room;
-    size_t room_part(const Layer& l, int m) const { return align256(unit(member(l, m))); }
+    // the bytes of an expert of l in room m: its member's part, or all of it on a drafter block's GPU (0: none)
+    size_t room_part(const Layer& l, int m) const {
+        return l.nm > 1 ? align256(unit(member(l, m))) : l.dev == room.dev[m] ? align256(unit(l)) : 0;
+    }
+    const Layer& room_layer(const Layer& l, int m) const { return l.nm > 1 ? member(l, m) : l; }
+    bool room_takes(const Layer& l) const {
+        return l.nm == (l.mtp ? 1 : 2) && l.lay.fmt == gg::kFmtMXFP4 && l.ram.size() >= (size_t) l.n_exp && l.vram_tab != nullptr;
+    }
     // false: not this model or placement, or no room for the threads' buffers (said once)
     bool room_setup() {
         if (room.broken.load()) return false;
@@ -18152,14 +18161,12 @@ struct Model::Impl {
             return no("it takes a GGUF on two tensor-parallel GPUs with the CPU lane's experts copied into RAM");
         if (copy_swap) return no("DS4_COPY_SWAP moves the RAM copies it reads");
         size_t widest = 0;
+        for (int m = 0; m < 2; ++m) room.dev[m] = groups[0].mem[(size_t) m];
         for (const Layer& l : L) {
-            if (l.mtp) continue;
-            if (l.nm != 2 || l.lay.fmt != gg::kFmtMXFP4 || l.ram.size() < (size_t) l.n_exp)
-                return no("a layer is not split over both GPUs");
-            for (int m = 0; m < 2; ++m) widest = std::max(widest, room_part(l, m));
+            if (!l.mtp && !room_takes(l)) return no("a layer is not split over both GPUs");
+            for (int m = 0; m < 2 && room_takes(l); ++m) widest = std::max(widest, room_part(l, m));
         }
         for (int m = 0; m < 2; ++m) {
-            room.dev[m] = groups[0].mem[(size_t) m];
             Chunk* c = chunks[(size_t) room.dev[m]].get();
             if (c == nullptr || c->own == nullptr || c->room != c->own || c->borrow || c->tp_lend)
                 return no("a GPU has no room of its own for prompts");
@@ -18223,16 +18230,23 @@ struct Model::Impl {
         std::vector<uint8_t> file(l.blob);
         if (!read_mx_file(l, p.expert, file.data())) return false;
         for (int m = 0; m < 2; ++m) {
-            const Layer& x = member(l, m);
-            std::vector<uint8_t> want(room_part(l, m)), have(room_part(l, m));
-            blob_to_half(l, file.data(), m, want.data());
+            if (room_part(l, m) == 0) continue;
+            const Layer& x = room_layer(l, m);
+            const auto& lay = l.nm > 1 ? x.hlay : l.lay;
+            std::vector<uint8_t> want, have(room_part(l, m));
+            if (l.nm > 1) {
+                want.resize(have.size());
+                blob_to_half(l, file.data(), m, want.data());
+            } else
+                want = file;
             if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess ||
                 cudaMemcpy(have.data(), room.base[m] + p.at[m], unit(x), cudaMemcpyDeviceToHost) != cudaSuccess)
                 return false;
             for (int r = 0; r < 3; ++r) {
-                const size_t n = r < 2 ? (size_t) x.ffn * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
-                                       : (size_t) g.dim * gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ffn);
-                if (std::memcmp(want.data() + x.hlay.trellis[r], have.data() + x.hlay.trellis[r], n) != 0) return false;
+                const size_t n = l.nm == 1 ? mx_part_bytes(l, r)
+                                 : r < 2   ? (size_t) x.ffn * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
+                                           : (size_t) g.dim * gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ffn);
+                if (std::memcmp(want.data() + lay.trellis[r], have.data() + lay.trellis[r], n) != 0) return false;
             }
         }
         return true;
@@ -18245,8 +18259,10 @@ struct Model::Impl {
             const int from = l.ram[(size_t) p.expert];   // (room_mark: no swap moves it)
             bool ok = from >= 0;
             for (int m = 0; m < 2 && ok; ++m) {
-                const Layer& x = member(l, m);
-                ram_to_half(l, from, m, s.half[m]);
+                if (room_part(l, m) == 0) continue;
+                const Layer& x = room_layer(l, m);
+                if (l.nm > 1) ram_to_half(l, from, m, s.half[m]);
+                else ram_to_blob(l, from, s.half[m]);
                 ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess &&
                      cudaMemcpyAsync(room.base[m] + p.at[m], s.half[m], unit(x), cudaMemcpyHostToDevice, s.st[m]) == cudaSuccess;
             }
@@ -18267,13 +18283,15 @@ struct Model::Impl {
     void room_open() {
         std::vector<ds4_room::Want> want;
         for (Layer& l : L) {
-            if (l.mtp) continue;
+            l.room_mark.clear();
+            if (!room_takes(l)) continue;
             const bool hot = l.heat.size() >= (size_t) l.n_exp;   // (no expert cache: the profile's counts)
             const uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
             l.room_mark.assign((size_t) l.n_exp, 0);
             for (int e = 0; e < l.n_exp; ++e) {
                 const float h = hot ? l.heat[(size_t) e] : (float) pr[e];
-                if (h > 0.0f && l.slot[(size_t) e] < 0 && l.ram[(size_t) e] >= 0 && e != l.sw_in) want.push_back({h, l.il, e});
+                if (h > 0.0f && l.slot[(size_t) e] < 0 && l.ram[(size_t) e] >= 0 && e != l.sw_in)
+                    want.push_back({l.mtp ? 2.0f * h : h, l.il, e});
             }
         }
         room.plan = ds4_room::pack(std::move(want), room.bytes, [&](int il, int m) { return room_part(L[(size_t) il], m); });
@@ -18297,7 +18315,9 @@ struct Model::Impl {
             Layer& l = L[(size_t) p.layer];
             l.slot[(size_t) p.expert] = l.n_slots + (int) i;
             for (int m = 0; m < 2; ++m) {
-                const Layer& x = member(l, m);
+                if (room_part(l, m) == 0) continue;
+                const Layer& x = room_layer(l, m);
+                if (l.nm == 1) set_vm_at(l, p.expert, room.base[m] + p.at[m]);
                 tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + p.expert));
                 tick_upd[(size_t) x.dev].push_back((unsigned long long) (room.base[m] + p.at[m]));
             }
@@ -18305,7 +18325,10 @@ struct Model::Impl {
         }
         if (!room.full && room.fill.complete()) {
             room.full = true;
-            std::fprintf(stderr, "ds4: room cache: %zu experts beside the decode in %.0f ms\n", room.live.size(), now_ms() - room.t0);
+            size_t drafter = 0;
+            for (size_t i : room.live) drafter += L[(size_t) room.plan[i].layer].mtp ? 1 : 0;
+            std::fprintf(stderr, "ds4: room cache: %zu experts, %zu of them the drafter's, beside the decode in %.0f ms\n",
+                         room.live.size(), drafter, now_ms() - room.t0);
         }
     }
     // the room back to the prompts (no window runs): no copy under way, no table entry into it, its bytes cleared as a
@@ -18320,7 +18343,8 @@ struct Model::Impl {
             Layer& l = L[(size_t) p.layer];
             l.slot[(size_t) p.expert] = -1;
             for (int m = 0; m < 2; ++m) {
-                const Layer& x = member(l, m);
+                if (room_part(l, m) == 0) continue;
+                const Layer& x = room_layer(l, m);
                 tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + p.expert));
                 tick_upd[(size_t) x.dev].push_back(0ull);
             }
