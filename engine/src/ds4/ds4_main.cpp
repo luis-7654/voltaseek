@@ -43,6 +43,7 @@
 #include "ds4_model.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_verify_cost.hpp"
+#include "ds4_conf_verify.hpp"
 #include "ds4_watchdog.hpp"
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/env_alias.hpp"
@@ -3134,6 +3135,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         double verify_fair = 0.10;
         maya::ds4::VerifyCost verify_cost;
         long long verify_explored = 0, verify_planned = 0;
+        // MAYA_DS4_VERIFY_CONF=1 (with VERIFY_PREFIX): two and three users verify a block as far as the drafter's own
+        // confidence says a row earns its time (ds4_conf_verify.hpp). MAYA_DS4_VERIFY_NEED fixes the threshold (0: measured).
+        bool conf_verify = false;
+        double verify_need = 0;
+        maya::ds4::ConfVerify conf_book;
         // MAYA_DS4_DSPARK_QCAL=1 calibrates the sampled proposal's temperature per position from the overlaps the
         // verifier measures (ds4_qcal.hpp); =2 measures only. One estimator per sampling chain and phase.
         int qcal_mode = 0;
@@ -3577,6 +3583,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 decode_first = m.prompt_chunk() > 0 && enabled("DS4_DECODE_FIRST");
                 adapt_verify = full && enabled("DS4_VERIFY_PREFIX");
                 measured_verify = adapt_verify && enabled("DS4_VERIFY_COST");
+                conf_verify = adapt_verify && enabled("DS4_VERIFY_CONF");
+                {
+                    const char* v = ds4_env("DS4_VERIFY_NEED");
+                    verify_need = std::clamp(m.live_knob("MAYA_DS4_VERIFY_NEED", v ? std::atof(v) : 0.0), 0.0, 0.9);
+                }
                 triple_head = adapt_verify && enabled("DS4_TRIPLE_HEAD");
                 {
                     const char* v = ds4_env("DS4_DSPARK_QCAL");
@@ -3819,7 +3830,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             // Choose the verification prefixes before any draft draw.
             const bool balance = n == 3 && m.balance_three();
-            if (adapt_verify) {
+            bool by_conf = conf_verify && (n == 2 || n == 3) && block == maya::ds4::ConfVerify::width;
+            for (int i = 0; i < n; ++i) by_conf = by_conf && run[i].count == block;
+            if (adapt_verify && !by_conf) {
                 const maya::ds4::VerifyHistory* history[8];
                 for (int i = 0; i < n; ++i) history[i] = &group[i]->verification[group[i]->in_think];
                 if (measured_verify) {
@@ -3830,15 +3843,32 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 } else
                     maya::ds4::plan_verify(run, history, n, block, m.verify_max(), turn);
             }
-            const maya::ds4::VerifySplit split = maya::ds4::verify_split(run, n, balance);
+            maya::ds4::VerifySplit split = maya::ds4::verify_split(run, n, balance);
             // Only trim the head for a planned triple, never for a tail
             // or when a request skipped drafting. Keep all q offsets.
-            const bool pack = triple_head && nd == 3 && n == 3 && block == 5 &&
+            const bool pack = !by_conf && triple_head && nd == 3 && n == 3 && block == 5 &&
                               active[0].count == 5 && active[1].count == 5 && active[2].count == 5 &&
                               maya::ds4::TripleHead::plan(run, n, block).rows;
             if (pack) std::copy_n(run, n, active);
             std::vector<std::vector<int>> proposed;
-            if (nd && !m.draft_full(active, ys, nd, proposed, err, pack)) return false;
+            std::vector<std::vector<float>> sure;
+            if (nd && !m.draft_full(active, ys, nd, proposed, err, pack, by_conf ? &sure : nullptr)) return false;
+            bool thinks[8] = {};
+            if (by_conf) {   // (every run drafted a complete block, so each keeps its q rows; only its length changes)
+                for (int i = 0; i < n; ++i) {
+                    if (i >= (int) sure.size() || (int) sure[i].size() != block) {
+                        err = "full DSpark block without its confidences";
+                        return false;
+                    }
+                    thinks[i] = group[i]->in_think;
+                    run[i].count = conf_book.choose(n, thinks[i], sure[i].data(), block, verify_need);
+                }
+                if (!maya::ds4::draft_layout(run, n, block, m.verify_max(), turn)) {
+                    err = "full DSpark group exceeds verification window";
+                    return false;
+                }
+                split = maya::ds4::verify_split(run, n, balance);
+            }
             std::vector<int> drafts[8], inputs[8];
             const int* ptr[8];
             for (int i = 0, j = 0; i < n; ++i) {
@@ -3869,6 +3899,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (!m.prepare_verify_multi(j, drafts[i], d.temperature, d.top_p, d.top_k, d.min_p,
                                             d.seed, d.counter, err, &d)) return false;
             }
+            int all_rows = 0, all_tokens = 0;
             for (int i = 0; i < n; ++i) {
                 Act& a = *group[i];
                 const FullDraft& d = run[i];
@@ -3879,6 +3910,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                     d.seed, d.counter, prefix, next, err)) return false;
                 const int kept = d.kept(prefix, next, drafts[i].data());
                 if (adapt_verify) a.verification[a.in_think].observe(d.count, kept);
+                if (by_conf) conf_book.observe(thinks[i], sure[i].data(), d.count, kept);
+                all_rows += d.rows, all_tokens += prefix + 1;
                 if (qcal_mode && d.sampled()) {
                     auto& cal = qcal_book.at(d.temperature, d.top_p, d.top_k, d.min_p, a.in_think);
                     for (const auto& row : m.qcal_last(order.run(i))) cal.observe(row);
@@ -3903,6 +3936,23 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             timer.finish(group, n, m.stats());
             // The whole round (draws, trunk, verification) at the layout it ran with.
+            if (conf_verify) {
+                conf_book.round(n, all_rows, all_tokens, now_ms() - timer.start);
+                if (multi_stats && conf_book.rounds % 256 == 0) {
+                    std::string t;
+                    char b[64];
+                    for (int w = 0; w < 2; ++w)
+                        for (int k = 0; k < maya::ds4::ConfVerify::kBins; ++k) {
+                            const auto& x = conf_book.bins[w][k];
+                            std::snprintf(b, sizeof b, " %.0f:%.2f/%.2f", x.n, x.n > 0 ? x.conf / x.n : 0.0,
+                                          x.n > 0 ? x.hit / x.n : 0.0);
+                            t += b;
+                        }
+                    std::fprintf(stderr, "ds4: verify_conf rounds=%lld need_2=%.2f need_3=%.2f row_ms_2=%.1f row_ms_3=%.1f "
+                                         "bins (seen:confidence/kept, answers then thinking)%s\n", conf_book.rounds,
+                                 conf_book.need(2), conf_book.need(3), conf_book.row_ms(2), conf_book.row_ms(3), t.c_str());
+                }
+            }
             if (measured_verify && split.a > 0) {
                 verify_cost.observe(n, split, now_ms() - timer.start);
                 if (multi_stats && verify_cost.observed % 512 == 0)
