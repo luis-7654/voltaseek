@@ -39,6 +39,10 @@ request now reports the wait. Median per round:
 | Two users | 5.4 ms | 5.6 % | 249 of 479 |
 | Three users | 8.0 ms | 6.0 % | 361 of 697 |
 
+Right after a restart the row cache is empty. In the first pass of window 97
+three quarters of the rows came from the disk, and code waited 13.6 ms per
+round, 16 % of it. Let the engine warm up before comparing settings.
+
 Three of the 40 groups with several users still hit a stall and waited more
 than 160 ms per round on average, although no other container was reading. So
 the disk also pauses on its own. [Runs](../2026-12-22-routing-loss/runs.jsonl),
