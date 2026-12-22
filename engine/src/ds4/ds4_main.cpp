@@ -3427,13 +3427,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const long long cx = (long long) (se.cpu_experts - a.sd.cpu_experts);
                 std::fprintf(stderr, "maya ds4 serve: anatomy rid=%lld rounds=%.0f wall_ms=%.1f cpu_lane_ms=%.2f "
                                      "routing_wait_ms=%.2f layers_ms=%.2f head_ms=%.2f draft_ms=%.2f verify_ms=%.2f "
-                                     "experts=%lld cpu_experts=%lld (%.1f%%) swaps=%lld recoded_gu=%.1f%% recoded_dn=%.1f%% "
+                                     "experts=%lld cpu_experts=%lld (%.1f%%) swaps=%lld room_experts=%lld recoded_gu=%.1f%% recoded_dn=%.1f%% "
                                      "engram_ms=%.2f eg_io_ms=%.2f eg_rows=%.1f eg_reads=%.1f (per round; %zu running)\n",
                              a.r.rid, rounds, (t2 - a.t1) / rounds, (se.cpu_ms - a.sd.cpu_ms) / rounds,
                              (se.gpu_wait_ms - a.sd.gpu_wait_ms) / rounds, (se.layer_ms - a.sd.layer_ms) / rounds,
                              (se.head_ms - a.sd.head_ms) / rounds, (se.draft_ms - a.sd.draft_ms) / rounds,
                              (se.verify_ms - a.sd.verify_ms) / rounds, ex, cx, ex > 0 ? 100.0 * (double) cx / ex : 0.0,
-                             (long long) (se.swaps - a.sd.swaps),
+                             (long long) (se.swaps - a.sd.swaps), (long long) (se.room_experts - a.sd.room_experts),
                              se.lane_rows > a.sd.lane_rows ? 100.0 * (double) (se.lane_rc_gu - a.sd.lane_rc_gu) / (double) (se.lane_rows - a.sd.lane_rows) : 0.0,
                              se.lane_rows > a.sd.lane_rows ? 100.0 * (double) (se.lane_rc_dn - a.sd.lane_rc_dn) / (double) (se.lane_rows - a.sd.lane_rows) : 0.0,
                              // (what every GPU's thread waited for Engram rows, added up; the reads from issue to last done;
@@ -4016,6 +4016,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 windows.sample(now_ms(), counts, report_rates);
             }
             if (publish_only) return;
+            m.prompt_ahead(std::any_of(acts.begin(), acts.end(),
+                                       [](const std::unique_ptr<Act>& a) { return a->reading && !a->done; }));
             computed = !need.empty();
             // pipelined rounds (MAYA_DS4_PIPE, above): this round's ready conversations submitted, the older group taken
             size_t in_air = 0;

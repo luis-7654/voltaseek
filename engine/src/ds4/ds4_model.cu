@@ -16,6 +16,7 @@
 #include "ds4_numa_quant.hpp"
 #include "ds4_lane_pipe.hpp"
 #include "ds4_near.hpp"
+#include "ds4_room.hpp"
 #include "ds4_multi_graphs.hpp"
 #include "ds4_adaptive.hpp"
 #include "ds4_borrow.hpp"
@@ -1250,6 +1251,7 @@ struct Layer {
     std::vector<int> last_picks;                // the picks of a run's last rows through the layer, kPicks a row (warm_after)
     std::array<uint8_t*, 4> spare_host = {nullptr, nullptr, nullptr, nullptr};
     std::vector<float> heat;
+    std::vector<uint8_t> room_mark;             // (Impl::RoomCache) expert -> 1 while the room holds or awaits its copy
     std::vector<int> cpu_hits;                  // CPU-lane experts used since the cache last looked
     bool swap_pending = false;
     int sw_in = -1;                             // the expert a pending swap brings in (the recent slots leave it be)
@@ -2269,6 +2271,9 @@ struct Model::Impl {
         return v && !std::strcmp(v, "1");
     }();
     bool lane_eager = false;   // resident bench control, retain graph cache
+    // TLLX_LIVE_solo_eager / MAYA_DS4_SOLO_EAGER=1 (off by default): one conversation's split windows launch their kernels
+    // one by one, as several conversations' do, instead of 80 small CUDA graphs a GPU; the graphs captured so far stay
+    bool solo_eager = lane_flag("DS4_SOLO_EAGER");
     bool lane_refuse = false;  // lane_pipe_check only, reject a fully refilled rank before dispatch
     // (w9host) TLLX_LIVE_lane_pipefill=1 (DS4_LANE_PIPEFILL=1 the start's value): a split-graph bucket hit is no
     // longer filled and re-fed for all 2 x layers posts on both ranks before the first launch (the GPUs idle the
@@ -3034,6 +3039,8 @@ struct Model::Impl {
         bool multi_balance_new = lane_flag("DS4_MULTI_BALANCE");
         bool pipe_attn_new = lane_flag("DS4_MULTI_PIPE_ATTN");
         int sx_new = 0;         // (TLLX_LIVE_shared_side)
+        bool room_new = lane_flag("DS4_ROOM_CACHE");
+        bool solo_eager_new = lane_flag("DS4_SOLO_EAGER");
         int one_new = one_stream_of(ds4_env("DS4_ONE_STREAM"));
         int pf_new = -1;          // (w9host: TLLX_LIVE_lane_pipefill; -1: DS4_LANE_PIPEFILL)
         int wins_new = 0;         // (w9host: TLLX_LIVE_graph_wins; 0: MAYA_DS4_GRAPHS_WINS)
@@ -3222,6 +3229,8 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_multi_pipe_attn") == 0)
                 pipe_attn_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_one_stream") == 0) one_new = one_stream_of(v);
+            else if (std::strcmp(k, "TLLX_LIVE_room_cache") == 0) room_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_solo_eager") == 0) solo_eager_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_shared_side") == 0)
                 sx_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_pipefill") == 0)
@@ -3461,6 +3470,14 @@ struct Model::Impl {
         shared_side = sx_new;      // (the decode graphs recapture by live_tune_gen)
         if (one_stream != one_new) std::fprintf(stderr, "ds4: TLLX_LIVE_one_stream=%d\n", one_new);
         one_stream = one_new;
+        if (solo_eager != solo_eager_new) std::fprintf(stderr, "ds4: TLLX_LIVE_solo_eager=%d\n", int(solo_eager_new));
+        solo_eager = solo_eager_new;
+        room_new = room_new && room_setup();   // (said there)
+        if (room.on != room_new) {
+            if (!room_new) (void) room_shut();   // (between requests: no window runs)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_room_cache=%d\n", int(room_new));
+        }
+        room.on = room_new;
         {   // (w9host; between requests: no window runs)
             const bool pf = pf_new >= 0 ? pf_new != 0 : lane_pf_env();
             if (pf != lane_pf) std::fprintf(stderr, "ds4: TLLX_LIVE_lane_pipefill=%d\n", int(pf));
@@ -3611,6 +3628,8 @@ struct Model::Impl {
     // the last answer left in it
     void begin_request() {
         live_tune_reload();
+        if (!room.asked && !room.on && lane_flag("DS4_ROOM_CACHE")) room.on = room_setup();   // (no live-tune file)
+        room.asked = true;
 #if !defined(MAYA_USE_HIP)
         graphs_recaps = 0;   // (MAYA_DS4_GRAPHS: the disarm budget is re-captures in a row, never a process's lifetime)
 #endif
@@ -4592,6 +4611,11 @@ struct Model::Impl {
         }
         hq_cv.notify_all();
         if (helper_th.joinable()) helper_th.join();
+        room.fill.quit();   // (its threads read the RAM copies and write the prompt path's room)
+        for (std::thread& t : room.th) t.join();
+        for (RoomCache::Stage& s : room.stage)
+            for (int m = 0; m < 2; ++m)
+                if (s.st[m] != nullptr && cudaSetDevice(devs[(size_t) room.dev[m]].id) == cudaSuccess) cudaStreamDestroy(s.st[m]);
         {   // (DS4_HELPER_RECENT) its fill thread: a copy under way ends bounded (hr_loop) - then the pool may go
             std::lock_guard<std::mutex> lk(hr_mu);
             hr_quit = true;
@@ -11451,8 +11475,8 @@ struct Model::Impl {
         return true;
     }
 
-    void set_vm(Layer& l, int e, int slot) {
-        uint8_t* b = sat(l, l, slot, l.blob);
+    void set_vm(Layer& l, int e, int slot) { set_vm_at(l, e, sat(l, l, slot, l.blob)); }
+    void set_vm_at(Layer& l, int e, uint8_t* b) {
         if (l.lay.fmt == gg::kFmtMXFP4) {
             for (int r = 0; r < 3; ++r) {
                 x3::Mat& m = l.vm[(size_t) e][(size_t) r];
@@ -15720,6 +15744,10 @@ struct Model::Impl {
     // a picture's room on the tower's GPU (vis_mode's lender; one that cannot lend it now: free memory)
     uint8_t* take_vis_room(int& src, std::string& err) {
         blas_wait();   // (the prompt buffers lent below are the GEMM warm-up's)
+        if (!room_shut()) {
+            err = kLendBroken;
+            return nullptr;
+        }
         if (lend_held.load(std::memory_order_relaxed) && !borrow_end()) {   // (a prompt's room kept between its parts)
             err = lend_broken ? std::string(kLendBroken) : "vision: the prompt path's room could not be handed back";
             return nullptr;
@@ -15746,6 +15774,7 @@ struct Model::Impl {
         if (c != nullptr && c->cs != nullptr) cudaStreamSynchronize(c->cs);
         if ((vis_mode == kVisChunk || vis_mode == kVisResident) && chunk_room) {
             src = kVisChunk;
+            room.lent = true;
             return c->room;
         }
         uint8_t* p = nullptr;
@@ -15771,6 +15800,8 @@ struct Model::Impl {
         if (src == kVisChunk) {   // (zeroed again: the prompt buffers as the tower found them, where it wrote)
             cudaMemsetAsync(p, 0, vt.room_bytes(), d.st);
             cudaStreamSynchronize(d.st);
+            room.lent = false;
+            room.calm = 0;
         } else if (src == kVisTail) {
             return borrow_end();   // (the experts under it read back into their slots)
         } else if (src == kVisFree) {
@@ -18081,8 +18112,269 @@ struct Model::Impl {
         tick_begin();
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
+        room_tick();
         swap_tick(T);
         tick_flush();
+    }
+    // ---- MAYA_DS4_ROOM_CACHE=1 (live: TLLX_LIVE_room_cache): the prompt path's own room holds experts between prompts
+    // (ds4_room.hpp).  Two tensor-parallel GPUs of a GGUF whose CPU-lane experts are copied into RAM.  The rows of a
+    // chunk (lay_chunk's part 2) are used by runs of chunks and a picture alone.  Two windows after the last of them,
+    // unless the serve loop knows of a prompt still being read, the CPU lane's most used experts are copied there by a
+    // few threads beside the decode, each member its part, and switched on at a window's end like a swap's.  Their RAM copies
+    // stay: before the next run the table entries go to 0 and the room is cleared, nothing is copied back.  Where an
+    // expert is computed changes, and which ones the routing prior favours, as with the expert cache's swaps.
+    // The drafter's blocks take part, each whole on its one GPU.  Nothing hides their wait for the CPU lane, where a split
+    // window hides much of the trunk's: a pick of theirs counts twice.
+    // An expert here has the slot number n_slots + its place in the plan: past every slot of the layer's own.
+    struct RoomCache {
+        struct Stage {
+            uint8_t* half[2] = {nullptr, nullptr};   // pinned, near its GPU
+            cudaStream_t st[2] = {nullptr, nullptr};
+        };
+        bool on = false, asked = false, open = false, full = false;
+        bool ahead = false;              // (the serve loop) a prompt is being read: its next piece needs the room
+        bool ran = false, lent = false;  // a run of chunks has been, a picture has the room
+        int calm = 0;                    // windows since the room was last needed
+        int dev[2] = {0, 1};             // member -> device
+        uint8_t* base[2] = {nullptr, nullptr};
+        size_t bytes[2] = {0, 0};
+        std::vector<ds4_room::Put> plan;
+        std::vector<size_t> live;        // the plan's experts switched on
+        ds4_room::Filler fill;
+        std::vector<std::thread> th;
+        std::vector<Stage> stage;        // a thread's
+        std::atomic<int> to_check{8};    // the first copies of a process: against the model's files
+        std::atomic<bool> broken{false};
+        double t0 = 0;
+    } room;
+    // the bytes of an expert of l in room m: its member's part, or all of it on a drafter block's GPU (0: none)
+    size_t room_part(const Layer& l, int m) const {
+        return l.nm > 1 ? align256(unit(member(l, m))) : l.dev == room.dev[m] ? align256(unit(l)) : 0;
+    }
+    const Layer& room_layer(const Layer& l, int m) const { return l.nm > 1 ? member(l, m) : l; }
+    bool room_takes(const Layer& l) const {
+        return l.nm == (l.mtp ? 1 : 2) && l.lay.fmt == gg::kFmtMXFP4 && l.ram.size() >= (size_t) l.n_exp && l.vram_tab != nullptr;
+    }
+    // false: not this model or placement, or no room for the threads' buffers (said once)
+    bool room_setup() {
+        if (room.broken.load()) return false;
+        if (!room.th.empty()) return true;
+        const auto no = [](const char* why) {
+            std::fprintf(stderr, "ds4: MAYA_DS4_ROOM_CACHE stays off: %s\n", why);
+            return false;
+        };
+        if (!pk.gguf || !copy_mode || devs.size() != 2 || groups.size() != 1 || groups[0].mem.size() != 2 || chunk <= 0 ||
+            chunks.size() != 2 || part_srv || part_link())
+            return no("it takes a GGUF on two tensor-parallel GPUs with the CPU lane's experts copied into RAM");
+        if (copy_swap) return no("DS4_COPY_SWAP moves the RAM copies it reads");
+        size_t widest = 0;
+        for (int m = 0; m < 2; ++m) room.dev[m] = groups[0].mem[(size_t) m];
+        for (const Layer& l : L) {
+            if (!l.mtp && !room_takes(l)) return no("a layer is not split over both GPUs");
+            for (int m = 0; m < 2 && room_takes(l); ++m) widest = std::max(widest, room_part(l, m));
+        }
+        for (int m = 0; m < 2; ++m) {
+            Chunk* c = chunks[(size_t) room.dev[m]].get();
+            if (c == nullptr || c->own == nullptr || c->room != c->own || c->borrow || c->tp_lend)
+                return no("a GPU has no room of its own for prompts");
+            const size_t fixed = align256(lay_chunk(*c, chunk, nullptr, 1));
+            if (c->room_bytes <= fixed) return no("the prompts' room holds no rows");
+            room.base[m] = c->own + fixed;
+            room.bytes[m] = c->room_bytes - fixed;
+        }
+        const char* v = ds4_env("DS4_ROOM_THREADS");
+        const int n = std::max(1, std::min(8, v != nullptr ? std::atoi(v) : 3));
+        int cur = 0;
+        (void) cudaGetDevice(&cur);
+        std::vector<RoomCache::Stage> stage((size_t) n);
+        std::string e;
+        bool ok = true;
+        for (RoomCache::Stage& s : stage)
+            for (int m = 0; m < 2 && ok; ++m) {
+                const int id = devs[(size_t) room.dev[m]].id;
+                const ds4_near::Scope at(near_node(ds4_near::Context, id));
+                ok = cudaSetDevice(id) == cudaSuccess && halloc(s.half[m], widest, e) &&
+                     cudaStreamCreateWithFlags(&s.st[m], cudaStreamNonBlocking) == cudaSuccess;
+            }
+        (void) cudaSetDevice(cur);
+        room.stage = std::move(stage);   // (what was made goes with the model)
+        if (!ok) {
+            (void) cudaGetLastError();
+            room.broken.store(true);
+            return no("no pinned memory or stream for its copies");
+        }
+        for (int k = 0; k < n; ++k) room.th.emplace_back([this, k] { room_loop(room.stage[(size_t) k]); });
+        std::fprintf(stderr, "ds4: room cache: %.2f + %.2f GB of the prompts' room hold experts between prompts, %d threads\n",
+                     room.bytes[0] / 1e9, room.bytes[1] / 1e9, n);
+        return true;
+    }
+    // member m's part of RAM copy s, straight out of its NUMA parts (mx_blob_to_half of ram_to_blob's blob)
+    void ram_to_half(const Layer& l, int s, int m, uint8_t* dst) const {
+        const Layer& x = member(l, m);
+        for (int r = 0; r < 2; ++r) {   // gate / up: the member's rows
+            const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim);
+            const int per = g.ff / NH;
+            for (int row = x.ff0; row < x.ff0 + x.ffn;) {
+                const int X = row / per, end = std::min(x.ff0 + x.ffn, (X + 1) * per);
+                std::memcpy(dst + x.hlay.trellis[r] + (size_t) (row - x.ff0) * gr,
+                            ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r] + (size_t) (row - X * per) * gr,
+                            (size_t) (end - row) * gr);
+                row = end;
+            }
+        }
+        const size_t dr = gg::type_row_bytes(gg::expert_type(l.lay, 2), g.ff),   // down: the member's blocks of every row
+                     d0 = gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ff0),
+                     dh = gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ffn);
+        const int per = g.dim / NH;
+        for (int row = 0; row < g.dim; ++row) {
+            const int X = row / per;
+            std::memcpy(dst + x.hlay.trellis[2] + (size_t) row * dh,
+                        ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][2] + (size_t) (row - X * per) * dr + d0, dh);
+        }
+    }
+    // the slot's bytes on both GPUs against the model's file (each matrix, not the padding between them)
+    bool room_same(const Layer& l, const ds4_room::Put& p) const {
+        std::vector<uint8_t> file(l.blob);
+        if (!read_mx_file(l, p.expert, file.data())) return false;
+        for (int m = 0; m < 2; ++m) {
+            if (room_part(l, m) == 0) continue;
+            const Layer& x = room_layer(l, m);
+            const auto& lay = l.nm > 1 ? x.hlay : l.lay;
+            std::vector<uint8_t> want, have(room_part(l, m));
+            if (l.nm > 1) {
+                want.resize(have.size());
+                blob_to_half(l, file.data(), m, want.data());
+            } else
+                want = file;
+            if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess ||
+                cudaMemcpy(have.data(), room.base[m] + p.at[m], unit(x), cudaMemcpyDeviceToHost) != cudaSuccess)
+                return false;
+            for (int r = 0; r < 3; ++r) {
+                const size_t n = l.nm == 1 ? mx_part_bytes(l, r)
+                                 : r < 2   ? (size_t) x.ffn * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
+                                           : (size_t) g.dim * gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ffn);
+                if (std::memcmp(want.data() + lay.trellis[r], have.data() + lay.trellis[r], n) != 0) return false;
+            }
+        }
+        return true;
+    }
+    void room_loop(RoomCache::Stage& s) {
+        size_t i = 0;
+        while (room.fill.take(i)) {
+            const ds4_room::Put& p = room.plan[i];   // (the plan stands while a copy is under way)
+            const Layer& l = L[(size_t) p.layer];
+            const int from = l.ram[(size_t) p.expert];   // (room_mark: no swap moves it)
+            bool ok = from >= 0;
+            for (int m = 0; m < 2 && ok; ++m) {
+                if (room_part(l, m) == 0) continue;
+                const Layer& x = room_layer(l, m);
+                if (l.nm > 1) ram_to_half(l, from, m, s.half[m]);
+                else ram_to_blob(l, from, s.half[m]);
+                ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess &&
+                     cudaMemcpyAsync(room.base[m] + p.at[m], s.half[m], unit(x), cudaMemcpyHostToDevice, s.st[m]) == cudaSuccess;
+            }
+            for (int m = 0; m < 2; ++m)
+                ok = cudaSetDevice(devs[(size_t) room.dev[m]].id) == cudaSuccess && cudaStreamSynchronize(s.st[m]) == cudaSuccess && ok;
+            if (ok && room.to_check.load(std::memory_order_relaxed) > 0 && room.to_check.fetch_sub(1) > 0) {
+                ok = room_same(l, p);
+                if (!ok)
+                    std::fprintf(stderr, "ds4: room cache: layer %d expert %d is not the model file's in VRAM\n", l.il, p.expert);
+            }
+            if (!ok) {
+                (void) cudaGetLastError();
+                room.broken.store(true);
+            }
+            room.fill.finish(i, ok);
+        }
+    }
+    void room_open() {
+        std::vector<ds4_room::Want> want;
+        for (Layer& l : L) {
+            l.room_mark.clear();
+            if (!room_takes(l)) continue;
+            const bool hot = l.heat.size() >= (size_t) l.n_exp;   // (no expert cache: the profile's counts)
+            const uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
+            l.room_mark.assign((size_t) l.n_exp, 0);
+            for (int e = 0; e < l.n_exp; ++e) {
+                const float h = hot ? l.heat[(size_t) e] : (float) pr[e];
+                if (h > 0.0f && l.slot[(size_t) e] < 0 && l.ram[(size_t) e] >= 0 && e != l.sw_in)
+                    want.push_back({l.mtp ? 2.0f * h : h, l.il, e});
+            }
+        }
+        room.plan = ds4_room::pack(std::move(want), room.bytes, [&](int il, int m) { return room_part(L[(size_t) il], m); });
+        room.live.clear();
+        for (const ds4_room::Put& p : room.plan) L[(size_t) p.layer].room_mark[(size_t) p.expert] = 1;
+        room.open = true;
+        room.full = false;
+        room.t0 = now_ms();
+        room.fill.start(room.plan.size());
+    }
+    // a window's end: what was copied meanwhile switched on (tick_flush: the tables before the next window)
+    void room_tick() {
+        if (!room.on || room.broken.load(std::memory_order_relaxed)) return;
+        if (!room.open) {
+            if (!room.ran || room.ahead || room.lent || lent || lend_broken || lend_held.load(std::memory_order_relaxed)) room.calm = 0;
+            else if (++room.calm >= 2) room_open();
+            return;
+        }
+        for (size_t i : room.fill.ready()) {
+            const ds4_room::Put& p = room.plan[i];
+            Layer& l = L[(size_t) p.layer];
+            l.slot[(size_t) p.expert] = l.n_slots + (int) i;
+            for (int m = 0; m < 2; ++m) {
+                if (room_part(l, m) == 0) continue;
+                const Layer& x = room_layer(l, m);
+                if (l.nm == 1) set_vm_at(l, p.expert, room.base[m] + p.at[m]);
+                tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + p.expert));
+                tick_upd[(size_t) x.dev].push_back((unsigned long long) (room.base[m] + p.at[m]));
+            }
+            room.live.push_back(i);
+        }
+        if (!room.full && room.fill.complete()) {
+            room.full = true;
+            size_t drafter = 0;
+            for (size_t i : room.live) drafter += L[(size_t) room.plan[i].layer].mtp ? 1 : 0;
+            std::fprintf(stderr, "ds4: room cache: %zu experts, %zu of them the drafter's, beside the decode in %.0f ms\n",
+                         room.live.size(), drafter, now_ms() - room.t0);
+        }
+    }
+    // the room back to the prompts (no window runs): no copy under way, no table entry into it, its bytes cleared as a
+    // run of chunks found them before.  false: a device failed - lend_broken, no later request runs
+    bool room_shut() {
+        room.calm = 0;
+        if (!room.open) return true;
+        room.fill.end();
+        tick_begin();
+        for (size_t i : room.live) {
+            const ds4_room::Put& p = room.plan[i];
+            Layer& l = L[(size_t) p.layer];
+            l.slot[(size_t) p.expert] = -1;
+            for (int m = 0; m < 2; ++m) {
+                if (room_part(l, m) == 0) continue;
+                const Layer& x = room_layer(l, m);
+                tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + p.expert));
+                tick_upd[(size_t) x.dev].push_back(0ull);
+            }
+        }
+        tick_flush();
+        for (Layer& l : L) l.room_mark.clear();
+        room.live.clear();
+        room.open = false;
+        bool ok = true;
+        for (int m = 0; m < 2; ++m) {
+            const Dev& d = devs[(size_t) room.dev[m]];
+            ok = cudaSetDevice(d.id) == cudaSuccess && cudaMemsetAsync(room.base[m], 0, room.bytes[m], d.st) == cudaSuccess && ok;
+        }
+        for (int m = 0; m < 2; ++m) {
+            const Dev& d = devs[(size_t) room.dev[m]];
+            ok = cudaSetDevice(d.id) == cudaSuccess && cudaStreamSynchronize(d.st) == cudaSuccess && ok;
+        }
+        if (!ok) {
+            lend_broken = true;
+            std::fprintf(stderr, "ds4: room cache: the prompts' room was not handed back - the device's state unknown; no "
+                                 "further request runs\n");
+        }
+        return ok;
     }
     // (DS4_COPY_SWAP) the moves read in, switched while nothing reads the copies (between windows)
     void cs_switch() {
@@ -18392,7 +18684,8 @@ struct Model::Impl {
             hits.swap(l.cpu_hits);
             int best = -1, vin = -1;
             for (int e : hits) {
-                bool filling = false;   // (a recent slot's fill brings it: the swaps leave it be)
+                bool filling = !l.room_mark.empty() && l.room_mark[(size_t) e] != 0;   // (the room's: its RAM copy stays)
+                // (a recent slot's fill brings it: the swaps leave it be)
                 for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
                 // (never one of the helper's either: its picks are its own, in one place - the sync path's hits can
                 //  name them)
@@ -18404,7 +18697,7 @@ struct Model::Impl {
                 int cold = -1;   // (of the layer's own slots: a recent slot's expert stays)
                 for (int e = 0; e < l.n_exp; ++e) {
                     const int sl = l.slot[(size_t) e];
-                    if (sl >= 0 && !(l.rc_n > 0 && sl >= l.rc_base && sl < l.rc_base + l.rc_n) &&
+                    if (sl >= 0 && sl < l.n_slots && !(l.rc_n > 0 && sl >= l.rc_base && sl < l.rc_base + l.rc_n) &&
                         (cold < 0 || l.heat[(size_t) e] < l.heat[(size_t) cold]))
                         cold = e;
                 }
@@ -21984,7 +22277,8 @@ struct Model::Impl {
                                 st.ahead_cold_hit += (fl[e] >> 3) & 1;
                             }
                             picks.push_back({e, t * kPicks + i});
-                        } else if (l.rc_n > 0 && l.slot[(size_t) e] >= l.rc_base && l.slot[(size_t) e] < l.rc_base + l.rc_n)
+                        } else if (l.slot[(size_t) e] >= l.n_slots) ++st.room_experts;   // (MAYA_DS4_ROOM_CACHE)
+                        else if (l.rc_n > 0 && l.slot[(size_t) e] >= l.rc_base && l.slot[(size_t) e] < l.rc_base + l.rc_n)
                             l.rc_stamp[(size_t) (l.slot[(size_t) e] - l.rc_base)] = rc_clock.load(std::memory_order_relaxed);
                     }
                 }
@@ -29085,6 +29379,11 @@ struct Model::Impl {
             std::fprintf(stderr, "opt15 heat reused=%d seed=%d settle=%d\n", (int) prompt_reused, (int) seed_heat, (int) settle);
         if (settle || seed_heat) prof_run0 = prof;
         if (w4.tp_prefetch) hybrid_profile = o.expert_cache ? prof : prof_load;
+        if (!room_shut()) {   // (MAYA_DS4_ROOM_CACHE: the experts out of the room before anything of the run goes in)
+            err = kLendBroken;
+            return false;
+        }
+        room.ran = true;
         // (a prompt read in parts that kept its room: its next part finds it lent already - the same plan, the same
         //  chunk; any other run hands it back first)
         const bool cont = lend_held.load(std::memory_order_relaxed) && whole != nullptr && sq_bound == held_seq &&
@@ -31064,7 +31363,7 @@ struct Model::Impl {
         lane_pf_win = false;
         lane_pf_bad[0] = lane_pf_bad[1] = 0;
         lane_pf_launched[0] = lane_pf_launched[1] = 0;
-        if (wplan.lane_cut && lane_graphs && !lane_eager) {
+        if (wplan.lane_cut && lane_graphs && !lane_eager && !(solo_eager && !wplan.nrow)) {
             lane_active = prepare_lane_graphs(p0, T, hit);
             if (lane_skip) ++st.lane_graph_skips;
             else if (!lane_active) ++st.lane_graph_fallbacks;
@@ -35062,6 +35361,7 @@ bool Model::pipe_submit(int slot, const int* seqs, const int* tokens, int n, std
 bool Model::pipe_complete(int slot, std::string& err) { return p_->pipe_complete(slot, err); }
 bool Model::pipe_tick_due() const { return p_->pipe_tick_due(); }
 void Model::pipe_tick() { p_->pipe_tick(); }
+void Model::prompt_ahead(bool on) { p_->room.ahead = on; }
 int Model::pipe_sample(int slot, int row, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->pipe_sample(slot, row, t, tp, tk, mp, seed, counter);
 }

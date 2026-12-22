@@ -160,6 +160,7 @@ struct Stats {
     int64_t eg_cached = 0, eg_cache_cap = 0;          // the row cache's rows held, its capacity
     int64_t eg_cache_row_bytes = 0;                   // each cached row's payload bytes
     int64_t swaps = 0;                // experts the cache moved into VRAM
+    int64_t room_experts = 0;         // routed experts computed out of the prompts' room (MAYA_DS4_ROOM_CACHE)
     int64_t skipped = 0;              // routed experts MAYA_DS4_DISK_SKIP_W left out (light, not in RAM)
     int skip_on = -1;                 // DISK_SKIP_AUTO: 1 skipping, 0 off (warm), -1 not in use
     int64_t skip_switches = 0;        // ... the times it switched
@@ -408,6 +409,8 @@ public:
     // (layers on the CPU lane) the expert cache's tick is due; pipe_tick runs it - with no pipelined step in flight
     bool pipe_tick_due() const;
     void pipe_tick();
+    /// Whether another prompt is being read piece by piece: its next piece takes the prompts' room (MAYA_DS4_ROOM_CACHE).
+    void prompt_ahead(bool on);
     int pipe_sample(int slot, int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed,
                     uint64_t counter);
     /// The drafter for n conversations (2 or more, distinct) in one pass: draft()'s drafts and confidences for each
