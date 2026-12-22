@@ -3422,7 +3422,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::fprintf(stderr, "maya ds4 serve: anatomy rid=%lld rounds=%.0f wall_ms=%.1f cpu_lane_ms=%.2f "
                                      "routing_wait_ms=%.2f layers_ms=%.2f head_ms=%.2f draft_ms=%.2f verify_ms=%.2f "
                                      "experts=%lld cpu_experts=%lld (%.1f%%) swaps=%lld recoded_gu=%.1f%% recoded_dn=%.1f%% "
-                                     "(per round; %zu running)\n",
+                                     "engram_ms=%.2f eg_io_ms=%.2f eg_rows=%.1f eg_reads=%.1f (per round; %zu running)\n",
                              a.r.rid, rounds, (t2 - a.t1) / rounds, (se.cpu_ms - a.sd.cpu_ms) / rounds,
                              (se.gpu_wait_ms - a.sd.gpu_wait_ms) / rounds, (se.layer_ms - a.sd.layer_ms) / rounds,
                              (se.head_ms - a.sd.head_ms) / rounds, (se.draft_ms - a.sd.draft_ms) / rounds,
@@ -3430,6 +3430,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                              (long long) (se.swaps - a.sd.swaps),
                              se.lane_rows > a.sd.lane_rows ? 100.0 * (double) (se.lane_rc_gu - a.sd.lane_rc_gu) / (double) (se.lane_rows - a.sd.lane_rows) : 0.0,
                              se.lane_rows > a.sd.lane_rows ? 100.0 * (double) (se.lane_rc_dn - a.sd.lane_rc_dn) / (double) (se.lane_rows - a.sd.lane_rows) : 0.0,
+                             // (what every GPU's thread waited for Engram rows, added up; the reads from issue to last done;
+                             //  the rows looked up, and those the row cache did not have)
+                             (se.engram_ms - a.sd.engram_ms) / rounds, (se.eg_io_ms - a.sd.eg_io_ms) / rounds,
+                             (double) (se.eg_rows - a.sd.eg_rows) / rounds, (double) (se.eg_reads - a.sd.eg_reads) / rounds,
                              acts.size());
             }
             a.feedback.report(a.r.rid);
@@ -6609,6 +6613,9 @@ int main(int argc, char** argv) {
                             wins ? lane / (double) wins : 0.0, ex ? 100.0 * (double) cx / (double) ex : 0.0,
                             ex ? 100.0 * (double) sk / (double) ex : 0.0,
                             (long long) (m.stats().swaps - swaps0));
+                std::printf("texts %zu:", a);   // (each sequence's KL: two arms compare text by text)
+                for (double x : text_kl) std::printf(" %.5f", x);
+                std::printf("\n");
                 std::fflush(stdout);
             }
             return 0;

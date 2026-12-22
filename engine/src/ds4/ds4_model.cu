@@ -1684,6 +1684,15 @@ struct Model::Impl {
     // this margin: closer answers, not longer rounds.
     // Which experts that is depends on the timing, so two runs of one request can differ
     std::atomic<int> skip_auto{0};
+    // TLLX_LIVE_skip_join=1 (with MAYA_DS4_RAM_SKIP_W, CHANGES THE ANSWERS): a light pick of an expert the CPU lane runs for
+    // another row of the request anyway is computed with it.  The rows share the expert's unpacked weights, so one more
+    // costs a fraction of a new expert
+    // TLLX_LIVE_skip_size=1 (likewise): light is by the weight times the expert's usual output size, not by the weight
+    // alone.  The lane learns the sizes against their layer's from the rows it computes, every fourth request
+    bool skip_join = false, skip_size = false;
+    std::vector<float> size_log, size_by;   // [trunk layers x n_exp] ln of the size (a running mean), the factor used
+    std::vector<uint16_t> size_n;
+    std::vector<float> size_l;              // [trunk layers] |y|^2 of a usual row (a running median)
     float route_prior = 0.0f;
     float prior_now = 0.0f;
     struct PriorScope {   // prior_now = v for a scope, then back
@@ -3011,6 +3020,7 @@ struct Model::Impl {
         int small_gu_new = 0, small_dn_new = 0, small_ne_new = 2;   // (w10lane: lane_small)
         int pause_new = 1;                                                          // (w10lane: lane_pause)
         int skip_auto_new = 0;
+        bool skip_join_new = false, skip_size_new = false;
         int iq_new = 0;
         double settle_new = -1.0;
         int late_part_new = -1;
@@ -3160,6 +3170,8 @@ struct Model::Impl {
             else if (std::strcmp(k, "DS4_MOE_LATE_PART") == 0 || std::strcmp(k, "MAYA_DS4_MOE_LATE_PART") == 0)
                 late_part_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_skip_auto") == 0) skip_auto_new = std::max(0, std::min(1000, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_skip_join") == 0) skip_join_new = v[0] == '1';
+            else if (std::strcmp(k, "TLLX_LIVE_skip_size") == 0) skip_size_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_gpu_trace") == 0) trace_every = ds4_trace::interval(v);
             else if (std::strcmp(k, "TLLX_LIVE_moe_skinny") == 0)
                 skinny_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
@@ -3284,6 +3296,22 @@ struct Model::Impl {
         late_part_live.store(late_part_new);
         if (skip_auto.exchange(skip_auto_new) != skip_auto_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_skip_auto=%d\n", skip_auto_new);
+        if (skip_size_new && size_by.empty()) {   // (no window runs here: the lane reads none of this yet)
+            const size_t n = (size_t) g.nl * (size_t) g.n_exp;
+            size_log.assign(n, 0.0f), size_by.assign(n, 1.0f), size_n.assign(n, 0), size_l.assign((size_t) g.nl, 0.0f);
+        }
+        if (skip_join != skip_join_new || skip_size != skip_size_new) {
+            std::vector<float> known;   // (how far the experts' sizes lie apart)
+            for (size_t i = 0; i < size_n.size(); ++i)
+                if (size_n[i] >= 8) known.push_back(size_by[i]);
+            std::sort(known.begin(), known.end());
+            const auto at = [&](double q) {
+                return known.empty() ? 1.0 : (double) known[(size_t) (q * (double) (known.size() - 1))];
+            };
+            std::fprintf(stderr, "ds4: TLLX_LIVE_skip_join=%d skip_size=%d (%zu experts' sizes known, 5 / 50 / 95 %%: %.2f %.2f "
+                                 "%.2f)\n", int(skip_join_new), int(skip_size_new), known.size(), at(0.05), at(0.5), at(0.95));
+        }
+        skip_join = skip_join_new, skip_size = skip_size_new;
         keep_lend_live.store(keep_lend_new);
         gg::iq::q6k_set(q6k_new);
         gg::iq::q6k_repack_set(q6r_new);   // (w3q6k; only matrices DS4_Q6K_REPACK=1 repacked at load read it)
@@ -21775,6 +21803,7 @@ struct Model::Impl {
                 const bool aon = dsk_rule && disk_skip_auto && sk_auto.on.load(std::memory_order_relaxed);
                 const bool dsk = dsk_rule && (!disk_skip_auto || aon);
                 const bool rsk = ram_skip_w > 0.0f && in_range;
+                const float* size = skip_size && in_range && l.n_exp == g.n_exp ? size_by.data() + (size_t) li * g.n_exp : nullptr;
                 int heavy = 0, cold = 0, heavy_cpu = 0;
                 for (int t = 0; t < T; ++t) {
                     float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights)
@@ -21824,8 +21853,9 @@ struct Model::Impl {
                                 continue;
                             }
                             l.cpu_hits.push_back(e);
-                            if (!force_keep[i] && ((light && !in_ram(l, e)) || (rsk && (r.w[t][i] < ram_skip_w * wsum || topp_drop[i])))) {
-                                lights.push_back({r.w[t][i], e, t * kPicks + i});
+                            const float heft = size != nullptr ? r.w[t][i] * size[e] : r.w[t][i];
+                            if (!force_keep[i] && ((light && !in_ram(l, e)) || (rsk && (heft < ram_skip_w * wsum || topp_drop[i])))) {
+                                lights.push_back({heft, e, t * kPicks + i});
                                 continue;
                             }
                             if (aon && !light) {   // (cold: not in RAM now, or not when the lookahead asked for it)
@@ -21896,9 +21926,10 @@ struct Model::Impl {
                     if (room > 0)
                         std::stable_sort(lights.begin(), lights.end(), [](const Light& a, const Light& b) { return a.w > b.w; });
                     for (const Light& c : lights) {
-                        const bool have = room > 0 && std::any_of(picks.begin(), picks.end(),
-                                                                  [&](const std::pair<int, int>& p) { return p.first == c.e; });
-                        if (room > 0) {
+                        const bool have = (room > 0 || skip_join) &&
+                                          std::any_of(picks.begin(), picks.end(),
+                                                      [&](const std::pair<int, int>& p) { return p.first == c.e; });
+                        if (room > 0 || have) {
                             if (!have) --room;   // (another row of an expert that runs anyway is cheap)
                             picks.push_back({c.e, c.at});
                             continue;
@@ -21996,6 +22027,23 @@ struct Model::Impl {
                             for (int e = 0; e < D; ++e) o[e] += wv[sl] * y[e];
                         }
                         rp.cpu[t] = 1;
+                    }
+                    if (size != nullptr && (next & 3u) == 0 && !own) {   // (TLLX_LIVE_skip_size)
+                        for (const Ent& en : ents)
+                            for (int i = 0; i < en.n; ++i) {
+                                const float* y = c_yd.data() + (size_t) (en.slot0 + i) * D;
+                                float yy = 0;
+                                for (int e = 0; e < D; ++e) yy += y[e] * y[e];
+                                float& usual = size_l[(size_t) li];   // (a step of 5 % towards each row)
+                                if (!(usual > 0)) usual = yy;
+                                else usual *= yy > usual ? 1.05f : 0.95f;
+                                if (!(yy > 0) || !(usual > 0)) continue;
+                                const size_t at = (size_t) li * g.n_exp + (size_t) en.e;
+                                const float q = std::max(-1.0f, std::min(1.0f, 0.5f * std::log(yy / usual)));
+                                if (size_n[at] < 64) ++size_n[at];
+                                size_log[at] += (q - size_log[at]) / (float) size_n[at];
+                                size_by[at] = std::exp(size_log[at] * (float) size_n[at] / (float) (size_n[at] + 4));
+                            }
                     }
                     const double stop = now_ms();
                     st.cpu_ms += stop - tc;
