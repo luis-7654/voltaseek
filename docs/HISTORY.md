@@ -2,6 +2,10 @@
 
 Times in UTC, 2026.
 
+**Dec 22, 05:49 UTC.** [Verify as far as the drafter is sure](data/2026-12-22-conf-verify/)
+went live on `9083518`. Two users together went from 65.5 to 70.0 tok/s,
+three from 72.5 to 74.3. The gain with three users is within the noise.
+
 **Dec 22, 05:05 UTC.** The owner switched on `TLLX_LIVE_skip_auto=60`,
 `TLLX_LIVE_skip_join=1` and `TLLX_LIVE_skip_size=1`. KL against exact routing
 falls from 0.111 to 0.092, rounds take 2 to 4 % longer.
