@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **22 December 2026, after the rollout of 5a34eb0 (04:38 UTC)**, and how to build the engine binary. Keys,
+What the production box runs, read on **22 December 2026, after the rollout of 5a34eb0 (04:38 UTC) and the three skip switches (05:05 UTC)**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -250,9 +250,12 @@ MAYA_DS4_EG_HINT_DECODE=1
 MAYA_DS4_PROMPT_SPARSE_ROWS=1
 MAYA_DS4_VERIFY_PREFIX=1
 MAYA_DS4_SOLO_COPY=1
+TLLX_LIVE_skip_auto=60
+TLLX_LIVE_skip_join=1
+TLLX_LIVE_skip_size=1
 ```
 
-The eight entries before the last one select [configuration C](data/2026-12-21-verify-prefix/).
+The eight entries before `MAYA_DS4_SOLO_COPY` select [configuration C](data/2026-12-21-verify-prefix/).
 `MAYA_DS4_SOLO_COPY=1` copies unchanged text in solo requests outside of reasoning.
 DSpark draws a full block. During shared decode the engine adapts how much
 of each block to verify. Solo keeps the original width. Bridge preflight
@@ -260,10 +263,10 @@ reuse and the extra switches in D stay off. Restore the earlier live settings
 between request groups to disable these eight. A full rollback also restores
 the previous image `main-0aaf1684e4bf`.
 
-Three switches of the current build are ready but off:
-`TLLX_LIVE_skip_auto=60`, `TLLX_LIVE_skip_join=1` and `TLLX_LIVE_skip_size=1`.
+The last three entries are on since 22 December, 05:05 UTC, on the owner's word.
 They bring the answers [closer to exact routing](data/2026-12-22-routing-loss/)
-and need no restart.
+for rounds that take 2 to 4 % longer. Removing the lines turns them off
+without a restart.
 
 After the [Dec 21 comparison](data/2026-12-21-q6k-production/), production runs with both Q6_K_R switches enabled.
 Set either live key to `0` to restore its original path. Full DSpark and the cache identity are unchanged.

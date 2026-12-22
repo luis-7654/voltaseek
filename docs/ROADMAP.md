@@ -26,12 +26,14 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 ## Status (Dec 22, 2026)
 
 The [distance from exact routing](data/2026-12-22-routing-loss/) is measured.
-Expert exchange took KL from 0.129 to 0.107. Three switches that are ready but
-off take it from 0.111 to 0.092 for rounds that last 2 to 4 % longer. Slow
+Expert exchange took KL from 0.129 to 0.107. Three
+switches, on since 05:05 UTC, take it from 0.111 to 0.092 for rounds that last
+2 to 4 % longer. Slow
 shared rounds [come from the disk](data/2026-12-22-engram-ssd/) of the Engram
 table, which answers point 2 below.
 
-1. Decide on the three switches. They change answers and make them closer.
+1. More tokens per second for two and three users together. A round costs about
+   6.5 ms per checked row, and half of the proposals are rejected.
 2. Move the Engram table to a faster disk. Every round waits for it, not only
    the slow ones.
 3. Measure FLy's guard (`MAYA_DS4_FLY_MIN_P`, now 0.02). A stricter one may
