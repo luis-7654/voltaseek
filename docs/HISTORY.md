@@ -2,6 +2,15 @@
 
 Times in UTC, 2026.
 
+**Dec 22, 04:38 UTC.** [Win back light experts](https://github.com/luis-7654/voltaseek/pull/75)
+went live on `5a34eb0` with its switches off. The night before measured
+[how far the fast settings are from the model](data/2026-12-22-routing-loss/).
+KL against exact routing is 0.111 today and 0.092 with the three new switches,
+whose rounds take 2 to 4 % longer.
+FLy adds about 15 % solo speed and puts out about 4 % of tokens the model had
+rejected. Slow shared rounds turned out to be
+[waits for the disk of the Engram table](data/2026-12-22-engram-ssd/).
+
 **Dec 21, 23:16 UTC.** [Expert exchange and copying in solo edits](data/2026-12-21-expert-exchange/)
 went live on `0aaf168`. On the same prompts two reasoning users went from
 27.9 to 30.9 tok/s each, three from 21.9 to 23.3 and complete solo edits from

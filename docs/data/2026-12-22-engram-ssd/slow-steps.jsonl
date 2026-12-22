@@ -1,0 +1,14 @@
+{"users": 2, "step_ms": 1097.09, "draft_ms": 8.65, "verify_ms": 1053.67, "engram_ms": 2062.89, "eg_reads": 304}
+{"users": 2, "step_ms": 1250.57, "draft_ms": 7.6, "verify_ms": 1202.15, "engram_ms": 2349.81, "eg_reads": 336}
+{"users": 2, "step_ms": 866.84, "draft_ms": 8.47, "verify_ms": 826.23, "engram_ms": 1609.1, "eg_reads": 272}
+{"users": 2, "step_ms": 954.74, "draft_ms": 8.73, "verify_ms": 913.91, "engram_ms": 1781.63, "eg_reads": 240}
+{"users": 2, "step_ms": 1302.2, "draft_ms": 8.01, "verify_ms": 1254.43, "engram_ms": 2458.91, "eg_reads": 319}
+{"users": 2, "step_ms": 757.79, "draft_ms": 5.04, "verify_ms": 717.78, "engram_ms": 1392.41, "eg_reads": 144}
+{"users": 2, "step_ms": 727.82, "draft_ms": 4.76, "verify_ms": 686.38, "engram_ms": 1327.72, "eg_reads": 144}
+{"users": 2, "step_ms": 650.4, "draft_ms": 8.64, "verify_ms": 593.62, "engram_ms": 1132.71, "eg_reads": 96}
+{"users": 3, "step_ms": 614.17, "draft_ms": 12.03, "verify_ms": 525.32, "engram_ms": 988.08, "eg_reads": 720}
+{"users": 3, "step_ms": 676.11, "draft_ms": 11.07, "verify_ms": 610.39, "engram_ms": 1124.69, "eg_reads": 351}
+{"users": 3, "step_ms": 1882.23, "draft_ms": 11.36, "verify_ms": 1822.56, "engram_ms": 3495.25, "eg_reads": 368}
+{"users": 3, "step_ms": 697.11, "draft_ms": 11.66, "verify_ms": 633.95, "engram_ms": 1214.47, "eg_reads": 143}
+{"users": 3, "step_ms": 780.8, "draft_ms": 11.66, "verify_ms": 718.06, "engram_ms": 1358.34, "eg_reads": 240}
+{"users": 3, "step_ms": 550.84, "draft_ms": 11.71, "verify_ms": 492.53, "engram_ms": 934.85, "eg_reads": 288}
