@@ -5,11 +5,15 @@
 // above a threshold fixed before the round. Whether position k is verified thus follows from what came before its draw,
 // so the verifier's rule stays exact: a position left out is drawn from the target by the row before it, as always.
 //
-// The threshold is what one more row has to earn: the tokens per ms of the last rounds times the ms a row takes.
+// The threshold is what one more row has to earn: the tokens per ms of the last rounds times the ms a row takes. A
+// round counts for it eight rounds later. Proposals behind a miss are drawn again from the same random numbers within
+// the next four rounds, and through the cut they had a say in how long their round took. By then the threshold must not
+// know them.
 #pragma once
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace maya::ds4 {
 
@@ -44,6 +48,12 @@ struct ConfVerify {
         double tok = 0, ms = 0;
     };
     Rounds seen[2];
+    struct Round {
+        int users = 0, rows = 0, tokens = 0;
+        double ms = 0;
+    };
+    static constexpr int kLate = 8;   // (every user advances by a token or more a round, a block has five)
+    Round late[kLate];
     long long rounds = 0;
     static constexpr double kBase[2] = {34, 36}, kRow[2] = {6.4, 6.6}, kRate[2] = {0.062, 0.069};
 
@@ -93,13 +103,14 @@ struct ConfVerify {
         const int u = index(users);
         if (u < 0 || rows < users || tokens < 0 || !(ms > 0) || !std::isfinite(ms)) return;
         const double usual = kBase[u] + kRow[u] * rows;
-        ms = std::clamp(ms, 0.5 * usual, 1.6 * usual);   // (a stall of the disk or a prompt in the round)
-        Rounds& r = seen[u];
+        Round q{users, rows, tokens, std::clamp(ms, 0.5 * usual, 1.6 * usual)};   // (a stall of the disk, a prompt)
+        std::swap(q, late[rounds++ % kLate]);
+        if (index(q.users) < 0) return;
+        Rounds& r = seen[index(q.users)];
         constexpr double f = 0.99;
-        r.n = r.n * f + 1, r.x = r.x * f + rows, r.y = r.y * f + ms;
-        r.xx = r.xx * f + (double) rows * rows, r.xy = r.xy * f + rows * ms;
-        r.tok = r.tok * f + tokens, r.ms = r.ms * f + ms;
-        ++rounds;
+        r.n = r.n * f + 1, r.x = r.x * f + q.rows, r.y = r.y * f + q.ms;
+        r.xx = r.xx * f + (double) q.rows * q.rows, r.xy = r.xy * f + q.rows * q.ms;
+        r.tok = r.tok * f + q.tokens, r.ms = r.ms * f + q.ms;
     }
 };
 

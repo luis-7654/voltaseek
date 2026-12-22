@@ -30,6 +30,15 @@ static void check_threshold() {
     assert(std::abs(c.row_ms(3) - before) < 0.5);
     c.round(3, 9, 4, NAN), c.round(3, 9, 4, -1), c.round(5, 9, 4, 100), c.round(3, 1, 4, 100);
     assert(c.rounds == 4001);
+    // A round moves the threshold eight rounds later, not before.
+    ConfVerify d;
+    const double start = d.need(2);
+    for (int i = 0; i < ConfVerify::kLate; ++i) {
+        d.round(2, 4, 2, 90);
+        assert(d.need(2) == start);
+    }
+    d.round(2, 4, 2, 90);
+    assert(d.need(2) != start);
 }
 
 static void check_choice() {
