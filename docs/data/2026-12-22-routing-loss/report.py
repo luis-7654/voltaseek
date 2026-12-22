@@ -64,10 +64,11 @@ def decode(window, base, arm):
         print(f"| {case} | {len(ks)} | {m(a, 0):.1f} → {m(b, 0):.1f} | {mean(v):+.1f} % ({lo:+.1f} to {hi:+.1f}) | {m(a, 2):.2f} → {m(b, 2):.2f} | {m(a, 1):.1f} → {m(b, 1):.1f} |")
 
 
-for w in ("w91", "w92", "w93", "w94", "w95"):
+for w in ("w91", "w92", "w93", "w94", "w95", "w96"):
     if any(r["window"] == w for r in read("arms.jsonl")):
         arms(w)
-for w, pairs in {"w93": [("heute", "auto60")], "w94": [("heute", "auto60"), ("heute", "p25auto")], "w95": [("heute", "auto60"), ("heute", "p25auto")]}.items():
+for w, pairs in {"w93": [("heute", "auto60")], "w94": [("heute", "auto60"), ("heute", "p25auto")], "w95": [("heute", "auto60"), ("heute", "p25auto")],
+                 "w96": [("auto60", "three"), ("auto60-nofly", "three-nofly")], "w97": [("heute", "neu")], "w98": [("heute", "jz")]}.items():
     for p in pairs:
         if any(r["window"] == w for r in read("runs.jsonl")):
             decode(w, *p)

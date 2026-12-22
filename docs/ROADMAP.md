@@ -23,6 +23,20 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 | Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | ~10 GB available | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
 | Correctness | — | — | pair = solo bit-exact, needle test passes | pair check, `--opt15-check`, needle |
 
+## Status (Dec 22, 2026)
+
+The [distance from exact routing](data/2026-12-22-routing-loss/) is measured.
+Expert exchange took KL from 0.129 to 0.107. Three switches that are ready but
+off take it from 0.111 to 0.092 for rounds that last 2 to 4 % longer. Slow
+shared rounds [come from the disk](data/2026-12-22-engram-ssd/) of the Engram
+table, which answers point 2 below.
+
+1. Decide on the three switches. They change answers and make them closer.
+2. Move the Engram table to a faster disk. Every round waits for it, not only
+   the slow ones.
+3. Measure FLy's guard (`MAYA_DS4_FLY_MIN_P`, now 0.02). A stricter one may
+   keep most of the speed with fewer rejected tokens.
+
 ## Status (Dec 21, 2026)
 
 Production uses [configuration C](data/2026-12-21-verify-prefix/) on `a8b3e5f`
@@ -42,7 +56,8 @@ cache state and check suffix copying on complete edits.
    shows visible waits on GPU 0 that the Dec 19 solo result cannot predict.
 2. Measure late arrivals and existing streams together. Nine of 90 shared
    rounds took 47% of shared decode time during release. Correlate Engram
-   waits with I/O latency. Isolate decode priority before reconsidering it.
+   waits with I/O latency (done, see Dec 22). Isolate decode priority before
+   reconsidering it.
 3. Use [20–30 paired prompts](WINDOW.md#paired-workloads-and-decode-rates)
    per setting, including solo reasoning, complete edits, and long agent
    turns with matched cache reuse. Check where the solo responses diverge.

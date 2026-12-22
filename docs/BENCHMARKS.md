@@ -4,6 +4,17 @@
 
 ## How far the answers are from exact routing
 
+[Measurements, Dec 22](data/2026-12-22-routing-loss/). KL against exact routing on
+the same 2,709 answer tokens, with expert exchange.
+
+| Setting | KL | Same top token | ms per window of six |
+|---|---:|---:|---:|
+| Exact routing | 0 | 100 % | 183 to 197 |
+| Today (`DS4_ROUTE_PRIOR=0.40`, `MAYA_DS4_RAM_SKIP_W=0.22`) | 0.111 | 89.9 % | 71.9 |
+| Today with `TLLX_LIVE_skip_auto=60`, `TLLX_LIVE_skip_join=1`, `TLLX_LIVE_skip_size=1` | 0.092 | 90.6 % | 71.2 |
+
+In real requests the three switches make rounds 2 to 4 % longer.
+
 `maya-ds4 --ppl FILE` with `DS4_PPL_ARMS` scores several live-tune files on
 the same text in one process and prints KL, top-token agreement and the time
 per window for each. The first file is the reference.
@@ -24,6 +35,8 @@ DS4_PPL_ARMS=exact.env:today.env:candidate.env \
   repeat to the last digit. With the exchange on, put the arms you compare
   next to each other and run each twice.
 - Compare times within one process only.
+- The line `texts N:` after each arm lists every sequence's KL. Compare two arms
+  sequence by sequence, that is far more certain than comparing two means.
 
 ## Expert exchange, solo copying and host tuning, Dec 21
 
