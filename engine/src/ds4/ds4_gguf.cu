@@ -1145,9 +1145,14 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
                 a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f);
 }
 
-__global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
+// late (or null): takes v when the wait has to start, so the host learns that its answer came after it was needed
+__global__ void mx_wait_kernel(const unsigned* p, unsigned v, unsigned* late) {
     pdl_wait();
     if (threadIdx.x != 0) return;
+    if (late != nullptr && *(volatile const unsigned*) p != v) {
+        *(volatile unsigned*) late = v;
+        __threadfence_system();
+    }
     while (*(volatile const unsigned*) p != v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         __nanosleep(200);
@@ -2342,7 +2347,7 @@ void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* 
     graphs::Dyn dyn;
     if (a.wait_ptr != nullptr &&
         !(hw_wait && graphs::t_mode == graphs::Mode::kEager && stream_wait_eq(a.wait_ptr, a.wait_val, s)))
-        pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
+        pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val, a.wait_late);
     if (ready && cudaEventRecord(ready, s) != cudaSuccess && valid) *valid = false;
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;

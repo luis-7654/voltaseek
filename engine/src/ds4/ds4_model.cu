@@ -1707,9 +1707,9 @@ struct Model::Impl {
     // 2: only counted (Stats::asked: how many of the router's own picks VRAM holds), the heat as before
     std::atomic<int> true_heat{0};
     // TLLX_LIVE_skip_auto=<us> (with MAYA_DS4_RAM_SKIP_W; 0: off): the CPU lane computes the heaviest of the light experts
-    // that rule leaves out while it would otherwise wait for the next request.  It learns by layer and half when the next
-    // request comes in, and fills what the heavy experts leave of that time, less this margin: closer answers, not longer
-    // rounds.
+    // that rule leaves out while the device does not need the answer yet.  The device stamps the answers it had to wait for,
+    // so the lane learns by layer and half how long one may take, and fills what the heavy experts leave of that time, less
+    // this margin: closer answers, not longer rounds.
     // Which experts that is depends on the timing, so two runs of one request can differ
     std::atomic<int> skip_auto{0};
     // TLLX_LIVE_skip_mean (CHANGES THE ANSWERS, with MAYA_DS4_RAM_SKIP_W): a light RAM expert the CPU lane leaves out is
@@ -21824,12 +21824,17 @@ struct Model::Impl {
                          sharing.distinct, sharing.shared, sharing.entries, sharing.split_entries);
         };
         auto last = std::chrono::steady_clock::now();
-        // (TLLX_LIVE_skip_auto) by layer and half: how long after its request the next one comes in (ms), so how long an
-        // answer may take without holding the lane up; what one more expert costs, a call's fixed part aside; the request
-        // answered last and when the lane began it
-        std::vector<float> due_ms(2 * L.size(), 0.0f);
+        // (TLLX_LIVE_skip_auto) by layer, half and whether the request had to queue: how long an answer may take from the
+        // lane's start before the device waits for it (ms), learned from the answers it stamped late; what one more expert
+        // costs, a call's fixed part aside; the last answers
+        std::vector<float> due_ms(4 * L.size(), 0.0f);
         constexpr double kCallMs = 0.10;
         double more_ms = 0.18;
+        struct Past {
+            unsigned seq = 0;
+            int at = -1;
+            float took = 0;
+        } past[4];
         int due_at = -1;
         auto began = last;
         struct Light {
@@ -21903,18 +21908,16 @@ struct Model::Impl {
             const int li = tag.layer;
             const int margin = skip_auto.load(std::memory_order_relaxed);
             const auto now = std::chrono::steady_clock::now();
-            if (margin > 0 && due_at >= 0) {   // (the request after the last one is in: when the last answer was due)
-                const double took = std::chrono::duration<double, std::milli>(last - began).count();
-                const double idle = std::chrono::duration<double, std::milli>(now - last).count();
-                float& d = due_ms[(size_t) due_at];
-                if (idle < 1.5 && took < 5.0) {   // (longer: the window ended there, or the lane slept)
-                    const float at = (float) (idle > 0.004 ? took + idle : took);   // (already in: due then or before)
-                    if (idle > 0.004) d += (d > 0.0f ? 0.2f : 1.0f) * (at - d);
-                    else if (at < d) d += 0.3f * (at - d);
-                }
+            // (the same half a layer before: the device is past it.  Late: it was needed sooner than it came; in time: it may
+            //  take at least that long.  Eight steps up for one down, so about one in nine comes late)
+            if (const Past& q = past[(next - 2u) & 3u]; margin > 0 && q.at >= 0 && q.seq == next - 2u) {
+                float& d = due_ms[(size_t) q.at];
+                if (*(volatile const unsigned*) &resps[q.seq % kRing].late == q.seq) d = std::max(0.0f, std::min(d, q.took) - 0.08f);
+                else if (q.took > d - 0.15f) d = std::min(3.0f, std::max(d, q.took) + 0.01f);
             }
+            const bool queued = std::chrono::duration<double, std::milli>(now - last).count() < 0.004;
             began = now;
-            due_at = margin > 0 && li >= 0 && li < g.nl && li < (int) L.size() ? 2 * li + ((tag.flow >> 1) & 1) : -1;
+            due_at = margin > 0 && li >= 0 && li < g.nl && li < (int) L.size() ? 4 * li + 2 * ((tag.flow >> 1) & 1) + (queued ? 1 : 0) : -1;
             lights.clear();
             Resp& rp = resps[next % kRing];
             const int T = std::max(1, std::min(kWin, r.T));
@@ -22250,8 +22253,9 @@ struct Model::Impl {
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
             *(volatile unsigned*) lane_done = next;
-            ++next;
             last = std::chrono::steady_clock::now();
+            past[next & 3u] = {next, due_at, std::chrono::duration<float, std::milli>(last - began).count()};
+            ++next;
         }
         if (sharing.requests % 1024) report_sharing();
     }
@@ -33597,6 +33601,7 @@ struct Model::Impl {
                 }
                 wa.wait_ptr = (lead && !late) || lane_m ? &resps[slot].seq : nullptr;
                 wa.wait_val = sq;
+                wa.wait_late = lead && !late ? &resps[slot].late : nullptr;
                 if (lead && helper_direct_on(l)) {   // (DS4_HELPER_DIRECT: wait directly on helper_flags, skip CPU bounce)
                     wa.wait_ptr = helper_flags + kRing + slot;
                     wa.wait_val = sq;

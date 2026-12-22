@@ -453,7 +453,8 @@ struct Req {
 };
 struct Resp {
     unsigned seq;
-    int pad[3];
+    unsigned late;   // the seq of an answer the device had to wait for (WinArgs::wait_late)
+    int pad[2];
     int cpu[kWin];   // 1: part[t] is the CPU lane's weighted sum for token t
     int pmask[kWin];   // (DS4_LANE_PARITY) bit i: token t's pick i answered on its own in the picks buffer
     float part[kWin][kMaxDim];
