@@ -29,18 +29,25 @@ their speed.
 
 ## Less than simulated
 
-The simulation expected 4 to 15 %. Two things differ.
+The simulation expected 4 to 15 %. Its round model was too kind. It took 34 and
+36 ms of a round as independent of the rows. Fitted on this window it is 52 ms
+with two users and 41 ms with three, plus 4.8 and 6.6 ms per row. Cutting rows
+saves less then. With three users the rows left out would still have brought
+0.38 tokens each, close to the 0.43 a row has to earn, so the earlier planner
+was already near the best length.
 
-- **FLy.** It keeps a rejected proposal only if the next one fits, so it needs
-  one more checked row behind it. The new rule stops at just those uncertain
-  positions. With three users the rows it saved would still have brought 0.38
-  tokens each, close to the 0.43 a row has to earn. This explanation is likely
-  but not tested.
-- **The confidences are good but modest.** Proposals at 0.57 were accepted 64 %
-  of the time, at 0.73 82 %, at 0.85 94 %, at 0.99 all of them (answers).
+The confidences themselves are good. Answers were accepted 64 % of the time at
+a confidence of 0.57, 82 % at 0.73, 94 % at 0.85 and always at 0.99.
+
+FLy keeps a rejected proposal only if the next one is checked and fits, so
+shorter blocks lose some of its gain. Counting that in the rule would add at
+most 1 %, by a second simulation with the measured confidences. Not worth a
+change.
 
 ## Next
 
-Count FLy's part when deciding whether to go on. The decision may only use
-confidences up to that position, otherwise the output would no longer be exact
-apart from FLy.
+The part of a round that does not depend on the rows is the larger lever now.
+It holds the draft (8 and 11 ms), the wait for the
+[Engram disk](../2026-12-22-engram-ssd/) (4 and 6 ms) and GPU work that takes
+the same time for few rows as for many. Letting the users' rounds overlap would
+hide much of it, but needs two windows in flight at once.

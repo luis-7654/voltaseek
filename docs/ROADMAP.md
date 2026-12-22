@@ -34,7 +34,8 @@ table, which answers point 2 below.
 
 1. More tokens per second for two and three users together. [Checking fewer
    uncertain proposals](data/2026-12-22-conf-verify/) brought 6.9 and 2.5 %.
-   Next, count what FLy saves behind an uncertain proposal.
+   Next is the part of a round that does not depend on the rows, 41 to 52 ms:
+   the draft, the Engram disk, and GPU work that few rows do not shorten.
 2. Move the Engram table to a faster disk. Every round waits for it, not only
    the slow ones.
 3. Measure FLy's guard (`MAYA_DS4_FLY_MIN_P`, now 0.02). A stricter one may
