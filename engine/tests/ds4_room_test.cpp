@@ -1,0 +1,120 @@
+// Which experts the prompt path's room takes, and that a prompt gets it back clean while threads still copy.
+#include "../src/ds4/ds4_room.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <set>
+#include <thread>
+
+static int fails = 0;
+#define EXPECT(x) do { if (!(x)) { std::printf("line %d: %s\n", __LINE__, #x); ++fails; } } while (0)
+
+using namespace ds4_room;
+
+static void packing() {
+    // layers below 2 give GPU 0 one third, the others two thirds; layer 3's experts are twice as large
+    const auto size = [](int layer, int m) -> size_t {
+        const size_t u = layer == 3 ? 512 : 256;
+        return (layer < 2) == (m == 0) ? u : 2 * u;
+    };
+    std::vector<Want> w;
+    for (int l = 0; l < 4; ++l)
+        for (int e = 0; e < 40; ++e) w.push_back({float((e * 7 + l * 3) % 41), l, e});
+    const size_t room[2] = {256 * 40, 256 * 33};
+    const auto p = pack(w, room, size);
+    size_t used[2] = {0, 0};
+    std::set<std::pair<int, int>> seen;
+    double last = 1e9;
+    for (const Put& x : p) {
+        EXPECT(seen.insert({x.layer, x.expert}).second);
+        for (int m = 0; m < 2; ++m) {
+            EXPECT(x.at[m] == used[m]);   // (packed: no gap, no overlap)
+            used[m] += size(x.layer, m);
+        }
+        const double worth = double((x.expert * 7 + x.layer * 3) % 41) / double(size(x.layer, 0) + size(x.layer, 1));
+        EXPECT(worth <= last);
+        last = worth;
+    }
+    EXPECT(used[0] <= room[0] && used[1] <= room[1]);
+    EXPECT(room[0] - used[0] < 512 || room[1] - used[1] < 512);   // (one of the two is full)
+    const size_t none[2] = {0, 4096};
+    EXPECT(pack(w, none, size).empty());
+    EXPECT(pack({}, room, size).empty());
+    // the same candidates in another order give the same plan
+    std::vector<Want> r(w.rbegin(), w.rend());
+    const auto q = pack(r, room, size);
+    EXPECT(q.size() == p.size());
+    for (size_t i = 0; i < p.size() && i < q.size(); ++i)
+        EXPECT(p[i].layer == q[i].layer && p[i].expert == q[i].expert && p[i].at[0] == q[i].at[0] && p[i].at[1] == q[i].at[1]);
+}
+
+static void filling() {
+    Filler f;
+    constexpr size_t N = 400;
+    std::vector<std::atomic<int>> copied(N);
+    std::atomic<bool> mine{true};   // the room is the filling's; a copy while it is a prompt's is the bug to find
+    std::atomic<int> bad{0};
+    std::atomic<size_t> refuse{N};
+    std::vector<std::thread> th;
+    for (int t = 0; t < 3; ++t)
+        th.emplace_back([&] {
+            size_t i;
+            while (f.take(i)) {
+                bad += !mine.load();
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+                ++copied[i];
+                bad += !mine.load();
+                f.finish(i, i != refuse.load());
+            }
+        });
+    // one filling to its end
+    f.start(N);
+    std::set<size_t> got;
+    while (!f.complete())
+        for (size_t i : f.ready()) EXPECT(got.insert(i).second);
+    EXPECT(got.size() == N);
+    for (auto& c : copied) EXPECT(c.exchange(0) == 1);
+    // prompts that arrive while it runs
+    for (int round = 0; round < 60; ++round) {
+        f.start(N);
+        size_t n = 0;
+        for (int k = 0; k < round % 7; ++k) {
+            n += f.ready().size();
+            std::this_thread::sleep_for(std::chrono::microseconds(50 * (round % 5)));
+        }
+        f.end();
+        mine.store(false);
+        EXPECT(f.ready().empty());
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+        size_t c = 0;
+        for (auto& x : copied) c += (size_t) x.exchange(0);
+        EXPECT(n <= c && c <= N);
+        mine.store(true);
+    }
+    // a copy that fails ends the filling, the next one starts afresh
+    refuse.store(5);
+    f.start(N);
+    while (!f.failed()) std::this_thread::yield();
+    f.end();
+    refuse.store(N);
+    for (auto& x : copied) x.store(0);
+    f.start(10);
+    EXPECT(!f.failed());
+    size_t n = 0;
+    while (!f.complete()) n += f.ready().size();
+    EXPECT(n == 10);
+    f.start(0);
+    EXPECT(f.complete());
+    f.end();
+    f.quit();
+    for (auto& t : th) t.join();
+    EXPECT(bad.load() == 0);
+}
+
+int main() {
+    packing();
+    filling();
+    std::printf(fails ? "FAILED %d\n" : "ok\n", fails);
+    return fails != 0;
+}
