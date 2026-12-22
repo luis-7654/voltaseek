@@ -6538,7 +6538,8 @@ int main(int argc, char** argv) {
                 double win_ms = 0;
                 long long wins = 0;
                 maya::ds4::Stats s0;   // (the windows' own counters: a prompt's experts left out)
-                int64_t ex = 0, cx = 0, sk = 0;
+                int64_t ex = 0, cx = 0, sk = 0, own_n = 0, own_v = 0;
+                const int64_t swaps0 = m.stats().swaps;
                 double lane = 0;
                 // row i of the last logits scored against the token after it, a thread a row
                 const auto score = [&](int n, const int* want) {
@@ -6592,6 +6593,7 @@ int main(int argc, char** argv) {
                             const maya::ds4::Stats s1 = m.stats();
                             ex += s1.experts - s0.experts, cx += s1.cpu_experts - s0.cpu_experts;
                             sk += s1.skipped - s0.skipped, lane += s1.cpu_ms - s0.cpu_ms;
+                            own_n += s1.asked - s0.asked, own_v += s1.asked_vram - s0.asked_vram;
                         }
                         if (!m.logits(row) || row.size() < (size_t) T * (size_t) V) {
                             std::fprintf(stderr, "maya-ds4: no logits\n");
@@ -6613,11 +6615,12 @@ int main(int argc, char** argv) {
                 for (double x : text_kl) vt += (x - mt) * (x - mt);
                 const auto at_q = [&](double p) { return ks[(size_t) (p * (n - 1))]; };
                 std::printf("arm %zu %s: nll %.5f KL %.5f se %.5f p50 %.5f p90 %.4f p99 %.3f max %.2f TV %.4f top1 %.2f%% rows %zu texts %zu | "
-                            "%.2f ms/window of %d, lane %.2f ms, cpu %.2f%% skipped %.2f%%\n", a, arms[a].c_str(), an / n,
+                            "%.2f ms/window of %d, lane %.2f ms, cpu %.2f%% skipped %.2f%% own %.2f%% swaps %lld\n", a, arms[a].c_str(), an / n,
                             kl / n, nt > 1 ? std::sqrt(vt / (nt - 1) / nt) : 0.0, at_q(0.5), at_q(0.9), at_q(0.99), ks.back(),
                             tv / n, 100.0 * same / n, total, text_kl.size(), wins ? win_ms / (double) wins : 0.0, W,
                             wins ? lane / (double) wins : 0.0, ex ? 100.0 * (double) cx / (double) ex : 0.0,
-                            ex ? 100.0 * (double) sk / (double) ex : 0.0);
+                            ex ? 100.0 * (double) sk / (double) ex : 0.0, own_n ? 100.0 * (double) own_v / (double) own_n : 0.0,
+                            (long long) (m.stats().swaps - swaps0));
                 std::fflush(stdout);
             }
             return 0;

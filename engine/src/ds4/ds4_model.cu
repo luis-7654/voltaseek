@@ -1704,7 +1704,8 @@ struct Model::Impl {
     std::atomic<float> ram_skip_now{0.0f};   // (the window's, set by plan_window before its first request)
     // TLLX_LIVE_true_heat=1 (with a route prior): the expert exchange counts what the router asked for without the prior.
     // Counting the biased picks keeps VRAM's experts hot by the prior alone, and an expert it displaced never shows up
-    std::atomic<bool> true_heat{false};
+    // 2: only counted (Stats::asked: how many of the router's own picks VRAM holds), the heat as before
+    std::atomic<int> true_heat{0};
     // TLLX_LIVE_skip_mean (CHANGES THE ANSWERS, with MAYA_DS4_RAM_SKIP_W): a light RAM expert the CPU lane leaves out is
     // stood in for by its mean output so far instead of by nothing.  Bit 1: use the means, bit 2: learn them from the rows
     // the lane computes (every fourth request).  One float row an expert, touched as they are learned
@@ -3052,7 +3053,8 @@ struct Model::Impl {
         int late_part_new = -1;
         int defer_new = -1;
         int prior_from_new = route_prior_from0;
-        bool true_heat_new = false, prior_norm_new = false;
+        int true_heat_new = 0;
+        bool prior_norm_new = false;
         int skip_mean_new = 0;
         float solo_prior_new = -1.0f, solo_skip_new = -1.0f;
         int fuse_new[4] = {-1, -1, -1, -1};   // (kv_one, fin_fold, ar_post, late_post_on)
@@ -3202,7 +3204,7 @@ struct Model::Impl {
                 fuse_new[3] = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "DS4_MOE_LATE_PART") == 0 || std::strcmp(k, "MAYA_DS4_MOE_LATE_PART") == 0)
                 late_part_new = std::atoi(v) != 0 ? 1 : 0;
-            else if (std::strcmp(k, "TLLX_LIVE_true_heat") == 0) true_heat_new = std::atoi(v) != 0;
+            else if (std::strcmp(k, "TLLX_LIVE_true_heat") == 0) true_heat_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_prior_norm") == 0) prior_norm_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_skip_mean") == 0) skip_mean_new = std::max(0, std::min(3, std::atoi(v)));
             else if (std::strcmp(k, "MAYA_DS4_SOLO_ROUTE_PRIOR") == 0) solo_prior_new = std::max(0.0f, (float) std::atof(v));
@@ -3345,7 +3347,7 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: DS4_ROUTE_PRIOR_FROM=%d\n", prior_from_new);
         route_prior_from = prior_from_new;
         if (true_heat.exchange(true_heat_new) != true_heat_new)
-            std::fprintf(stderr, "ds4: TLLX_LIVE_true_heat=%d\n", int(true_heat_new));
+            std::fprintf(stderr, "ds4: TLLX_LIVE_true_heat=%d\n", true_heat_new);
         if (prior_norm != prior_norm_new) std::fprintf(stderr, "ds4: TLLX_LIVE_prior_norm=%d\n", int(prior_norm_new));
         prior_norm = prior_norm_new;
         if (solo_prior != solo_prior_new || solo_skip != solo_skip_new)
@@ -21902,10 +21904,14 @@ struct Model::Impl {
                 const bool rsk = skip_w > 0.0f && in_range;
                 int heavy = 0, cold = 0, heavy_cpu = 0;
                 const int asked = r.na[1] < 0 ? std::min(kPicks, -r.na[1]) : 0;   // (TLLX_LIVE_true_heat)
+                const bool by_asked = asked > 0 && true_heat.load(std::memory_order_relaxed) == 1;
                 for (int t = 0; t < T; ++t) {
                     for (int i = 0; i < asked; ++i) {
                         const int e = r.ahead[t][kAhead1 + i];
                         if (e < 0 || e >= l.n_exp) continue;
+                        ++st.asked;
+                        st.asked_vram += l.slot[(size_t) e] >= 0;
+                        if (!by_asked) continue;
                         l.heat[(size_t) e] += 1.0f;
                         if (l.slot[(size_t) e] < 0) l.cpu_hits.push_back(e);
                     }
@@ -21935,7 +21941,7 @@ struct Model::Impl {
                         const int e = r.ids[t][i];
                         if (e < 0 || e >= l.n_exp) continue;
                         ++pr[e];
-                        if (asked == 0) l.heat[(size_t) e] += 1.0f;
+                        if (!by_asked) l.heat[(size_t) e] += 1.0f;
                         if (fl != nullptr) {
                             ++st.ahead_picks;
                             st.ahead_hit_k += fl[e] & 1;
@@ -31667,7 +31673,8 @@ struct Model::Impl {
         for (auto& b : gwins)   // (w9host: a bucket a pipelined fill refused - its last launches long synced now)
             if (b.stale) drop_graph(b);
         // (DS4_MULTI_PIPE: three or more conversations - the key names two - and DS4_MULTI_GRAPHS=0: eager split)
-        if (wp.nrow && (multi_graphs == ds4_multi_graphs::kEager || ds4_lane_pipe::runs(T, wp.rseq) > 2)) {
+        // (DS4_DECODE_FLOW: its pull's ring slot and seq move with every window, and its stream is no part of a graph)
+        if (wp.flow || (wp.nrow && (multi_graphs == ds4_multi_graphs::kEager || ds4_lane_pipe::runs(T, wp.rseq) > 2))) {
             lane_skip = true;
             ++st.multi_graph_skips;
             return nullptr;
@@ -33380,7 +33387,7 @@ struct Model::Impl {
                 }
                 // (TLLX_LIVE_true_heat: this layer's own picks without the prior, in the second guess's room; na < 0)
                 int own = prior_norm && !l.mtp ? 1 : 0;
-                if (publish && na[1] == 0 && !l.mtp && prior_for(l) > 0.0f && true_heat.load(std::memory_order_relaxed))
+                if (publish && na[1] == 0 && !l.mtp && prior_for(l) > 0.0f && true_heat.load(std::memory_order_relaxed) != 0)
                     own |= 2, na[1] = -l.k_exp;
                 route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
                               d.plan_ptr, publish ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,

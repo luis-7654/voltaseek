@@ -161,6 +161,7 @@ struct Stats {
     int64_t eg_cache_row_bytes = 0;                   // each cached row's payload bytes
     int64_t swaps = 0;                // experts the cache moved into VRAM
     int64_t skipped = 0;              // routed experts MAYA_DS4_DISK_SKIP_W left out (light, not in RAM)
+    int64_t asked = 0, asked_vram = 0;   // TLLX_LIVE_true_heat: the router's picks without the prior, those VRAM holds
     // (DS4_DECODE_FLOW) the CPU lane's experts the second GPU computed from their RAM copies: the halves that streamed,
     // the experts and their rows, the timed pulls and their time on the device; the split's costs now, ms a MB (the CPU
     // lane's, the pull's)
