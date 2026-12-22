@@ -15,6 +15,7 @@
 #include "ds4_iq_stats.hpp"
 #include "ds4_numa_quant.hpp"
 #include "ds4_lane_pipe.hpp"
+#include "ds4_near.hpp"
 #include "ds4_multi_graphs.hpp"
 #include "ds4_adaptive.hpp"
 #include "ds4_borrow.hpp"
@@ -2889,6 +2890,14 @@ struct Model::Impl {
     bool resp_dma = false;
     bool lane_combine_side = lane_flag("DS4_LANE_COMBINE_SIDE");
     bool multi_finish = lane_flag("DS4_MULTI_FINISH");
+    // TLLX_LIVE_wait_hw / DS4_WAIT_HW=1: with multi_finish GPU 0's side stream waits for the CPU lane's answer in hardware
+    // (cuStreamWaitValue32), not with a kernel that polls beside the other half's attention. The same bits.
+    bool wait_hw = lane_flag("DS4_WAIT_HW");
+    // TLLX_LIVE_side_prio / DS4_SIDE_PRIO=1: that side stream at the layers' stream priority, not the default one below it.
+    bool side_prio = lane_flag("DS4_SIDE_PRIO");
+    // MAYA_DS4_GPU_NEAR (ds4_near::Bits, read once): what lies on the NUMA node of the GPU that reads it.
+    const int gpu_near = ds4_near::bits(ds4_env("DS4_GPU_NEAR"));
+    int near_node(int bit, int dev_id) const { return gpu_near & bit ? gpu_numa_node(dev_id) : -1; }
 
     // On the device's current context. Only DMA needs extra storage. A failed live enable
     // leaves no partial set of events for the next request to reuse.
@@ -2897,9 +2906,15 @@ struct Model::Impl {
         for (auto& e : d.dma_done) if (e) { cudaEventDestroy(e); e = nullptr; }
         if (d.dma_st) { cudaStreamDestroy(d.dma_st); d.dma_st = nullptr; }
     }
-    static bool response_stream(Dev& d) {
+    bool response_stream(Dev& d) const {
         if (d.dma_st) return true;
-        if (cudaStreamCreateWithFlags(&d.dma_st, cudaStreamNonBlocking) != cudaSuccess) return false;
+        const ds4_near::Scope near_gpu(near_node(ds4_near::Context, d.id));
+        int prio = 0;
+        if (side_prio && cudaStreamGetPriority(d.st, &prio) != cudaSuccess) {
+            (void) cudaGetLastError();
+            prio = 0;
+        }
+        if (cudaStreamCreateWithPriority(&d.dma_st, cudaStreamNonBlocking, prio) != cudaSuccess) return false;
         for (int h = 0; h < 2; ++h) {
             if (cudaEventCreateWithFlags(&d.dma_post[h], cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&d.dma_done[h], cudaEventDisableTiming) != cudaSuccess) {
@@ -3005,6 +3020,8 @@ struct Model::Impl {
         bool reuse_new = lane_flag("DS4_SOLO_GRAPH_REUSE");
         bool hot_solo_new = lane_flag("DS4_SOLO_GRAPH_HOT");
         bool multi_finish_new = lane_flag("DS4_MULTI_FINISH");
+        bool wait_hw_new = lane_flag("DS4_WAIT_HW");
+        bool side_prio_new = lane_flag("DS4_SIDE_PRIO");
         bool multi_balance_new = lane_flag("DS4_MULTI_BALANCE");
         bool pipe_attn_new = lane_flag("DS4_MULTI_PIPE_ATTN");
         int sx_new = 0;         // (TLLX_LIVE_shared_side)
@@ -3174,6 +3191,8 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_skip_join") == 0) skip_join_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_skip_size") == 0) skip_size_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_gpu_trace") == 0) trace_every = ds4_trace::interval(v);
+            else if (std::strcmp(k, "TLLX_LIVE_wait_hw") == 0) wait_hw_new = enabled_n8(v);
+            else if (std::strcmp(k, "TLLX_LIVE_side_prio") == 0) side_prio_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_moe_skinny") == 0)
                 skinny_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
             else if (std::strcmp(k, "TLLX_LIVE_index_tile128") == 0)
@@ -3379,6 +3398,21 @@ struct Model::Impl {
         }
         if (sparse_v2 != sv2_new) std::fprintf(stderr, "ds4: TLLX_LIVE_sparse_v2=%d\n", int(sv2_new));
         sparse_v2 = sv2_new;       // (w7sparse; the decode graphs recapture by live_tune_gen)
+        if (wait_hw != wait_hw_new) std::fprintf(stderr, "ds4: TLLX_LIVE_wait_hw=%d\n", int(wait_hw_new));
+        wait_hw = wait_hw_new;
+        if (side_prio != side_prio_new) {   // (between requests: the streams are idle, and are made again below)
+            int cur = 0;
+            (void) cudaGetDevice(&cur);
+            for (Dev& d : devs)
+                if (d.dma_st && !resp_dma) {
+                    (void) cudaSetDevice(d.id);
+                    (void) cudaStreamSynchronize(d.dma_st);
+                    drop_response_stream(d);
+                }
+            (void) cudaSetDevice(cur);
+            std::fprintf(stderr, "ds4: TLLX_LIVE_side_prio=%d\n", int(side_prio_new));
+        }
+        side_prio = side_prio_new;
         if (combine_new && pk.gguf && devs.size() == 2 && groups.size() == 1) {
             Dev& lead = devs[(size_t) groups[0].mem[0]];
             if (!lead.dma_st) {
@@ -4638,6 +4672,12 @@ struct Model::Impl {
         }
         if (!helper_keep)
             for (void* p : host_allocs) cudaFreeHost(p);
+#if defined(__linux__)
+        for (const auto& [p, bytes] : near_maps) {
+            (void) cudaHostUnregister(p);
+            munmap(p, bytes);
+        }
+#endif
         for (Layer& l : L)
             for (uint8_t* b : l.host)
                 if (b != nullptr) {
@@ -4780,6 +4820,50 @@ struct Model::Impl {
         p = (T*) v;
         return true;
     }
+    // (MAYA_DS4_GPU_NEAR=4) hmap for a pair's rows or progress words, n values a member: member m's lie on the node of
+    // the other member's GPU, which reads them - a store across the sockets is posted, a load waits for its answer.
+    // false: nothing made, the caller takes hmap's
+    template <class T>
+    bool near_map(const Group& G, T*& p, size_t n) {
+#if defined(__linux__) && !defined(MAYA_USE_HIP)
+        const size_t half = n * sizeof(T);
+        if (G.mem.size() != 2 || half == 0 || half % 4096 != 0 || std::getenv("DS4_AR_P2P") != nullptr) return false;
+        const int node[2] = {near_node(ds4_near::Reduce, devs[(size_t) G.mem[1]].id),
+                             near_node(ds4_near::Reduce, devs[(size_t) G.mem[0]].id)};
+        if (node[0] < 0 || node[1] < 0) return false;
+        void* v = mmap(nullptr, 2 * half, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (v == MAP_FAILED) return false;
+        for (int m = 0; m < 2; ++m) {
+            const ds4_near::Scope at(node[m]);
+            std::memset((char*) v + (size_t) m * half, 0, half);   // (the first touch places it)
+        }
+        int cur = 0;
+        (void) cudaGetDevice(&cur);
+        const bool pinned = cudaHostRegister(v, 2 * half, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess;
+        bool ok = pinned;
+        for (int m : G.mem) {   // (one address for the host and every device, as hmap's)
+            void* dv = nullptr;
+            ok = ok && cudaSetDevice(devs[(size_t) m].id) == cudaSuccess &&
+                 cudaHostGetDevicePointer(&dv, v, 0) == cudaSuccess && dv == v;
+        }
+        (void) cudaSetDevice(cur);
+        if (!ok) {
+            (void) cudaGetLastError();
+            if (pinned) (void) cudaHostUnregister(v);
+            munmap(v, 2 * half);
+            std::fprintf(stderr, "ds4: MAYA_DS4_GPU_NEAR=4: no registered memory for the all-reduce - left where it was\n");
+            return false;
+        }
+        near_maps.push_back({v, 2 * half});
+        host_pinned_bytes += 2 * half;
+        p = (T*) v;
+        return true;
+#else
+        (void) G, (void) p, (void) n;
+        return false;
+#endif
+    }
+    std::vector<std::pair<void*, size_t>> near_maps;
     // DS4_AR_P2P=1 (groups of up to 4): a group's all-reduce buffers and flags in the memory of its first member's GPU,
     // the other members reaching it by peer access (the drivers' P2P: the host-mapped rows were a round trip through RAM),
     // zeroed.  Falls back to host-mapped memory where a pair cannot reach each other and where a member's BAR1 is small
@@ -5932,6 +6016,12 @@ struct Model::Impl {
         for (size_t i = 0; i < ids.size(); ++i) {
             Dev& d = devs[i];
             d.id = ids[i];
+            // (MAYA_DS4_GPU_NEAR=1: the context below is made, and with it the driver's command and semaphore memory)
+            const ds4_near::Scope near_gpu(near_node(ds4_near::Context, d.id));
+            if (gpu_near & ds4_near::Context)
+                std::fprintf(stderr, "ds4: MAYA_DS4_GPU_NEAR: CUDA%d's context on node %d (thread %s, memory %s)\n", d.id,
+                             gpu_numa_node(d.id), near_gpu.moved() ? "moved" : "stayed",
+                             near_gpu.prefers() ? "preferred there" : "by the default policy");
             CK(cudaSetDevice(d.id));
             // the layers' streams at the device's greatest priority: the expert cache's and the prompt path's other
             // streams (the least, the default) never hold a multiprocessor a layer's kernel could take.
@@ -6993,7 +7083,8 @@ struct Model::Impl {
             G.ar.nm = (int) G.mem.size();
             G.ar.slots = 4;
             G.ar.stride = (size_t) kWin * g.dim;
-            if (G.ar.nm > 1 && (!gmap(G, G.ar.data, (size_t) G.ar.nm * G.ar.slots * G.ar.stride, err) ||
+            if (G.ar.nm > 1 && ((!near_map(G, G.ar.data, (size_t) G.ar.slots * G.ar.stride) &&
+                                 !gmap(G, G.ar.data, (size_t) G.ar.nm * G.ar.slots * G.ar.stride, err)) ||
                                 !gmap(G, G.ar.flags, (size_t) G.ar.nm * G.ar.slots * 32, err)))
                 return false;
             // three members or more: the reduce-scatter's sums and its per-block flags (allreduce)
@@ -7042,7 +7133,9 @@ struct Model::Impl {
             // in member order, so the members' copies stay equal; half the bytes over host-mapped rows).  Its own
             // progress words: G.arb was copied from G.ar before, so it shares none of them
             if (G.ar.nm == 2 && ar2_decode() > 0) {
-                if (!gmap(G, G.ar.pflags, (size_t) G.ar.nm * G.ar.slots * kAr2Blocks * 16, err)) return false;
+                if (!near_map(G, G.ar.pflags, (size_t) G.ar.slots * kAr2Blocks * 16) &&
+                    !gmap(G, G.ar.pflags, (size_t) G.ar.nm * G.ar.slots * kAr2Blocks * 16, err))
+                    return false;
                 G.ar.ar2 = ar2_decode();
             }
         }
@@ -7614,6 +7707,10 @@ struct Model::Impl {
         }
         {
             void* m = nullptr;
+            // (MAYA_DS4_GPU_NEAR=2: the member that waits for the answers reads them on its own node. Only the memory:
+            //  the threads started below take this thread's CPUs as they are)
+            auto near_lead = std::make_unique<ds4_near::Scope>(
+                groups.empty() ? -1 : near_node(ds4_near::Mailbox, devs[(size_t) groups[0].mem[0]].id));
             if (rh_lead) {
                 if (!rh_reqs(err)) return false;
             } else {
@@ -7647,6 +7744,7 @@ struct Model::Impl {
             if (!hmap(lane_done, 32, err)) return false;
             std::memset((void*) reqs, 0, sizeof(Req) * kRing);
             std::memset((void*) resps, 0, sizeof(Resp) * kRing);
+            near_lead.reset();
             for (auto& x : layer_of) x.store({-1, 0});
             ahead_fl.assign(L.size() * 1024, 0);
             ahead_rank.assign(L.size() * 1024, 0);
@@ -7721,6 +7819,10 @@ struct Model::Impl {
             for (size_t di = 0; di < devs.size(); ++di) {
                 workers.push_back(std::make_unique<Worker>());
                 workers.back()->start();
+                if (const int node = near_node(ds4_near::Context, devs[di].id); node >= 0) {
+                    workers.back()->submit([node] { (void) ds4_near::stay(node); });
+                    workers.back()->wait();
+                }
             }
         if (cp_pin_last()) cp_pin();   // (#589: after every pinned buffer above, before the paths are timed)
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
@@ -31530,7 +31632,7 @@ struct Model::Impl {
             }
             if (early) {
                 gg::win_combine(pa, d.dma_st, tr ? tr->half(il, side)[ds4_trace::Ready] : nullptr,
-                                tr ? &tr->valid : nullptr);
+                                tr ? &tr->valid : nullptr, wait_hw);
             }
             if (wp.multi_finish) {
                 if (tr) tr->mark(tr->half(il, side)[ds4_trace::Combined], d.dma_st);
