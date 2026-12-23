@@ -2771,6 +2771,8 @@ struct Model::Impl {
         bool lp_skip = false;       // DS4_PP_LASTPICK_SKIP: no last_picks copy where warm_after never reads them
         int ar_slab_blocks = 0;     // DS4_AR_SLAB2_BLOCKS: AR_SLAB2's summing kernel in at most this many blocks (0: 64)
         bool x_rows = false;        // DS4_FLOW_X_ROWS: a hybrid layer's lane input only the rows its thin experts read
+        bool pp_ar_post = false;    // DS4_PP_AR_POST: fuse hc_post_inplace into ar2_kernel on prompt chunks (H==4, exact)
+        int pp_ar2 = 0;             // DS4_PP_AR2: 0 keep startup DS4_AR2, 1 FP32 wire, 2 FP16 wire on prompt chunks
     } w4;
     // (w4pre) a switch's value: the live-tune file's line (Model::live_knob's map), else the environment, else def
     double w4_knob(const char* name, double def) const {
@@ -2831,6 +2833,8 @@ struct Model::Impl {
         w.lp_skip = w4_knob("DS4_PP_LASTPICK_SKIP", 0) != 0;
         w.ar_slab_blocks = std::max(0, std::min(64, (int) w4_knob("DS4_AR_SLAB2_BLOCKS", 0)));
         w.x_rows = w4_knob("DS4_FLOW_X_ROWS", 0) != 0;
+        w.pp_ar_post = w4_knob("DS4_PP_AR_POST", 0) != 0;
+        w.pp_ar2 = std::max(0, std::min(2, (int) w4_knob("DS4_PP_AR2", 0)));
         set_v7_wsync(w.v7_wsync);   // (before the run's devices start: every launch of this run alike)
         const std::string ls = w4_str("DS4_W4_LINK_GBS");
         for (size_t di = 0; di < 8; ++di) w.link_gbs[di] = di < link_meas.size() ? link_meas[di] / 1e9 : 0.0;
@@ -2872,6 +2876,9 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4 w4: DS4_AR_SLAB2=1 - two members' attention all-reduce slab by slab beside the next "
                                  "slab's compute (exact: the same element-wise sums), at most %d blocks\n",
                          w.ar_slab_blocks > 0 ? w.ar_slab_blocks : 64);
+        if ((!w4_said || w4_gen != live_tune_gen) && (w.pp_ar_post || w.pp_ar2 > 0))
+            std::fprintf(stderr, "ds4 w4: DS4_PP_AR_POST=%d DS4_PP_AR2=%d (0: startup ar2)\n",
+                         (int) w.pp_ar_post, w.pp_ar2);
         if ((!w4_said || w4_gen != live_tune_gen) && w.pf_mb > 0)
             std::fprintf(stderr, "ds4 pf: DS4_PF_CACHE=%g MB max=%d min_rows=%g (0: 3 x DS4_FLOW_CPU_MAX_TOKS) min_t=%d "
                                  "recent=%g%s\n",
@@ -3002,15 +3009,12 @@ struct Model::Impl {
     std::atomic<bool> lane_tail{false};   // (TLLX_LIVE_lane_tail=1: a call's last expert in shrinking bands, ds4_lane_bands.hpp)
     bool combine_vec = false;             // (TLLX_LIVE_combine_vec=1: float4 mx_combine and route_publish/route_pair)
     bool combine_vec_ok = false;
-    bool combine_peer = false;            // (TLLX_LIVE_combine_peer=1: move split wait + cpu_part combine to rank 1)
     bool eg_early = false;                // (TLLX_LIVE_eg_early=1: prefetch token 0 Engram rows before drafting)
     bool mk_sample = false;               // (TLLX_LIVE_mk_sample=1: sharded Markov head + top-k merge for sampled drafting)
     bool mk_sample_ok = false;
-    int live_hc_msn = 0;                  // (TLLX_LIVE_hc_msn=1|2: live hc_msn + q8_planes + swiglu_q8 planes; 2: share fn across T)
-    int live_hc_msn_ok = 0;               // bit 0: mode 1 verified, bit 1: mode 2 verified
+    bool live_hc_msn = false;             // (TLLX_LIVE_hc_msn=1: live hc_msn + q8_planes + swiglu_q8 planes)
+    bool live_hc_msn_ok = false;
     int router_fast = 0;                  // (TLLX_LIVE_router_fast=1|2: 1=DS4_ROUTER_ROWS=2, 2=+DS4_X_EARLY solo & multi)
-    bool iq1_ldg = false;                 // (TLLX_LIVE_iq1_ldg=1: IQ1_S codebook via __ldg in decode + prefill)
-    bool iq1_rp4 = false;                 // (TLLX_LIVE_iq1_rp4=1: IQ1_S RP=4 in decode)
     std::vector<std::vector<int>> lane_pinned;   // (w10lane) each lane pool's workers' CPUs (part 0: and svc)
     std::vector<int> reader_free_taken;          // (w10lane) the free CPUs already given to a device's readers
     uint32_t live_tune_gen = 0;
@@ -3126,13 +3130,10 @@ struct Model::Impl {
         bool launch_new = false;                                    // (TLLX_LIVE_launch_free)
         int read_spin_new = 0;                                      // (TLLX_LIVE_read_spin)
         bool combine_vec_new = false;                               // (TLLX_LIVE_combine_vec)
-        bool combine_peer_new = false;                              // (TLLX_LIVE_combine_peer)
         bool eg_early_new = false;                                  // (TLLX_LIVE_eg_early)
         bool mk_sample_new = false;                                 // (TLLX_LIVE_mk_sample)
-        int hc_msn_new = 0;                                         // (TLLX_LIVE_hc_msn=0|1|2)
+        bool hc_msn_new = false;                                    // (TLLX_LIVE_hc_msn=0|1)
         int router_fast_new = 0;                                    // (TLLX_LIVE_router_fast=0|1|2)
-        bool iq1_ldg_new = false;                                   // (TLLX_LIVE_iq1_ldg=0|1)
-        bool iq1_rp4_new = false;                                   // (TLLX_LIVE_iq1_rp4=0|1)
         int pause_new = 1;                                                          // (w10lane: lane_pause)
         int skip_auto_new = 0;
         bool skip_join_new = false, skip_size_new = false;
@@ -3342,13 +3343,10 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_launch_free") == 0) launch_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_read_spin") == 0) read_spin_new = std::max(0, std::min(20000, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_combine_vec") == 0) combine_vec_new = v[0] == '1';
-            else if (std::strcmp(k, "TLLX_LIVE_combine_peer") == 0) combine_peer_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_eg_early") == 0) eg_early_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_mk_sample") == 0) mk_sample_new = v[0] == '1';
-            else if (std::strcmp(k, "TLLX_LIVE_hc_msn") == 0) hc_msn_new = std::max(0, std::min(2, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_hc_msn") == 0) hc_msn_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_router_fast") == 0) router_fast_new = std::max(0, std::min(2, std::atoi(v)));
-            else if (std::strcmp(k, "TLLX_LIVE_iq1_ldg") == 0) iq1_ldg_new = v[0] == '1';
-            else if (std::strcmp(k, "TLLX_LIVE_iq1_rp4") == 0) iq1_rp4_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_lane_pause") == 0)   // (w10lane: pauses an idle poll, 1 as before)
                 pause_new = std::max(1, std::min(256, std::atoi(v)));
             else if (std::strcmp(k, "DS4_IQ_STATS_EVERY") == 0) {
@@ -3507,9 +3505,6 @@ struct Model::Impl {
         combine_vec = combine_vec_new;
         gg::combine_vec_set(combine_vec);
         route_vec_set(combine_vec);
-        if (combine_peer != combine_peer_new)
-            std::fprintf(stderr, "ds4: TLLX_LIVE_combine_peer=%d\n", (int) combine_peer_new);
-        combine_peer = combine_peer_new;
         if (eg_early != eg_early_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_eg_early=%d\n", (int) eg_early_new);
         eg_early = eg_early_new;
@@ -3526,41 +3521,30 @@ struct Model::Impl {
         if (mk_sample != mk_sample_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_mk_sample=%d\n", (int) mk_sample_new);
         mk_sample = mk_sample_new;
-        if (hc_msn_new > 0) {
+        if (hc_msn_new) {
             const bool shape_ok = pk.gguf && g.hc == 4 && g.dim % 32 == 0 && g.dim <= 8 * 1024 && g.sinkhorn >= 1 &&
                                   (2 + g.hc) * g.hc <= 32 && !devs.empty() && devs[0].xq8 != nullptr;
             if (!shape_ok) {
-                std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=%d refused: shape or buffers ineligible\n", hc_msn_new);
-                hc_msn_new = 0;
-            } else {
-                const int bit = 1 << (hc_msn_new - 1);
-                if ((live_hc_msn_ok & bit) == 0) {
-                    std::string he;
-                    if (hc_msn_live_check(he, hc_msn_new >= 2)) {
-                        live_hc_msn_ok |= bit;
-                        std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=%d: hc_msn + q8_planes bits verified\n", hc_msn_new);
-                    } else {
-                        std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=%d refused: %s\n", hc_msn_new, he.c_str());
-                        hc_msn_new = 0;
-                    }
+                std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=1 refused: shape or buffers ineligible\n");
+                hc_msn_new = false;
+            } else if (!live_hc_msn_ok) {
+                std::string he;
+                if (hc_msn_live_check(he)) {
+                    live_hc_msn_ok = true;
+                    std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=1: hc_msn + q8_planes bits verified\n");
+                } else {
+                    std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=1 refused: %s\n", he.c_str());
+                    hc_msn_new = false;
                 }
             }
         }
         if (live_hc_msn != hc_msn_new)
-            std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=%d\n", hc_msn_new);
+            std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=%d\n", (int) hc_msn_new);
         live_hc_msn = hc_msn_new;
         if (router_fast != router_fast_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_router_fast=%d\n", router_fast_new);
         router_fast = router_fast_new;
         router_rows_set(router_fast > 0 ? 2 : -1);
-        if (iq1_ldg != iq1_ldg_new)
-            std::fprintf(stderr, "ds4: TLLX_LIVE_iq1_ldg=%d\n", (int) iq1_ldg_new);
-        iq1_ldg = iq1_ldg_new;
-        gg::iq::iq1_ldg_set(iq1_ldg ? 1 : 0);
-        if (iq1_rp4 != iq1_rp4_new)
-            std::fprintf(stderr, "ds4: TLLX_LIVE_iq1_rp4=%d\n", (int) iq1_rp4_new);
-        iq1_rp4 = iq1_rp4_new;
-        gg::iq::iq1_rp_set(iq1_rp4 ? 4 : 0);
         lane_small_ne.store(small_ne_new);
         lane_small_dn.store(small_dn_new);
         lane_small_gu.store(small_gu_new);
@@ -19723,7 +19707,7 @@ struct Model::Impl {
     // DS4_HC_MSN's check at load (no request yet): hc_msn against hc_mix + hc_split_pre_norm on T rows of random and
     // edge values - each device's first and last trunk layer, the attention's and the FFN's HC weights and norm -
     // every output byte for byte: the mixes, pre / post / comb, the pre copy (the FFN's), x (q / qd with hc_q8)
-    bool hc_msn_check(std::string& err, int T, bool share_fn = false) {
+    bool hc_msn_check(std::string& err, int T) {
         const int D = g.dim, H = g.hc, NM = (2 + H) * H;
         const std::string rows = " (" + std::to_string(T) + " rows)";
         const size_t i_lag = (size_t) T * H * D, n_in = i_lag + 8 * (size_t) T;   // h [T H D] | lag [T 8]
@@ -19815,7 +19799,6 @@ struct Model::Impl {
                         ma.n_mix = NM;
                         ma.mix_eps = g.eps;
                         ma.cnt = cnt;
-                        ma.share_fn = share_fn ? 1 : 0;
                         ma.f = args(f1);
                         hc_msn(ma, s, T);
                         ok = cudaGetLastError() == cudaSuccess &&
@@ -19856,11 +19839,10 @@ struct Model::Impl {
         }
         return true;
     }
-    // (TLLX_LIVE_hc_msn) on-GPU bit-exact self-check: verifies hc_msn (normal or share_fn) against hc_mix +
+    // (TLLX_LIVE_hc_msn) on-GPU bit-exact self-check: verifies hc_msn against hc_mix +
     // hc_split_pre_norm, plus q8_planes byte mapping in hc_msn and swiglu_q8 against q6r::x_index on every GPU
-    bool hc_msn_live_check(std::string& err, bool check_share) {
-        if (!hc_msn_check(err, check_share ? 5 : kWin, check_share)) return false;
-        if (check_share && !hc_msn_check(err, 3, true)) return false;
+    bool hc_msn_live_check(std::string& err) {
+        if (!hc_msn_check(err, kWin)) return false;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         const int T = 4, D = g.dim, H = g.hc, NM = (2 + H) * H;
         if (D % 256 != 0) return true;
@@ -19946,7 +19928,6 @@ struct Model::Impl {
                 ma.n_mix = NM;
                 ma.mix_eps = g.eps;
                 ma.cnt = cnt;
-                ma.share_fn = check_share ? 1 : 0;
                 ma.f = hc_args(l, false, mix, in, in + i_lag, x, q0, qd0, pre, post, comb, nullptr);
                 ma.f.q8_planes = 0;
                 hc_msn(ma, s, T);
@@ -24324,7 +24305,7 @@ struct Model::Impl {
         if (q8) {
             bool s2_pl = false;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-            s2_pl = live_hc_msn > 0 && T <= 16 && T != 12 && T != 13 && FF % 256 == 0 &&
+            s2_pl = live_hc_msn && T <= 16 && T != 12 && T != 13 && FF % 256 == 0 &&
                     l.s2.fmt == gg::kFmtGG && l.s2.gg_type == gg::iq::kQ6_KR &&
                     gg::q8_batch() && q6r::x_planes.on();
 #endif
@@ -26493,6 +26474,15 @@ struct Model::Impl {
         const int nm = L0.nm;
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ab = groups[(size_t) L0.grp].arb;
+        ArGroup ab_eff = ab;
+        if (w4.pp_ar2 > 0 && ab_eff.nm == 2 && ab_eff.pflags != nullptr) ab_eff.ar2 = w4.pp_ar2;
+        bool peer_ar_on = false;
+#if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+        peer_ar_on = groups[(size_t) d.grp].peer_arb_on;
+#endif
+        const bool can_pp_ar_post = w4.pp_ar_post && H == 4 && (d.abl_r == nullptr || abl_on.empty()) &&
+                                    ab_eff.nm == 2 && ab_eff.ar2 > 0 && ab_eff.pflags != nullptr &&
+                                    groups[(size_t) d.grp].hred == nullptr && !peer_ar_on;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         auto post = [&]() -> bool {
             static const bool flow_ar_dma = [] {
@@ -26500,16 +26490,27 @@ struct Model::Impl {
                 const char* wire = std::getenv("DS4_AR_F16");
                 return on != nullptr && std::atoi(on) != 0 && (wire == nullptr || std::atoi(wire) != 0);
             }();
+            bool ap = false;
             if (nm > 1) {
                 // The DMA helper uses the same FP16 sums; keep F32 and two-member reductions unchanged.
                 if (flow_ar_dma && nm > 2) chunk_allreduce(d, c, ab, mi, T * D, s);
-                else {
-                    if (nm > 1) dma_add(d.id, 3, (size_t) T * D * 4 * (size_t) (nm - 1));   // DS4_DSTEST_DMA_TRACE: peer/AR of
-                    allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
+                else if (can_pp_ar_post) {
+                    dma_add(d.id, 3, (size_t) T * D * (ab_eff.ar2 == 2 ? 2 : 4) * (size_t) (nm - 1));
+                    HcPost hp;
+                    hp.res = c.h;
+                    hp.post = c.f_post;
+                    hp.comb = c.f_comb;
+                    hp.dim = D;
+                    hp.hc = H;
+                    hp.out = c.h;
+                    ap = allreduce_post(c.acc, T * D, ab_eff, mi, ++c.arb_seq, d.xcnt, s, hp);
+                } else {
+                    if (nm > 1) dma_add(d.id, 3, (size_t) T * D * (ab_eff.ar2 == 2 ? 2 : 4) * (size_t) (nm - 1));   // DS4_DSTEST_DMA_TRACE: peer/AR of
+                    allreduce(c.acc, T * D, ab_eff, mi, ++c.arb_seq, d.xcnt, s);
                 }
             }
             ablate(d, c.acc, T, wp, s);
-            hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+            if (!ap) hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
             CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 3, true);
             kick(s);
@@ -26790,7 +26791,7 @@ struct Model::Impl {
                 CK(cudaMemsetAsync(c.acc + (size_t) a0 * D, 0, (size_t) na * D * sizeof(*c.acc), s));
                 CK(cudaEventRecord(c.ar_go, s));
                 CK(cudaStreamWaitEvent(c.ar_s, c.ar_go, 0));
-                chunk_allreduce_on(d, c, ab, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2);
+                chunk_allreduce_on(d, c, ab_eff, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2);
                 continue;
             }
             if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err, qb, a0 != 0)) return false;
@@ -26835,17 +26836,30 @@ struct Model::Impl {
             if (slab_ar) {
                 CK(cudaEventRecord(c.ar_go, s));
                 CK(cudaStreamWaitEvent(c.ar_s, c.ar_go, 0));
-                chunk_allreduce_on(d, c, ab, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2,
+                chunk_allreduce_on(d, c, ab_eff, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2,
                                    slab2 ? w4.ar_slab_blocks : 0);
             }
         }
+        bool ap_attn = false;
         if (slab_ar) {   // (the residual and the MoE after every slab's sum)
             CK(cudaEventRecord(c.ar_done, c.ar_s));
             CK(cudaStreamWaitEvent(s, c.ar_done, 0));
-        } else if (nm > 1)
-            chunk_allreduce(d, c, ab, mi, T * D, s);
+        } else if (nm > 1) {
+            if (can_pp_ar_post) {
+                dma_add(d.id, 3, (size_t) T * D * (ab_eff.ar2 == 2 ? 2 : 4) * (size_t) (nm - 1));
+                HcPost hp;
+                hp.res = c.h;
+                hp.post = c.a_post;
+                hp.comb = c.a_comb;
+                hp.dim = D;
+                hp.hc = H;
+                hp.out = c.h;
+                ap_attn = allreduce_post(c.acc, T * D, ab_eff, mi, ++c.arb_seq, d.xcnt, s, hp);
+            } else
+                chunk_allreduce(d, c, ab_eff, mi, T * D, s);
+        }
         ablate(d, c.acc, T, wp, s);
-        hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
+        if (!ap_attn) hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
         prof_mark(d, pp_prof ? 11 : 1, true);   // (DS4_PP_PROF: the attention's all-reduce and HC apart)
         kick(s);   // (the attention submitted while the host queues the routing)
         // the MoE
@@ -27131,9 +27145,23 @@ struct Model::Impl {
         if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
         if (hp_ran && !hp_join(d, c, T, err)) return false;
         if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
-        if (nm > 1) chunk_allreduce(d, c, ab, mi, T * D, s);
+        bool ap_fb = false;
+        if (nm > 1) {
+            if (can_pp_ar_post) {
+                dma_add(d.id, 3, (size_t) T * D * (ab_eff.ar2 == 2 ? 2 : 4) * (size_t) (nm - 1));
+                HcPost hp;
+                hp.res = c.h;
+                hp.post = c.f_post;
+                hp.comb = c.f_comb;
+                hp.dim = D;
+                hp.hc = H;
+                hp.out = c.h;
+                ap_fb = allreduce_post(c.acc, T * D, ab_eff, mi, ++c.arb_seq, d.xcnt, s, hp);
+            } else
+                chunk_allreduce(d, c, ab_eff, mi, T * D, s);
+        }
         ablate(d, c.acc, T, wp, s);
-        hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+        if (!ap_fb) hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
         if (acc_dump != nullptr) {
             std::vector<float> av((size_t) T * (size_t) D);
             CK(cudaStreamSynchronize(s));
@@ -33554,7 +33582,7 @@ struct Model::Impl {
         cudaStream_t s = f_only ? front->stream : d.st;
         const int nm = L0.nm;
         // (DS4_HC_FUSE / TLLX_LIVE_hc_msn: a decoded token's or window's mix, split, norm and Q8 in one launch on st)
-        const bool live_msn = live_hc_msn > 0 && pk.gguf && g.hc == 4 && g.dim % 32 == 0 && g.dim <= 8 * 1024 &&
+        const bool live_msn = live_hc_msn && pk.gguf && g.hc == 4 && g.dim % 32 == 0 && g.dim <= 8 * 1024 &&
                               g.sinkhorn >= 1 && (2 + g.hc) * g.hc <= 32 && d.xq8 != nullptr && d.xd8 != nullptr &&
                               !l.mtp && T <= kWin && !front;
         const bool fuse = live_msn || (hc_fuse && !l.mtp && (T == 1 || (hc_fuse_win && T <= kWin)));
@@ -33658,7 +33686,6 @@ struct Model::Impl {
             ma.n_mix = (2 + H) * H;
             ma.mix_eps = g.eps;
             ma.cnt = d.hc_cnt;   // (hc_mix_split's st counters: unused with fuse)
-            ma.share_fn = live_hc_msn >= 2 ? 1 : 0;
             ma.f = hc_args(l, false, d.mix, d.h, d.pre, d.x, d.xq8, d.xd8, d.a_pre, d.a_post, d.a_comb, nullptr);
             ma.f.q8_planes = attn_pl ? 1 : 0;
             hc_msn(ma, s, T);
@@ -33875,7 +33902,6 @@ struct Model::Impl {
             ma.n_mix = (2 + H) * H;
             ma.mix_eps = g.eps;
             ma.cnt = d.hc_cnt;
-            ma.share_fn = live_hc_msn >= 2 ? 1 : 0;
             ma.f = hc_args(l, true, d.mix, d.h, d.a_pre, d.x, ffn_do_q8 ? d.xq8 : nullptr,
                            ffn_do_q8 ? d.xd8 : nullptr, d.f_pre, d.f_post, d.f_comb, d.pre);
             ma.f.q8_planes = ffn_pl ? 1 : 0;
@@ -33939,10 +33965,6 @@ struct Model::Impl {
             const unsigned sq = half && half->row ? wp.seq_b[l.il] : wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0 && sq != 0;   // (sq 0: a host-free layer - no mailbox, no wait)
-            const bool peer_comb = combine_peer && half != nullptr && nm == 2 && !lane_picks && !rh_mir() &&
-                                   !helper_direct_on(l) && !moe_late_part() &&
-                                   prior_for(L0) == prior_for(member(L0, 1));
-            const bool comb_rank = sq != 0 && mi == (peer_comb ? 1 : 0);
             const bool publish = ds4_lane_pipe::publishes(
                 tp_balance, half != nullptr, mi, sq, !tp_balance || !half || prior_for(L0) == prior_for(member(L0, 1)));
             // Eligibility lives on the lead, but the next gate and bias must belong to this GPU.
@@ -34113,17 +34135,17 @@ struct Model::Impl {
                 wa.n_groups = d.n_groups;
                 wa.plan_ptr = d.plan_ptr;
                 wa.plan_w = d.rw;
-                wa.cpu_part = comb_rank && !late ? &resps[slot].part[0][0] : nullptr;
+                wa.cpu_part = lead && !late ? &resps[slot].part[0][0] : nullptr;
                 wa.cpu_stride = kMaxDim;
-                wa.cpu_flag = comb_rank && !late ? resps[slot].cpu : nullptr;
+                wa.cpu_flag = lead && !late ? resps[slot].cpu : nullptr;
                 if ((lead || lane_m) && lane_picks != nullptr) {
                     wa.cpu_picks = lane_pick_member(slot, mi);
                     wa.cpu_pick_stride = (size_t) D;
                     wa.cpu_pmask = resps[slot].pmask;
                 }
-                wa.wait_ptr = (comb_rank && !late) || lane_m ? &resps[slot].seq : nullptr;
+                wa.wait_ptr = (lead && !late) || lane_m ? &resps[slot].seq : nullptr;
                 wa.wait_val = sq;
-                wa.wait_late = comb_rank && !late ? &resps[slot].late : nullptr;
+                wa.wait_late = lead && !late ? &resps[slot].late : nullptr;
                 if (lead && helper_direct_on(l)) {   // (DS4_HELPER_DIRECT: wait directly on helper_flags, skip CPU bounce)
                     wa.wait_ptr = helper_flags + kRing + slot;
                     wa.wait_val = sq;

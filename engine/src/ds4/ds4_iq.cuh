@@ -182,9 +182,6 @@ void q6k_repack_tail_set(int value);
 /// rows a warp, 1 / 2 / 4) between requests - 0: the start's (the environment's, else the device's default)
 void tc_rm_set(int value);
 void mv_rpw_set(int value);
-/// (TLLX_LIVE_iq1_ldg / TLLX_LIVE_iq1_rp4) live switches for IQ1_S codebook __ldg and RP=4 (off by default)
-void iq1_ldg_set(int value);
-void iq1_rp_set(int value);
 
 /// GEMV jobs on such matrices (an expert's views on the host-routed path): y[c][r] = alpha (row r . x_c) + bias[r] for
 /// ncol activations, x as int8 rows (xq + c k, scales xd + c k / 32).

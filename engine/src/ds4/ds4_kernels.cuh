@@ -125,7 +125,6 @@ struct HcMsn {
     float mix_eps = 0.0f;
     unsigned* cnt = nullptr;
     HcFuse f;
-    int share_fn = 0;    // (TLLX_LIVE_hc_msn=2) 1: read fn once across T rows (2 <= T <= 8)
 };
 void hc_msn(const HcMsn& a, cudaStream_t s, int T);
 /// Abliteration: y[t] -= scale * r (r . y[t]) for each of the T rows (r unit length, [dim]).
