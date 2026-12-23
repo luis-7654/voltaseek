@@ -2157,11 +2157,15 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
     // At this point both the Q6_K_R layout and the solitary reader are
     // known. A disabled batch, different stride or other consumer keeps
     // its original rounding. In particular HC's ordinary Q8 never aliases.
-    if (planes && n == 1 && pre && pre->qb_planes && pre->q && pre->d &&
-        jobs[0].xf == pre->x && IJ[0].k == pre->k && IJ[0].ncol == pre->rows &&
-        (pre->rows == 1 || jobs[0].xf_cs == (size_t) pre->k)) {
-        IJ[0].xq = pre->q;
-        IJ[0].xd = pre->d;
+    if (planes && QR.n == 1 && nij > 0 && pre && pre->qb_planes && pre->q && pre->d &&
+        QR.J.j[0].x == pre->x && QR.J.j[0].k == pre->k && QR.J.j[0].rows == pre->rows &&
+        (pre->rows == 1 || QR.J.j[0].ldx == (size_t) pre->k)) {
+        for (int k = 0; k < nij; ++k) {
+            if (IJ[k].xq == QR.J.j[0].q) {
+                IJ[k].xq = pre->q;
+                IJ[k].xd = pre->d;
+            }
+        }
     } else {
         QR.flush(s, planes);
     }

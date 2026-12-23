@@ -3006,6 +3006,11 @@ struct Model::Impl {
     bool eg_early = false;                // (TLLX_LIVE_eg_early=1: prefetch token 0 Engram rows before drafting)
     bool mk_sample = false;               // (TLLX_LIVE_mk_sample=1: sharded Markov head + top-k merge for sampled drafting)
     bool mk_sample_ok = false;
+    int live_hc_msn = 0;                  // (TLLX_LIVE_hc_msn=1|2: live hc_msn + q8_planes + swiglu_q8 planes; 2: share fn across T)
+    int live_hc_msn_ok = 0;               // bit 0: mode 1 verified, bit 1: mode 2 verified
+    int router_fast = 0;                  // (TLLX_LIVE_router_fast=1|2: 1=DS4_ROUTER_ROWS=2, 2=+DS4_X_EARLY solo & multi)
+    bool iq1_ldg = false;                 // (TLLX_LIVE_iq1_ldg=1: IQ1_S codebook via __ldg in decode + prefill)
+    bool iq1_rp4 = false;                 // (TLLX_LIVE_iq1_rp4=1: IQ1_S RP=4 in decode)
     std::vector<std::vector<int>> lane_pinned;   // (w10lane) each lane pool's workers' CPUs (part 0: and svc)
     std::vector<int> reader_free_taken;          // (w10lane) the free CPUs already given to a device's readers
     uint32_t live_tune_gen = 0;
@@ -3124,6 +3129,10 @@ struct Model::Impl {
         bool combine_peer_new = false;                              // (TLLX_LIVE_combine_peer)
         bool eg_early_new = false;                                  // (TLLX_LIVE_eg_early)
         bool mk_sample_new = false;                                 // (TLLX_LIVE_mk_sample)
+        int hc_msn_new = 0;                                         // (TLLX_LIVE_hc_msn=0|1|2)
+        int router_fast_new = 0;                                    // (TLLX_LIVE_router_fast=0|1|2)
+        bool iq1_ldg_new = false;                                   // (TLLX_LIVE_iq1_ldg=0|1)
+        bool iq1_rp4_new = false;                                   // (TLLX_LIVE_iq1_rp4=0|1)
         int pause_new = 1;                                                          // (w10lane: lane_pause)
         int skip_auto_new = 0;
         bool skip_join_new = false, skip_size_new = false;
@@ -3336,6 +3345,10 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_combine_peer") == 0) combine_peer_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_eg_early") == 0) eg_early_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_mk_sample") == 0) mk_sample_new = v[0] == '1';
+            else if (std::strcmp(k, "TLLX_LIVE_hc_msn") == 0) hc_msn_new = std::max(0, std::min(2, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_router_fast") == 0) router_fast_new = std::max(0, std::min(2, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_iq1_ldg") == 0) iq1_ldg_new = v[0] == '1';
+            else if (std::strcmp(k, "TLLX_LIVE_iq1_rp4") == 0) iq1_rp4_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_lane_pause") == 0)   // (w10lane: pauses an idle poll, 1 as before)
                 pause_new = std::max(1, std::min(256, std::atoi(v)));
             else if (std::strcmp(k, "DS4_IQ_STATS_EVERY") == 0) {
@@ -3513,6 +3526,41 @@ struct Model::Impl {
         if (mk_sample != mk_sample_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_mk_sample=%d\n", (int) mk_sample_new);
         mk_sample = mk_sample_new;
+        if (hc_msn_new > 0) {
+            const bool shape_ok = pk.gguf && g.hc == 4 && g.dim % 32 == 0 && g.dim <= 8 * 1024 && g.sinkhorn >= 1 &&
+                                  (2 + g.hc) * g.hc <= 32 && !devs.empty() && devs[0].xq8 != nullptr;
+            if (!shape_ok) {
+                std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=%d refused: shape or buffers ineligible\n", hc_msn_new);
+                hc_msn_new = 0;
+            } else {
+                const int bit = 1 << (hc_msn_new - 1);
+                if ((live_hc_msn_ok & bit) == 0) {
+                    std::string he;
+                    if (hc_msn_live_check(he, hc_msn_new >= 2)) {
+                        live_hc_msn_ok |= bit;
+                        std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=%d: hc_msn + q8_planes bits verified\n", hc_msn_new);
+                    } else {
+                        std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=%d refused: %s\n", hc_msn_new, he.c_str());
+                        hc_msn_new = 0;
+                    }
+                }
+            }
+        }
+        if (live_hc_msn != hc_msn_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=%d\n", hc_msn_new);
+        live_hc_msn = hc_msn_new;
+        if (router_fast != router_fast_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_router_fast=%d\n", router_fast_new);
+        router_fast = router_fast_new;
+        router_rows_set(router_fast > 0 ? 2 : -1);
+        if (iq1_ldg != iq1_ldg_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_iq1_ldg=%d\n", (int) iq1_ldg_new);
+        iq1_ldg = iq1_ldg_new;
+        gg::iq::iq1_ldg_set(iq1_ldg ? 1 : 0);
+        if (iq1_rp4 != iq1_rp4_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_iq1_rp4=%d\n", (int) iq1_rp4_new);
+        iq1_rp4 = iq1_rp4_new;
+        gg::iq::iq1_rp_set(iq1_rp4 ? 4 : 0);
         lane_small_ne.store(small_ne_new);
         lane_small_dn.store(small_dn_new);
         lane_small_gu.store(small_gu_new);
@@ -7183,9 +7231,9 @@ struct Model::Impl {
                 return false;
             if ((decode_trim & 8) && g.n_mtp > 0 && !(hmap(d.dhand, dhand_bytes(), err) && hmap(d.dhand_flag, 8, err)))
                 return false;   // (hmap zeroes them: the flag starts below every sequence)
-            if (hc_fuse && hc_q8 &&   // (=2: a window's rows)
-                !(dalloc(d, d.xq8, (size_t) (hc_fuse_win ? kWin : 1) * D, err) &&
-                  dalloc(d, d.xd8, (size_t) (hc_fuse_win ? kWin : 1) * D / 32, err)))
+            if ((pk.gguf || (hc_fuse && hc_q8)) &&   // (=2 / TLLX_LIVE_hc_msn: a window's rows)
+                !(dalloc(d, d.xq8, (size_t) kWin * D, err) &&
+                  dalloc(d, d.xd8, (size_t) kWin * D / 32, err)))
                 return false;
             if (!g.eg_layers.empty()) {
                 const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
@@ -19675,7 +19723,7 @@ struct Model::Impl {
     // DS4_HC_MSN's check at load (no request yet): hc_msn against hc_mix + hc_split_pre_norm on T rows of random and
     // edge values - each device's first and last trunk layer, the attention's and the FFN's HC weights and norm -
     // every output byte for byte: the mixes, pre / post / comb, the pre copy (the FFN's), x (q / qd with hc_q8)
-    bool hc_msn_check(std::string& err, int T) {
+    bool hc_msn_check(std::string& err, int T, bool share_fn = false) {
         const int D = g.dim, H = g.hc, NM = (2 + H) * H;
         const std::string rows = " (" + std::to_string(T) + " rows)";
         const size_t i_lag = (size_t) T * H * D, n_in = i_lag + 8 * (size_t) T;   // h [T H D] | lag [T 8]
@@ -19767,6 +19815,7 @@ struct Model::Impl {
                         ma.n_mix = NM;
                         ma.mix_eps = g.eps;
                         ma.cnt = cnt;
+                        ma.share_fn = share_fn ? 1 : 0;
                         ma.f = args(f1);
                         hc_msn(ma, s, T);
                         ok = cudaGetLastError() == cudaSuccess &&
@@ -19805,6 +19854,158 @@ struct Model::Impl {
                                  "(DS4_HC_MSN)\n",
                          d.id, rows.c_str(), runs, first->il, last->il, hc_q8 ? ", q, qd" : "");
         }
+        return true;
+    }
+    // (TLLX_LIVE_hc_msn) on-GPU bit-exact self-check: verifies hc_msn (normal or share_fn) against hc_mix +
+    // hc_split_pre_norm, plus q8_planes byte mapping in hc_msn and swiglu_q8 against q6r::x_index on every GPU
+    bool hc_msn_live_check(std::string& err, bool check_share) {
+        if (!hc_msn_check(err, check_share ? 5 : kWin, check_share)) return false;
+        if (check_share && !hc_msn_check(err, 3, true)) return false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        const int T = 4, D = g.dim, H = g.hc, NM = (2 + H) * H;
+        if (D % 256 != 0) return true;
+        uint32_t st = 0x51a7c3d9u;
+        auto rnd = [&]() {
+            st = st * 1664525u + 1013904223u;
+            return (float) (int) (st % 2001u - 1000u) / 250.0f;
+        };
+        for (size_t di = 0; di < devs.size(); ++di) {
+            Dev& d = devs[di];
+            const Layer* lp = nullptr;
+            for (const Layer& l0 : L)
+                if (!l0.mtp)
+                    for (int m = 0; m < l0.nm; ++m)
+                        if (member(l0, m).dev == (int) di && lp == nullptr) lp = &member(l0, m);
+            if (lp == nullptr) continue;
+            const Layer& l = *lp;
+            const int FF = l.ffn;
+            if (cudaSetDevice(d.id) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "hc_msn_live_check: cudaSetDevice failed";
+                return false;
+            }
+            const cudaStream_t s = d.st;
+            const size_t i_lag = (size_t) T * H * D, n_in = i_lag + 8 * (size_t) T;
+            const size_t q_bytes = (size_t) T * D, qd_bytes = (size_t) T * (D / 32) * 4;
+            const size_t sw_n = (size_t) T * FF;
+            float *in = nullptr, *mix = nullptr, *pre = nullptr, *post = nullptr, *comb = nullptr, *x = nullptr, *qd0 = nullptr, *qd1 = nullptr;
+            int8_t *q0 = nullptr, *q1 = nullptr;
+            unsigned* cnt = nullptr;
+            float *sg = nullptr, *su = nullptr, *sh = nullptr, *sqd0 = nullptr, *sqd1 = nullptr;
+            int8_t *sq0 = nullptr, *sq1 = nullptr;
+            auto cleanup = [&]() {
+                if (in) cudaFree(in);
+                if (mix) cudaFree(mix);
+                if (pre) cudaFree(pre);
+                if (post) cudaFree(post);
+                if (comb) cudaFree(comb);
+                if (x) cudaFree(x);
+                if (q0) cudaFree(q0);
+                if (q1) cudaFree(q1);
+                if (qd0) cudaFree(qd0);
+                if (qd1) cudaFree(qd1);
+                if (cnt) cudaFree(cnt);
+                if (sg) cudaFree(sg);
+                if (su) cudaFree(su);
+                if (sh) cudaFree(sh);
+                if (sq0) cudaFree(sq0);
+                if (sq1) cudaFree(sq1);
+                if (sqd0) cudaFree(sqd0);
+                if (sqd1) cudaFree(sqd1);
+            };
+            bool ok = cudaMalloc(&in, n_in * 4) == cudaSuccess &&
+                      cudaMalloc(&mix, (size_t) T * 32 * 4) == cudaSuccess &&
+                      cudaMalloc(&pre, (size_t) T * 8 * 4) == cudaSuccess &&
+                      cudaMalloc(&post, (size_t) T * 8 * 4) == cudaSuccess &&
+                      cudaMalloc(&comb, (size_t) T * 64 * 4) == cudaSuccess &&
+                      cudaMalloc(&x, (size_t) T * D * 4) == cudaSuccess &&
+                      cudaMalloc(&q0, q_bytes) == cudaSuccess && cudaMalloc(&q1, q_bytes) == cudaSuccess &&
+                      cudaMalloc(&qd0, qd_bytes) == cudaSuccess && cudaMalloc(&qd1, qd_bytes) == cudaSuccess &&
+                      cudaMalloc(&cnt, (size_t) T * 4) == cudaSuccess &&
+                      cudaMalloc(&sg, sw_n * 4) == cudaSuccess && cudaMalloc(&su, sw_n * 4) == cudaSuccess &&
+                      cudaMalloc(&sh, sw_n * 4) == cudaSuccess &&
+                      cudaMalloc(&sq0, sw_n) == cudaSuccess && cudaMalloc(&sq1, sw_n) == cudaSuccess &&
+                      cudaMalloc(&sqd0, (sw_n / 32) * 4) == cudaSuccess && cudaMalloc(&sqd1, (sw_n / 32) * 4) == cudaSuccess;
+            if (!ok) {
+                (void) cudaGetLastError();
+                cleanup();
+                err = "hc_msn_live_check: alloc failed";
+                return false;
+            }
+            std::vector<float> hin(n_in), hsg(sw_n), hsu(sw_n);
+            for (float& v : hin) v = rnd();
+            for (float& v : hsg) v = rnd() * 2.0f;
+            for (float& v : hsu) v = rnd() * 2.0f;
+            ok = cudaMemcpyAsync(in, hin.data(), n_in * 4, cudaMemcpyHostToDevice, s) == cudaSuccess &&
+                 cudaMemsetAsync(cnt, 0, (size_t) T * 4, s) == cudaSuccess &&
+                 cudaMemsetAsync(q0, 0xA5, q_bytes, s) == cudaSuccess &&
+                 cudaMemsetAsync(q1, 0x5A, q_bytes, s) == cudaSuccess;
+            if (ok) {
+                HcMsn ma;
+                ma.fn = l.hca_fn;
+                ma.n_mix = NM;
+                ma.mix_eps = g.eps;
+                ma.cnt = cnt;
+                ma.share_fn = check_share ? 1 : 0;
+                ma.f = hc_args(l, false, mix, in, in + i_lag, x, q0, qd0, pre, post, comb, nullptr);
+                ma.f.q8_planes = 0;
+                hc_msn(ma, s, T);
+                ma.f.q = q1;
+                ma.f.qd = qd1;
+                ma.f.q8_planes = 1;
+                hc_msn(ma, s, T);
+                ok = cudaMemcpyAsync(sg, hsg.data(), sw_n * 4, cudaMemcpyHostToDevice, s) == cudaSuccess &&
+                     cudaMemcpyAsync(su, hsu.data(), sw_n * 4, cudaMemcpyHostToDevice, s) == cudaSuccess &&
+                     swiglu_q8(sg, su, (int) sw_n, g.lim, sh, sq0, sqd0, s, FF, 0) &&
+                     (FF % 256 != 0 || swiglu_q8(sg, su, (int) sw_n, g.lim, sh, sq1, sqd1, s, FF, 1)) &&
+                     cudaStreamSynchronize(s) == cudaSuccess;
+            }
+            std::vector<int8_t> hq0(q_bytes), hq1(q_bytes), hsq0(sw_n), hsq1(sw_n);
+            std::vector<float> hqd0(qd_bytes / 4), hqd1(qd_bytes / 4), hsqd0(sw_n / 32), hsqd1(sw_n / 32);
+            if (ok) {
+                ok = cudaMemcpy(hq0.data(), q0, q_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                     cudaMemcpy(hq1.data(), q1, q_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                     cudaMemcpy(hqd0.data(), qd0, qd_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                     cudaMemcpy(hqd1.data(), qd1, qd_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                     cudaMemcpy(hsq0.data(), sq0, sw_n, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                     cudaMemcpy(hsq1.data(), sq1, sw_n, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                     cudaMemcpy(hsqd0.data(), sqd0, (sw_n / 32) * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                     cudaMemcpy(hsqd1.data(), sqd1, (sw_n / 32) * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+            }
+            cleanup();
+            if (!ok) {
+                (void) cudaGetLastError();
+                err = "hc_msn_live_check: kernel/copy failed";
+                return false;
+            }
+            if (std::memcmp(hqd0.data(), hqd1.data(), qd_bytes) != 0) {
+                err = "hc_msn_live_check: qd differs";
+                return false;
+            }
+            for (int t = 0; t < T; ++t)
+                for (int e = 0; e < D; ++e) {
+                    const int at = q6r::x_index(D, e / 32, e & 31);
+                    if (hq1[(size_t) t * D + at] != hq0[(size_t) t * D + e]) {
+                        err = "hc_msn_live_check: hc_msn q8_planes mismatch";
+                        return false;
+                    }
+                }
+            if (FF % 256 == 0) {
+                if (std::memcmp(hsqd0.data(), hsqd1.data(), (sw_n / 32) * 4) != 0) {
+                    err = "hc_msn_live_check: swiglu_q8 qd differs";
+                    return false;
+                }
+                for (int t = 0; t < T; ++t)
+                    for (int e = 0; e < FF; ++e) {
+                        const int at = q6r::x_index(FF, e / 32, e & 31);
+                        if (hsq1[(size_t) t * FF + at] != hsq0[(size_t) t * FF + e]) {
+                            err = "hc_msn_live_check: swiglu_q8 q8_planes mismatch";
+                            return false;
+                        }
+                    }
+            }
+        }
+#endif
         return true;
     }
     bool hc_fuse_check(std::string& err, int T = 1, bool ffn_q8 = false) {
@@ -24121,7 +24322,13 @@ struct Model::Impl {
         const bool q8 = (decode_trim & 1) && FF % 32 == 0 && T <= kWin && d.shq8 != nullptr;
         gg::PreQ8 pq;
         if (q8) {
-            if (!swiglu_q8(d.sg, d.su, T * FF, g.lim, d.sh, d.shq8, d.shd8, s)) {
+            bool s2_pl = false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            s2_pl = live_hc_msn > 0 && T <= 16 && T != 12 && T != 13 && FF % 256 == 0 &&
+                    l.s2.fmt == gg::kFmtGG && l.s2.gg_type == gg::iq::kQ6_KR &&
+                    gg::q8_batch() && q6r::x_planes.on();
+#endif
+            if (!swiglu_q8(d.sg, d.su, T * FF, g.lim, d.sh, d.shq8, d.shd8, s, FF, s2_pl ? 1 : 0)) {
                 err = "DS4_DECODE_TRIM: swiglu_q8 refused";
                 return false;
             }
@@ -24130,6 +24337,7 @@ struct Model::Impl {
             pq.d = d.shd8;
             pq.k = FF;
             pq.rows = T;
+            pq.qb_planes = s2_pl;
         } else
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
         x3::MvJob j = job(l.s2, d.sh, d.sh_out, T, FF, g.dim);
@@ -33345,9 +33553,11 @@ struct Model::Impl {
         const bool f_only = front && front->only, f_skip = front && !front->only;
         cudaStream_t s = f_only ? front->stream : d.st;
         const int nm = L0.nm;
-        // (DS4_HC_FUSE: a decoded token's split and norm in one launch on st, so its mixes are not beside it; =2 a
-        // window's rows too)
-        const bool fuse = hc_fuse && !l.mtp && (T == 1 || (hc_fuse_win && T <= kWin));
+        // (DS4_HC_FUSE / TLLX_LIVE_hc_msn: a decoded token's or window's mix, split, norm and Q8 in one launch on st)
+        const bool live_msn = live_hc_msn > 0 && pk.gguf && g.hc == 4 && g.dim % 32 == 0 && g.dim <= 8 * 1024 &&
+                              g.sinkhorn >= 1 && (2 + g.hc) * g.hc <= 32 && d.xq8 != nullptr && d.xd8 != nullptr &&
+                              !l.mtp && T <= kWin && !front;
+        const bool fuse = live_msn || (hc_fuse && !l.mtp && (T == 1 || (hc_fuse_win && T <= kWin)));
         // A split fill journals launches, but must not submit copies,
         // alter compressor backups or record events before the TP barrier.
         const bool dry = half && graphs::t_mode == graphs::Mode::kFill;
@@ -33383,8 +33593,8 @@ struct Model::Impl {
         prof_mark(d, 0);
         if (!trace_sub(l, half, -1, s, true)) return false;   // (GPU trace: this half's attention parts from here)
         gg::PreQ8 xq8;
-        // (DS4_HC_MSN: the mix, split and norm below in one launch - fuse, so on st with no mix-split launch)
-        const bool msn = fuse && hc_msn_on && T <= kWin;
+        // (DS4_HC_MSN / TLLX_LIVE_hc_msn: the mix, split and norm below in one launch - fuse, so on st with no mix-split launch)
+        const bool msn = live_msn || (fuse && hc_msn_on && T <= kWin);
         if (!f_skip) {   // (MAYA_DS4_FRONT_SIDE: the front, here or on the side stream - the same launches)
         // Engram
         if (l.eg >= 0) {
@@ -33425,13 +33635,32 @@ struct Model::Impl {
             CK(cudaEventRecord(d.hc_go, s));
             CK(cudaStreamWaitEvent(d.st2, d.hc_go, 0));
         }
+        bool attn_pl = false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (live_msn && T <= 16 && T != 12 && T != 13 && D % 256 == 0 && gg::q8_batch() && q6r::x_planes.on()) {
+            x3::MvJob aj[4];
+            const int anj = attn_in_jobs(l, d.x, d.qr, d.kvr, d.ckr, d.cgr, T, aj);
+            bool any_q6r = false, ok_pl = true;
+            for (int k = 0; k < anj; ++k) {
+                const x3::Mat& m = *aj[k].m;
+                if (m.fmt == gg::kFmtQ8_0) ok_pl = false;
+                else if (m.fmt == gg::kFmtGG) {
+                    if (m.gg_type == gg::iq::kQ6_KR) any_q6r = true;
+                    else ok_pl = false;
+                }
+            }
+            attn_pl = ok_pl && any_q6r;
+        }
+#endif
         if (msn) {
             HcMsn ma;
             ma.fn = l.hca_fn;
             ma.n_mix = (2 + H) * H;
             ma.mix_eps = g.eps;
             ma.cnt = d.hc_cnt;   // (hc_mix_split's st counters: unused with fuse)
+            ma.share_fn = live_hc_msn >= 2 ? 1 : 0;
             ma.f = hc_args(l, false, d.mix, d.h, d.pre, d.x, d.xq8, d.xd8, d.a_pre, d.a_post, d.a_comb, nullptr);
+            ma.f.q8_planes = attn_pl ? 1 : 0;
             hc_msn(ma, s, T);
         } else if (ms)
             hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcc, l.hca_scale, l.hca_base, H,
@@ -33448,6 +33677,7 @@ struct Model::Impl {
             xq8.d = d.xd8;
             xq8.k = D;
             xq8.rows = T;
+            xq8.qb_planes = attn_pl;
         } else {
             if (!ms)
                 hc_split(d.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, d.a_pre, d.a_post, d.a_comb, hcs);
@@ -33632,14 +33862,23 @@ struct Model::Impl {
             CK(cudaEventRecord(d.hc_go, s));
             CK(cudaStreamWaitEvent(d.st2, d.hc_go, 0));
         }
-        if (msn) {   // (DS4_HC_MSN: the FFN's mix, split and norm in one launch)
+        bool ffn_pl = false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        ffn_pl = live_msn && T <= 16 && T != 12 && T != 13 && D % 256 == 0 && gg::q8_batch() && q6r::x_planes.on() &&
+                 l.s1.fmt == gg::kFmtGG && l.s1.gg_type == gg::iq::kQ6_KR &&
+                 l.s3.fmt == gg::kFmtGG && l.s3.gg_type == gg::iq::kQ6_KR;
+#endif
+        const bool ffn_do_q8 = live_msn || (hc_fuse_win && hc_q8);
+        if (msn) {   // (DS4_HC_MSN / TLLX_LIVE_hc_msn: the FFN's mix, split and norm in one launch)
             HcMsn ma;
             ma.fn = l.hcf_fn;
             ma.n_mix = (2 + H) * H;
             ma.mix_eps = g.eps;
             ma.cnt = d.hc_cnt;
-            ma.f = hc_args(l, true, d.mix, d.h, d.a_pre, d.x, hc_fuse_win && hc_q8 ? d.xq8 : nullptr,
-                           hc_fuse_win && hc_q8 ? d.xd8 : nullptr, d.f_pre, d.f_post, d.f_comb, d.pre);
+            ma.share_fn = live_hc_msn >= 2 ? 1 : 0;
+            ma.f = hc_args(l, true, d.mix, d.h, d.a_pre, d.x, ffn_do_q8 ? d.xq8 : nullptr,
+                           ffn_do_q8 ? d.xd8 : nullptr, d.f_pre, d.f_post, d.f_comb, d.pre);
+            ma.f.q8_planes = ffn_pl ? 1 : 0;
             hc_msn(ma, s, T);
         } else if (ms)
             hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcc, l.hcf_scale, l.hcf_base, H,
@@ -33649,8 +33888,8 @@ struct Model::Impl {
         if (msn) {   // (above)
         } else if (fuse)   // (d.pre's copy of f_pre now: nothing here reads d.pre before the layer's end)
             hc_split_pre_norm(
-                hc_args(l, true, d.mix, d.h, d.a_pre, d.x, hc_fuse_win && hc_q8 ? d.xq8 : nullptr,
-                        hc_fuse_win && hc_q8 ? d.xd8 : nullptr,
+                hc_args(l, true, d.mix, d.h, d.a_pre, d.x, ffn_do_q8 ? d.xq8 : nullptr,
+                        ffn_do_q8 ? d.xd8 : nullptr,
                         d.f_pre, d.f_post, d.f_comb, d.pre),
                 s, T);   // (=2: x rounded for the shared expert's w1 / w3 - xq8 now the FFN's)
         else {
@@ -33659,7 +33898,8 @@ struct Model::Impl {
             if (hs && !dry) CK(cudaEventRecord(d.hc_done, d.st2));
             hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
         }
-        const gg::PreQ8* ffn_q8 = fuse && hc_fuse_win && hc_q8 ? &xq8 : nullptr;   // (the shared expert's w1 / w3)
+        if (fuse && ffn_do_q8) xq8.qb_planes = ffn_pl;
+        const gg::PreQ8* ffn_q8 = fuse && ffn_do_q8 ? &xq8 : nullptr;   // (the shared expert's w1 / w3)
         if (wp.async) {
             // (TLLX_LIVE_shared_side=1|2: the shared expert on d.sx beside the rest - 1 from where it runs on st (after
             //  the routing's publish), 2 from the FFN's norm on (beside the router's GEMV too) - and joined into st
@@ -33746,8 +33986,9 @@ struct Model::Impl {
                 rp.pub_cnt = d.pub_cnt;   // (route_pair uses it only with DS4_PUB_FOLD=1)
             }
             if (route_fusable(l, nx1, m1, D)) {   // (a GEMV not gone in reaches no routing; a routing, no publish)
-                // (DS4_X_EARLY: x into the request by the GEMV launch's extra blocks; not MAYA_MIXED_HELPER's lead)
-                const bool xe = x_early && !rh_lead && wp.nrow == 0;
+                // (DS4_X_EARLY / TLLX_LIVE_router_fast=2: x into the request by the GEMV launch's extra blocks)
+                const bool xe = ((x_early && wp.nrow == 0) || (router_fast >= 2 && graphs::t_mode == graphs::Mode::kEager)) &&
+                                !rh_lead;
                 bool xc = false;
                 const bool gv = gemv_f32_pair(l.gate_w, l.n_exp, d.glog, nx1->gate_w, nx1->n_exp, d.glog_a, d.x, D, s, T,
                                               1024, xe ? &preq->x[0][0] : nullptr, xe ? (size_t) kMaxDim : 0, &xc);

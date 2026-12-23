@@ -650,7 +650,8 @@ __global__ void __launch_bounds__(1024) hc_split_pre_norm_kernel(const HcFuse a)
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
             const float sc = am / 127.0f;
-            q[e] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+            const int at = a.q8_planes ? q6r::x_index(dim, e / 32, e & 31) : e;
+            q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
             if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
         }
         return;
@@ -747,11 +748,21 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
                 ss += v * v;
             }
         const float inv = rsqrtf(block_sum(ss) / (float) dim + f.eps);
-        if (four && q == nullptr) {
+        if (four) {
 #pragma unroll
             for (int u = 0; u < 8; ++u) {
                 const int e = (int) threadIdx.x + u * (int) blockDim.x;
-                if (e < dim) x[e] = f.w != nullptr ? r[u] * inv * wn[u] : r[u];
+                if (e >= dim) continue;
+                const float v = f.w != nullptr ? r[u] * inv * wn[u] : r[u];
+                x[e] = v;
+                if (q == nullptr) continue;
+                float am = fabsf(v);
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                const float sc = am / 127.0f;
+                const int at = f.q8_planes ? q6r::x_index(dim, e / 32, e & 31) : e;
+                q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+                if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
             }
             return;
         }
@@ -764,7 +775,8 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
             const float sc = am / 127.0f;
-            q[e] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+            const int at = f.q8_planes ? q6r::x_index(dim, e / 32, e & 31) : e;
+            q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
             if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
         }
         return;
@@ -854,6 +866,197 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
     }
     const bool on = lane < 16;
     float c = on ? mx[8 + lane] * f.scale[2] + f.base[8 + lane] : -FLT_MAX;
+    auto row_sum = [&](float u) {
+        u += __shfl_xor_sync(0xffffffffu, u, 1);
+        return u + __shfl_xor_sync(0xffffffffu, u, 2);
+    };
+    auto col_sum = [&](float u) {
+        u += __shfl_xor_sync(0xffffffffu, u, 4);
+        return u + __shfl_xor_sync(0xffffffffu, u, 8);
+    };
+    float mm = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 1));
+    mm = fmaxf(mm, __shfl_xor_sync(0xffffffffu, mm, 2));
+    c = on ? expf(c - mm) : 0.0f;
+    c = c / row_sum(c) + eps;
+    c = on ? c : 0.0f;
+    c = c / (col_sum(c) + eps);
+    for (int it = 1; it < f.iters; ++it) {
+        c = c / (row_sum(c) + eps);
+        c = c / (col_sum(c) + eps);
+    }
+    if (on) comb[lane] = c;
+}
+
+// (TLLX_LIVE_hc_msn=2) hc_msn_kernel with fn read once across NT tokens (2 <= NT <= 8): grid (nmb + NT, 1) of 1024
+// threads. Blocks 0..nmb-1 run four 256-thread mix groups across all NT rows in hc_mix_value's exact k-order; the
+// last mix group runs all NT Sinkhorn splits in parallel on its warps 0..NT-1. Blocks nmb..nmb+NT-1 run the NT norm
+// blocks (same bits as hc_msn_kernel, including q8_planes).
+template <int NT>
+__global__ void __launch_bounds__(1024) hc_msn_rows_kernel(const HcMsn a) {
+    pdl_wait();
+    pdl_trigger();
+    const HcFuse& f = a.f;
+    const int dim = f.dim, hc = f.hc, hcdim = hc * dim;
+    const int nmb = (a.n_mix + 3) / 4;
+    if ((int) blockIdx.x >= nmb) {
+        const size_t t = (size_t) ((int) blockIdx.x - nmb);
+        const float* mix = f.mix + 8 * t;
+        const float* h = f.h + t * (size_t) hcdim;
+        float* x = f.x + t * (size_t) dim;
+        int8_t* q = f.q != nullptr ? f.q + t * (size_t) dim : nullptr;
+        float* qd = f.qd != nullptr ? f.qd + t * (size_t) (dim / 32) : nullptr;
+        float r[8];
+        float ss = 0.0f;
+        int n = 0;
+        const bool four = hc == 4 && dim <= 8 * (int) blockDim.x;
+        float wn[8];
+        if (four) {
+            float hv[8][4];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const int e = (int) threadIdx.x + u * (int) blockDim.x;
+                if (e < dim) {
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) hv[u][s] = h[(size_t) s * dim + e];
+                    wn[u] = f.w != nullptr ? f.w[e] : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < 8; ++u)
+                if ((int) threadIdx.x + u * (int) blockDim.x < dim) {
+                    float v = 0.0f;
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) v += mix[s] * hv[u][s];
+                    r[u] = v;
+                    ss += v * v;
+                }
+        } else
+            for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+                float v = 0.0f;
+                for (int s = 0; s < hc; ++s) v += mix[s] * h[(size_t) s * dim + e];
+                r[n] = v;
+                ss += v * v;
+            }
+        const float inv = rsqrtf(block_sum(ss) / (float) dim + f.eps);
+        if (four) {
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const int e = (int) threadIdx.x + u * (int) blockDim.x;
+                if (e >= dim) continue;
+                const float v = f.w != nullptr ? r[u] * inv * wn[u] : r[u];
+                x[e] = v;
+                if (q == nullptr) continue;
+                float am = fabsf(v);
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                const float sc = am / 127.0f;
+                const int at = f.q8_planes ? q6r::x_index(dim, e / 32, e & 31) : e;
+                q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+                if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
+            }
+            return;
+        }
+        n = 0;
+        for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+            const float v = f.w != nullptr ? r[n] * inv * f.w[e] : r[n];
+            x[e] = v;
+            if (q == nullptr) continue;
+            float am = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+            const float sc = am / 127.0f;
+            const int at = f.q8_planes ? q6r::x_index(dim, e / 32, e & 31) : e;
+            q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+            if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
+        }
+        return;
+    }
+    __shared__ float red[4][2][8];
+    __shared__ unsigned last[4];
+    __shared__ float mx[NT][32];
+    const int gq = threadIdx.x >> 8, st = threadIdx.x & 255, lane = threadIdx.x & 31, wg = st >> 5;
+    const int m = 4 * (int) blockIdx.x + gq;
+    float acc[NT], sq[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = sq[t] = 0.0f;
+    if (m < a.n_mix) {
+        const float* w = a.fn + (size_t) m * hcdim;
+        constexpr int kB = 4, kStep = kThreads * 4;
+        int k = st * 4;
+        for (; k + (kB - 1) * kStep < hcdim; k += kB * kStep) {
+            float4 wv[kB];
+#pragma unroll
+            for (int b = 0; b < kB; ++b) wv[b] = *(const float4*) (w + k + b * kStep);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float* xh = f.h + (size_t) t * hcdim + k;
+#pragma unroll
+                for (int b = 0; b < kB; ++b) {
+                    const float4 hv = *(const float4*) (xh + b * kStep);
+                    acc[t] += hv.x * wv[b].x + hv.y * wv[b].y + hv.z * wv[b].z + hv.w * wv[b].w;
+                    sq[t] += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+                }
+            }
+        }
+        for (; k < hcdim; k += kStep) {
+            const float4 wv = *(const float4*) (w + k);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4 hv = *(const float4*) (f.h + (size_t) t * hcdim + k);
+                acc[t] += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
+                sq[t] += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+            }
+        }
+    }
+    float* mixes = (float*) f.mixes;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float wa = warp_sum(acc[t]);
+        const float ws = warp_sum(sq[t]);
+        if (lane == 0) {
+            red[gq][0][wg] = wa;
+            red[gq][1][wg] = ws;
+        }
+        __syncthreads();
+        if (wg == 0) {
+            const float ua = warp_sum(lane < 8 ? red[gq][0][lane] : 0.0f);
+            const float us = warp_sum(lane < 8 ? red[gq][1][lane] : 0.0f);
+            if (lane == 0 && m < a.n_mix)
+                mixes[(size_t) t * 32 + m] = ua * rsqrtf(us / (float) hcdim + a.mix_eps);
+        }
+        __syncthreads();
+    }
+    if (st == 0) {
+        last[gq] = 0u;
+        if (m < a.n_mix) {
+            __threadfence();
+            last[gq] = atomicAdd(a.cnt, 1u) == (unsigned) a.n_mix - 1 ? 1u : 0u;
+        }
+    }
+    __syncthreads();
+    if (last[gq] == 0u || wg >= NT) return;
+    __threadfence();
+    const size_t t = (size_t) wg;
+    mx[wg][lane] = lane < a.n_mix ? ld_fresh(mixes + t * 32 + lane) : 0.0f;
+    __syncwarp();
+    if (wg == 0 && lane == 0) a.cnt[0] = 0u;
+    float* pre = f.pre + 8 * t;
+    float* post = f.post + 8 * t;
+    float* comb = f.comb + 64 * t;
+    float* pre_copy = f.pre_copy != nullptr ? f.pre_copy + 8 * t : nullptr;
+    const float eps = f.hc_eps;
+    float pv = 0.0f;
+    if (lane < hc) {
+        pv = 1.0f / (1.0f + expf(-(mx[wg][lane] * f.scale[0] + f.base[lane]))) + eps;
+        pre[lane] = pv;
+        post[lane] = 2.0f / (1.0f + expf(-(mx[wg][hc + lane] * f.scale[1] + f.base[hc + lane])));
+    }
+    if (pre_copy != nullptr && lane < 8) {
+        if (lane < hc) pre_copy[lane] = pv;
+        else ((uint32_t*) pre_copy)[lane] = ((const uint32_t*) pre)[lane];
+    }
+    const bool on = lane < 16;
+    float c = on ? mx[wg][8 + lane] * f.scale[2] + f.base[8 + lane] : -FLT_MAX;
     auto row_sum = [&](float u) {
         u += __shfl_xor_sync(0xffffffffu, u, 1);
         return u + __shfl_xor_sync(0xffffffffu, u, 2);
@@ -1360,7 +1563,8 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
 // array (blocks of kThreads from 0, n % 32 == 0: a warp all in or all past n).  The old kernel stays as it is:
 // decode_trim_check (ds4_model.cu) compares the two
 __global__ void swiglu_q8_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float lim,
-                                 float* __restrict__ h, int8_t* __restrict__ q, float* __restrict__ qd) {
+                                 float* __restrict__ h, int8_t* __restrict__ q, float* __restrict__ qd,
+                                 int row_len, int q8_planes) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float gv = g[i], uv = u[i];
@@ -1374,7 +1578,8 @@ __global__ void swiglu_q8_kernel(const float* __restrict__ g, const float* __res
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     const float sc = am / 127.0f;
-    q[i] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+    const int at = q8_planes ? (i / row_len) * row_len + q6r::x_index(row_len, (i % row_len) / 32, i & 31) : i;
+    q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
     if ((threadIdx.x & 31) == 0) qd[i / 32] = sc;
 }
 // (DS4_DECODE_TRIM 4) region blockIdx.y's 4-byte words, the grid's x blocks striding over them
@@ -5385,7 +5590,20 @@ void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T) {
     raw_launch(hc_split_pre_norm_kernel, dim3(2, (unsigned) std::max(1, T)), 1024, 0, s, a);
 }
 void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
-    if (T > 0) pdl_launch(hc_msn_kernel, dim3((a.n_mix + 3) / 4 + 1, T), 1024, 0, s, a);
+    if (T <= 0) return;
+    const int nmb = (a.n_mix + 3) / 4;
+    if (a.share_fn != 0 && T >= 2 && T <= 8) {
+        switch (T) {
+            case 2: pdl_launch(hc_msn_rows_kernel<2>, dim3(nmb + 2, 1), 1024, 0, s, a); return;
+            case 3: pdl_launch(hc_msn_rows_kernel<3>, dim3(nmb + 3, 1), 1024, 0, s, a); return;
+            case 4: pdl_launch(hc_msn_rows_kernel<4>, dim3(nmb + 4, 1), 1024, 0, s, a); return;
+            case 5: pdl_launch(hc_msn_rows_kernel<5>, dim3(nmb + 5, 1), 1024, 0, s, a); return;
+            case 6: pdl_launch(hc_msn_rows_kernel<6>, dim3(nmb + 6, 1), 1024, 0, s, a); return;
+            case 7: pdl_launch(hc_msn_rows_kernel<7>, dim3(nmb + 7, 1), 1024, 0, s, a); return;
+            case 8: pdl_launch(hc_msn_rows_kernel<8>, dim3(nmb + 8, 1), 1024, 0, s, a); return;
+        }
+    }
+    pdl_launch(hc_msn_kernel, dim3(nmb + 1, T), 1024, 0, s, a);
 }
 void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd, float* out, cudaStream_t s, int fmt) {
     if (T > 0) pdl_launch(engram_dequant_tok_kernel, T * cols, kThreads, 0, s, src, per, cols, hd, out, fmt);
@@ -5491,7 +5709,11 @@ void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, 
 
 // DS4_ROUTER_ROWS (upstream #1140): 1 (unset) the rows kernel for every T > 1, 2 a decode window's rows (T <= kWin) on
 // the one-token kernel, 0 the one-token kernel for every T - read once for gemv_f32_t and gemv_f32_pair_t
+static std::atomic<int> g_router_rows{-1};
+void router_rows_set(int v) { g_router_rows.store(v, std::memory_order_relaxed); }
 static int router_rows_env() {
+    const int lv = g_router_rows.load(std::memory_order_relaxed);
+    if (lv >= 0) return lv;
     static const int v = [] {
         const char* e = std::getenv("DS4_ROUTER_ROWS");
         return e != nullptr ? std::atoi(e) : 1;
@@ -5595,9 +5817,11 @@ void prompt_skip_singleton(int* idx, float* w, int T, int k, int n, const int* v
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s) {
     if (n > 0) pdl_launch(swiglu_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h);
 }
-bool swiglu_q8(const float* g, const float* u, int n, float lim, float* h, int8_t* q, float* qd, cudaStream_t s) {
+bool swiglu_q8(const float* g, const float* u, int n, float lim, float* h, int8_t* q, float* qd, cudaStream_t s,
+               int row_len, int q8_planes) {
     if (n % 32 != 0 || q == nullptr || qd == nullptr) return false;
-    if (n > 0) raw_launch(swiglu_q8_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h, q, qd);
+    if (q8_planes != 0 && (row_len <= 0 || row_len % 256 != 0 || n % row_len != 0)) return false;
+    if (n > 0) raw_launch(swiglu_q8_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h, q, qd, row_len, q8_planes);
     return true;
 }
 bool copy_regions(const CopyRegions& r, cudaStream_t s) {

@@ -109,6 +109,7 @@ struct HcFuse {
     float* x = nullptr;
     int8_t* q = nullptr;
     float* qd = nullptr;
+    int q8_planes = 0;   // (TLLX_LIVE_hc_msn) 1: store q in q6r::x_index planar layout for Q6_K_R
 };
 /// T rows (DS4_HC_FUSE=2: a decode window's): row t's at hc_split's / hc_pre_norm's / q8's strides - mixes + 32 t,
 /// pre / post / pre_copy + 8 t, comb + 64 t, h + hc dim t, mix + 8 t, x / q + dim t, qd + dim / 32 t
@@ -124,6 +125,7 @@ struct HcMsn {
     float mix_eps = 0.0f;
     unsigned* cnt = nullptr;
     HcFuse f;
+    int share_fn = 0;    // (TLLX_LIVE_hc_msn=2) 1: read fn once across T rows (2 <= T <= 8)
 };
 void hc_msn(const HcMsn& a, cudaStream_t s, int T);
 /// Abliteration: y[t] -= scale * r (r . y[t]) for each of the T rows (r unit length, [dim]).
@@ -163,6 +165,8 @@ void gemv_f32(GateW W, const float* x, int n, int k, int T, float* y, int ldy, c
 /// (DS4_X_EARLY) xdst: x's T rows also copied there (xpitch floats apart: the request's rows, host memory) by extra
 /// blocks of the same launch, beside the dots; *x_copied says whether this launch did (the one-token kernels' paths
 /// only: T 1, DS4_ROUTER_ROWS 2 or 0)
+/// (TLLX_LIVE_router_fast) live override for DS4_ROUTER_ROWS: -1 env default, 0/1/2 override
+void router_rows_set(int v);
 bool gemv_f32_pair(const float* W0, int n0, float* y0, const float* W1, int n1, float* y1, const float* x, int k,
                    cudaStream_t s, int T = 1, int ldy = 0, float* xdst = nullptr, size_t xpitch = 0,
                    bool* x_copied = nullptr);
@@ -205,7 +209,8 @@ void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStre
 /// (DS4_DECODE_TRIM 1) swiglu, its stored values also rounded to int8 as gguf mv rounds a Q8_0 job's input: q [n],
 /// qd [n / 32], 32-blocks of the flat array (rows of k values, k % 32 == 0, are rows of q k apart).  n % 32 == 0
 /// (false, nothing launched, otherwise)
-bool swiglu_q8(const float* g, const float* u, int n, float lim, float* h, int8_t* q, float* qd, cudaStream_t s);
+bool swiglu_q8(const float* g, const float* u, int n, float lim, float* h, int8_t* q, float* qd, cudaStream_t s,
+               int row_len = 0, int q8_planes = 0);
 /// (DS4_DECODE_TRIM 4) up to 4 copies of 4-byte multiples between 4-aligned device ranges in one launch (false,
 /// nothing launched: a range not so)
 struct CopyRegions {
