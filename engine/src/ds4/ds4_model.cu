@@ -54,6 +54,7 @@
 #include "ds4_lt.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_markov_q8.hpp"
+#include "ds4_mk_sample.hpp"
 #include "ds4_multi_attn.hpp"
 #include "ds4_prompt_rows.hpp"
 #include "ds4_os.hpp"
@@ -105,6 +106,7 @@
 #include <condition_variable>
 #include <deque>
 #include <atomic>
+#include <limits>
 #include <chrono>
 #include <cctype>
 #include <climits>
@@ -1654,6 +1656,7 @@ struct Model::Impl {
     bool mk_split = false;
     uint16_t* h_mk_embed = nullptr;
     unsigned* mk_slots = nullptr;
+    MkTopkSlot* mk_topk_slots = nullptr;
     unsigned mk_seq = 0;
     int d_dev = 0;                    // the drafter's first block's device
     std::vector<int> draft_dev;       // DS4_DRAFT_DEV: each block's member of the drafter's group (draft_devs; empty: the lead)
@@ -2031,6 +2034,9 @@ struct Model::Impl {
         int64_t lookups = 0;
     };
     std::unique_ptr<EgAhead> eg_pre;
+    // (TLLX_LIVE_eg_early) early Engram prefetch for committed token 0 before draft() / draft_multi()
+    std::vector<std::unique_ptr<EgBatch>> eg_early_b;
+    std::vector<uint8_t> eg_early_buf;
     std::vector<uint8_t> eg_q6k;   // Engram layer li's row format: 1 ggml Q6_K (superblocks of 256), 2 IQ4_NL (blocks of
                                    // 32), 0 FP8
     std::atomic<int64_t> eg_rows_n{0}, eg_hits_n{0}, eg_reads_n{0}, eg_wait_ns{0}, eg_io_ns{0};
@@ -2994,6 +3000,12 @@ struct Model::Impl {
     void launch_writes(bool) {}
 #endif
     std::atomic<bool> lane_tail{false};   // (TLLX_LIVE_lane_tail=1: a call's last expert in shrinking bands, ds4_lane_bands.hpp)
+    bool combine_vec = false;             // (TLLX_LIVE_combine_vec=1: float4 mx_combine and route_publish/route_pair)
+    bool combine_vec_ok = false;
+    bool combine_peer = false;            // (TLLX_LIVE_combine_peer=1: move split wait + cpu_part combine to rank 1)
+    bool eg_early = false;                // (TLLX_LIVE_eg_early=1: prefetch token 0 Engram rows before drafting)
+    bool mk_sample = false;               // (TLLX_LIVE_mk_sample=1: sharded Markov head + top-k merge for sampled drafting)
+    bool mk_sample_ok = false;
     std::vector<std::vector<int>> lane_pinned;   // (w10lane) each lane pool's workers' CPUs (part 0: and svc)
     std::vector<int> reader_free_taken;          // (w10lane) the free CPUs already given to a device's readers
     uint32_t live_tune_gen = 0;
@@ -3108,6 +3120,10 @@ struct Model::Impl {
         bool tail_new = false;                                      // (TLLX_LIVE_lane_tail)
         bool launch_new = false;                                    // (TLLX_LIVE_launch_free)
         int read_spin_new = 0;                                      // (TLLX_LIVE_read_spin)
+        bool combine_vec_new = false;                               // (TLLX_LIVE_combine_vec)
+        bool combine_peer_new = false;                              // (TLLX_LIVE_combine_peer)
+        bool eg_early_new = false;                                  // (TLLX_LIVE_eg_early)
+        bool mk_sample_new = false;                                 // (TLLX_LIVE_mk_sample)
         int pause_new = 1;                                                          // (w10lane: lane_pause)
         int skip_auto_new = 0;
         bool skip_join_new = false, skip_size_new = false;
@@ -3316,6 +3332,10 @@ struct Model::Impl {
                 tail_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_launch_free") == 0) launch_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_read_spin") == 0) read_spin_new = std::max(0, std::min(20000, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_combine_vec") == 0) combine_vec_new = v[0] == '1';
+            else if (std::strcmp(k, "TLLX_LIVE_combine_peer") == 0) combine_peer_new = v[0] == '1';
+            else if (std::strcmp(k, "TLLX_LIVE_eg_early") == 0) eg_early_new = v[0] == '1';
+            else if (std::strcmp(k, "TLLX_LIVE_mk_sample") == 0) mk_sample_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_lane_pause") == 0)   // (w10lane: pauses an idle poll, 1 as before)
                 pause_new = std::max(1, std::min(256, std::atoi(v)));
             else if (std::strcmp(k, "DS4_IQ_STATS_EVERY") == 0) {
@@ -3459,6 +3479,40 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: TLLX_LIVE_launch_free=%d\n", (int) launch_new);
         if (lane_tail.exchange(tail_new) != tail_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_lane_tail=%d\n", (int) tail_new);
+        if (combine_vec_new && !combine_vec_ok && !devs.empty()) {
+            std::string ce;
+            if (gg::combine_vec_check(devs[0].id, ce)) {
+                combine_vec_ok = true;
+                std::fprintf(stderr, "ds4: TLLX_LIVE_combine_vec: mx_combine's bits\n");
+            } else {
+                std::fprintf(stderr, "ds4: TLLX_LIVE_combine_vec refused: %s\n", ce.c_str());
+                combine_vec_new = false;
+            }
+        }
+        if (combine_vec != combine_vec_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_combine_vec=%d\n", (int) combine_vec_new);
+        combine_vec = combine_vec_new;
+        gg::combine_vec_set(combine_vec);
+        route_vec_set(combine_vec);
+        if (combine_peer != combine_peer_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_combine_peer=%d\n", (int) combine_peer_new);
+        combine_peer = combine_peer_new;
+        if (eg_early != eg_early_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_eg_early=%d\n", (int) eg_early_new);
+        eg_early = eg_early_new;
+        if (mk_sample_new && !mk_sample_ok && !devs.empty()) {
+            std::string me;
+            if (mk_sample_check(me)) {
+                mk_sample_ok = true;
+                std::fprintf(stderr, "ds4: TLLX_LIVE_mk_sample: sample_draft's bits\n");
+            } else {
+                std::fprintf(stderr, "ds4: TLLX_LIVE_mk_sample refused: %s\n", me.c_str());
+                mk_sample_new = false;
+            }
+        }
+        if (mk_sample != mk_sample_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_mk_sample=%d\n", (int) mk_sample_new);
+        mk_sample = mk_sample_new;
         lane_small_ne.store(small_ne_new);
         lane_small_dn.store(small_dn_new);
         lane_small_gu.store(small_gu_new);
@@ -4657,6 +4711,7 @@ struct Model::Impl {
         if (cs_th.joinable()) cs_th.join();
         warm_end();
         eg_ahead_end();   // (its reads in flight: done before the reader stops)
+        eg_early_end();
         eg_io.stop();   // (its threads write into h_eg)
         for (auto& w : workers) w->stop();
 #if !defined(MAYA_USE_HIP)
@@ -7321,10 +7376,12 @@ struct Model::Impl {
                 return false;
             }
             if (!hmap(h_mk_embed, (size_t) g.vocab * g.d_rank, err) || !pk.read(*te, h_mk_embed) ||
-                !hmap(mk_slots, (size_t) kWin * head_nm() * 4, err)) {
+                !hmap(mk_slots, (size_t) kWin * head_nm() * 4, err) ||
+                !hmap(mk_topk_slots, (size_t) kWin * head_nm(), err)) {
                 if (err.empty()) err = "the markov embed: read failed";
                 return false;
             }
+            std::memset(mk_topk_slots, 0, (size_t) kWin * head_nm() * sizeof(MkTopkSlot));
             devs[(size_t) head_dev].mk_ints = d_ints;   // (the lead's drafted tokens: where the confidence head reads them)
             mk_split = true;
         }
@@ -11495,7 +11552,7 @@ struct Model::Impl {
                                  th->bytes == (uint64_t) g.vocab * R * 2;
                 if (f16 && markov_q8) {   // (DS4_MARKOV_Q8: its rows as Q8_0 blocks, the whole head's bytes for them)
                     if (!mk_q8(d, *th, d.mk_v0, d.mk_vn, d.mk_share_q8, err, acct) ||
-                        !dalloc(d, d.mk_erow, (size_t) R, err) || !dalloc(d, d.mk_ints, (size_t) kWin + 2, err))
+                        !dalloc(d, d.mk_erow, (size_t) kWin * R, err) || !dalloc(d, d.mk_ints, (size_t) kWin + 2, err))
                         return false;
                 } else if (f16) {
                     std::vector<uint16_t> rows((size_t) d.mk_vn * R);
@@ -11505,7 +11562,7 @@ struct Model::Impl {
                     }
                     if (th->dtype == "BF16")
                         for (uint16_t& h : rows) h = maya::kernels::f16_from_f32(bf16_to_f32(h));
-                    if (!dalloc(d, d.mk_share, rows.size(), err, acct) || !dalloc(d, d.mk_erow, (size_t) R, err) ||
+                    if (!dalloc(d, d.mk_share, rows.size(), err, acct) || !dalloc(d, d.mk_erow, (size_t) kWin * R, err) ||
                         !dalloc(d, d.mk_ints, (size_t) kWin + 2, err))
                         return false;
                     CK(cudaMemcpy(d.mk_share, rows.data(), rows.size() * 2, cudaMemcpyHostToDevice));
@@ -16237,6 +16294,177 @@ struct Model::Impl {
                          eg_pre->issue_ms, join - eg_pre->submitted, int(ready), now_ms() - join);
         }
         eg_pre.reset();
+    }
+    // (TLLX_LIVE_eg_early) issue Engram reads for committed token 0 before draft() / draft_multi() so SSD latency
+    // overlaps the 5-12 ms drafter pass. Non-blocking reap right before eg_issue() inserts finished rows into eg_cache.
+    void eg_early_reap(int li, bool wait) {
+        if (li < 0 || li >= (int) eg_early_b.size()) return;
+        EgBatch& b = *eg_early_b[(size_t) li];
+        if (!b.live) return;
+        if (!wait && b.left.load(std::memory_order_acquire) != 0) return;
+        eg_finish(b, false);
+    }
+    void eg_early_end() {
+        for (int li = 0; li < (int) eg_early_b.size(); ++li) eg_early_reap(li, true);
+    }
+    void eg_early_start(const int* sv, const int* ys, int n) {
+        if (!eg_early || n < 1 || n > kWin || pk.eg_layers <= 0 || eg_cache.capacity() == 0 ||
+            !imgs.empty() || part_srv || part_link())
+            return;
+        eg_early_end();
+        const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
+        const size_t per = (size_t) cols * (hd + hd / 32);
+        if (!per) return;
+        if ((int) eg_early_b.size() < pk.eg_layers) {
+            eg_early_b.clear();
+            for (int li = 0; li < pk.eg_layers; ++li) eg_early_b.emplace_back(new EgBatch());
+            eg_early_buf.resize((size_t) pk.eg_layers * kWin * per);
+        }
+        for (int li = 0; li < pk.eg_layers; ++li) {
+            if (li < (int) g.eg_layers.size() && away(g.eg_layers[(size_t) li])) continue;
+            EgBatch& b = *eg_early_b[(size_t) li];
+            b.clear();
+            const std::string P = "layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.";
+            const Tensor* tw = pk.get(P + "weight");
+            const Tensor* ts = pk.get(P + "scale");
+            if (!tw) continue;
+            const bool mx8 = tw->dtype == "MXFP8";
+            const int bfmt = eg_q6k[(size_t) li];
+            std::unordered_map<uint64_t, int> first;
+            first.reserve((size_t) n * cols);
+            {
+                std::lock_guard<std::mutex> lk(eg_cache_mu);
+                for (int c_idx = 0; c_idx < n; ++c_idx) {
+                    const int64_t p = sv ? sqs[(size_t) sv[c_idx]].pos : pos;
+                    const std::vector<int32_t>& ct = sv ? sqs[(size_t) sv[c_idx]].ctoks : ctoks;
+                    if (p < 0 || p > (int64_t) ct.size()) continue;
+                    const int32_t c0 = ys[c_idx] < pk.eg_vocab ? pk.eg_map[(size_t) ys[c_idx]] : 0;
+                    if (c0 < 0) continue;
+                    int64_t prod[8];
+                    bool blocked = false;
+                    for (int s = 0; s < pk.eg_ngram; ++s) {
+                        const int32_t cv = s == 0 ? c0 : (p >= s ? ct[(size_t) (p - s)] : -1);
+                        blocked = blocked || p < s || cv < 0;
+                        const int64_t tk = blocked ? pk.eg_pad : cv;
+                        prod[s] = tk * pk.eg_mult[(size_t) li * pk.eg_ngram + s];
+                    }
+                    uint8_t* rd0 = eg_early_buf.data() + ((size_t) li * kWin + (size_t) c_idx) * per;
+                    uint8_t* scales = rd0 + (size_t) cols * hd;
+                    int64_t rolling = prod[0];
+                    for (int ng = 1; ng < pk.eg_ngram; ++ng) {
+                        rolling ^= prod[ng];
+                        for (int h = 0; h < pk.eg_heads; ++h) {
+                            const int col = (ng - 1) * pk.eg_heads + h;
+                            const int64_t id = rolling % pk.eg_primes[(size_t) li * cols + col] +
+                                               pk.eg_off[(size_t) li * cols + col];
+                            const uint64_t key = (uint64_t) id * 8 + (uint64_t) li;
+                            if (eg_cache.find(key) != nullptr) continue;
+                            if (first.find(key) != first.end()) continue;
+                            first.emplace(key, (int) b.reads.size());
+                            EgRead r;
+                            r.file = tw->file;
+                            r.dst = rd0 + (size_t) col * hd;
+                            r.scales = scales + (size_t) col * (hd / 32);
+                            r.key = key;
+                            if (mx8) {
+                                r.mx8 = true;
+                                r.n = (uint32_t) (hd / 32 * 33);
+                                r.off = tw->off + (uint64_t) id * r.n;
+                            } else if (bfmt != 0) {
+                                r.n = eg_block_row_bytes(bfmt, hd);
+                                r.off = tw->off + (uint64_t) id * r.n;
+                            } else {
+                                r.n = (uint32_t) hd;
+                                r.off = tw->off + (uint64_t) id * hd;
+                                r.file2 = ts->file;
+                                r.n2 = (uint32_t) (hd / 32);
+                                r.off2 = ts->off + (uint64_t) id * (hd / 32);
+                            }
+                            b.reads.push_back(r);
+                        }
+                    }
+                }
+            }
+            if (!b.reads.empty()) eg_io.submit(b, false);
+        }
+    }
+    // (TLLX_LIVE_mk_sample) on-GPU bit-exact self-check comparing 2-shard topk_share + markov_sample_pick against sample_draft
+    bool mk_sample_check(std::string& err) {
+        Dev& hd = devs[(size_t) head_dev];
+        if (cudaSetDevice(hd.id) != cudaSuccess) { err = "cudaSetDevice failed"; return false; }
+        constexpr int V = 2048, V0 = 1024, V1 = 1024, R = 32;
+        float* d_logits = nullptr;
+        int *d_t0 = nullptr, *d_t1 = nullptr;
+        maya::kernels::SpecList *d_q0 = nullptr, *d_q1 = nullptr;
+        uint16_t *d_E = nullptr, *d_erow = nullptr;
+        MkTopkSlot* h_sl = nullptr;
+        auto free_all = [&] {
+            if (d_logits) cudaFree(d_logits);
+            if (d_t0) cudaFree(d_t0);
+            if (d_t1) cudaFree(d_t1);
+            if (d_q0) cudaFree(d_q0);
+            if (d_q1) cudaFree(d_q1);
+            if (d_E) cudaFree(d_E);
+            if (d_erow) cudaFree(d_erow);
+            if (h_sl) cudaFreeHost(h_sl);
+        };
+        if (cudaMalloc(&d_logits, V * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_t0, sizeof(int)) != cudaSuccess || cudaMalloc(&d_t1, sizeof(int)) != cudaSuccess ||
+            cudaMalloc(&d_q0, sizeof(maya::kernels::SpecList)) != cudaSuccess ||
+            cudaMalloc(&d_q1, sizeof(maya::kernels::SpecList)) != cudaSuccess ||
+            cudaMalloc(&d_E, (size_t) V * R * sizeof(uint16_t)) != cudaSuccess ||
+            cudaMalloc(&d_erow, R * sizeof(uint16_t)) != cudaSuccess ||
+            cudaHostAlloc(&h_sl, 2 * sizeof(MkTopkSlot), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            free_all();
+            err = "allocation failed";
+            return false;
+        }
+        std::memset(h_sl, 0, 2 * sizeof(MkTopkSlot));
+        std::vector<float> h_l(V);
+        uint32_t rng = 0x9e3779b9u;
+        for (int i = 0; i < V; ++i) {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            h_l[i] = ((float) (int) (rng & 0xffffu) - 32768.0f) * 2e-4f;
+        }
+        // Inject boundary ties, signed zero, and NaNs across both shards
+        h_l[100] = 6.5f; h_l[1023] = 6.5f; h_l[1024] = 6.5f; h_l[1500] = 6.5f;
+        h_l[50] = -0.0f; h_l[1050] = +0.0f;
+        h_l[7] = std::numeric_limits<float>::quiet_NaN();
+        h_l[1030] = std::numeric_limits<float>::quiet_NaN();
+        if (cudaMemcpyAsync(d_logits, h_l.data(), V * sizeof(float), cudaMemcpyHostToDevice, hd.st) != cudaSuccess ||
+            cudaMemsetAsync(d_E, 0, (size_t) V * R * sizeof(uint16_t), hd.st) != cudaSuccess) {
+            free_all();
+            err = "H2D failed";
+            return false;
+        }
+        maya::kernels::SamplerParams sp;
+        sp.greedy = false; sp.temperature = 0.98f; sp.top_p = 0.95f; sp.top_k = 64; sp.min_p = 0.02f;
+        sp.seed = 4242ull; sp.counter = 19ull;
+        maya::kernels::sample_draft(d_logits, 1, V, sp, d_q0, d_t0, hd.st);
+        MarkSampleParams mp;
+        mp.top_k = sp.top_k; mp.top_p = sp.top_p; mp.min_p = sp.min_p; mp.temperature = sp.temperature;
+        mp.min_keep = sp.min_keep; mp.seed = sp.seed; mp.counter = sp.counter;
+        const int keff = mk_effective_k(mp.top_k, V);
+        topk_share(d_logits, V0, 0, keff, &h_sl[0], 1u, hd.st);
+        topk_share(d_logits + V0, V1, V0, keff, &h_sl[1], 1u, hd.st);
+        markov_sample_pick(h_sl, 2, 1u, mp, d_q1, d_t1, nullptr, d_E, d_erow, R, hd.st);
+        int t0 = -1, t1 = -2;
+        maya::kernels::SpecList q0{}, q1{};
+        const bool ok = cudaMemcpyAsync(&t0, d_t0, sizeof(int), cudaMemcpyDeviceToHost, hd.st) == cudaSuccess &&
+                        cudaMemcpyAsync(&t1, d_t1, sizeof(int), cudaMemcpyDeviceToHost, hd.st) == cudaSuccess &&
+                        cudaMemcpyAsync(&q0, d_q0, sizeof(q0), cudaMemcpyDeviceToHost, hd.st) == cudaSuccess &&
+                        cudaMemcpyAsync(&q1, d_q1, sizeof(q1), cudaMemcpyDeviceToHost, hd.st) == cudaSuccess &&
+                        cudaStreamSynchronize(hd.st) == cudaSuccess;
+        free_all();
+        if (!ok) { err = "kernel or D2H failed"; return false; }
+        if (t0 != t1 || q0.n != q1.n || q0.n <= 0 || q0.n > kMkTopkMax ||
+            std::memcmp(q0.ids, q1.ids, (size_t) q0.n * sizeof(int)) != 0 ||
+            std::memcmp(q0.p, q1.p, (size_t) q0.n * sizeof(double)) != 0) {
+            err = "bit mismatch against sample_draft (t0=" + std::to_string(t0) + " t1=" + std::to_string(t1) +
+                  " n0=" + std::to_string(q0.n) + " n1=" + std::to_string(q1.n) + ")";
+            return false;
+        }
+        return true;
     }
     // A speculative batch never delays a different prompt. Reap completed hints opportunistically.
     bool eg_hint_pending() const {
@@ -24196,6 +24424,7 @@ struct Model::Impl {
         int tk[kWin];
         tk[0] = y;
         for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
+        if (pos_off == 0) eg_early_start(nullptr, &y, 1);
         Dev& d = devs[(size_t) d_dev];
         cudaSetDevice(d.id);
         for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
@@ -24316,7 +24545,7 @@ struct Model::Impl {
         }
         // the drafter's final norm and the trunk's head, on every member of the head group (the others' shares first)
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
-        const bool mk = mk_split && !drafts_q;   // (sampled drafts: the lead's whole rows, gathered)
+        const bool mk = mk_split && (!drafts_q || (mk_sample && mk_topk_slots != nullptr && (int) hg.size() <= 4));
         // (lazy: a head alone on its device; conf t reads x_t and draft t-1 only, and every row of the head, the markov
         //  steps and the confidence head is its own sum - a row computed later is the same bits; only with a cut that
         //  can stop it early - a caller without one, --parallel's and --spec-eval's, keeps the one pass and one wait)
@@ -24416,17 +24645,48 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st));
                 CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) y * R, (size_t) R * 2, cudaMemcpyHostToDevice, e.st));
             }
-            for (int i = 0; i < T; ++i)
+            for (int i = 0; i < T; ++i) {
                 for (int m = 0; m < nm; ++m) {
                     Dev& e = devs[(size_t) hg[(size_t) m]];
                     cudaSetDevice(e.id);
                     float* row = m == 0 ? hd.logits + (size_t) i * V : e.logits_part + (size_t) i * e.mk_vn;
                     if (markov_q8) markov_share_q8(row, e.mk_share_q8, e.mk_erow, e.mk_vn, R, e.st);
                     else markov_share(row, e.mk_share, e.mk_erow, e.mk_vn, R, e.st);
-                    argmax_share(row, e.mk_vn, e.mk_v0, mk_slots + ((size_t) i * nm + m) * 4, seq, e.st);
-                    markov_pick(mk_slots + (size_t) i * nm * 4, nm, seq, e.mk_ints + i + 1, h_mk_embed, e.mk_erow, R,
-                                e.st);
+                    if (drafts_q) {
+                        const int keff = mk_effective_k(sp.top_k, V);
+                        topk_share(row, e.mk_vn, e.mk_v0, keff, mk_topk_slots + (size_t) i * nm + m, seq, e.st);
+                    } else {
+                        argmax_share(row, e.mk_vn, e.mk_v0, mk_slots + ((size_t) i * nm + m) * 4, seq, e.st);
+                        markov_pick(mk_slots + (size_t) i * nm * 4, nm, seq, e.mk_ints + i + 1, h_mk_embed, e.mk_erow, R,
+                                    e.st);
+                    }
                 }
+                if (drafts_q) {
+                    const int qi = counter_off + i;
+                    const float qs = qi < kWin && solo_qs[qi] > 0.0f ? solo_qs[qi] : q_default();
+                    const float temp = qi < kWin && solo_qs[qi] > 0.0f
+                                           ? dq_temp * solo_qs[qi]
+                                           : dq_temp * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
+                    if (qi < kWin) dq_scale[qi] = qs;
+                    MarkSampleParams mp;
+                    mp.top_k = sp.top_k;
+                    mp.top_p = sp.top_p;
+                    mp.min_p = sp.min_p;
+                    mp.temperature = temp;
+                    mp.min_keep = sp.min_keep;
+                    mp.seed = sp.seed;
+                    mp.counter = dq_counter + (uint64_t) (counter_off + i);
+                    unsigned* bcast = mk_slots + (size_t) i * nm * 4;
+                    cudaSetDevice(hd.id);
+                    markov_sample_pick(mk_topk_slots + (size_t) i * nm, nm, seq, mp, d_specq + counter_off + i,
+                                       hd.mk_ints + i + 1, bcast, h_mk_embed, hd.mk_erow, R, hd.st);
+                    for (int m = 1; m < nm; ++m) {
+                        Dev& e = devs[(size_t) hg[(size_t) m]];
+                        cudaSetDevice(e.id);
+                        markov_follow(bcast, seq, e.mk_ints + i + 1, h_mk_embed, e.mk_erow, R, e.st);
+                    }
+                }
+            }
             cudaSetDevice(hd.id);
         } else {
             CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
@@ -24527,6 +24787,7 @@ struct Model::Impl {
                 dp.rpos[r] = sqs[(size_t) sv[c]].pos + t;
             }
         Dev& d = devs[(size_t) d_dev];
+        eg_early_start(sv, ys, n);
         cudaSetDevice(d.id);
         for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
         CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) NR * D * 2, cudaMemcpyHostToDevice, d.st));
@@ -24636,10 +24897,9 @@ struct Model::Impl {
         }
         // the drafter's final norm and the trunk's head for every row, on every member of the head group
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
-        // The sharded Markov head only computes argmax. Gather whole
-        // rows for a stochastic block, as in the single-user drafter.
-        const bool mk = mk_split && (!full || std::none_of(full, full + n,
-                                            [](const FullDraft& r) { return r.sampled(); }));
+        // TLLX_LIVE_mk_sample: sharded Markov head + top-k merge handles both greedy and sampled blocks without gathering.
+        const bool any_sampled = full && std::any_of(full, full + n, [](const FullDraft& r) { return r.sampled(); });
+        const bool mk = mk_split && (!any_sampled || (mk_sample && mk_topk_slots != nullptr && (int) hg.size() <= 4));
         for (int m = (int) hg.size() - 1; m >= 0; --m) {
             Dev& e = devs[(size_t) hg[(size_t) m]];
             cudaSetDevice(e.id);
@@ -24659,28 +24919,131 @@ struct Model::Impl {
         // Only the logits and the temporary sharded argmax rows are packed.
         const int W = T + 1;
         for (int c = 0; c < n; ++c) h_idx[(size_t) c * W] = ys[c];
-        if (mk) {   // (over the group, as draft_(): each member its rows of the bias, every member the global argmax)
+        if (mk) {   // (over the group, as draft_(): each member its rows of the bias, every member the global pick)
             const int nm = (int) hg.size();
             const unsigned seq = ++mk_seq;
+            int max_cnt = 0;
+            for (int c = 0; c < n; ++c) max_cnt = std::max(max_cnt, packed ? full[c].count : T);
             for (int c = 0; c < n; ++c) {
                 for (int m = 0; m < nm; ++m) {
                     Dev& e = devs[(size_t) hg[(size_t) m]];
                     cudaSetDevice(e.id);
                     CK(cudaMemcpyAsync(e.mk_ints + (size_t) c * W, h_idx + (size_t) c * W, 4, cudaMemcpyHostToDevice, e.st));
-                    CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) ys[c] * R, (size_t) R * 2, cudaMemcpyHostToDevice,
-                                       e.st));
+                    CK(cudaMemcpyAsync(e.mk_erow + (size_t) c * R, h_mk_embed + (size_t) ys[c] * R, (size_t) R * 2,
+                                       cudaMemcpyHostToDevice, e.st));
                 }
-                for (int i = 0; i < (packed ? full[c].count : T); ++i) {
-                    const int r = (packed ? packed->start[c] : c * T) + i;
+            }
+            if (mk_sample && markov_q8) {
+                // Step-major: batch all active conversations at step i so each GPU reads its Q8_0 Markov head once per step.
+                for (int i = 0; i < max_cnt; ++i) {
+                    int act[kWin], na = 0;
+                    for (int c = 0; c < n; ++c)
+                        if (i < (packed ? full[c].count : T)) act[na++] = c;
                     for (int m = 0; m < nm; ++m) {
                         Dev& e = devs[(size_t) hg[(size_t) m]];
                         cudaSetDevice(e.id);
-                        float* row = m == 0 ? hd.logits + (size_t) r * V : e.logits_part + (size_t) r * e.mk_vn;
-                        if (markov_q8) markov_share_q8(row, e.mk_share_q8, e.mk_erow, e.mk_vn, R, e.st);
-                        else markov_share(row, e.mk_share, e.mk_erow, e.mk_vn, R, e.st);
-                        argmax_share(row, e.mk_vn, e.mk_v0, mk_slots + ((size_t) r * nm + m) * 4, seq, e.st);
-                        markov_pick(mk_slots + (size_t) r * nm * 4, nm, seq, e.mk_ints + (size_t) c * W + i + 1, h_mk_embed,
-                                    e.mk_erow, R, e.st);
+                        for (int b0 = 0; b0 < na; b0 += 4) {
+                            MkMultiArgs ma{};
+                            ma.na = std::min(4, na - b0);
+                            for (int u = 0; u < ma.na; ++u) {
+                                const int c = act[b0 + u];
+                                const int r = (packed ? packed->start[c] : c * T) + i;
+                                ma.logits[u] = m == 0 ? hd.logits + (size_t) r * V : e.logits_part + (size_t) r * e.mk_vn;
+                                ma.erow[u] = e.mk_erow + (size_t) c * R;
+                            }
+                            if (ma.na == 1) markov_share_q8(ma.logits[0], e.mk_share_q8, ma.erow[0], e.mk_vn, R, e.st);
+                            else markov_share_q8_multi(ma, e.mk_share_q8, e.mk_vn, R, e.st);
+                        }
+                        for (int u = 0; u < na; ++u) {
+                            const int c = act[u];
+                            const int r = (packed ? packed->start[c] : c * T) + i;
+                            float* row = m == 0 ? hd.logits + (size_t) r * V : e.logits_part + (size_t) r * e.mk_vn;
+                            const bool sampled = full && full[c].sampled();
+                            if (sampled) {
+                                const int keff = mk_effective_k(full[c].top_k, V);
+                                topk_share(row, e.mk_vn, e.mk_v0, keff, mk_topk_slots + (size_t) r * nm + m, seq, e.st);
+                            } else {
+                                argmax_share(row, e.mk_vn, e.mk_v0, mk_slots + ((size_t) r * nm + m) * 4, seq, e.st);
+                            }
+                        }
+                    }
+                    for (int u = 0; u < na; ++u) {
+                        const int c = act[u];
+                        const int r = (packed ? packed->start[c] : c * T) + i;
+                        const bool sampled = full && full[c].sampled();
+                        if (sampled) {
+                            const FullDraft& q = full[c];
+                            const float rs = i < FullDraft::kScales ? q.qs[i] : 0.0f;
+                            MarkSampleParams mp;
+                            mp.top_k = q.top_k;
+                            mp.top_p = q.top_p;
+                            mp.min_p = q.min_p;
+                            mp.temperature = rs > 0.0f ? q.temperature * rs
+                                                       : q.temperature * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
+                            mp.min_keep = 1;
+                            mp.seed = q.seed;
+                            mp.counter = q.counter + (uint64_t) i;
+                            unsigned* bcast = mk_slots + (size_t) r * nm * 4;
+                            cudaSetDevice(hd.id);
+                            markov_sample_pick(mk_topk_slots + (size_t) r * nm, nm, seq, mp, d_specq + q.offset + i,
+                                               hd.mk_ints + (size_t) c * W + i + 1, bcast, h_mk_embed,
+                                               hd.mk_erow + (size_t) c * R, R, hd.st);
+                            for (int m = 1; m < nm; ++m) {
+                                Dev& e = devs[(size_t) hg[(size_t) m]];
+                                cudaSetDevice(e.id);
+                                markov_follow(bcast, seq, e.mk_ints + (size_t) c * W + i + 1, h_mk_embed,
+                                              e.mk_erow + (size_t) c * R, R, e.st);
+                            }
+                        } else {
+                            for (int m = 0; m < nm; ++m) {
+                                Dev& e = devs[(size_t) hg[(size_t) m]];
+                                cudaSetDevice(e.id);
+                                markov_pick(mk_slots + (size_t) r * nm * 4, nm, seq, e.mk_ints + (size_t) c * W + i + 1,
+                                            h_mk_embed, e.mk_erow + (size_t) c * R, R, e.st);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int c = 0; c < n; ++c) {
+                    const bool sampled = full && full[c].sampled();
+                    for (int i = 0; i < (packed ? full[c].count : T); ++i) {
+                        const int r = (packed ? packed->start[c] : c * T) + i;
+                        for (int m = 0; m < nm; ++m) {
+                            Dev& e = devs[(size_t) hg[(size_t) m]];
+                            cudaSetDevice(e.id);
+                            float* row = m == 0 ? hd.logits + (size_t) r * V : e.logits_part + (size_t) r * e.mk_vn;
+                            if (markov_q8) markov_share_q8(row, e.mk_share_q8, e.mk_erow + (size_t) c * R, e.mk_vn, R, e.st);
+                            else markov_share(row, e.mk_share, e.mk_erow + (size_t) c * R, e.mk_vn, R, e.st);
+                            if (sampled) {
+                                const int keff = mk_effective_k(full[c].top_k, V);
+                                topk_share(row, e.mk_vn, e.mk_v0, keff, mk_topk_slots + (size_t) r * nm + m, seq, e.st);
+                            } else {
+                                argmax_share(row, e.mk_vn, e.mk_v0, mk_slots + ((size_t) r * nm + m) * 4, seq, e.st);
+                                markov_pick(mk_slots + (size_t) r * nm * 4, nm, seq, e.mk_ints + (size_t) c * W + i + 1,
+                                            h_mk_embed, e.mk_erow + (size_t) c * R, R, e.st);
+                            }
+                        }
+                        if (sampled) {
+                            const FullDraft& q = full[c];
+                            const float rs = i < FullDraft::kScales ? q.qs[i] : 0.0f;
+                            MarkSampleParams mp;
+                            mp.top_k = q.top_k; mp.top_p = q.top_p; mp.min_p = q.min_p;
+                            mp.temperature = rs > 0.0f ? q.temperature * rs
+                                                       : q.temperature * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
+                            mp.min_keep = 1; mp.seed = q.seed; mp.counter = q.counter + (uint64_t) i;
+                            unsigned* bcast = mk_slots + (size_t) r * nm * 4;
+                            cudaSetDevice(hd.id);
+                            markov_sample_pick(mk_topk_slots + (size_t) r * nm, nm, seq, mp, d_specq + q.offset + i,
+                                               hd.mk_ints + (size_t) c * W + i + 1, bcast, h_mk_embed,
+                                               hd.mk_erow + (size_t) c * R, R, hd.st);
+                            for (int m = 1; m < nm; ++m) {
+                                Dev& e = devs[(size_t) hg[(size_t) m]];
+                                cudaSetDevice(e.id);
+                                markov_follow(bcast, seq, e.mk_ints + (size_t) c * W + i + 1, h_mk_embed,
+                                              e.mk_erow + (size_t) c * R, R, e.st);
+                            }
+                        }
                     }
                 }
             }
@@ -30243,6 +30606,7 @@ struct Model::Impl {
             EgBatch& b = *eg_win[(size_t) li];
             if (b.live) eg_finish(b);   // (a window that failed midway: its reads end before h_eg is reused)
             if (li < (int) g.eg_layers.size() && away(g.eg_layers[(size_t) li])) continue;   // (the pool: not here)
+            eg_early_reap(li, false);
             eg_issue(p0, T, li, nullptr, b);
         }
         st.engram_ms += now_ms() - te;
@@ -33335,6 +33699,10 @@ struct Model::Impl {
             const unsigned sq = half && half->row ? wp.seq_b[l.il] : wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0 && sq != 0;   // (sq 0: a host-free layer - no mailbox, no wait)
+            const bool peer_comb = combine_peer && half != nullptr && nm == 2 && !lane_picks && !rh_mir() &&
+                                   !helper_direct_on(l) && !moe_late_part() &&
+                                   prior_for(L0) == prior_for(member(L0, 1));
+            const bool comb_rank = sq != 0 && mi == (peer_comb ? 1 : 0);
             const bool publish = ds4_lane_pipe::publishes(
                 tp_balance, half != nullptr, mi, sq, !tp_balance || !half || prior_for(L0) == prior_for(member(L0, 1)));
             // Eligibility lives on the lead, but the next gate and bias must belong to this GPU.
@@ -33504,17 +33872,17 @@ struct Model::Impl {
                 wa.n_groups = d.n_groups;
                 wa.plan_ptr = d.plan_ptr;
                 wa.plan_w = d.rw;
-                wa.cpu_part = lead && !late ? &resps[slot].part[0][0] : nullptr;
+                wa.cpu_part = comb_rank && !late ? &resps[slot].part[0][0] : nullptr;
                 wa.cpu_stride = kMaxDim;
-                wa.cpu_flag = lead && !late ? resps[slot].cpu : nullptr;
+                wa.cpu_flag = comb_rank && !late ? resps[slot].cpu : nullptr;
                 if ((lead || lane_m) && lane_picks != nullptr) {
                     wa.cpu_picks = lane_pick_member(slot, mi);
                     wa.cpu_pick_stride = (size_t) D;
                     wa.cpu_pmask = resps[slot].pmask;
                 }
-                wa.wait_ptr = (lead && !late) || lane_m ? &resps[slot].seq : nullptr;
+                wa.wait_ptr = (comb_rank && !late) || lane_m ? &resps[slot].seq : nullptr;
                 wa.wait_val = sq;
-                wa.wait_late = lead && !late ? &resps[slot].late : nullptr;
+                wa.wait_late = comb_rank && !late ? &resps[slot].late : nullptr;
                 if (lead && helper_direct_on(l)) {   // (DS4_HELPER_DIRECT: wait directly on helper_flags, skip CPU bounce)
                     wa.wait_ptr = helper_flags + kRing + slot;
                     wa.wait_val = sq;
@@ -34074,6 +34442,7 @@ struct Model::Impl {
         for (int li = 0; li < pk.eg_layers; ++li) {
             EgBatch& b = *eg_win[(size_t) li];
             if (b.live) eg_finish(b);
+            eg_early_reap(li, false);
             eg_issue(0, T, li, nullptr, b, true, true, false, &wp);
         }
         st.engram_ms += now_ms() - te;
@@ -34272,6 +34641,7 @@ struct Model::Impl {
         for (int li = 0; li < pk.eg_layers; ++li) {
             EgBatch& b = *eg_win[(size_t) li];
             if (b.live) eg_finish(b);
+            eg_early_reap(li, false);
             eg_issue(0, T, li, nullptr, b, true, true, false, &wp);
         }
         st.engram_ms += now_ms() - te;

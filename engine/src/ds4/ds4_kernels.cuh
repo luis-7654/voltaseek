@@ -504,11 +504,13 @@ struct RoutePair {
     int rs_k = 0;
     int x_sent = 0;   // (DS4_X_EARLY: req->x already copied by the router GEMV's launch - the kernel leaves it)
     int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
+    int x_vec = 0;       // (TLLX_LIVE_combine_vec: float4 stores to req->x)
     unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
     float prior = 0.0f;   // (DS4_ROUTE_PRIOR: route_publish's prior; 0 = none)
 };
 bool route_pair(const RoutePair& a, cudaStream_t s);
 void set_resident_skip(float w, int k);
+void route_vec_set(bool on);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s);
 /// (DS4_ATTN_PF) wait_seq with a read ahead beside it: block 0 waits for *seq_ptr == seq as wait_seq_kernel does, then
@@ -573,6 +575,25 @@ void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const ui
 /// share's rows give markov_add_q8's bits for them.
 void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const int* tok, int V, int R, cudaStream_t s);
 void markov_share_q8(float* logits, const uint8_t* Hq, const uint16_t* erow, int vn, int R, cudaStream_t s);
+/// (TLLX_LIVE_mk_sample) batched markov_share_q8 over 1..4 conversations at once: each Q8_0 block of Hq read once.
+struct MkMultiArgs {
+    float* logits[4] = {};
+    const uint16_t* erow[4] = {};
+    int na = 0;
+};
+void markov_share_q8_multi(const MkMultiArgs& a, const uint8_t* Hq, int vn, int R, cudaStream_t s);
+struct MkTopkSlot;
+struct MarkSampleParams;
+/// (TLLX_LIVE_mk_sample) shard top-k selection (exact composite key matching sampler.cu), host-mapped slot + seq.
+void topk_share(const float* row, int vn, int v0, int k, MkTopkSlot* slot, unsigned seq, cudaStream_t s);
+/// (TLLX_LIVE_mk_sample) merge nm shards' top-k slots on the lead GPU, run exact sample_draft epilogue into ql,
+/// write *tok, broadcast pick via bcast_slot (4 unsigneds, seq at +2), and load E[pick] into erow.
+void markov_sample_pick(const MkTopkSlot* slots, int nm, unsigned seq, const MarkSampleParams& p,
+                        void* ql_spec_list, int* tok, unsigned* bcast_slot, const uint16_t* E, uint16_t* erow,
+                        int R, cudaStream_t s);
+/// (TLLX_LIVE_mk_sample) non-lead member waits on bcast_slot, writes *tok, and loads E[pick] into erow.
+void markov_follow(const unsigned* bcast_slot, unsigned seq, int* tok, const uint16_t* E, uint16_t* erow,
+                   int R, cudaStream_t s);
 /// The DSpark confidence: out[t] = sigmoid(w . [x[t] | E[tok[t]]]) (x rows dim floats, w F32 [dim + R]).
 void confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out,
                 cudaStream_t s);
