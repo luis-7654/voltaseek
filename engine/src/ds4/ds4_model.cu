@@ -45,6 +45,7 @@
 #include "ds4_q6k_repack.hpp"   // (w3q6k: DS4_Q6K_REPACK)
 #include "ds4_kernels.cuh"
 #include "ds4_lane_parity.hpp"
+#include "ds4_launch_cpus.hpp"  // (TLLX_LIVE_launch_free: the launch threads off the lane's CPUs)
 #include "ds4_lane_bands.hpp"   // (TLLX_LIVE_lane_tail: which rows a lane ticket computes)
 #include "ds4_lane_wave.hpp"
 #include "ds4_recode_plan.hpp"   // (MAYA_DS4_Q4X_PLAN=gain: the preload's choice by measured time saved per byte)
@@ -2961,6 +2962,37 @@ struct Model::Impl {
         ReadSpin(const ReadSpin&) = delete;
         ReadSpin& operator=(const ReadSpin&) = delete;
     };
+    // TLLX_LIVE_launch_free=1: each GPU's launch thread on its node's CPUs without a lane worker while a window writes,
+    // where it was before while a prompt is read (its readers want those CPUs then).  Asked for at every window and
+    // chunk run; the threads are moved only when the answer changes.
+    std::atomic<bool> launch_free{false};
+#if defined(__linux__)
+    std::vector<ds4_launch::Place> launch_place;   // (by device, filled the first time)
+    void launch_writes(bool writes) {
+        const bool away = writes && launch_free.load(std::memory_order_relaxed);
+        if (launch_place.empty()) {
+            if (!away || workers.size() != devs.size()) return;
+            launch_place.resize(devs.size());
+            std::vector<int> node(devs.size(), -1);
+            for (size_t di = 0; di < devs.size(); ++di) node[di] = gpu_numa_node(devs[di].id);
+            std::string said;
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (node[di] < 0 || (size_t) node[di] >= core_threads.size()) continue;
+                std::vector<int> cpus;
+                for (const os::Core& c : core_threads[(size_t) node[di]]) cpus.insert(cpus.end(), c.cpus.begin(), c.cpus.end());
+                cpus = ds4_launch::free_cpus(cpus, lane_pinned, (int) std::count(node.begin(), node.end(), node[di]));
+                if (!launch_place[di].init(workers[di]->th.native_handle(), cpus)) continue;
+                said += " dev" + std::to_string(di) + ":";
+                for (int c : cpus) said += " " + std::to_string(c);
+            }
+            std::fprintf(stderr, "ds4: TLLX_LIVE_launch_free=1: the launch threads write on%s\n",
+                         said.empty() ? " their old CPUs (none free of the lane)" : said.c_str());
+        }
+        for (ds4_launch::Place& p : launch_place) p.move(away);
+    }
+#else
+    void launch_writes(bool) {}
+#endif
     std::atomic<bool> lane_tail{false};   // (TLLX_LIVE_lane_tail=1: a call's last expert in shrinking bands, ds4_lane_bands.hpp)
     std::vector<std::vector<int>> lane_pinned;   // (w10lane) each lane pool's workers' CPUs (part 0: and svc)
     std::vector<int> reader_free_taken;          // (w10lane) the free CPUs already given to a device's readers
@@ -3074,6 +3106,7 @@ struct Model::Impl {
         int reader_free_new = 0;                   // (w10lane: TLLX_LIVE_reader_free)
         int small_gu_new = 0, small_dn_new = 0, small_ne_new = 2;   // (w10lane: lane_small)
         bool tail_new = false;                                      // (TLLX_LIVE_lane_tail)
+        bool launch_new = false;                                    // (TLLX_LIVE_launch_free)
         int read_spin_new = 0;                                      // (TLLX_LIVE_read_spin)
         int pause_new = 1;                                                          // (w10lane: lane_pause)
         int skip_auto_new = 0;
@@ -3281,6 +3314,7 @@ struct Model::Impl {
                     small_gu_new = a, small_dn_new = b, small_ne_new = c;
             } else if (std::strcmp(k, "TLLX_LIVE_lane_tail") == 0)   // (a call's last expert in shrinking bands)
                 tail_new = v[0] == '1';
+            else if (std::strcmp(k, "TLLX_LIVE_launch_free") == 0) launch_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_read_spin") == 0) read_spin_new = std::max(0, std::min(20000, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_pause") == 0)   // (w10lane: pauses an idle poll, 1 as before)
                 pause_new = std::max(1, std::min(256, std::atoi(v)));
@@ -3421,6 +3455,8 @@ struct Model::Impl {
                          small_dn_new, small_ne_new);
         if (read_spin.exchange(read_spin_new) != read_spin_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_read_spin=%d\n", read_spin_new);
+        if (launch_free.exchange(launch_new) != launch_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_launch_free=%d\n", (int) launch_new);
         if (lane_tail.exchange(tail_new) != tail_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_lane_tail=%d\n", (int) tail_new);
         lane_small_ne.store(small_ne_new);
@@ -29412,6 +29448,7 @@ struct Model::Impl {
         const double trc_eg0 = st.engram_ms;   // (DS4_TURN_TRACE: the run's Engram waits, the lead rank's)
         blas_wait();   // (the prompt path's GEMM warm-up, if it still runs: finished first)
         warm_end();   // (the last prompt's warm-up: this one streams what it needs)
+        launch_writes(false);
         const ReadSpin short_spin(pools, read_spin.load(std::memory_order_relaxed));
         // (DS4_SETTLE_MS: the profile's counts before the run - what the run picked is the difference)
         const bool settle = settle_on();
@@ -30006,6 +30043,7 @@ struct Model::Impl {
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
     void plan_window(int64_t p0, int T, WinPlan& wp) {
+        launch_writes(true);
         wp.par = par;
         // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows,
         //  and the host-routed path's sums for them were not its own decode's - the answers drifted from alone; DS4_ASYNC_T, now 16, covers one request's windows)
