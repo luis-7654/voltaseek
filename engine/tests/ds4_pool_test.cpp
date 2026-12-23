@@ -217,6 +217,21 @@ int main(int argc, char** argv) {
         if (failures.load()) return 1;
         std::printf("ds4_pool_test: one caller ok\n");
     }
+    {   // the spin changed while the batches run (TLLX_LIVE_read_spin), from nothing to more than a batch takes
+        maya::ds4::Pool pool(7, {}, 20000);
+        std::atomic<bool> stop{false};
+        std::thread knob([&] {
+            for (unsigned i = 0; !stop.load(); ++i) {
+                pool.set_spin((int) (i % 3) * 100);
+                std::this_thread::sleep_for(std::chrono::microseconds(70));
+            }
+        });
+        caller(pool, rounds, 23u);
+        stop = true;
+        knob.join();
+        if (failures.load()) return 1;
+        std::printf("ds4_pool_test: changing spin ok\n");
+    }
     {   // two threads on one pool at once, as two GPU threads' copies could
         maya::ds4::Pool pool(7, {}, 50);
         std::atomic<bool> d0{false}, d1{false};

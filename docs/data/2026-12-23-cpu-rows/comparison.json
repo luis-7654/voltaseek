@@ -1,0 +1,42 @@
+{
+  "title": "CPU rows, one token",
+  "kind": "E5-2680 v4",
+  "subtitle": "Median ns a block of 256 weights \u00b7 gate / up \u00b7 same bits",
+  "before": "Production",
+  "after": "TLLX_LIVE_rows_few",
+  "unit": " ns",
+  "decimals": 1,
+  "lower_is_better": true,
+  "rows": [
+    [
+      "IQ2_XXS, core alone",
+      27.055,
+      23.45
+    ],
+    [
+      "IQ2_XXS, core shared",
+      49.59,
+      44.195
+    ],
+    [
+      "IQ2_XS, core alone",
+      28.810000000000002,
+      27.240000000000002
+    ],
+    [
+      "IQ2_XS, core shared",
+      52.11,
+      47.03
+    ],
+    [
+      "IQ2_S, core alone",
+      26.54,
+      25.035
+    ],
+    [
+      "IQ2_S, core shared",
+      46.97,
+      45.845
+    ]
+  ]
+}

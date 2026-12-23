@@ -10,6 +10,7 @@
 #include "maya/kernels/cpu/iq1v_rows.hpp"
 #include "maya/kernels/cpu/iq2v_rows.hpp"
 #include "maya/kernels/cpu/iq3v_rows.hpp"
+#include "maya/kernels/cpu/iq_few.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
 
 #define GGML_COMMON_DECL_CPP
@@ -43,6 +44,9 @@
 #else
 #include <cpuid.h>
 #endif
+#if defined(MAYA_NATIVE_EXPERTS)
+#include "ds4_q8k_avx2.hpp"
+#endif
 #endif
 #if defined(IQ_X86) && (defined(__GNUC__) || defined(__clang__))
 #define IQ_AVX2 __attribute__((target("avx2,fma")))
@@ -75,7 +79,7 @@ void iq_cpu_switches(int lut, int fast) {
 //  DS4_IQ1S_ROWS=1; -1 = its default, on)
 namespace {
 std::atomic<int> live_iq1_fast{-1}, live_iq1_one{-1}, live_iq2_one{-1};
-std::atomic<int> live_iq1x_direct{-1}, live_iq1x_pair{-1};
+std::atomic<int> live_iq1x_direct{-1}, live_iq1x_pair{-1}, live_q8k_fast{-1}, live_rows_few{-1};
 struct LiveSwitch {
     const char* name;
     std::atomic<int>* live;
@@ -89,6 +93,7 @@ const LiveSwitch kLive[] = {{"iq1_lut", &live_iq1_lut, nullptr}, {"iq2_fast", &l
                             {"iq1x_direct", &live_iq1x_direct, nullptr},
                             {"iq1x_pair", &live_iq1x_pair, nullptr},
                             {"iq1_fast8", &live_iq1_variant[kIq1Fast8], nullptr},
+                            {"q8k_fast", &live_q8k_fast, nullptr}, {"rows_few", &live_rows_few, nullptr},
                             {"iq1s_rows", nullptr, [](int v) { iq_cpu_iq1s_rows(v != 0); }}};
 }  // namespace
 bool iq_cpu_live_set(const char* name, int value) {
@@ -111,7 +116,7 @@ std::atomic<long long> g_live_next_ns{0};
 std::atomic<bool> g_live_busy{false};
 std::atomic<unsigned> g_live_set_mask{0};
 constexpr const char* kTllxLive[] = {"iq1_fast", "iq1_pf", "iq1x_pf", "iq1_fast8", "iq2_fast2", "iq1_one", "iq2_one",
-                                     "iq1x_direct", "iq1x_pair"};
+                                     "iq1x_direct", "iq1x_pair", "q8k_fast", "rows_few"};
 constexpr int kLiveCount = sizeof kTllxLive / sizeof kTllxLive[0];
 void tllx_live_poll() {
     const long long now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3087,7 +3092,37 @@ void iq_cpu_prepare_rows(int type) {
     detail::prepare_cpu_rows(type, GGML_TYPE_IQ1_S, own_nt, kc::native_rows1_exact, kc::native_multi_rows_exact);
 }
 
+#if defined(IQ_X86)
+// MAYA_DS4_Q8K_FAST=1 (DS4_Q8K_FAST; live TLLX_LIVE_q8k_fast), off by default: the Q8_K activations by ds4_q8k_avx2.hpp,
+// ggml's bytes - 1 / 0 the form that gave them when it was first asked for (with an FMA or not), -1 neither
+static int q8k_form() {
+    static const int form = [] {
+        const ggml_type_traits_cpu* t = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+        if (!isa().avx2 || t == nullptr || t->from_float == nullptr) return -1;
+        const int f = q8k::check<block_q8_K>(t->from_float);
+        std::fprintf(stderr, "ds4: Q8_K activations in AVX2: %s\n",
+                     f < 0 ? "not ggml's bytes on this build, ggml's code stays" : f ? "ggml's bytes (FMA)" : "ggml's bytes");
+        return f;
+    }();
+    return form;
+}
+static bool q8k_fast_enabled() {
+    tllx_live_poll();
+    static const bool env = iq_switch("MAYA_DS4_Q8K_FAST", "DS4_Q8K_FAST");
+    const int live = live_q8k_fast.load(std::memory_order_relaxed);
+    return live < 0 ? env : live != 0;
+}
+#endif
+
 void iq_cpu_quant(int act, const float* x, int k, void* dst) {
+#if defined(IQ_X86)
+    if (act == GGML_TYPE_Q8_K && k % QK_K == 0 && q8k_fast_enabled()) {
+        const int form = q8k_form();
+        const q8k::RefFn ref = form < 0 ? nullptr : ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
+        if (form == 1) return q8k::quantize<block_q8_K, true>(x, (block_q8_K*) dst, k / QK_K, ref);
+        if (form == 0) return q8k::quantize<block_q8_K, false>(x, (block_q8_K*) dst, k / QK_K, ref);
+    }
+#endif
     kc::NativeFmt n;
     n.gu_act = act;
     n.n_embd = k;
@@ -3342,8 +3377,68 @@ static bool fast_iq2xxs_use(int nt) {
 }
 #endif
 
+#if defined(IQ_X86)
+// MAYA_DS4_ROWS_FEW=1 (DS4_ROWS_FEW; live TLLX_LIVE_rows_few), off by default: kernels/cpu/iq_few.cpp's rows for a call
+// of a few tokens, once a type's have given ggml-cpu's bits here
+static bool rows_few_ok(int type) {
+    if (!isa().avx2 || !isa().f16c || !kc::iq_few::has(type) || !own(type)) return false;   // (own: IQ1_S's float steps)
+    const auto check = [type] {
+        bool ok = true;
+        for (int k = 1; k <= kc::iq_few::kMaxNt; ++k)
+            ok = ok && iq1v_check_exact(type, [type](const uint8_t* w, size_t rb, int n, const void* const* ap, int nt, float* const* op, int r0, int r1) {
+                float* o[kc::iq_few::kMaxNt];
+                for (int t = 0; t < nt; ++t) o[t] = op[t] + r0;
+                kc::iq_few::rows(type, w, rb, n, ap, nt, o, r0, r1, g_iq1_fma);
+            }, k);
+        std::fprintf(stderr, "ds4: rows for a few tokens (iq_few), type %d: %s\n", type, ok ? "ggml's bits" : "not ggml's bits here, left out");
+        return ok;
+    };
+    if (type == GGML_TYPE_IQ1_S) { static const bool ok = check(); return ok; }
+    if (type == GGML_TYPE_IQ2_XXS) { static const bool ok = check(); return ok; }
+    if (type == GGML_TYPE_IQ2_XS) { static const bool ok = check(); return ok; }
+    static const bool ok = check();
+    return ok;
+}
+static bool rows_few_use(int type, int n, int nt) {
+    // (the calls each type wins on an E5-2680 v4, alone on a core and with the same work on its other hardware thread.
+    //  IQ1_S gains 4-6 % alone and nothing beside another thread, where the uops are the limit: its rows stay as they
+    //  are.  MAYA_DS4_ROWS_FEW_NT: another most for every type, to measure)
+    static const int all = [] {
+        const char* v = std::getenv("MAYA_DS4_ROWS_FEW_NT");
+        return v == nullptr ? 0 : std::max(1, std::min(kc::iq_few::kMaxNt, std::atoi(v)));
+    }();
+    const int most = all > 0 ? all : type == GGML_TYPE_IQ1_S ? 0 : type == GGML_TYPE_IQ2_S ? 2 : type == GGML_TYPE_IQ2_XXS ? 3 : 4;
+    if (nt < 1 || nt > most || n > kc::iq_few::kMaxN || n % QK_K != 0) return false;
+    tllx_live_poll();
+    static const bool env = iq_switch("MAYA_DS4_ROWS_FEW", "DS4_ROWS_FEW");
+    const int live = live_rows_few.load(std::memory_order_relaxed);
+    return (live < 0 ? env : live != 0) && rows_few_ok(type);
+}
+#endif
+
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit) {
+#if defined(IQ_X86)
+    if (r1 > r0 && limit >= 0.0f && rows_few_use(f.tg, f.n_embd, nt)) {   // (the epilogue below, on the same values)
+        const int nr = r1 - r0;
+        thread_local std::vector<float> buf;
+        buf.resize((size_t) 2 * nt * nr);
+        float *go[kc::iq_few::kMaxNt], *uo[kc::iq_few::kMaxNt];
+        for (int t = 0; t < nt; ++t) go[t] = buf.data() + (size_t) t * nr, uo[t] = buf.data() + (size_t) (nt + t) * nr;
+        kc::iq_few::rows(f.tg, gate, f.gu_row, f.n_embd, act, nt, go, r0, r1, g_iq1_fma);
+        kc::iq_few::rows(f.tg, up, f.gu_row, f.n_embd, act, nt, uo, r0, r1, g_iq1_fma);
+        for (int t = 0; t < nt; ++t)
+            for (int r = 0; r < nr; ++r) {
+                float g = go[t][r], u = uo[t][r];
+                if (limit > 0.0f) {
+                    g = std::fmin(g, limit);
+                    u = std::fmin(std::fmax(u, -limit), limit);
+                }
+                ff[t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
+            }
+        return;
+    }
+#endif
 #if defined(IQ_X86) && !defined(MAYA_LING_SWIGLU)
     if (r1 > r0 && nt > 0) {
         if (f.tg == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
@@ -3466,6 +3561,11 @@ bool iq_cpu_iq2_fast_use(int type, int nt) { return iq_cpu_iq2_down_kernel(type,
 
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
 #if defined(IQ_X86)
+    if (r1 > r0 && rows_few_use(f.td, f.n_ff, nt)) {
+        float* o[kc::iq_few::kMaxNt];
+        for (int t = 0; t < nt; ++t) o[t] = out[t] + r0;
+        return kc::iq_few::rows(f.td, down, f.d_row, f.n_ff, hq, nt, o, r0, r1, g_iq1_fma);
+    }
     if (r1 > r0 && nt > 0) {
         if (const int k2 = iq_cpu_iq2_down_kernel(f.td, nt)) {
             if (k2 == 1 && nt == 1 && f.td == GGML_TYPE_IQ2_XXS) {

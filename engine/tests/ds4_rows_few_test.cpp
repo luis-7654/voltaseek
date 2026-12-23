@@ -1,0 +1,170 @@
+// tests/ds4_rows_few_test.cpp - the CPU lane's rows for one to four tokens (TLLX_LIVE_rows_few, src/kernels/cpu/
+// iq_few.cpp) through the engine's own calls: iq_cpu_down against ggml-cpu's dot and iq_cpu_gate_up against the rows without the switch, bit
+// for bit - IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S; DeepSeek-V4.1-Flash's geometry and smaller ones, row ranges, any weight bits,
+// activations of every size.  --bench [experts]: ns a block with the switch off and on, by tokens (weights past the caches).
+// --hold <type> <tokens> <0|1> <seconds>: one arm alone, over and over - for two processes on one core's two threads.
+#include "../src/ds4/ds4_gguf_cpu.hpp"
+
+#include "ggml-cpu.h"
+#include "ggml.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace gg = maya::ds4::gguf;
+static std::mt19937 rng(20261223);
+
+static std::vector<uint8_t> weights(int type, int n, int rows) {
+    const size_t rb = ggml_row_size((ggml_type) type, n), bb = ggml_type_size((ggml_type) type);
+    std::vector<uint8_t> w(rb * (size_t) rows);
+    for (size_t i = 0; i + 4 <= w.size(); i += 4) {
+        const uint32_t v = rng();
+        std::memcpy(&w[i], &v, 4);
+    }
+    for (size_t o = 0; o < w.size(); o += bb) {   // (every block starts with its F16 scale; a few subnormal or negative)
+        const float s = (o / bb) % 97 == 5 ? 2e-7f : (o / bb) % 89 == 3 ? -0.01f : 0.0005f + 0.02f * (float) (rng() % 1000) / 1000.f;
+        const ggml_fp16_t d = ggml_fp32_to_fp16(s);
+        std::memcpy(&w[o], &d, 2);
+    }
+    return w;
+}
+
+static int check(int tg, int td, int E, int FF, int nt) {
+    gg::IqCpu f;
+    std::string err;
+    if (!gg::iq_cpu_fmt(tg, td, E, FF, f, err)) return std::printf("FAIL: %s\n", err.c_str()), 1;
+    const auto gate = weights(tg, E, FF), up = weights(tg, E, FF), down = weights(td, FF, E);
+    std::normal_distribution<float> nd;
+    std::vector<float> x((size_t) E), h((size_t) FF);
+    std::vector<uint8_t> a(f.act_bytes * (size_t) nt), q(f.h_bytes * (size_t) nt);
+    std::vector<const void*> ap((size_t) nt), hp((size_t) nt);
+    int bad = 0;
+    for (int it = 0; it < 6; ++it) {
+        for (int t = 0; t < nt; ++t) {
+            const float s = it == 0 ? 1e-20f : it == 1 ? 300.f : 1.f + (float) t;
+            for (float& v : x) v = nd(rng) * s;
+            for (float& v : h) v = nd(rng) * s;
+            if (it == 3 && t == 0) std::fill(x.begin(), x.begin() + 256, 0.f), std::fill(h.begin(), h.begin() + 256, 0.f);
+            ap[(size_t) t] = a.data() + f.act_bytes * (size_t) t;
+            hp[(size_t) t] = q.data() + f.h_bytes * (size_t) t;
+            gg::iq_cpu_quant(f.gu_act, x.data(), E, a.data() + f.act_bytes * (size_t) t);
+            gg::iq_cpu_quant(f.d_act, h.data(), FF, q.data() + f.h_bytes * (size_t) t);
+        }
+        const int g0 = it % 3 == 0 ? 0 : (int) (rng() % 40), g1 = it % 3 == 0 ? FF : g0 + 1 + (int) (rng() % (unsigned) (FF - g0));
+        const int d0 = it % 3 == 0 ? 0 : (int) (rng() % 40), d1 = it % 3 == 0 ? E : d0 + 1 + (int) (rng() % (unsigned) (E - d0));
+        std::vector<float> y[2], z[2];
+        for (int on = 0; on < 2; ++on) {
+            gg::iq_cpu_live_set("rows_few", on);
+            y[on].assign((size_t) nt * FF, -7.f);
+            z[on].assign((size_t) nt * E, -7.f);
+            std::vector<float*> yp, zp;
+            for (int t = 0; t < nt; ++t) yp.push_back(y[on].data() + (size_t) t * FF), zp.push_back(z[on].data() + (size_t) t * E);
+            gg::iq_cpu_gate_up(f, gate.data(), up.data(), ap.data(), nt, yp.data(), g0, g1, it & 1 ? 10.f : 0.f);
+            gg::iq_cpu_down(f, down.data(), hp.data(), nt, zp.data(), d0, d1);
+        }
+        if (std::memcmp(y[0].data(), y[1].data(), y[0].size() * 4) != 0) ++bad;
+        if (std::memcmp(z[0].data(), z[1].data(), z[0].size() * 4) != 0) ++bad;
+        for (int t = 0; t < nt; ++t)
+            for (int r = d0; r < d1; ++r) {
+                float v = 0;
+                ggml_get_type_traits_cpu((ggml_type) td)->vec_dot(FF, &v, 0, down.data() + (size_t) r * f.d_row, 0, hp[(size_t) t], 0, 1);
+                bad += std::memcmp(&v, &z[1][(size_t) t * E + r], 4) != 0;
+            }
+    }
+    if (bad) std::printf("FAIL: gate / up type %d, down type %d, %d x %d, %d tokens: %d differ\n", tg, td, E, FF, nt, bad);
+    return bad;
+}
+
+static int hold(int t, int nt, int on, double seconds) {
+    gg::IqCpu f;
+    std::string err;
+    if (nt < 1 || nt > 4 || !gg::iq_cpu_fmt(t, t, 5120, 2304, f, err)) return std::printf("--hold: %s\n", err.c_str()), 2;
+    const auto g = weights(t, 5120, 2304 * 4), d = weights(t, 2304, 5120 * 2);
+    std::vector<float> x(5120), y(4 * 5120);
+    std::normal_distribution<float> nd;
+    std::vector<uint8_t> a(4 * f.act_bytes);
+    const void* ap[4];
+    float* yp[4];
+    for (int k = 0; k < 4; ++k) {
+        for (float& v : x) v = nd(rng);
+        ap[k] = a.data() + (size_t) k * f.act_bytes;
+        yp[k] = y.data() + (size_t) k * 5120;
+        gg::iq_cpu_quant(f.gu_act, x.data(), 5120, a.data() + (size_t) k * f.act_bytes);
+    }
+    gg::iq_cpu_live_set("rows_few", on);
+    std::vector<double> u[2];
+    using C = std::chrono::steady_clock;
+    for (const auto end = C::now() + std::chrono::duration<double>(seconds); C::now() < end;)
+        for (int e = 0; e < 2; ++e) {
+            const auto t0 = C::now();
+            gg::iq_cpu_gate_up(f, g.data() + (size_t) e * 4608 * f.gu_row, g.data() + ((size_t) e * 4608 + 2304) * f.gu_row, ap, nt, yp, 0, 2304, 10.f);
+            const auto t1 = C::now();
+            gg::iq_cpu_down(f, d.data() + (size_t) e * 5120 * f.d_row, ap, nt, yp, 0, 5120);
+            const auto t2 = C::now();
+            u[0].push_back(std::chrono::duration<double, std::nano>(t1 - t0).count() / 4608 / 20);
+            u[1].push_back(std::chrono::duration<double, std::nano>(t2 - t1).count() / 5120 / 9);
+        }
+    for (auto& v : u) std::sort(v.begin(), v.end());
+    std::printf("hold type %d tokens %d on %d: gate / up %.2f down %.2f ns a block\n", t, nt, on, u[0][u[0].size() / 2], u[1][u[1].size() / 2]);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    setenv("MAYA_DS4_ROWS_FEW_NT", "4", 1);   // (the engine's own: by type, none for IQ1_S)
+    ggml_cpu_init();
+    if (argc == 6 && std::strcmp(argv[1], "--hold") == 0) return hold(std::atoi(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]), std::atof(argv[5]));
+    const int types[] = {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S};
+    if (!gg::iq_cpu_live_set("rows_few", 0)) return std::printf("FAIL: no rows_few switch\n"), 1;
+    int bad = 0;
+    for (int nt = 1; nt <= 5; ++nt) {   // (5: past the most, the rows as before)
+        for (int t : types)
+            for (int u : types) bad += check(t, u, 1024, 512, nt);
+        for (int t : types) bad += check(t, t, 5120, 2304, nt);
+    }
+    if (bad) return 1;
+    std::printf("rows for a few tokens: ggml's bits\n");
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+        const int ne = argc > 2 ? std::max(1, std::atoi(argv[2])) : 3;
+        for (int t : types) {
+            gg::IqCpu f;
+            std::string err;
+            gg::iq_cpu_fmt(t, t, 5120, 2304, f, err);
+            const auto g = weights(t, 5120, 2304 * 2 * ne), d = weights(t, 2304, 5120 * ne);
+            std::vector<float> x(5120), y(4 * 5120);
+            std::normal_distribution<float> nd;
+            std::vector<uint8_t> a(4 * f.act_bytes);
+            const void* ap[4];
+            float* yp[4];
+            for (int k = 0; k < 4; ++k) {
+                for (float& v : x) v = nd(rng);
+                ap[k] = a.data() + (size_t) k * f.act_bytes;
+                yp[k] = y.data() + (size_t) k * 5120;
+                gg::iq_cpu_quant(f.gu_act, x.data(), 5120, a.data() + (size_t) k * f.act_bytes);
+            }
+            for (int nt = 1; nt <= 4; ++nt) {
+                double best[2][2] = {{1e30, 1e30}, {1e30, 1e30}};
+                for (int rep = 0; rep < 7; ++rep)
+                    for (int on = 0; on < 2; ++on) {
+                        gg::iq_cpu_live_set("rows_few", on);
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (int e = 0; e < ne; ++e)
+                            gg::iq_cpu_gate_up(f, g.data() + (size_t) e * 4608 * f.gu_row, g.data() + ((size_t) e * 4608 + 2304) * f.gu_row, ap, nt, yp, 0, 2304, 10.f);
+                        const auto t1 = std::chrono::steady_clock::now();
+                        for (int e = 0; e < ne; ++e) gg::iq_cpu_down(f, d.data() + (size_t) e * 5120 * f.d_row, ap, nt, yp, 0, 5120);
+                        const auto t2 = std::chrono::steady_clock::now();
+                        best[0][on] = std::min(best[0][on], std::chrono::duration<double, std::nano>(t1 - t0).count() / ne / 4608 / 20);
+                        best[1][on] = std::min(best[1][on], std::chrono::duration<double, std::nano>(t2 - t1).count() / ne / 5120 / 9);
+                    }
+                std::printf("  type %2d, %d tokens: gate / up %.2f -> %.2f ns a block (%+.1f %%), down %.2f -> %.2f (%+.1f %%)\n", t, nt, best[0][0], best[0][1],
+                            100 * (best[0][1] / best[0][0] - 1), best[1][0], best[1][1], 100 * (best[1][1] / best[1][0] - 1));
+            }
+        }
+    }
+    return 0;
+}

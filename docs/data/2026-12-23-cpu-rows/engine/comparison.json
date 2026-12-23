@@ -1,0 +1,27 @@
+{
+  "title": "Time per round in the engine",
+  "kind": "2x V100",
+  "subtitle": "Mean ms a round \u00b7 rows_few and q8k_fast \u00b7 same bits",
+  "before": "Off",
+  "after": "Both switches on",
+  "unit": " ms",
+  "decimals": 1,
+  "lower_is_better": true,
+  "rows": [
+    [
+      "1 user",
+      65.0959595959596,
+      63.61424903722722
+    ],
+    [
+      "2 users",
+      75.85126200274348,
+      73.39674142480212
+    ],
+    [
+      "3 users",
+      98.3169565217391,
+      95.54937116564417
+    ]
+  ]
+}

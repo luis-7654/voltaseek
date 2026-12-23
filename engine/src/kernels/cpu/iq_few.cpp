@@ -1,0 +1,316 @@
+// src/kernels/cpu/iq_few.cpp - IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S rows for one to four tokens (see iq_few.hpp).
+//
+// The older one-token rows issue 3 of Broadwell's 4 uops a cycle with no port full: a block's ~85 loads fill the load
+// buffer (72), or its table assembly the vector registers (RESOURCE_STALLS / RESOURCE_STALLS2 on an E5-2680 v4).  So:
+//  - a row's prologue first, in vectors: the grid indices as byte offsets, the sign bytes, the scales, the blocks'
+//    F16 scales (F16C, four at once) times the activation's, IQ1_S's delta sums (hadd, four blocks at once);
+//  - the indices then loaded two at a time where they are 16 bits;
+//  - a chunk's four table entries by two movq + pinsrq pairs and an insert (five registers; broadcasts and blends: seven);
+//  - one prefetch a cache line of the row after next.
+// Timings, alone on a core and beside another thread, and why the lane leaves IQ1_S out: docs/data/2026-12-23-cpu-rows.
+#include "maya/kernels/cpu/iq_few.hpp"
+
+#if (defined(__x86_64__) || defined(_M_X64))
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "ggml-common.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <type_traits>
+
+#include <immintrin.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FEW_ATTR __attribute__((target("avx2,fma,f16c")))
+#define FEW_FI inline __attribute__((always_inline, target("avx2,fma,f16c")))
+#define FEW_INLINE __attribute__((always_inline, target("avx2,fma,f16c")))   // (a lambda)
+#define FEW_UNROLL(n) _Pragma(FEW_STR(GCC unroll n))
+#define FEW_STR(x) #x
+#else
+#define FEW_ATTR
+#define FEW_FI __forceinline
+#define FEW_INLINE
+#define FEW_UNROLL(n)
+#endif
+
+namespace maya::kernels::cpu::iq_few {
+namespace {
+
+constexpr int kXs = 17, kXxs = 16, kS = 22, kIq1s = 19;   // (ggml's type numbers)
+constexpr int kNb = kMaxN / QK_K, kPad = (kNb + 3) / 4 * 4;
+constexpr float kDelta = 0.125f;                          // (ggml's IQ1S_DELTA)
+constexpr int kPos[8] = {0, 1, 4, 5, 2, 3, 6, 7};         // chunk c's place in a block's sign words (shufps order)
+
+struct Tabs {
+    alignas(64) uint8_t ctrl[8][32];   // chunk c: its four sign bytes over its 8-value groups
+    alignas(64) uint8_t wctl[8][32];   // word c of each lane over the lane (IQ2_XS / IQ2_S: its two scales)
+    constexpr Tabs() : ctrl(), wctl() {
+        for (int c = 0; c < 8; ++c)
+            for (int b = 0; b < 32; ++b) {
+                ctrl[c][b] = (uint8_t) (2 * kPos[c] + ((b & 15) < 8 ? 0 : 1));
+                wctl[c][b] = (uint8_t) (2 * c + (b & 1));
+            }
+    }
+};
+constexpr Tabs kT{};
+
+FEW_FI float hsum(__m256 x) {   // ggml's hsum_float_8, the same additions in the same order
+    __m128 r = _mm256_extractf128_ps(x, 1);
+    r = _mm_add_ps(r, _mm256_castps256_ps128(x));
+    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+    r = _mm_add_ss(r, _mm_movehdup_ps(r));
+    return _mm_cvtss_f32(r);
+}
+inline float mul_exact(float a, float b) {   // a * b rounded on its own
+    volatile float p = a * b;
+    return p;
+}
+FEW_FI uint32_t u32(const void* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+FEW_FI long long q64(const char* p) {
+    long long v;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+FEW_FI __m256i four(const char* t, size_t a, size_t b, size_t c, size_t d) {   // the entries at byte offsets a .. d
+    return _mm256_set_epi64x(q64(t + d), q64(t + c), q64(t + b), q64(t + a));
+}
+FEW_FI __m128 f16x4(uint64_t h) { return _mm_cvtph_ps(_mm_cvtsi64_si128((long long) h)); }
+FEW_FI __m256i load(const void* p) { return _mm256_loadu_si256((const __m256i*) p); }
+FEW_FI void store(void* p, __m256i v) { _mm256_storeu_si256((__m256i*) p, v); }
+
+// ---- the IQ2s' signs: a vector of a block's 32 sign bytes -> each chunk's four by one shuffle (kT.ctrl)
+struct K2 {
+    __m256i pt, tsh, k0f, bitsel, k7f;
+    FEW_ATTR K2() {
+        pt = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0));
+        tsh = _mm256_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15, 0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
+        k0f = _mm256_set1_epi8(0x0F);
+        bitsel = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
+        k7f = _mm256_set1_epi8(0x7F);
+    }
+};
+FEW_FI __m256i parity(const K2& K, __m256i s) {   // 7 sign bits a byte -> the 8th by their parity
+    return _mm256_or_si256(s, _mm256_shuffle_epi8(K.pt, _mm256_and_si256(_mm256_xor_si256(s, _mm256_srli_epi16(s, 4)), K.k0f)));
+}
+FEW_FI __m256i spread(const K2& K, __m256i s) { return _mm256_permute4x64_epi64(_mm256_shuffle_epi8(s, K.tsh), 0xD8); }
+
+template <int TY, int NT>
+FEW_ATTR void iq2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
+    using B = std::conditional_t<TY == kXxs, block_iq2_xxs, std::conditional_t<TY == kXs, block_iq2_xs, block_iq2_s>>;
+    const K2 K;
+    alignas(32) uint8_t signs[kNb][32], scales[kNb][32];
+    alignas(32) uint16_t ix[TY == kXxs ? 1 : kNb][32];
+    alignas(32) float d[NT][kPad], yd[NT][kPad] = {};
+    for (int t = 0; t < NT; ++t)
+        for (int i = 0; i < nb; ++i) yd[t][i] = y[t][i].d;
+    const char* const grid = (const char*) (TY == kXxs ? iq2xxs_grid : TY == kXs ? iq2xs_grid : iq2s_grid);
+    // IQ2_XXS: a dword's four 7-bit fields to its bytes, in two steps
+    const __m256i f0 = _mm256_set1_epi32(0x00003FFF), f1 = _mm256_set1_epi32(0x0FFFC000);
+    const __m256i f2 = _mm256_set1_epi32(0x007F007F), f3 = _mm256_set1_epi32(0x3F803F80), one32 = _mm256_set1_epi32(1);
+    // IQ2_S: the indices' bits 8-9
+    const __m256i qhx = _mm256_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7);
+    const __m256i qhm = _mm256_set1_epi32((int) 0xC0300C03u);
+    const __m256i mulk = _mm256_setr_epi16(256, 64, 16, 4, 256, 64, 16, 4, 256, 64, 16, 4, 256, 64, 16, 4);
+    const __m256i m511 = _mm256_set1_epi16(511 << 3), zero = _mm256_setzero_si256();
+    const __m128i x0f = _mm_set1_epi8(0x0F), x1 = _mm_set1_epi8(1);
+    for (int r = r0; r < r1; ++r) {
+        const B* const x = (const B*) (w + (size_t) r * rb);
+        for (int i4 = 0; i4 < nb; i4 += 4) {
+            uint64_t h = 0;
+            const int ne = nb - i4 < 4 ? nb - i4 : 4;
+            for (int k = 0; k < ne; ++k) {
+                const int i = i4 + k;
+                const uint8_t* const q = (const uint8_t*) x[i].qs;
+                if constexpr (TY == kXxs) {
+                    const __m256i a = load(q), b = load(q + 32);
+                    const __m256i s = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(a), _mm256_castsi256_ps(b), 0xDD));
+                    const __m256i v = _mm256_or_si256(_mm256_and_si256(s, f0), _mm256_slli_epi32(_mm256_and_si256(s, f1), 2));
+                    store(signs[i], spread(K, parity(K, _mm256_or_si256(_mm256_and_si256(v, f2), _mm256_slli_epi32(_mm256_and_si256(v, f3), 1)))));
+                    const __m256i c = _mm256_or_si256(_mm256_srli_epi32(s, 27), one32);
+                    store(scales[i], _mm256_or_si256(c, _mm256_slli_epi32(c, 16)));
+                } else {
+                    if constexpr (TY == kXs) {
+                        const __m256i a = load(q), b = load(q + 32);
+                        store(ix[i], _mm256_and_si256(_mm256_slli_epi16(a, 3), m511));
+                        store(ix[i] + 16, _mm256_and_si256(_mm256_slli_epi16(b, 3), m511));
+                        store(signs[i], spread(K, parity(K, _mm256_packus_epi16(_mm256_srli_epi16(a, 9), _mm256_srli_epi16(b, 9)))));
+                    } else {
+                        const __m256i a = load(q);
+                        const __m256i t = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i*) x[i].qh)), qhx), qhm);
+                        const __m256i lo = _mm256_or_si256(_mm256_unpacklo_epi8(a, zero), _mm256_mullo_epi16(_mm256_unpacklo_epi8(t, zero), mulk));
+                        const __m256i hi = _mm256_or_si256(_mm256_unpackhi_epi8(a, zero), _mm256_mullo_epi16(_mm256_unpackhi_epi8(t, zero), mulk));
+                        store(ix[i], _mm256_slli_epi16(lo, 3));        // (lane 0: chunks 0, 1, lane 1: 4, 5)
+                        store(ix[i] + 16, _mm256_slli_epi16(hi, 3));   // (2, 3 | 6, 7)
+                        store(signs[i], spread(K, load(q + 32)));
+                    }
+                    const __m128i s8 = _mm_loadl_epi64((const __m128i*) x[i].scales);
+                    const __m128i n = _mm_and_si128(_mm_unpacklo_epi64(s8, _mm_srli_epi16(s8, 4)), x0f);
+                    store(scales[i], _mm256_cvtepu8_epi16(_mm_or_si128(_mm_add_epi8(n, n), x1)));
+                }
+                h |= (uint64_t) x[i].d << (16 * k);
+            }
+            const __m128 dx = f16x4(h);
+            for (int t = 0; t < NT; ++t) _mm_store_ps(d[t] + i4, _mm_mul_ps(dx, _mm_load_ps(yd[t] + i4)));
+        }
+        std::atomic_signal_fence(std::memory_order_seq_cst);   // (the prologue's stores stay before the dots' loads)
+        __m256 acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+        const char* next = (const char*) x + (r + 2 < r1 ? 2 * rb : 0);
+        for (int i = 0; i < nb; ++i, next += sizeof(B)) {
+            _mm_prefetch(next, _MM_HINT_T0);
+            if constexpr (sizeof(B) > 66) _mm_prefetch(next + sizeof(B) / 2, _MM_HINT_T0);   // (blocks past a line's 64 bytes)
+            const __m256i sg = load(signs[i]), Z = load(scales[i]);
+            __m256i sum[NT];
+            for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_si256();
+            FEW_UNROLL(8)
+            for (int c = 0; c < 8; ++c) {
+                __m256i g, cv;
+                if constexpr (TY == kXxs) {
+                    const uint8_t* const q = (const uint8_t*) x[i].qs + 8 * c;
+                    g = four(grid, 8 * (size_t) q[0], 8 * (size_t) q[1], 8 * (size_t) q[2], 8 * (size_t) q[3]);
+                    cv = _mm256_castps_si256(_mm256_broadcast_ss((const float*) (const void*) (scales[i] + 4 * kPos[c])));
+                } else {
+                    const uint16_t* const q = ix[i] + 4 * (TY == kXs ? c : kPos[c]);
+                    const uint32_t a = u32(q), b = u32(q + 2);
+                    g = four(grid, (uint16_t) a, a >> 16, (uint16_t) b, b >> 16);
+                    cv = _mm256_shuffle_epi8(Z, _mm256_load_si256((const __m256i*) kT.wctl[c]));
+                }
+                // (IQ2_S has its sign bytes in chunk order: kPos is its own inverse)
+                const __m256i s = _mm256_shuffle_epi8(sg, _mm256_load_si256((const __m256i*) kT.ctrl[TY == kS ? kPos[c] : c]));
+                const __m256i neg = _mm256_add_epi8(_mm256_and_si256(s, K.bitsel), K.k7f);   // (negative where the bit is set)
+                FEW_UNROLL(4)
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i p = _mm256_maddubs_epi16(g, _mm256_sign_epi8(load(y[t][i].qs + 32 * c), neg));
+                    sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(p, cv));
+                }
+            }
+            for (int t = 0; t < NT; ++t) acc[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(d[t] + i), _mm256_cvtepi32_ps(sum[t]), acc[t]);
+        }
+        for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.125f * hsum(acc[t]);
+    }
+}
+
+// ---- IQ1_S (d | qs[32]: the indices' low bytes | qh[8]: a chunk's four 3-bit high parts, scale s (3 bits), delta sign)
+template <int NT>
+FEW_ATTR void iq1s(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1, int fma) {
+    const bool fa = (fma & 1) != 0, ff = (fma & 2) != 0;
+    // dword c of a vector: chunk c's qh word twice.  Its indices 0, 2 come from the even bytes of qs, 1, 3 from the odd
+    const __m256i twice = _mm256_setr_epi8(0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7, 8, 9, 8, 9, 10, 11, 10, 11, 12, 13, 12, 13, 14, 15, 14, 15);
+    const __m256i me = _mm256_set1_epi32(2048 | 32 << 16), mo = _mm256_set1_epi32(256 | 4 << 16);   // (field k to bits 11-13)
+    const __m256i lo = _mm256_set1_epi16(0x07F8), hi = _mm256_set1_epi16(0x3800);
+    const __m256i k14 = _mm256_set1_epi16(14), k1 = _mm256_set1_epi16(1);
+    const char* const grid = (const char*) iq1s_grid;
+    alignas(32) uint32_t even[kNb][8], odd[kNb][8];
+    alignas(32) uint8_t scales[kNb][32];
+    alignas(32) float d[NT][kPad], yd[NT][kPad] = {}, s1[NT][kPad], ds[NT][kPad];
+    for (int t = 0; t < NT; ++t)
+        for (int i = 0; i < nb; ++i) yd[t][i] = y[t][i].d;
+    for (int r = r0; r < r1; ++r) {
+        const block_iq1_s* const x = (const block_iq1_s*) (w + (size_t) r * rb);
+        for (int i4 = 0; i4 < nb; i4 += 4) {
+            __m256i m[NT][4];
+            for (int t = 0; t < NT; ++t)
+                for (int k = 0; k < 4; ++k) m[t][k] = _mm256_setzero_si256();
+            uint64_t h = 0;
+            const auto block = [&](int i, int k) FEW_INLINE {
+                const __m256i v = load(x[i].qs);
+                const __m256i q = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) x[i].qh)), twice);
+                store(even[i], _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi16(v, 3), lo), _mm256_and_si256(_mm256_mullo_epi16(q, me), hi)));
+                store(odd[i], _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v, 5), lo), _mm256_and_si256(_mm256_mullo_epi16(q, mo), hi)));
+                const __m256i s = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 11), k14), k1);   // 2 s + 1
+                store(scales[i], _mm256_or_si256(s, _mm256_slli_epi16(s, 8)));
+                // (the delta's integer sum: each chunk's signed scale times its two bsums)
+                const __m256i sl = _mm256_sign_epi16(s, _mm256_or_si256(q, k1));
+                for (int t = 0; t < NT; ++t) m[t][k] = _mm256_madd_epi16(sl, load(y[t][i].bsums));
+                h |= (uint64_t) x[i].d << (16 * k);
+            };
+            if (nb - i4 >= 4) block(i4, 0), block(i4 + 1, 1), block(i4 + 2, 2), block(i4 + 3, 3);
+            else
+                for (int k = 0; i4 + k < nb; ++k) block(i4 + k, k);
+            const __m128 dx = f16x4(h);
+            for (int t = 0; t < NT; ++t) {
+                const __m256i v = _mm256_hadd_epi32(_mm256_hadd_epi32(m[t][0], m[t][1]), _mm256_hadd_epi32(m[t][2], m[t][3]));
+                const __m128 sums = _mm_cvtepi32_ps(_mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1)));
+                const __m128 dv = _mm_mul_ps(_mm_load_ps(yd[t] + i4), dx);
+                _mm_store_ps(d[t] + i4, dv);
+                _mm_store_ps(s1[t] + i4, sums);
+                _mm_store_ps(ds[t] + i4, _mm_mul_ps(dv, sums));
+            }
+        }
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        __m256 acc[NT];
+        __m128 delta[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps(), delta[t] = _mm_setzero_ps();
+        const char* next = (const char*) x + (r + 2 < r1 ? 2 * rb : 0);
+        for (int i = 0; i < nb; ++i, next += sizeof(block_iq1_s)) {
+            _mm_prefetch(next, _MM_HINT_T0);
+            const __m256i sa = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*) scales[i]));
+            const __m256i sb = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*) (scales[i] + 16)));
+            // (a chunk's byte pairs are scaled in maddubs: eight chunks still fit int16, 8 * 2 * 128 * 15 = 30720)
+            __m256i sum[NT];
+            for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_si256();
+            FEW_UNROLL(8)
+            for (int c = 0; c < 8; ++c) {
+                const uint32_t e = even[i][c], o = odd[i][c];
+                const __m256i g = four(grid, (uint16_t) e, (uint16_t) o, e >> 16, o >> 16);
+                const __m256i sv = c < 4 ? sa : sb;
+                const __m256i sc = (c & 3) == 0 ? _mm256_shuffle_epi32(sv, 0x00) : (c & 3) == 1 ? _mm256_shuffle_epi32(sv, 0x55)
+                                 : (c & 3) == 2 ? _mm256_shuffle_epi32(sv, 0xAA) : _mm256_shuffle_epi32(sv, 0xFF);
+                FEW_UNROLL(4)
+                for (int t = 0; t < NT; ++t)
+                    sum[t] = _mm256_add_epi16(sum[t], _mm256_maddubs_epi16(sc, _mm256_sign_epi8(load(y[t][i].qs + 32 * c), g)));
+            }
+            for (int t = 0; t < NT; ++t) {
+                const __m256 dv = _mm256_broadcast_ss(d[t] + i);
+                acc[t] = _mm256_fmadd_ps(dv, _mm256_cvtepi32_ps(_mm256_madd_epi16(sum[t], k1)), acc[t]);
+                delta[t] = fa ? _mm_fmadd_ss(_mm256_castps256_ps128(dv), _mm_load_ss(s1[t] + i), delta[t]) : _mm_add_ss(delta[t], _mm_load_ss(ds[t] + i));
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float a = _mm_cvtss_f32(delta[t]), b = hsum(acc[t]);
+            out[t][r - r0] = ff ? _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(kDelta), _mm_set_ss(a), _mm_set_ss(b))) : b + mul_exact(kDelta, a);
+        }
+    }
+}
+
+}  // namespace
+
+bool has(int type) { return type == kIq1s || type == kXxs || type == kXs || type == kS; }
+
+namespace {
+template <int NT>
+void pick(int type, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1, int fma) {
+    switch (type) {
+        case kIq1s: return iq1s<NT>(w, rb, nb, y, out, r0, r1, fma);
+        case kXxs: return iq2<kXxs, NT>(w, rb, nb, y, out, r0, r1);
+        case kXs: return iq2<kXs, NT>(w, rb, nb, y, out, r0, r1);
+        default: return iq2<kS, NT>(w, rb, nb, y, out, r0, r1);
+    }
+}
+}  // namespace
+
+void rows(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1, int fma) {
+    const block_q8_K* y[kMaxNt];
+    for (int t = 0; t < nt; ++t) y[t] = (const block_q8_K*) act[t];
+    switch (nt) {
+        case 1: return pick<1>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
+        case 2: return pick<2>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
+        case 3: return pick<3>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
+        default: return pick<4>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
+    }
+}
+
+}  // namespace maya::kernels::cpu::iq_few
+
+#else
+namespace maya::kernels::cpu::iq_few {
+bool has(int) { return false; }
+void rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, int) {}
+}  // namespace maya::kernels::cpu::iq_few
+#endif
