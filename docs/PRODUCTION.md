@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **23 December 2026, after the rollout of 7a99e61 (12:06 UTC)**, and how to build the engine binary. Keys,
+What the production box runs, read on **23 December 2026, after the rollout of a98164d (19:15 UTC)**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -17,9 +17,9 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:main-7a99e61ece78`, image ID `sha256:86688e7384a9462fe8879e06acb07760a8d35fded6175e22d7789f9ab70d6524`. The same image as `wave3-4de327758cba`. |
-| Binary | `/opt/maya/build/maya-ds4`, SHA256 `db632718f7e0467cda1c8146b5cfbe1b6461b5129b4f3745648032e948ebb675`, build ID `ee53614-sf3` |
-| Source | [7a99e61](https://github.com/luis-7654/voltaseek/commit/7a99e61ece786d9d40201aad2385d13c6528798a) has the same engine sources as [4de3277](https://github.com/luis-7654/voltaseek/pull/85), which the `prod-sm70` workflow built. |
+| Image | `tllx-ds4-bridge:wave5b-a98164d13840`, image ID `sha256:98de778d62872ef7c795b4c7c51bfe3dc3de089b0e13156c858d09d809dd8c1b` |
+| Binary | `/opt/maya/build/maya-ds4`, SHA256 `4a65a359da6a6915533bca779b79144099396df99ca08b3e025bb87b21c74a20`, build ID `ee53614-sf3` |
+| Source | [a98164d](https://github.com/luis-7654/voltaseek/commit/a98164d13840c3603818824bca95fec6803a477f), built by the `prod-sm70` workflow. main is two small kernel commits ahead. |
 | Concurrent slots | Three in the engine, bridge, readiness check, backend and Console worker. The launch file is mounted read-only. |
 | Container cpuset | `0-12,14-26,28-35,42-49` (42 logical CPUs) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
@@ -54,7 +54,7 @@ DS4_DSPARK_CONF=0.30
 DS4_DSPARK_SAMPLE=1
 DS4_EG_LATE0=1
 DS4_EG_PRIO=1
-DS4_ENGRAM_CACHE_MB=1024
+DS4_ENGRAM_CACHE_MB=2048
 DS4_ENGRAM_HINT=1
 DS4_ENGRAM_PREFETCH=1
 DS4_ENGRAM_PREFETCH_CHUNKS=-1
@@ -66,6 +66,7 @@ DS4_FLOW_LM_CHUNKS=0
 DS4_FLOW_STATS=1
 DS4_FLOW_TP=1
 DS4_LANE_PIPE=1
+DS4_LANE_RESP_DMA=1
 DS4_LIVE_TUNE=/data/UD-IQ1_M/maya-ds4/slots/live_tune.env
 DS4_LOAD_PERMIT=/ram/permit
 DS4_LOOKUP_COLD_RATIO=4.0
@@ -99,14 +100,14 @@ DS4_SOLO_STATS=1
 DS4_SPARSE_V2_SPLITS=16
 DS4_SPEC_Q=0.98
 DS4_STREAM_WIN=0
-DS4_TP_SHARES=3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3
-DS4_XW_CHECK=0
+DS4_TP_SHARES=4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4
 DS4_X_EARLY=0
+DS4_XW_CHECK=0
 DS4_YOCO_MIN=256
 MAYA_DS4_ARENA_THP=0
 MAYA_DS4_CHUNK_CPU_MAX=160
-MAYA_DS4_CPU_LANE=smt
 MAYA_DS4_CPU_LANE_CPUS=0,14,1,15,2,16,3,17,4,18,5,19,6,20,7,21,8,22,9,23,10,24,11,25,12,26,28,42,29,43,30,44,31,45,32,46,33,47,34,48,35,49,36,50,37,51,38,52,39,53,40,54
+MAYA_DS4_CPU_LANE=smt
 MAYA_DS4_DRAFT_COST=1
 MAYA_DS4_DRAFT_SPREAD=1
 MAYA_DS4_DSPARK_CUM=0.35
@@ -121,9 +122,11 @@ MAYA_DS4_FLY_WINDOW=1
 MAYA_DS4_GPU_NEAR=7
 MAYA_DS4_GRAPHS=0
 MAYA_DS4_GRAPHS_WINS=8
+MAYA_DS4_IQ1_LUT=1
 MAYA_DS4_IQ1_PF=1
 MAYA_DS4_IQ2_FAST=1
 MAYA_DS4_IQ2_SELECTIVE=1
+MAYA_DS4_IQ_REPACK=1
 MAYA_DS4_LANE_LPT=1
 MAYA_DS4_LANE_PIPE_GRAPHS=0
 MAYA_DS4_LANE_WAVE=1
@@ -136,9 +139,10 @@ MAYA_DS4_PREFIX_LEARNING_DIR=/data/UD-IQ1_M/maya-ds4/slots/learned-fields-v1
 MAYA_DS4_PREFIX_TIERS=1
 MAYA_DS4_PROMPT_PICK=length:256
 MAYA_DS4_PROMPT_SKIP=2
-MAYA_DS4_Q4X_GB=2
+MAYA_DS4_Q4X_GB=5
 MAYA_DS4_Q4X_HITS=2
 MAYA_DS4_Q4X_MODE=both
+MAYA_DS4_Q4X_PLAN=gain
 MAYA_DS4_Q4X_PRELOAD=85
 MAYA_DS4_RAM_SKIP_W=0.16
 MAYA_DS4_READ_SHARE=40
@@ -266,9 +270,12 @@ DS4_FIN_FOLD=1
 TLLX_LIVE_combine_vec=1
 TLLX_LIVE_eg_early=1
 TLLX_LIVE_mk_sample=1
-TLLX_LIVE_hc_msn=1
-TLLX_LIVE_router_fast=2
 DS4_PP_AR_POST=1
+TLLX_LIVE_router_fast=3
+TLLX_LIVE_hc_msn=2
+TLLX_LIVE_tp_balance=5
+TLLX_LIVE_lane_tail=1
+TLLX_LIVE_smt_sched=1
 ```
 
 The eight entries before `MAYA_DS4_SOLO_COPY` select [configuration C](data/2026-12-21-verify-prefix/).
@@ -290,15 +297,17 @@ After the [Dec 21 comparison](data/2026-12-21-q6k-production/), production runs 
 Set either live key to `0` to restore its original path. Full DSpark and the cache identity are unchanged.
 
 The entries from `TLLX_LIVE_rows_few` to `DS4_PP_AR_POST` are on since 23 December, 12:06 UTC
-([measurements](data/2026-12-23-v100-decode-prefill/)). All of them give the same bits as before; removing a line turns
-it off without a restart. `DS4_PP_AR2=2` is **off**: it reads long prompts about 14 % faster, but rounds the prompt's
-all-reduce to FP16, so it waits for the owner's word.
+([measurements](data/2026-12-23-v100-decode-prefill/)), those from `TLLX_LIVE_router_fast` on since 19:15 UTC
+([measurements](data/2026-12-23-wave5/)). Removing a line turns it off without a restart. They give the same bits as
+before; only `TLLX_LIVE_tp_balance` may change FP16 rounding between the cards. `DS4_PP_AR2=2` is **off**: it reads long
+prompts about 14 % faster, but rounds the prompt's all-reduce to FP16, so it waits for the owner's word.
 
-The same rollout moved experts between the cards (`DS4_TP_SHARES`), cut the VRAM reserve (`--reserve-mib 256`,
-`MAYA_VRAM_LATE_MB=64`) and turned the unused CUDA graphs off. After a 13,000-token prompt 445 MiB were free on GPU 0
-and 195 MiB on GPU 1. **The planned check with a 100,000-token prompt beside two other users was skipped** to open
-sooner. The way back is `main-93773d24f85d` with the Compose, launch, lifecycle and live-tune files in
-`/root/ds4-backup-w116-rollout-261223`.
+`TLLX_LIVE_one_stream=2`, `room_cache` and `solo_eager` came on [22 December](data/2026-12-22-v100-decode/). The CUDA graphs
+are off, so going back to graph replay needs a restart.
+
+**VRAM is tight:** 103 MiB were free on GPU 0 and 515 MiB on GPU 1 after a 99,314-token prompt beside two other users.
+`MAYA_DS4_IQ_REPACK=1` brings no speed and can go to 0 at the next restart. The way back is `main-7a99e61ece78` with the
+Compose, launch, lifecycle and live-tune files in `/root/ds4-backup-w119-layout-261223`.
 
 Live since 19 Dec 2026 (see [the windows' results](results/2026-12-19-claude24/README.md)):
 `TLLX_LIVE_index_tile128=1` (indexer −0.19 ms a step) and `TLLX_LIVE_n8_hc=1` (combine −0.27 ms a step) since 15:40 UTC,

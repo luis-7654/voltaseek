@@ -1,0 +1,27 @@
+{
+  "title": "Solo decode on two V100s",
+  "kind": "Measured",
+  "before": "CUDA graphs",
+  "after": "Direct launches",
+  "subtitle": "Four passes per mode \u00b7 96 tokens per prompt \u00b7 prompt memory holds experts",
+  "unit": " tok/s",
+  "decimals": 1,
+  "lower_is_better": false,
+  "rows": [
+    [
+      "All eight prompts",
+      49.346226748482025,
+      56.33906138243439
+    ],
+    [
+      "Python",
+      60.76430097317826,
+      68.09416145764064
+    ],
+    [
+      "Reasoning",
+      41.54045867589788,
+      48.0450422270879
+    ]
+  ]
+}

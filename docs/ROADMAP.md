@@ -41,7 +41,25 @@ table, which answers point 2 below.
 3. Measure FLy's guard (`MAYA_DS4_FLY_MIN_P`, now 0.02). A stricter one may
    keep most of the speed with fewer rejected tokens.
 
-## Status (Dec 21, 2026)
+## Status (Dec 23, 2026)
+
+Production runs [Wave 4 and 5](data/2026-12-23-wave5/) on `a98164d`: solo code 83.5 tok/s, solo reasoning 57.0, two users
+44.5 each, three 31.7 each. Next:
+
+1. Move the Engram table from the shared SATA SSD to its own NVMe. In long conversations it costs mostly 4–9 ms a round.
+2. Run `8eef597` on the V100s, with `MAYA_DS4_IQ_REPACK=0` and more free VRAM on GPU 0.
+3. Turn `direct_ring` and `ar2_one` on for one and two users only.
+
+Tried and not taken over, kept as tags:
+
+| Tag | Idea | Result |
+|---|---|---|
+| `archive/pr-73-decode-flow` | the second V100 computes part of the CPU lane's experts | device test passed, 16 % slower solo |
+| `archive/hw-wait` | GPU 0 waits for the CPU lane in hardware | not taken over |
+| `archive/moe-defer` | light experts join a layer late | too far from the model's answers |
+| `archive/layer-shares` | router prior and skip rule per layer | not taken over |
+
+## Earlier status (Dec 21, 2026)
 
 Production uses [configuration C](data/2026-12-21-verify-prefix/) on `a8b3e5f`
 with three 262144-token slots and both [morning Q6_K_R overrides](data/2026-12-21-q6k-production/).

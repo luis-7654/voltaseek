@@ -1,6 +1,6 @@
 # Benchmarks
 
-**Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
+**Dec 23, evening** · [Current production speed, Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
 ## V100 TP2 decode & prefill switches, Dec 23 (`w112`–`w115`)
 
@@ -17,6 +17,19 @@ All new switches are off by default; production stayed on `main-93773d24f85d`. F
   - `DS4_PP_AR2=2` (FP16 all-reduce wire, same precision as production decode `DS4_AR2_DECODE=2`, off by default): cuts **~1,135 ms** deterministically (`attention` −600 ms, `post` −535 ms), lifting 13.3K prefill from `1,468 → 1,721 tok/s` (+17.2%, pass 1) and `1,551 → 1,762 tok/s` (peak `1,774`, +13.6%, pass 2); client `read_ms` `1,515 → 1,703 tok/s`.
 - **Quality (`w115`):** `edit` `148.0 tok/s`, 24-task 3-user suite **23/24 correct** (0 truncated) for both `best` (bit-exact, `80.5 tok/s`) and `ppf16` (`+ DS4_PP_AR2=2`, identical 23 passes and single miss `#7`, `86.0 tok/s`).
 - **Rejected & removed:** `combine_peer`, `hc_msn=2` (`share_fn`), `iq1_ldg`, `iq1_rp4`, `DS4_W4_LANE_MEMBER=1`, `moe_skinny`, `MAYA_DS4_EG_JOINT`.
+
+## V100 kernel launches and temporary expert placement, Dec 22
+
+[Measurements, raw counters and analysis](data/2026-12-22-v100-decode/).
+Keep `MAYA_DS4_GPU_NEAR=7` at startup and alternate one live setting at a time.
+Compare full active groups separately from whole requests. Use the same
+prefix state and record background CPU load.
+
+| Live key | Comparison | Result |
+|---|---|---|
+| `TLLX_LIVE_one_stream` | 0 vs 1 for shared steps, 0 vs 2 solo | +12.6% for pairs, +8.0% for triples, −1.0% solo |
+| `TLLX_LIVE_room_cache` | 0 vs 1 with one stream and chunk 8,704 | Lower CPU share, uncertain throughput gain |
+| `TLLX_LIVE_solo_eager` | 0 vs 1 with both settings above enabled for solo | 49.3 → 56.3 tok/s, 80.7 → 69.8 ms per round |
 
 ## How far the answers are from exact routing
 

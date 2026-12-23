@@ -73,10 +73,9 @@ All off by default, the answers are the same. See [SETTINGS.md](../../../engine/
 | `MAYA_DS4_GPU_NEAR=4` | The all-reduce rows and progress words on the node of the GPU that reads them |
 | `TLLX_LIVE_wait_hw=1` | A hardware wait instead of the polling kernel |
 | `TLLX_LIVE_side_prio=1` | The side stream at the layers' priority |
-
 | `TLLX_LIVE_one_stream=1` | Steps of several users and their drafts keep a layer's work on one stream. `2`: every decode window |
 
-The first three add up, `7` is all of them. `one_stream` is not measured yet.
+The first three add up, `7` is all of them. See the [subsequent single-stream measurements](../2026-12-22-v100-decode/).
 
 ## Why not staggered rounds
 
