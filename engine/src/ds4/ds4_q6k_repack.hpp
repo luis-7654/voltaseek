@@ -11,6 +11,9 @@
 //   QB  [G][nsb][8]   at G nsb 16       two code words (values 16..23)
 //   SC  [G][nsb][2]   at G nsb 24       the sub-block's two int8 scales (ggml's scales[2 ib], [2 ib + 1])
 //   D   [G][nb][2]    at G nsb 26       the block's F16 d
+// (G = 8, K = 1280: SC [nb][G][8][2] and D [nb][G][2] - block by block, the 8 rows of each side by side.  The eight-lane
+// Q-B kernel takes one block of 4 rows a step: 64 contiguous bytes of scales and 8 of d, where 4 rows' 16 + 2 bytes 80
+// apart pulled a 32-byte sector each.  RowOff::sh, sc_step, d_step: every reader's one formula)
 // A sub-block's 32 codes v (0..63, ggml's ql / qh) become u = v ^ 32 = (v - 32) & 63, the 6-bit two's complement of
 // q = v - 32, kept in 6 words W0..W5: byte e of W_t (t < 6) is u[4 t + e] << 2 | f(t, e), and the 2-bit leftovers f
 // hold the last 8 values: u[24 + e] = f(0, e) + 4 f(1, e) + 16 f(2, e), u[28 + e] = f(3, e) + 4 f(4, e) + 16 f(5, e).
@@ -58,6 +61,9 @@ inline Switch f16_warp{"MAYA_DS4_Q6K_F16_WARP", "DS4_Q6K_F16_WARP"};
 inline Switch qb8{"MAYA_DS4_Q6K_QB8", "DS4_Q6K_QB8"};
 inline Switch triplet{"MAYA_DS4_Q6K_TRIPLET", "DS4_Q6K_TRIPLET"};
 inline Switch stage_all{"MAYA_DS4_Q6K_STAGE", "DS4_Q6K_STAGE"};
+// (TLLX_LIVE_q6r_v5) 1: the eight-lane Q-B kernel loads its next step's weights while it decodes this one's; 2: two rows
+// a warp for the other plane GEMVs of 2 and 3 columns as well
+inline std::atomic<int> v5{0};
 
 constexpr int kTripletMaxK = 6144;
 Q6R_HD constexpr int stage_entries(int nc) {
@@ -86,6 +92,16 @@ Q6R_HD int qb8_block(int step, int lane) {
 }
 inline bool can_qb8(int jobs, int k, int rows, int cols) {
     return jobs == 1 && k == 1280 && rows > 0 && rows % 8 == 0 && cols >= 1 && cols <= 16;
+}
+
+// (v5 = 2) two rows a warp: every job 2 or 3 columns wide alike, rows of whole 32-lane steps (k a multiple of 1024) in
+// groups of one or two, so that a warp's pair lies in one group or in two groups of a row
+template <typename Job>
+inline bool can_pair(const Job* jobs, int count, int nc) {
+    if (count < 1 || count > 8 || nc < 2 || nc > 3) return false;
+    for (int j = 0; j < count; ++j)
+        if (jobs[j].ncol != nc || jobs[j].k < 1024 || jobs[j].k > kTripletMaxK || jobs[j].k % 1024) return false;
+    return true;
 }
 
 // One column still takes k bytes. All low 16-byte halves come first, then all
@@ -118,19 +134,26 @@ Q6R_HD int group_rows(int k) {
 }
 Q6R_HD size_t row_bytes(int k) { return (size_t) (k / 256) * kBlockBytes; }
 
-/// row i (of G) of a group: its planes' offsets from the group's first byte
+/// row i (of G) of a group: its planes' offsets from the group's first byte.  sh: log2 of the rows whose scales lie side
+/// by side in a block (3: SC and D by block, G = 8; 0: a row's blocks one after another)
 struct RowOff {
     size_t qa, qb, sc, d;
+    int sh;
 };
+Q6R_HD constexpr int by_block(int G) { return G == 8 ? 3 : 0; }
 Q6R_HD RowOff row_off(int k, int G, int i) {
     const size_t nsb = (size_t) k / 32, nb = (size_t) k / 256;
     RowOff o;
+    o.sh = by_block(G);
     o.qa = (size_t) i * nsb * 16;
     o.qb = (size_t) G * nsb * 16 + (size_t) i * nsb * 8;
-    o.sc = (size_t) G * nsb * 24 + (size_t) i * nsb * 2;
-    o.d = (size_t) G * nsb * 26 + (size_t) i * nb * 2;
+    o.sc = (size_t) G * nsb * 24 + (size_t) i * (o.sh ? 16 : nsb * 2);
+    o.d = (size_t) G * nsb * 26 + (size_t) i * (o.sh ? 2 : nb * 2);
     return o;
 }
+/// sub-block kb's two scales, its block's d: bytes past the row's sc / d
+Q6R_HD int sc_step(int kb, int sh) { return ((kb & ~7) << (1 + sh)) + (kb & 7) * 2; }
+Q6R_HD int d_step(int kb, int sh) { return (kb >> 3) << (1 + sh); }
 /// row r of a repacked matrix at w (rows ld = row_bytes(k) apart in the original's terms): its planes' addresses
 Q6R_HD RowOff row_at(int k, int r, size_t ld) {
     const int G = group_rows(k);
@@ -214,13 +237,10 @@ inline void repack_group(const uint8_t* src, uint8_t* dst, int k, int G) {
             encode_sub(v, w);
             std::memcpy(dst + o.qa + (size_t) kb * 16, w, 16);
             std::memcpy(dst + o.qb + (size_t) kb * 8, w + 16, 8);
-            dst[o.sc + (size_t) kb * 2] = blk[192 + 2 * (kb & 7)];
-            dst[o.sc + (size_t) kb * 2 + 1] = blk[192 + 2 * (kb & 7) + 1];
+            std::memcpy(dst + o.sc + sc_step(kb, o.sh), blk + 192 + 2 * (kb & 7), 2);
         }
-        for (int b = 0; b < nb; ++b) {
-            dst[o.d + (size_t) b * 2] = row[(size_t) b * kBlockBytes + 208];
-            dst[o.d + (size_t) b * 2 + 1] = row[(size_t) b * kBlockBytes + 209];
-        }
+        for (int b = 0; b < nb; ++b)
+            std::memcpy(dst + o.d + d_step(8 * b, o.sh), row + (size_t) b * kBlockBytes + 208, 2);
     }
 }
 /// the inverse: the original Q6_K bytes of a group
@@ -243,13 +263,10 @@ inline void unpack_group(const uint8_t* src, uint8_t* dst, int k, int G) {
                 blk[64 * hf + 32 * (qt & 1) + j] |= (uint8_t) ((v[j] & 15) << (4 * (qt >> 1)));
                 blk[128 + 32 * hf + j] |= (uint8_t) (((v[j] >> 4) & 3) << (2 * qt));
             }
-            blk[192 + 2 * ib] = src[o.sc + (size_t) kb * 2];
-            blk[192 + 2 * ib + 1] = src[o.sc + (size_t) kb * 2 + 1];
+            std::memcpy(blk + 192 + 2 * ib, src + o.sc + sc_step(kb, o.sh), 2);
         }
-        for (int b = 0; b < nb; ++b) {
-            row[(size_t) b * kBlockBytes + 208] = src[o.d + (size_t) b * 2];
-            row[(size_t) b * kBlockBytes + 209] = src[o.d + (size_t) b * 2 + 1];
-        }
+        for (int b = 0; b < nb; ++b)
+            std::memcpy(row + (size_t) b * kBlockBytes + 208, src + o.d + d_step(8 * b, o.sh), 2);
     }
 }
 /// a whole matrix of n rows (n a multiple of group_rows(k)) in place, through one group's scratch (<= 8 rows) a thread;

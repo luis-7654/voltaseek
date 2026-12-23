@@ -4,7 +4,7 @@
 //
 // Included by ds4_kernels.cu (inside namespace maya::ds4, after its helpers) and by the standalone microbenchmark
 // (w7sparse/bench), which defines the same helpers: bf16f, e4m3_value, e2m1_val14, kv_row_bytes, kKvFp4, AttnRows,
-// pdl_wait / pdl_trigger, Finish, finish_vec<false>, kThreads (256), kFinMax.
+// ue8m0_val, RingWin, pdl_wait / pdl_trigger, Finish, finish_vec<false, 2>, kThreads (256).
 //
 // What a block does: query t (blockIdx.z), heads g * 16 .. + 16 (blockIdx.y; 4 warps, 4 heads each), rows
 // [s * chunk, (s + 1) * chunk) of the query's window + selected rows (blockIdx.x = s of S splits; chunk from the
@@ -54,10 +54,43 @@ __device__ __forceinline__ void v2_rows(const AttnRows& ar, int t, int& n_win, i
 // a split's rows: the total over S splits, a multiple of 4 (both kernels compute it the same way)
 __device__ __forceinline__ int v2_chunk(int total, int S) { return ((total + S - 1) / S + 3) & ~3; }
 
+// ---- a query's window rows out of the window buffer (BF16: `win` + w0 rows), or (TLLX_LIVE_direct_ring) out of its
+// conversation's ring as they are stored there (kKvFp8: 512 E4M3 codes, 16 scale bytes) - 528 bytes a row instead of
+// 1024, and nobody unpacks 128 rows into the window buffer first.  Window row j is the buffer's row e = w0 + j: position
+// p0 - n + e, which is the ring's row (p0 + e) % n for the old rows (e < n) and the new ones (n + i) alike.  The rows
+// this window replaced - e < T: their slots hold the new rows by now - are read from the window's backups.
+struct V2Ring {
+    const uint8_t *ring, *bak;
+    int at, rep, mask, w0;
+    __device__ __forceinline__ const uint8_t* row(int j) const {
+        const int e = w0 + j;
+        return e < rep ? bak + (size_t) e * kv_row_bytes(kKvFp8, 512) : ring + (size_t) ((at + e) & mask) * kv_row_bytes(kKvFp8, 512);
+    }
+};
+__device__ __forceinline__ const uint16_t* v2_window(const uint16_t* __restrict__ win, int, int w0) {
+    return win + (size_t) w0 * 512;
+}
+__device__ __forceinline__ V2Ring v2_window(const RingWin& r, int t, int w0) {
+    return V2Ring{r.ring[t], r.bak[t], r.at[t], r.rep[t], r.n - 1, w0};
+}
+// four E4M3 codes as F32 times 2^(their scale byte - 127), k: that power times 256.  A code's sign, exponent and mantissa
+// are an FP16's at bits 15 and 13 .. 7, 2^-8 of its value - subnormals too - so the conversion and the power of two are
+// exact: the BF16 value ring_row_to_ext writes, as bf16f reads it back, bit for bit (ds4_kv_cpu_test: every code at every
+// scale a row can hold; 0x7f, a NaN, is never stored: finish_vec saturates at 448)
+__device__ __forceinline__ float4 v2_fp8x4(uint32_t w, float k) {
+    const uint32_t e = w & 0x00ff00ffu, o = (w >> 8) & 0x00ff00ffu;
+    const uint32_t he = ((e & 0x00800080u) << 8) | ((e & 0x007f007fu) << 7);
+    const uint32_t ho = ((o & 0x00800080u) << 8) | ((o & 0x007f007fu) << 7);
+    return make_float4(__half2float(__ushort_as_half((unsigned short) (he & 0xffffu))) * k,
+                       __half2float(__ushort_as_half((unsigned short) (ho & 0xffffu))) * k,
+                       __half2float(__ushort_as_half((unsigned short) (he >> 16))) * k,
+                       __half2float(__ushort_as_half((unsigned short) (ho >> 16))) * k);
+}
+
 struct V2Raw {
     uint4 a[4];
     uint32_t sc;
-    int kind;   // 0 none, 1 a window row (BF16), 2 a compressed row (kKvFp4)
+    int kind;   // 0 none, 1 a window row (BF16), 2 a compressed row (kKvFp4), 3 a ring's row (kKvFp8)
 };
 
 // row j of the query (window rows first, then the selected ones) as the staging thread p (0 .. 15) of that row needs
@@ -79,9 +112,38 @@ __device__ __forceinline__ void v2_fetch(V2Raw& r, int j, int end, int n_win, co
         r.kind = 2;
     }
 }
+// ... a window row out of the ring: its values 32 p .. 32 p + 31 and their scale
+__device__ __forceinline__ void v2_fetch(V2Raw& r, int j, int end, int n_win, const V2Ring& wr,
+                                         const uint8_t* __restrict__ ckv, const int* __restrict__ sl, int p) {
+    if (j >= end) {
+        r.kind = 0;
+    } else if (j < n_win) {
+        const uint8_t* rr = wr.row(j);
+        r.a[0] = *(const uint4*) (rr + 32 * p);
+        r.a[1] = *(const uint4*) (rr + 32 * p + 16);
+        r.sc = rr[512 + p];
+        r.kind = 3;
+    } else {
+        const uint8_t* rr = ckv + (size_t) sl[j - n_win] * kv_row_bytes(kKvFp4, 512);
+        r.a[0] = *(const uint4*) (rr + 16 * p);
+        r.sc = *(const uint16_t*) (rr + 256 + 2 * p);
+        r.kind = 2;
+    }
+}
 // ... and into the staged row as FP32: the values unpack32 / bf16f give, bit for bit
+template <bool RING = false>
 __device__ __forceinline__ void v2_put(const V2Raw& r, float* __restrict__ row, int p) {
-    if (r.kind == 1) {
+    if constexpr (RING) {
+        if (r.kind == 3) {
+            const float k = ue8m0_val(r.sc) * 256.0f;
+            const uint32_t wv[8] = {r.a[0].x, r.a[0].y, r.a[0].z, r.a[0].w, r.a[1].x, r.a[1].y, r.a[1].z, r.a[1].w};
+            float* dst = row + v2_pad(32 * p);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) *(float4*) (dst + 4 * i) = v2_fp8x4(wv[i], k);
+            return;
+        }
+    }
+    if (!RING && r.kind == 1) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const uint4 u = r.a[k];
@@ -140,7 +202,11 @@ __device__ __forceinline__ float v2_reduce16(float (&x)[16], int lane) {
     return v + __shfl_xor_sync(0xffffffffu, v, 1);
 }
 
-__device__ __forceinline__ void v2_attention(const float* __restrict__ q, const uint16_t* __restrict__ win,
+// W: the window's rows - the window buffer (const uint16_t*) or the rings (RingWin)
+template <class W>
+constexpr bool kV2Ring = std::is_same_v<W, RingWin>;
+template <class W>
+__device__ __forceinline__ void v2_attention(const float* __restrict__ q, const W& win,
                                             const uint8_t* __restrict__ ckv, const int* __restrict__ sel,
                                             int sel_stride, const AttnRows& ar, int heads, int S, float scale,
                                             float* __restrict__ part) {
@@ -163,13 +229,13 @@ __device__ __forceinline__ void v2_attention(const float* __restrict__ q, const 
     for (int h = 0; h < 4; ++h)
 #pragma unroll
         for (int k = 0; k < 4; ++k) qv[h][k] = *(const float4*) (q + ((size_t) t * heads + h0 + h) * 512 + 4 * lane + 128 * k);
-    const uint16_t* wbase = win + (size_t) w0 * 512;
+    const auto wbase = v2_window(win, t, w0);
     const int* sl = sel + (size_t) t * sel_stride;
     const int sr = threadIdx.x >> 4, sp = threadIdx.x & 15;   // the staging: a thread's row of the tile, its part
     const int ntile = (re - rb + kV2Rows - 1) / kV2Rows;
     V2Raw raw;
     v2_fetch(raw, rb + sr, re, n_win, wbase, ckv, sl, sp);
-    v2_put(raw, ks[0] + sr * kV2Ld, sp);
+    v2_put<kV2Ring<W>>(raw, ks[0] + sr * kV2Ld, sp);
     if (ntile > 1) v2_fetch(raw, rb + kV2Rows + sr, re, n_win, wbase, ckv, sl, sp);
     __syncthreads();
     float4 o[4][4];
@@ -268,7 +334,7 @@ __device__ __forceinline__ void v2_attention(const float* __restrict__ q, const 
         }
         __syncwarp();   // (pw read before the next tile writes it)
         if (it + 1 < ntile) {   // the next tile into the other buffer, the one after that's loads in flight
-            v2_put(raw, ks[(it + 1) & 1] + sr * kV2Ld, sp);
+            v2_put<kV2Ring<W>>(raw, ks[(it + 1) & 1] + sr * kV2Ld, sp);
             if (it + 2 < ntile) v2_fetch(raw, rb + (it + 2) * kV2Rows + sr, re, n_win, wbase, ckv, sl, sp);
         }
         __syncthreads();
@@ -329,8 +395,8 @@ __global__ void __launch_bounds__(kThreads, 4) sparse_v2_combine_kernel(const fl
     if (kFin) {   // (DS4_FIN_FOLD) finish_kernel<false>'s vector v = t heads + h, its code
         __syncthreads();
         const long long v = (long long) t * heads + h;
-        finish_vec<false>(ov, 512, fin, fin.rd > 0 ? fin.pos + (int) (v / fin.vpp) * fin.pos_step : 0,
-                          fin.dst != nullptr ? fin.dst + v * fin.dst_stride : nullptr, v);
+        finish_vec<false, 2>(ov, 512, fin, fin.rd > 0 ? fin.pos + (int) (v / fin.vpp) * fin.pos_step : 0,
+                             fin.dst != nullptr ? fin.dst + v * fin.dst_stride : nullptr, v);
     }
 }
 
@@ -358,7 +424,7 @@ constexpr int kV2_256_Threads = 256;
 struct V2Raw256 {
     uint4 a[2];
     uint32_t sc;
-    int kind;   // 0 none, 1 window row (BF16), 2 compressed row (kKvFp4)
+    int kind;   // 0 none, 1 window row (BF16), 2 compressed row (kKvFp4), 3 a ring's row (kKvFp8)
 };
 
 // 32 staging threads per row (p = 0..31): each fetches 16 values of a 512-dim row.
@@ -380,8 +446,39 @@ __device__ __forceinline__ void v2_fetch_256(V2Raw256& r, int j, int end, int n_
     }
 }
 
+// ... a window row out of the ring: its values 16 p .. 16 p + 15 and their group's scale
+__device__ __forceinline__ void v2_fetch_256(V2Raw256& r, int j, int end, int n_win, const V2Ring& wr,
+                                             const uint8_t* __restrict__ ckv, const int* __restrict__ sl, int p) {
+    if (j >= end) {
+        r.kind = 0;
+    } else if (j < n_win) {
+        const uint8_t* rr = wr.row(j);
+        r.a[0] = *(const uint4*) (rr + 16 * p);
+        r.sc = rr[512 + (p >> 1)];
+        r.kind = 3;
+    } else {
+        const uint8_t* rr = ckv + (size_t) sl[j - n_win] * kv_row_bytes(kKvFp4, 512);
+        const uint2 c = *(const uint2*) (rr + 8 * p);
+        r.a[0] = make_uint4(c.x, c.y, 0u, 0u);
+        r.sc = rr[256 + p];
+        r.kind = 2;
+    }
+}
+
+template <bool RING = false>
 __device__ __forceinline__ void v2_put_256(const V2Raw256& r, float* __restrict__ row, int p) {
-    if (r.kind == 1) {
+    if constexpr (RING) {
+        if (r.kind == 3) {
+            const float k = ue8m0_val(r.sc) * 256.0f;
+            float* dst = row + v2_pad(16 * p);
+            *(float4*) dst = v2_fp8x4(r.a[0].x, k);
+            *(float4*) (dst + 4) = v2_fp8x4(r.a[0].y, k);
+            *(float4*) (dst + 8) = v2_fp8x4(r.a[0].z, k);
+            *(float4*) (dst + 12) = v2_fp8x4(r.a[0].w, k);
+            return;
+        }
+    }
+    if (!RING && r.kind == 1) {
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
             const uint4 u = r.a[k];
@@ -434,7 +531,8 @@ __device__ __forceinline__ float v2_reduce8(float (&x)[8], int lane) {
     return v + __shfl_xor_sync(0xffffffffu, v, 1);
 }
 
-__device__ __forceinline__ void v2_attention_256(const float* __restrict__ q, const uint16_t* __restrict__ win,
+template <class W>
+__device__ __forceinline__ void v2_attention_256(const float* __restrict__ q, const W& win,
                                                  const uint8_t* __restrict__ ckv, const int* __restrict__ sel,
                                                  int sel_stride, const AttnRows& ar, int heads, int S, float scale,
                                                  float* __restrict__ part) {
@@ -458,13 +556,13 @@ __device__ __forceinline__ void v2_attention_256(const float* __restrict__ q, co
 #pragma unroll
         for (int k = 0; k < 4; ++k)
             qv[h][k] = *(const float4*) (q + ((size_t) t * heads + h0 + h) * 512 + 4 * lane + 128 * k);
-    const uint16_t* wbase = win + (size_t) w0 * 512;
+    const auto wbase = v2_window(win, t, w0);
     const int* sl = sel + (size_t) t * sel_stride;
     const int sr = threadIdx.x >> 5, sp = threadIdx.x & 31;
     const int ntile = (re - rb + kV2Rows - 1) / kV2Rows;
     V2Raw256 raw;
     v2_fetch_256(raw, rb + sr, re, n_win, wbase, ckv, sl, sp);
-    v2_put_256(raw, ks[0] + sr * kV2Ld, sp);
+    v2_put_256<kV2Ring<W>>(raw, ks[0] + sr * kV2Ld, sp);
     if (ntile > 1) v2_fetch_256(raw, rb + kV2Rows + sr, re, n_win, wbase, ckv, sl, sp);
     __syncthreads();
     float4 o[2][4];
@@ -560,7 +658,7 @@ __device__ __forceinline__ void v2_attention_256(const float* __restrict__ q, co
         }
         __syncwarp();
         if (it + 1 < ntile) {
-            v2_put_256(raw, ks[(it + 1) & 1] + sr * kV2Ld, sp);
+            v2_put_256<kV2Ring<W>>(raw, ks[(it + 1) & 1] + sr * kV2Ld, sp);
             if (it + 2 < ntile) v2_fetch_256(raw, rb + (it + 2) * kV2Rows + sr, re, n_win, wbase, ckv, sl, sp);
         }
         __syncthreads();
@@ -603,7 +701,8 @@ constexpr size_t kV7SkOffPl = kV7SkOffPh + (size_t) 16 * kV7SkLdS * 2;      // 7
 constexpr size_t kV7SkSmem  = kV7SkOffPl + (size_t) 16 * kV7SkLdS * 2;      // 78848 (< 96 KB sm_70 opt-in)
 static_assert(kV7SkSmem <= 92 * 1024, "fits V100 96 KB opt-in shared memory");
 
-__device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q, const uint16_t* __restrict__ win,
+template <class W>
+__device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q, const W& win,
                                                     const uint8_t* __restrict__ ckv, const int* __restrict__ sel,
                                                     int sel_stride, const AttnRows& ar, int heads, int S_splits,
                                                     float scale, float* __restrict__ part) {
@@ -619,7 +718,11 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
     if (rb >= total) return;
     const int re = min(total, rb + chunk);
 
+#if defined(DS4_CUDA_CPU)   // (tests/cuda_cpu: a launch's dynamic shared memory)
+    unsigned char* const sk_smem = cuda_cpu::smem();
+#else
     extern __shared__ __align__(32) unsigned char sk_smem[];
+#endif
     __half* Qh = (__half*) sk_smem;
     __half* Ql = (__half*) (sk_smem + kV7SkOffQl);
     __half* KV = (__half*) (sk_smem + kV7SkOffKV);
@@ -662,7 +765,7 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
     for (int f = 0; f < 4; ++f) wm::fill_fragment(o[f], 0.0f);
     __syncthreads();
 
-    const uint16_t* wbase = win + (size_t) w0 * 512;
+    const auto wbase = v2_window(win, t, w0);
     const int* sl = sel + (size_t) t * sel_stride;
     const size_t crow = kv_row_bytes(kKvFp4, 512);
     const int rr = tid >> 3, rp = tid & 7;   // 32 rows x 8 threads/row (64 values/thread)
@@ -683,17 +786,39 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
 #pragma unroll
                 for (int u = 0; u < 8; ++u) *(uint4*) (dst + 8 * u) = make_uint4(0u, 0u, 0u, 0u);
             } else if (j < n_win) {
-                const uint4* src = (const uint4*) (wbase + (size_t) j * 512 + rp * 64);
+                if constexpr (kV2Ring<W>) {   // (the ring's row: 64 codes and their two scales a thread)
+                    const uint8_t* rowp = wbase.row(j);
+                    const uint32_t sc2 = *(const uint16_t*) (rowp + 512 + rp * 2);
 #pragma unroll
-                for (int u = 0; u < 8; ++u) {
-                    const uint4 raw = src[u];
-                    const uint16_t* bv = (const uint16_t*) &raw;
-                    H8 out8;
+                    for (int g4 = 0; g4 < 4; ++g4) {
+                        const uint4 c = *(const uint4*) (rowp + rp * 64 + g4 * 16);
+                        const float k = ue8m0_val(g4 < 2 ? sc2 & 0xffu : sc2 >> 8) * 256.0f;
+                        const float4 f[4] = {v2_fp8x4(c.x, k), v2_fp8x4(c.y, k), v2_fp8x4(c.z, k), v2_fp8x4(c.w, k)};
 #pragma unroll
-                    for (int i = 0; i < 4; ++i)
-                        out8.h[i] = __floats2half2_rn(bf16f(bv[2 * i]) * kV7SkRowScale,
-                                                      bf16f(bv[2 * i + 1]) * kV7SkRowScale);
-                    *(uint4*) (dst + 8 * u) = out8.v;
+                        for (int u = 0; u < 2; ++u) {
+                            H8 out8;
+#pragma unroll
+                            for (int i = 0; i < 2; ++i) {
+                                const float4 v = f[2 * u + i];
+                                out8.h[2 * i] = __floats2half2_rn(v.x * kV7SkRowScale, v.y * kV7SkRowScale);
+                                out8.h[2 * i + 1] = __floats2half2_rn(v.z * kV7SkRowScale, v.w * kV7SkRowScale);
+                            }
+                            *(uint4*) (dst + 8 * (2 * g4 + u)) = out8.v;
+                        }
+                    }
+                } else {
+                    const uint4* src = (const uint4*) (wbase + (size_t) j * 512 + rp * 64);
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        const uint4 raw = src[u];
+                        const uint16_t* bv = (const uint16_t*) &raw;
+                        H8 out8;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            out8.h[i] = __floats2half2_rn(bf16f(bv[2 * i]) * kV7SkRowScale,
+                                                          bf16f(bv[2 * i + 1]) * kV7SkRowScale);
+                        *(uint4*) (dst + 8 * u) = out8.v;
+                    }
                 }
             } else {
                 const uint8_t* rowp = ckv + (size_t) sl[j - n_win] * crow;
@@ -831,4 +956,22 @@ __global__ void __launch_bounds__(kV7SkThreads, 1) sparse_v7_splitk_kernel(
     const float* __restrict__ q, const uint16_t* __restrict__ win, const uint8_t* __restrict__ ckv,
     const int* __restrict__ sel, int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
     v7_splitk_attention(q, win, ckv, sel, sel_stride, ar, heads, S, scale, part);
+}
+
+// ---------------------------------------------------------------- TLLX_LIVE_direct_ring: the three kernels above with the
+// window's rows out of the rings (V2Ring), each query's compressed rows from its own conversation's cache (one or several)
+__global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_ring_kernel(
+    const float* __restrict__ q, const RingWin win, AttnCkv c, const int* __restrict__ sel, int sel_stride, AttnRows ar,
+    int heads, int S, float scale, float* __restrict__ part) {
+    v2_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
+}
+__global__ void __launch_bounds__(kV2_256_Threads, 2) sparse_v2_256_ring_kernel(
+    const float* __restrict__ q, const RingWin win, AttnCkv c, const int* __restrict__ sel, int sel_stride, AttnRows ar,
+    int heads, int S, float scale, float* __restrict__ part) {
+    v2_attention_256(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
+}
+__global__ void __launch_bounds__(kV7SkThreads, 1) sparse_v7_splitk_ring_kernel(
+    const float* __restrict__ q, const RingWin win, AttnCkv c, const int* __restrict__ sel, int sel_stride, AttnRows ar,
+    int heads, int S, float scale, float* __restrict__ part) {
+    v7_splitk_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
 }

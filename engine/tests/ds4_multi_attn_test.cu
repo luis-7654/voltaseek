@@ -303,6 +303,13 @@ int check_moe_post(cudaStream_t s) {
     put(res, rng, max_n * hc, -3, 3);
     put(post, rng, kWin * 8, -1, 1);
     put(comb, rng, kWin * 64, -1, 1);
+    // the other member's last possible piece of all-reduce 1 and of all-reduce 2, in every word
+    const std::vector<unsigned> ready[2] = {std::vector<unsigned>(2 * kAr2Blocks * 16, (1u << 12) + 4095u),
+                                            std::vector<unsigned>(2 * kAr2Blocks * 16, (2u << 12) + 4095u)};
+    const auto arrived = [&](int seq) {
+        return cudaMemcpyAsync(ag.pflags, ready[seq - 1].data(), ready[seq - 1].size() * sizeof(unsigned),
+                               cudaMemcpyHostToDevice, s);
+    };
     for (int wire : {1, 2}) for (int rank : {0, 1}) for (int rows = 1; rows <= kWin; ++rows) {
         const int n = rows * D;
         ag.ar2 = wire;
@@ -313,14 +320,14 @@ int check_moe_post(cudaStream_t s) {
             for (auto& h : halfs) h = (uint16_t) ((rng() & 0x83ff) | 0x3800);
             CK(cudaMemcpy(peer, halfs.data(), n * sizeof(uint16_t), cudaMemcpyHostToDevice));
         }
-        // 0x01010101 is ready for all pieces of both sequence numbers.
-        CK(cudaMemset(ag.pflags, 1, 2 * kAr2Blocks * 16 * sizeof(unsigned)));
         put(a, rng, n, -2, 2);
         CK(cudaMemcpyAsync(b, a, n * sizeof(float), cudaMemcpyDeviceToDevice, s));
         CK(cudaMemsetAsync(rb, 0xa5, n * hc * sizeof(float), s));
+        CK(arrived(1));
         allreduce(a, n, ag, rank, 1, nullptr, s);
         hc_post(a, res, post, comb, D, hc, rows, ra, s);
         HcPost hp{res, post, comb, D, hc, rb};
+        CK(arrived(2));
         if (!allreduce_post(b, n, ag, rank, 2, nullptr, s, hp)) return 1;
         CK(cudaStreamSynchronize(s));
         if (same("AR2 sum", host(a, n).data(), host(b, n).data(), n * sizeof(float)) ||

@@ -1467,6 +1467,7 @@ struct Jobs {
 }  // namespace
 }  // namespace maya::ds4::gguf::iq
 #include "ds4_q6k_repack.hpp"
+#include "ds4_twin_check.cuh"
 namespace maya::ds4::gguf::iq {
 namespace {
 namespace q6r = maya::ds4::q6r;
@@ -3470,6 +3471,14 @@ void q6k_repack_rows_set(int rows) {
 void q6k_repack_tail_set(int value) {
 #if !defined(MAYA_USE_HIP)
     q6r_tail_override.store(value, std::memory_order_relaxed);
+#endif
+}
+bool q6r_v5_check(int dev, cudaStream_t s, int mode, std::string& err) {
+    err.clear();
+#if !defined(MAYA_USE_HIP)
+    return q6r_v5_twins(dev, s, mode, err);
+#else
+    return err = "CUDA only", false;
 #endif
 }
 void tc_rm_set(int value) { g_tc_rm_live.store(value >= 4 ? 4 : value >= 2 ? 2 : value >= 1 ? 1 : 0); }

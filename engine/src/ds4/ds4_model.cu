@@ -3021,6 +3021,12 @@ struct Model::Impl {
     bool router_fast3_ok = false;
     int sparse_v2_mode = 1;               // (Wave 4, TLLX_LIVE_sparse_v2=1|2|3: 1=128t, 2=256t FP32, 3=Volta WMMA split-K)
     bool index_v7 = false;                // (Wave 4, TLLX_LIVE_index_v7=1: Volta FP16-WMMA tensor-core indexer)
+    int q6r_v5 = 0;                       // (TLLX_LIVE_q6r_v5=1|2: 1 Q-B with its next step's weights in flight, 2 and two
+    int q6r_v5_ok = 0;                    //  rows a warp for the other GEMVs of 2 / 3 columns; checked up to this mode)
+    bool direct_ring = false;             // (TLLX_LIVE_direct_ring=1: sparse v2 reads the window out of its KV ring)
+    int direct_ring_ok = 0;               // (the sparse v2 modes checked, a bit each)
+    int ar2_one = 0;                      // (TLLX_LIVE_ar2_one=1..4: a small window's all-reduce exchanged by so many blocks)
+    int ar2_one_ok = 0;                   // (the block counts checked, a bit each)
     std::vector<std::vector<int>> lane_pinned;   // (w10lane) each lane pool's workers' CPUs (part 0: and svc)
     std::vector<int> reader_free_taken;          // (w10lane) the free CPUs already given to a device's readers
     uint32_t live_tune_gen = 0;
@@ -3087,6 +3093,75 @@ struct Model::Impl {
         if (!ok) std::fprintf(stderr, "ds4: TLLX_LIVE_shared_side: a device's side stream would not come - stays off\n");
         return ok;
     }
+    // (TLLX_LIVE_q6r_v5, TLLX_LIVE_direct_ring, TLLX_LIVE_ar2_one; between requests, no window runs) each one's kernels
+    // against those they replace on every GPU the first time it is asked for - said and left off where the bits differ.
+    // The decode graphs recapture by live_tune_gen
+    void live_kernels(int v5, bool ring, int one) {
+        std::string e;
+        for (size_t di = 0; di < devs.size() && v5 > q6r_v5_ok; ++di)
+            if (!gg::iq::q6r_v5_check(devs[di].id, devs[di].st, v5, e)) {
+                std::fprintf(stderr, "ds4: TLLX_LIVE_q6r_v5=%d refused: %s\n", v5, e.c_str());
+                v5 = 0;
+            }
+        if (v5 > q6r_v5_ok) {
+            q6r_v5_ok = v5;
+            std::fprintf(stderr, "ds4: TLLX_LIVE_q6r_v5=%d: the bits verified on every GPU\n", v5);
+        }
+        if (q6r_v5 != v5) std::fprintf(stderr, "ds4: TLLX_LIVE_q6r_v5=%d\n", v5);
+        q6r_v5 = v5;
+        q6r::v5.store(v5, std::memory_order_relaxed);
+
+        const int bit = 1 << sparse_v2_mode;
+        if (ring && !sparse_v2) {
+            std::fprintf(stderr, "ds4: TLLX_LIVE_direct_ring=1 needs TLLX_LIVE_sparse_v2=1|2|3 - stays off\n");
+            ring = false;
+        }
+        for (size_t di = 0; di < devs.size() && ring && !(direct_ring_ok & bit); ++di) {
+            Dev& d = devs[di];
+            int heads = 0;   // (a trunk layer's share of the heads on this GPU)
+            for (const Layer& l0 : L)
+                for (int m = 0; m < l0.nm && !l0.mtp; ++m)
+                    if (member(l0, m).dev == (int) di) heads = std::max(heads, member(l0, m).ahn);
+            if (heads > 0 && (g.win != 128 || g.hd != 512 ||
+                              !direct_ring_check(d.id, d.st, heads, (int) topk_stride(), d.attn_scr, e))) {
+                std::fprintf(stderr, "ds4: TLLX_LIVE_direct_ring=1 refused: %s\n", e.empty() ? "another window shape" : e.c_str());
+                ring = false;
+            }
+        }
+        if (ring && !(direct_ring_ok & bit)) {
+            direct_ring_ok |= bit;
+            std::fprintf(stderr, "ds4: TLLX_LIVE_direct_ring=1: the window buffer's bits verified (sparse v2 mode %d)\n",
+                         sparse_v2_mode);
+        }
+        if (direct_ring != ring) std::fprintf(stderr, "ds4: TLLX_LIVE_direct_ring=%d\n", (int) ring);
+        direct_ring = ring;
+
+        if (one > 0 && !(ar2_one_ok >> one & 1)) {
+            int pairs = 0;
+            for (const Group& G : groups) {
+                if (one == 0 || G.mem.size() != 2 || G.ar.ar2 != 2 || G.ar.pflags == nullptr) continue;
+                const Dev &a = devs[(size_t) G.mem[0]], &b = devs[(size_t) G.mem[1]];
+                const int ids[2] = {a.id, b.id};
+                const cudaStream_t st[2] = {a.st, b.st};
+                if (ar2_one_check(ids, st, one, e)) ++pairs;
+                else {
+                    std::fprintf(stderr, "ds4: TLLX_LIVE_ar2_one=%d refused: %s\n", one, e.c_str());
+                    one = 0;
+                }
+            }
+            if (one > 0 && pairs == 0) {
+                std::fprintf(stderr, "ds4: TLLX_LIVE_ar2_one=%d: no two GPUs share an FP16 all-reduce (DS4_AR2_DECODE=2) - "
+                                     "stays off\n", one);
+                one = 0;
+            } else if (one > 0) {
+                ar2_one_ok |= 1 << one;
+                std::fprintf(stderr, "ds4: TLLX_LIVE_ar2_one=%d: ar2_kernel's sums verified on both GPUs\n", one);
+            }
+        }
+        if (ar2_one != one) std::fprintf(stderr, "ds4: TLLX_LIVE_ar2_one=%d\n", one);
+        ar2_one = one;
+        ar2_one_set(one);
+    }
     void live_tune_reload() {
         const char* path = ds4_env("DS4_LIVE_TUNE");
         if (path == nullptr || path[0] == '\0') return;
@@ -3144,6 +3219,9 @@ struct Model::Impl {
         int hc_msn_new = 0;                                         // (TLLX_LIVE_hc_msn=0|1|2)
         int router_fast_new = 0;                                    // (TLLX_LIVE_router_fast=0|1|2|3)
         int q6r_stage_new = -1;                                     // (Wave 4: TLLX_LIVE_q6r_stage=0|1)
+        int q6r_v5_new = 0;                                         // (TLLX_LIVE_q6r_v5=0|1|2)
+        bool direct_ring_new = false;                               // (TLLX_LIVE_direct_ring)
+        int ar2_one_new = 0;                                        // (TLLX_LIVE_ar2_one=0..4)
         int pause_new = 1;                                                          // (w10lane: lane_pause)
         int skip_auto_new = 0;
         bool skip_join_new = false, skip_size_new = false;
@@ -3362,6 +3440,10 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_hc_msn") == 0) hc_msn_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_router_fast") == 0) router_fast_new = std::max(0, std::min(3, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_q6r_stage") == 0) q6r_stage_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_q6r_v5") == 0) q6r_v5_new = std::max(0, std::min(2, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_direct_ring") == 0) direct_ring_new = v[0] == '1';
+            else if (std::strcmp(k, "TLLX_LIVE_ar2_one") == 0)
+                ar2_one_new = std::max(0, std::min(kAr2OneMaxBlocks, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_pause") == 0)   // (w10lane: pauses an idle poll, 1 as before)
                 pause_new = std::max(1, std::min(256, std::atoi(v)));
             else if (std::strcmp(k, "DS4_IQ_STATS_EVERY") == 0) {
@@ -3682,6 +3764,7 @@ struct Model::Impl {
             sparse_v2_mode = sv2_mode_new;
             sparse_v2_mode_set(sparse_v2_mode);
         }
+        live_kernels(q6r_v5_new, direct_ring_new, ar2_one_new);   // (after sparse v2's mode: the check is that mode's)
         if (wait_hw != wait_hw_new) std::fprintf(stderr, "ds4: TLLX_LIVE_wait_hw=%d\n", int(wait_hw_new));
         wait_hw = wait_hw_new;
         if (side_prio != side_prio_new) {   // (between requests: the streams are idle, and are made again below)
@@ -7340,7 +7423,7 @@ struct Model::Impl {
             }
             if ((int) di == head_dev && !dalloc(d, d.logits, (size_t) kWin * g.vocab, err)) return false;
             if (!halloc(d.bounce, bounce_bytes(), err)) return false;
-            if (!dalloc(d, d.xcnt, 4, err) || !dalloc(d, d.hc_cnt, 2 * W, err) || !hmap(d.hand, bounce_bytes(), err) ||
+            if (!dalloc(d, d.xcnt, kArCntWords, err) || !dalloc(d, d.hc_cnt, 2 * W, err) || !hmap(d.hand, bounce_bytes(), err) ||
                 !hmap(d.hand_flag, 32, err) || !dalloc(d, d.grp_ptr, P, err) || !dalloc(d, d.grp_start, P + 1, err) ||
                 !dalloc(d, d.grp_ent, P, err) || !dalloc(d, d.n_groups, 4, err))
                 return false;
@@ -7399,6 +7482,7 @@ struct Model::Impl {
                 return false;
             G.arb = G.ar;   // (a chunk's: two slots of chunk rows)
             G.arb.slots = 2;
+            G.arb.sig = kAr2OneMaxBlocks * G.ar.slots;   // (ar2_one's signal words after the windows' own)
             G.arb.stride = (size_t) chunk * g.dim;
             G.arb.data = G.arb.sums = nullptr;   // (G.ar's: the decode's - a chunk's are its own, or none)
             if (chunk > 0 && G.arb.nm > 1 && !gmap(G, G.arb.flags, (size_t) G.arb.nm * G.arb.slots * 32, err)) return false;
@@ -8058,6 +8142,7 @@ struct Model::Impl {
                 return false;
             if (hc_msn_on && !(hc_msn_check(err, 1) && hc_msn_check(err, 3) && hc_msn_check(err, kWin)))
                 return false;   // (DS4_HC_MSN: no request yet)
+            tiers_start();
             if (attn_pf != 0 && !pf_build(err)) return false;   // (DS4_ATTN_PF)
             if (route_fuse && !route_fuse_check(err)) return false;   // (no request yet)
             if (ds4_env("DS4_ROUTER_CHECK") != nullptr && std::atoi(ds4_env("DS4_ROUTER_CHECK")) != 0 && !router_check(err))
@@ -19951,6 +20036,25 @@ struct Model::Impl {
                          d.id, rows.c_str(), runs, first->il, last->il, hc_q8 ? ", q, qd" : "");
         }
         return true;
+    }
+    // the finish, KV and compressor kernels cut to their vectors' length and ratio (always on): their bits once on every
+    // GPU before the first request, the general ones where one differs
+    void tiers_start() {
+#if !defined(MAYA_USE_HIP)
+        bool good = true, all = true;
+        for (const Dev& d : devs) {
+            std::string e;
+            good = good && tiers_check(d.id, d.st, e);
+            all = all && e.empty();
+            if (!e.empty())
+                std::fprintf(stderr, "ds4: finish, KV and compressor kernels cut to their vectors' length: %s%s\n", e.c_str(),
+                             good ? " - not checked here" : " - the general ones from here on");
+            if (!good) return;
+        }
+        if (all)
+            std::fprintf(stderr, "ds4: finish, KV and compressor kernels cut to their vectors' length: the general ones' bits "
+                                 "on every GPU\n");
+#endif
     }
     // (TLLX_LIVE_hc_msn) on-GPU bit-exact self-check: verifies hc_msn against hc_mix +
     // hc_split_pre_norm, plus q8_planes byte mapping in hc_msn and swiglu_q8 against q6r::x_index on every GPU
@@ -33306,6 +33410,20 @@ struct Model::Impl {
         finish(o_r, T * NHL, HD, HD, fo, s);
         return true;
     }
+    // (TLLX_LIVE_direct_ring) a trunk window of T rows whose sparse attention reads the KV ring itself: its old rows are not
+    // unpacked into the window buffer first (kv_rows direct).  The rows the window writes over are read from their backups,
+    // which only a verify window keeps - a single row reads none of them
+    bool rings_read(const Layer& l, int T) const {
+        return direct_ring && sparse_v2 && kv_one && !l.mtp && l.ahn > 0 && g.win > 0 && (g.win & (g.win - 1)) == 0 &&
+               (T == 1 || spec_win);
+    }
+    // ... and a split half's several conversations (attn_multi, by sparse_attn_v2_rows)
+    bool rings_read_multi(const Layer& l, const Dev& d, const MaPlan& mp, const ds4_lane_pipe::Half* half) const {
+        if (half == nullptr || !multi_kv || mp.nrun < 2 || !sparse_v2_rows_takes(mp.T, l.ahn, d.attn_scr)) return false;
+        for (int k = 0; k < mp.nrun; ++k)
+            if (!rings_read(l, mp.run[k].n)) return false;
+        return true;
+    }
     // layer l's attention for T queries from position p0 of one conversation (A), rows r0 .. r0 + T - 1 of the
     // window's buffers: q (rotated already), the KV row, the compressor's rows, the indexer's inputs in, the
     // attention's output (rotated back) out - what layer() runs for a window, and for each row of a multi step
@@ -33338,17 +33456,19 @@ struct Model::Impl {
         //  DS4_FIN_FOLD: q's rotation the layer left pending in the same launch, else here first, as before)
         const bool qp = d.q_fin_on;
         d.q_fin_on = false;
-        if (!(kv_one && !l.mtp &&
-              kv_rows(A.win, d.ext, p0, g.win, HD, kvr, T, HD, HD, fk,
-                      spec_win ? l.ring_bak + (size_t) original * win_rb() : nullptr, s, qp ? d.q : nullptr,
-                      qp ? d.q_fin_n : 0, HD, qp ? &d.q_fin : nullptr))) {
+        uint8_t* const bak = spec_win ? l.ring_bak + (size_t) original * win_rb() : nullptr;
+        const auto one_launch = [&](bool direct) {
+            return kv_rows(A.win, d.ext, p0, g.win, HD, kvr, T, HD, HD, fk, bak, s, qp ? d.q : nullptr, qp ? d.q_fin_n : 0, HD,
+                           qp ? &d.q_fin : nullptr, direct);
+        };
+        const bool rings = rings_read(l, T) && sparse_v2_takes(T, NHL, &d.attn_scr) && one_launch(true);
+        if (!rings && !(kv_one && !l.mtp && one_launch(false))) {
             if (qp) finish(d.q, d.q_fin_n, HD, HD, d.q_fin, s);
             ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
             if (l.mtp) dchain_kv(l, d, T, false, s);   // (DS4_DSPARK_CHAIN=2's second block: the first's rows laid over)
             finish(kvr, T, HD, HD, fk, s);
             if (l.mtp) dchain_kv(l, d, T, true, s);    // (its first block: its own rows kept)
-            if (!l.mtp)
-                ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) original * win_rb() : nullptr);
+            if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, bak);
         }
         AttnRows ar{};   // (MAYA_DS4_GRAPHS: zero-initialized - the rows past T inert, the staged bytes deterministic)
         for (int t = 0; t < T; ++t) {
@@ -33389,9 +33509,12 @@ struct Model::Impl {
             fo.inverse = 1;
             fo.quant = 1;
             bool fd = false;   // (DS4_FIN_FOLD: the few-queries kernel finished the output itself)
+            RingWin rw;        // (TLLX_LIVE_direct_ring)
+            for (int t = 0; rings && t < T; ++t)
+                rw.ring[t] = A.win, rw.bak[t] = bak, rw.at[t] = (int) (p0 % g.win), rw.rep[t] = T, rw.n = g.win;
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr, fin_fold ? &fo : nullptr, &fd,
-                        sparse_v2);
+                        sparse_v2, rings ? &rw : nullptr);
             if (!trace_sub(l, half, ds4_trace::SubSparse, s)) return false;
             if (!fd) finish(o_r, T * NHL, HD, HD, fo, s);
         }
@@ -33477,7 +33600,9 @@ struct Model::Impl {
         }
         return true;
     }
-    bool attn_multi_kv(Layer& L0, int mi, const MaPlan& mp, cudaStream_t s, std::string& err) {
+    // (rings: whether the attention is to read the KV rings themselves - rings_read_multi - as attn_multi is told then)
+    bool attn_multi_kv(Layer& L0, int mi, const MaPlan& mp, cudaStream_t s, std::string& err,
+                       const ds4_lane_pipe::Half* half, bool& rings) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         const int HD = g.hd, T = mp.T;
@@ -33500,7 +33625,8 @@ struct Model::Impl {
         fk.quant = 1;
         fk.dst = d.mext;
         fk.dst_stride = HD;
-        if (!multi_kv || l.mtp || !kv_rows_runs(rr, g.win, HD, d.kvr, fk, s)) {
+        rings = rings_read_multi(l, d, mp, half) && kv_rows_runs(rr, g.win, HD, d.kvr, fk, s, true);
+        if (!rings && (!multi_kv || l.mtp || !kv_rows_runs(rr, g.win, HD, d.kvr, fk, s))) {
             ring_to_ext_runs(rr, d.mext, g.win, HD, s);
             FinishRows fr;
             for (int t = 0; t < T; ++t) {
@@ -33516,7 +33642,7 @@ struct Model::Impl {
         return true;
     }
     bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err,
-                    const ds4_lane_pipe::Half* half = nullptr, bool side_kv = false) {
+                    const ds4_lane_pipe::Half* half = nullptr, bool side_kv = false, bool rings = false) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaStream_t s = d.st;
@@ -33524,7 +33650,7 @@ struct Model::Impl {
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         if (side_kv) {
             CK(cudaStreamWaitEvent(s, d.ol_done, 0));
-        } else if (!attn_multi_kv(L0, mi, mp, s, err)) return false;
+        } else if (!attn_multi_kv(L0, mi, mp, s, err, half, rings)) return false;
         AttnRows ar;
         AttnCkv ck;
         for (int t = 0; t < T; ++t) {
@@ -33577,7 +33703,16 @@ struct Model::Impl {
             iota_rows_at(d.topk, T, io, ts, s);
             sparse_attn(d.q, d.mext, d.mext, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, kKvBf16, 0, &d.attn_scr);
         } else if (half && sparse_v2 && NHL % 16 == 0) {
-            if (!sparse_attn_v2_rows(d.q, d.mext, ck, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, d.attn_scr)) {
+            RingWin rw;   // (TLLX_LIVE_direct_ring: each row's own ring, its window's rows counted from its run's first)
+            for (int t = 0; rings && t < T; ++t) {
+                const MaRun& u = mp.run[mp.row_run[t]];
+                ar.win0[t] -= u.e0;
+                rw.ring[t] = attn_seq(L0, mi, u.seq).win;
+                rw.bak[t] = spec_win ? l.ring_bak + (size_t) mp.original(u.r0) * win_rb() : nullptr;
+                rw.at[t] = (int) (u.p0 % g.win), rw.rep[t] = u.n, rw.n = g.win;
+            }
+            if (!sparse_attn_v2_rows(d.q, d.mext, ck, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, d.attn_scr,
+                                     rings ? &rw : nullptr)) {
                 err = "DS4_MULTI_PIPE_ATTN: fixed v2 splits do not fit";
                 return false;
             }
@@ -33869,10 +34004,11 @@ struct Model::Impl {
         const bool paired = hruns && wp.paired_attn && wp.paired_attn->first_row == half->row;
         const bool paired_side = multi_kv_side && paired && wp.multi_finish && NHL > 0 && d.st2 &&
                                  graphs::t_mode == graphs::Mode::kEager && !l.mtp;
+        bool rings = false;   // (TLLX_LIVE_direct_ring: what attn_multi_kv decided there)
         if (paired_side) {
             CK(cudaEventRecord(d.ol_go, s));
             CK(cudaStreamWaitEvent(d.st2, d.ol_go, 0));
-            if (!attn_multi_kv(L0, mi, *wp.paired_attn, d.st2, err)) return false;
+            if (!attn_multi_kv(L0, mi, *wp.paired_attn, d.st2, err, half, rings)) return false;
             CK(cudaEventRecord(d.ol_done, d.st2));
         }
         Finish fq;
@@ -33944,7 +34080,7 @@ struct Model::Impl {
         if (paired) {
             // LaneRows already offsets topk/cand. Positions, backup rows and snapshots
             // still refer to the full window. This split has only one TP group.
-            if (!attn_multi(L0, mi, *wp.paired_attn, wp, err, half, paired_side)) return false;
+            if (!attn_multi(L0, mi, *wp.paired_attn, wp, err, half, paired_side, rings)) return false;
         } else if (hruns) {   // (DS4_MULTI_PIPE: the half's conversations a run each, as the multi step's loop below)
             const int* rs = wp.rseq + half->row;
             for (int t = 0, k = half->snapshot; t < T; ++k) {

@@ -267,3 +267,37 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(ds4_lane_bench_test PRIVATE src/ds4)
   add_test(NAME ds4_lane_bench_protocol COMMAND ds4_lane_bench_test)
 endif()
+
+# The device kernels' own sources on the CPU (tests/cuda_cpu: a block's threads as fibers), bit for bit against the
+# kernels they replace - no GPU, no CUDA toolkit:
+#  - ds4_cuda_cpu_test: ds4_iq.cu's (the repacked Q6_K GEMVs, the repacked 1- and 2-bit experts)
+#  - ds4_kv_cpu_test: ds4_kernels.cu's marked parts (finish, compressor, sparse attention out of the KV ring, the two
+#    members' all-reduces) and the checks the engine makes on its GPUs before it uses them
+if(MAYA_BUILD_TESTS AND MAYA_CPU_X86 AND UNIX AND NOT APPLE AND _ds4_python3)
+  set(_ds4_dev ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4)
+  set(_ds4_dev_inc ${CMAKE_CURRENT_BINARY_DIR}/ds4_kernels_cpu.inc)
+  set(_ds4_dev_tool ${CMAKE_CURRENT_SOURCE_DIR}/tools/ds4/cpu_test_parts.py)
+  add_custom_command(OUTPUT ${_ds4_dev_inc}
+    COMMAND ${_ds4_python3} ${_ds4_dev_tool} ${_ds4_dev}/ds4_kernels.cu ${_ds4_dev_inc}
+    DEPENDS ${_ds4_dev}/ds4_kernels.cu ${_ds4_dev_tool} VERBATIM)
+  file(GLOB _ds4_dev_parts CONFIGURE_DEPENDS ${_ds4_dev}/*.cuh ${_ds4_dev}/*.hpp)
+  add_executable(ds4_cuda_cpu_test tests/ds4_cuda_cpu_test.cpp)
+  add_executable(ds4_kv_cpu_test tests/ds4_kv_cpu_test.cpp ${_ds4_dev_inc})
+  set_source_files_properties(tests/ds4_cuda_cpu_test.cpp PROPERTIES OBJECT_DEPENDS "${_ds4_dev}/ds4_iq.cu;${_ds4_dev_parts}")
+  foreach(_t ds4_cuda_cpu_test ds4_kv_cpu_test)
+    target_include_directories(${_t} BEFORE PRIVATE tests/cuda_cpu)
+    target_include_directories(${_t} PRIVATE src/ds4 include third_party/ggml ${CMAKE_CURRENT_BINARY_DIR})
+    set_target_properties(${_t} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    # (each rounding as written; the kernels read vectors through pointers of other types; nvcc's pragmas)
+    target_compile_options(${_t} PRIVATE -O2 -UNDEBUG -ffp-contract=off -fno-strict-aliasing -w)
+    target_link_libraries(${_t} PRIVATE Threads::Threads)
+  endforeach()
+  foreach(_p q6)
+    add_test(NAME ds4_cuda_cpu_${_p} COMMAND ds4_cuda_cpu_test ${_p})
+    set_tests_properties(ds4_cuda_cpu_${_p} PROPERTIES TIMEOUT 600)
+  endforeach()
+  foreach(_p fp8 finish comp ring ar2 check)
+    add_test(NAME ds4_kv_cpu_${_p} COMMAND ds4_kv_cpu_test ${_p})
+    set_tests_properties(ds4_kv_cpu_${_p} PROPERTIES TIMEOUT 600)
+  endforeach()
+endif()

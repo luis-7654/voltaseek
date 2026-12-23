@@ -19,6 +19,23 @@
 #include <utility>
 #include <vector>
 
+#if defined(DS4_CUDA_CPU)   // (tests/cuda_cpu: the kernels' own source on the host - a launch runs its blocks there)
+namespace maya::ds4 {
+inline void pdl_wait() {}
+inline void pdl_trigger() {}
+template <typename... P, typename... A>
+inline void pdl_launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t, cudaStream_t, A&&... args) {
+    cuda_cpu::launch(kernel, grid, block, args...);
+}
+template <typename... P, typename... A>
+inline void raw_launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t, cudaStream_t, A&&... args) {
+    cuda_cpu::launch(kernel, grid, block, args...);
+}
+namespace graphs {
+struct Dyn { Dyn() {} };   // (no graphs there)
+}
+}  // namespace maya::ds4
+#else
 namespace maya::ds4 {
 
 __device__ __forceinline__ void pdl_wait() {
@@ -220,3 +237,4 @@ inline void raw_launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem,
 #endif  // !MAYA_DS4_IQ_ONLY
 
 }  // namespace maya::ds4
+#endif  // !DS4_CUDA_CPU
