@@ -2497,6 +2497,13 @@ if(MAYA_NATIVE_EXPERTS)
       target_include_directories(ds4_q8k_test PRIVATE third_party/ggml)
       target_link_libraries(ds4_q8k_test PRIVATE maya_kernels_cpu)
       add_test(NAME ds4_q8k_test COMMAND ds4_q8k_test)
+      if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # whole CPU-lane calls, the row bands and the activations against each other (built by name; the test: same bits)
+        add_executable(ds4_lane_flow_bench tests/ds4_lane_flow_bench.cpp src/ds4/ds4_iq_cpu.cpp)
+        target_include_directories(ds4_lane_flow_bench PRIVATE third_party/ggml)
+        target_link_libraries(ds4_lane_flow_bench PRIVATE maya_kernels_cpu)
+        add_test(NAME ds4_lane_flow_bits COMMAND ds4_lane_flow_bench --cpus0 0,1 --cpus1 2,3 --seconds 8 --experts 12)
+      endif()
       # maya-ling's CPU lane (the post-SiLU clamp: iq_cpu_gate_up / iq_cpu_q4x_gate_up with a negative limit, built with
       # MAYA_LING_SWIGLU as maya-ling builds that file) against ggml-cpu's dot, bit for bit.  No GPU.
       add_executable(ling_gu_clamp_test tests/ling_gu_clamp_test.cpp src/ds4/ds4_iq_cpu.cpp)

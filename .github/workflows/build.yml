@@ -103,6 +103,11 @@ jobs:
         run: |
           ./build/ds4_lane_bench --experts 8 --formats iq1_s,iq2_xxs,iq2_xs,iq2_s
           ./build/ds4_q8k_test --bench
+      - name: Link the benches statically (the box's glibc is older than the runner's)
+        if: github.event_name != 'pull_request'
+        run: |
+          cmake -B build -DCMAKE_EXE_LINKER_FLAGS=-static
+          cmake --build build -j 4 --target ds4_iq1_fast_test ds4_iq2_rows_test ds4_lane_bench ds4_q8k_test ds4_lane_flow_bench
       - name: Keep the CPU-lane benches (to time them on the real box)
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
@@ -113,6 +118,7 @@ jobs:
             build/ds4_iq2_rows_test
             build/ds4_lane_bench
             build/ds4_q8k_test
+            build/ds4_lane_flow_bench
           retention-days: 14
 
   maya-ds4:
