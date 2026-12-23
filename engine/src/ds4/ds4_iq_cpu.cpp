@@ -3400,13 +3400,14 @@ static bool rows_few_ok(int type) {
     return ok;
 }
 static bool rows_few_use(int type, int n, int nt) {
-    // (the calls each type wins on an E5-2680 v4, five cores, weights past the caches; MAYA_DS4_ROWS_FEW_NT: another
-    //  most for every type, to measure)
+    // (the calls each type wins on an E5-2680 v4, alone on a core and with the same work on its other hardware thread.
+    //  IQ1_S gains 4-6 % alone and nothing beside another thread, where the uops are the limit: its rows stay as they
+    //  are.  MAYA_DS4_ROWS_FEW_NT: another most for every type, to measure)
     static const int all = [] {
         const char* v = std::getenv("MAYA_DS4_ROWS_FEW_NT");
         return v == nullptr ? 0 : std::max(1, std::min(kc::iq_few::kMaxNt, std::atoi(v)));
     }();
-    const int most = all > 0 ? all : type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ2_S ? 2 : type == GGML_TYPE_IQ2_XXS ? 3 : 4;
+    const int most = all > 0 ? all : type == GGML_TYPE_IQ1_S ? 0 : type == GGML_TYPE_IQ2_S ? 2 : type == GGML_TYPE_IQ2_XXS ? 3 : 4;
     if (nt < 1 || nt > most || n > kc::iq_few::kMaxN || n % QK_K != 0) return false;
     tllx_live_poll();
     static const bool env = iq_switch("MAYA_DS4_ROWS_FEW", "DS4_ROWS_FEW");
