@@ -744,6 +744,10 @@ if(MAYA_BUILD_TESTS)
   # maya-ds4's MAYA_DS4_LANE_WAVE=1 small-ne row-block wave balancer (src/ds4/ds4_lane_wave.hpp; no GPU)
   add_executable(ds4_lane_wave_test tests/ds4_lane_wave_test.cpp)
   add_test(NAME ds4_lane_wave_test COMMAND ds4_lane_wave_test)
+  # TLLX_LIVE_lane_tail: the row bands of a CPU-lane call (src/ds4/ds4_lane_bands.hpp; no GPU)
+  add_executable(ds4_lane_bands_test tests/ds4_lane_bands_test.cpp)
+  target_link_libraries(ds4_lane_bands_test PRIVATE Threads::Threads)
+  add_test(NAME ds4_lane_bands_test COMMAND ds4_lane_bands_test)
   # maya-hy4's --kv auto and its pictures' room: what is tried, in which order (src/hy4/hy4_plan.hpp; no GPU)
   add_executable(hy4_plan_test tests/hy4_plan_test.cpp)
   add_test(NAME hy4_plan_test COMMAND hy4_plan_test)
@@ -2487,6 +2491,12 @@ if(MAYA_NATIVE_EXPERTS)
       set_tests_properties(ds4_iq1_rows_nopdep PROPERTIES ENVIRONMENT DS4_IQ1_PDEP=0)
       add_test(NAME ds4_iq1_rows_measured COMMAND ds4_iq1_rows_test)
       set_tests_properties(ds4_iq1_rows_measured PROPERTIES ENVIRONMENT DS4_IQ1_PDEP=1)
+      # TLLX_LIVE_q8k_fast: the lane's Q8_K activations in AVX2 (src/ds4/ds4_q8k_avx2.hpp) byte for byte against
+      # ggml-cpu's; --bench times a row of each
+      add_executable(ds4_q8k_test tests/ds4_q8k_test.cpp src/ds4/ds4_iq_cpu.cpp)
+      target_include_directories(ds4_q8k_test PRIVATE third_party/ggml)
+      target_link_libraries(ds4_q8k_test PRIVATE maya_kernels_cpu)
+      add_test(NAME ds4_q8k_test COMMAND ds4_q8k_test)
       # maya-ling's CPU lane (the post-SiLU clamp: iq_cpu_gate_up / iq_cpu_q4x_gate_up with a negative limit, built with
       # MAYA_LING_SWIGLU as maya-ling builds that file) against ggml-cpu's dot, bit for bit.  No GPU.
       add_executable(ling_gu_clamp_test tests/ling_gu_clamp_test.cpp src/ds4/ds4_iq_cpu.cpp)

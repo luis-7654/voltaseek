@@ -43,6 +43,9 @@
 #else
 #include <cpuid.h>
 #endif
+#if defined(MAYA_NATIVE_EXPERTS)
+#include "ds4_q8k_avx2.hpp"
+#endif
 #endif
 #if defined(IQ_X86) && (defined(__GNUC__) || defined(__clang__))
 #define IQ_AVX2 __attribute__((target("avx2,fma")))
@@ -75,7 +78,7 @@ void iq_cpu_switches(int lut, int fast) {
 //  DS4_IQ1S_ROWS=1; -1 = its default, on)
 namespace {
 std::atomic<int> live_iq1_fast{-1}, live_iq1_one{-1}, live_iq2_one{-1};
-std::atomic<int> live_iq1x_direct{-1}, live_iq1x_pair{-1};
+std::atomic<int> live_iq1x_direct{-1}, live_iq1x_pair{-1}, live_q8k_fast{-1};
 struct LiveSwitch {
     const char* name;
     std::atomic<int>* live;
@@ -89,6 +92,7 @@ const LiveSwitch kLive[] = {{"iq1_lut", &live_iq1_lut, nullptr}, {"iq2_fast", &l
                             {"iq1x_direct", &live_iq1x_direct, nullptr},
                             {"iq1x_pair", &live_iq1x_pair, nullptr},
                             {"iq1_fast8", &live_iq1_variant[kIq1Fast8], nullptr},
+                            {"q8k_fast", &live_q8k_fast, nullptr},
                             {"iq1s_rows", nullptr, [](int v) { iq_cpu_iq1s_rows(v != 0); }}};
 }  // namespace
 bool iq_cpu_live_set(const char* name, int value) {
@@ -111,7 +115,7 @@ std::atomic<long long> g_live_next_ns{0};
 std::atomic<bool> g_live_busy{false};
 std::atomic<unsigned> g_live_set_mask{0};
 constexpr const char* kTllxLive[] = {"iq1_fast", "iq1_pf", "iq1x_pf", "iq1_fast8", "iq2_fast2", "iq1_one", "iq2_one",
-                                     "iq1x_direct", "iq1x_pair"};
+                                     "iq1x_direct", "iq1x_pair", "q8k_fast"};
 constexpr int kLiveCount = sizeof kTllxLive / sizeof kTllxLive[0];
 void tllx_live_poll() {
     const long long now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3087,7 +3091,37 @@ void iq_cpu_prepare_rows(int type) {
     detail::prepare_cpu_rows(type, GGML_TYPE_IQ1_S, own_nt, kc::native_rows1_exact, kc::native_multi_rows_exact);
 }
 
+#if defined(IQ_X86)
+// MAYA_DS4_Q8K_FAST=1 (DS4_Q8K_FAST; live TLLX_LIVE_q8k_fast), off by default: the Q8_K activations by ds4_q8k_avx2.hpp,
+// ggml's bytes - 1 / 0 the form that gave them when it was first asked for (with an FMA or not), -1 neither
+static int q8k_form() {
+    static const int form = [] {
+        const ggml_type_traits_cpu* t = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+        if (!isa().avx2 || t == nullptr || t->from_float == nullptr) return -1;
+        const int f = q8k::check<block_q8_K>(t->from_float);
+        std::fprintf(stderr, "ds4: Q8_K activations in AVX2: %s\n",
+                     f < 0 ? "not ggml's bytes on this build, ggml's code stays" : f ? "ggml's bytes (FMA)" : "ggml's bytes");
+        return f;
+    }();
+    return form;
+}
+static bool q8k_fast_enabled() {
+    tllx_live_poll();
+    static const bool env = iq_switch("MAYA_DS4_Q8K_FAST", "DS4_Q8K_FAST");
+    const int live = live_q8k_fast.load(std::memory_order_relaxed);
+    return live < 0 ? env : live != 0;
+}
+#endif
+
 void iq_cpu_quant(int act, const float* x, int k, void* dst) {
+#if defined(IQ_X86)
+    if (act == GGML_TYPE_Q8_K && k % QK_K == 0 && q8k_fast_enabled()) {
+        const int form = q8k_form();
+        const q8k::RefFn ref = form < 0 ? nullptr : ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
+        if (form == 1) return q8k::quantize<block_q8_K, true>(x, (block_q8_K*) dst, k / QK_K, ref);
+        if (form == 0) return q8k::quantize<block_q8_K, false>(x, (block_q8_K*) dst, k / QK_K, ref);
+    }
+#endif
     kc::NativeFmt n;
     n.gu_act = act;
     n.n_embd = k;

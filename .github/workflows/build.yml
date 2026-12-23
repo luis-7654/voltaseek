@@ -100,7 +100,9 @@ jobs:
           ./build/ds4_lane_bench --check --experts 8 --formats iq1_s,iq2_xxs,iq2_xs,iq2_s
           DS4_IQ2_FAST=1 ./build/ds4_lane_bench --check --experts 8 --formats iq1_lut,iq2_xxs_down,iq2_xs_down,iq2_s_down
       - name: Time CPU lane (informational)
-        run: ./build/ds4_lane_bench --experts 8 --formats iq1_s,iq2_xxs,iq2_xs,iq2_s
+        run: |
+          ./build/ds4_lane_bench --experts 8 --formats iq1_s,iq2_xxs,iq2_xs,iq2_s
+          ./build/ds4_q8k_test --bench
       - name: Keep the CPU-lane benches (to time them on the real box)
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
@@ -110,6 +112,7 @@ jobs:
             build/ds4_iq1_fast_test
             build/ds4_iq2_rows_test
             build/ds4_lane_bench
+            build/ds4_q8k_test
           retention-days: 14
 
   maya-ds4:

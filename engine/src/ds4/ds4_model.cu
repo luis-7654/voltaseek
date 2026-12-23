@@ -45,6 +45,7 @@
 #include "ds4_q6k_repack.hpp"   // (w3q6k: DS4_Q6K_REPACK)
 #include "ds4_kernels.cuh"
 #include "ds4_lane_parity.hpp"
+#include "ds4_lane_bands.hpp"   // (TLLX_LIVE_lane_tail: which rows a lane ticket computes)
 #include "ds4_lane_wave.hpp"
 #include "ds4_recode_plan.hpp"   // (MAYA_DS4_Q4X_PLAN=gain: the preload's choice by measured time saved per byte)
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
@@ -2942,6 +2943,7 @@ struct Model::Impl {
     int reader_free_live = 0;  // (w10lane) TLLX_LIVE_reader_free: the prompt readers on CPUs no lane worker takes
     // (w10lane) TLLX_LIVE_lane_small=<gu>,<down>[,<ne>] (0: the lane_rows choice)
     std::atomic<int> lane_small_gu{0}, lane_small_dn{0}, lane_small_ne{2};
+    std::atomic<bool> lane_tail{false};   // (TLLX_LIVE_lane_tail=1: a call's last expert in shrinking bands, ds4_lane_bands.hpp)
     std::vector<std::vector<int>> lane_pinned;   // (w10lane) each lane pool's workers' CPUs (part 0: and svc)
     std::vector<int> reader_free_taken;          // (w10lane) the free CPUs already given to a device's readers
     uint32_t live_tune_gen = 0;
@@ -3053,6 +3055,7 @@ struct Model::Impl {
         int steal_new = 0, lane_workers_new = 0;   // (w10lane: TLLX_LIVE_lane_steal, TLLX_LIVE_lane_workers)
         int reader_free_new = 0;                   // (w10lane: TLLX_LIVE_reader_free)
         int small_gu_new = 0, small_dn_new = 0, small_ne_new = 2;   // (w10lane: lane_small)
+        bool tail_new = false;                                      // (TLLX_LIVE_lane_tail)
         int pause_new = 1;                                                          // (w10lane: lane_pause)
         int skip_auto_new = 0;
         bool skip_join_new = false, skip_size_new = false;
@@ -3257,7 +3260,9 @@ struct Model::Impl {
                 int a = 0, b = 0, c = 2;
                 if (std::sscanf(v, "%d,%d,%d", &a, &b, &c) >= 2 && a > 0 && b > 0 && c >= 1 && c <= kSlots)
                     small_gu_new = a, small_dn_new = b, small_ne_new = c;
-            } else if (std::strcmp(k, "TLLX_LIVE_lane_pause") == 0)   // (w10lane: pauses an idle poll, 1 as before)
+            } else if (std::strcmp(k, "TLLX_LIVE_lane_tail") == 0)   // (a call's last expert in shrinking bands)
+                tail_new = v[0] == '1';
+            else if (std::strcmp(k, "TLLX_LIVE_lane_pause") == 0)   // (w10lane: pauses an idle poll, 1 as before)
                 pause_new = std::max(1, std::min(256, std::atoi(v)));
             else if (std::strcmp(k, "DS4_IQ_STATS_EVERY") == 0) {
                 const long rate = std::strtol(v, nullptr, 10);
@@ -3394,6 +3399,8 @@ struct Model::Impl {
             lane_small_ne.load() != small_ne_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_lane_small=%d,%d,%d (w10lane; 0,0: as before)\n", small_gu_new,
                          small_dn_new, small_ne_new);
+        if (lane_tail.exchange(tail_new) != tail_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_lane_tail=%d\n", (int) tail_new);
         lane_small_ne.store(small_ne_new);
         lane_small_dn.store(small_dn_new);
         lane_small_gu.store(small_gu_new);
@@ -16597,7 +16604,16 @@ struct Model::Impl {
             RB = std::max(4, std::min(256, sg / 4 * 4));
             RD = std::max(8, std::min(256, lane_small_dn.load(std::memory_order_relaxed) / 8 * 8));
         }
-        const int GB = (FFh + RB - 1) / RB, DB = (Eh + RD - 1) / RD;
+        // (the service thread alone fills these; the workers read them within the call)
+        static thread_local LaneBands bands_gu, bands_dn;
+        LaneBands &gu_b = bands_gu, &dn_b = bands_dn;
+        if (lane_tail.load(std::memory_order_relaxed)) {
+            lane_bands_tail(gu_b, ne, FFh, pools[0]->active() + 1, false);
+            lane_bands_tail(dn_b, ne, Eh, pools[0]->active() + 1, true);
+        } else {
+            lane_bands_even(gu_b, ne, FFh, RB);
+            lane_bands_even(dn_b, ne, Eh, RD);
+        }
         gg::IqCpu fm;
         std::string ferr;
         if (!gg::iq_cpu_fmt(gg::expert_type(l.lay, 0), gg::expert_type(l.lay, 2), E, FF, fm, ferr) ||
@@ -16713,12 +16729,13 @@ struct Model::Impl {
         }
         static const bool flow = std::getenv("DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("DS4_CPU_FLOW")) != 0;
         static const bool flow_check = flow && std::getenv("DS4_CPU_FLOW_CHECK") != nullptr;
-        const int J0 = ne * GB, J2 = ne * DB;
-        // step 0: entry (ord ? ord[j / GB] : j / GB)'s gate / up band j % GB over node X's rows (part X's rows of
-        // h in c_xhd); step 1: entry (ord ? ord[j] : j)'s h quantized; step 2: its down band j % DB
+        const int J0 = gu_b.jobs(), J2 = dn_b.jobs();
+        // step 0: gate / up ticket j (gu_b.job(j): the entry at that place of ord, its rows) over node X's rows (part X's
+        // rows of h in c_xhd); step 1: entry (ord ? ord[j] : j)'s h quantized; step 2: down ticket j (dn_b)
         auto step0 = [&](int X, int j) {
-            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
-            const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
+            const LaneBands::Job b = gu_b.job(j);
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[b.pos] : b.pos)];
+            const int r0 = X * FFh + b.r0, r1 = X * FFh + b.r1;
             const void* ap[gg::kMxCpuMaxN];
             float* hp[gg::kMxCpuMaxN];
             for (int i = 0; i < en.n; ++i) {
@@ -16742,8 +16759,9 @@ struct Model::Impl {
                                  aq + (size_t) (kWin + en.slot0 + i) * E * 4);
         };
         auto step2 = [&](int X, int j) {
-            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
-            const int r0 = X * Eh + (j % DB) * RD, r1 = std::min(X * Eh + Eh, r0 + RD);
+            const LaneBands::Job b = dn_b.job(j);
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[b.pos] : b.pos)];
+            const int r0 = X * Eh + b.r0, r1 = X * Eh + b.r1;
             const void* hp[gg::kMxCpuMaxN];
             float* yp[gg::kMxCpuMaxN];
             for (int i = 0; i < en.n; ++i) {
@@ -16835,7 +16853,8 @@ struct Model::Impl {
                 j -= xq_n;
                 if (j < J0) {
                     if constexpr (decltype(timed)::value) rec->begin(ds4_iq_stats::GU);
-                    const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
+                    const int pos = gu_b.job(j).pos;
+                    const Ent& en = ents[(size_t) (ord != nullptr ? ord[pos] : pos)];
                     if (xq_n > 0)   // (its rows' quantizations first - the serial loop ran them before the batch)
                         for (int i = 0; i < en.n; ++i)
                             if (en.tok[i] < kWin)
@@ -16843,14 +16862,14 @@ struct Model::Impl {
                     if constexpr (decltype(timed)::value) rec->run();
                     step0(X, j);
                     if constexpr (decltype(timed)::value) rec->done();
-                    fc[j / GB].gu.fetch_add(1, std::memory_order_release);
+                    fc[pos].gu.fetch_add(1, std::memory_order_release);
                     return;
                 }
                 j -= J0;
                 if (j < ne) {
                     if (X < writers) {
                         if constexpr (decltype(timed)::value) rec->begin(ds4_iq_stats::HQ);
-                        flow_until(fc[j].gu, NH * GB);
+                        flow_until(fc[j].gu, NH * gu_b.bands(j));
                         if constexpr (decltype(timed)::value) rec->run();
                         if (writers == 1) {
                             step1(j);
@@ -16872,7 +16891,7 @@ struct Model::Impl {
                 }
                 j -= ne;   // (a down job: its entry's h quantized, which took its gate / up jobs all done)
                 if constexpr (decltype(timed)::value) rec->begin(ds4_iq_stats::DOWN);
-                flow_until(fc[j / DB].q, writers);
+                flow_until(fc[dn_b.job(j).pos].q, writers);
                 if constexpr (decltype(timed)::value) rec->run();
                 step2(X, j);
                 if constexpr (decltype(timed)::value) rec->done();
