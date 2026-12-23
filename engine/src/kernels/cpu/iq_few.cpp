@@ -29,7 +29,8 @@
 #define FEW_UNROLL(n) _Pragma(FEW_STR(GCC unroll n))
 #define FEW_STR(x) #x
 // a token's running sum, kept a chain: GCC makes a tree of a block's additions and holds the products on the stack until
-// their turn (16 registers) - 32 to 38 of its 260 to 292 instructions at three tokens.  Integers: the same bits
+// their turn (16 registers) - 32 to 38 of its 260 to 292 instructions at three tokens.  Integers: the same bits.  E5-2680
+// v4, the mean of 12 processes: IQ2_XXS at 2 / 3 tokens -5 / -3 %, IQ2_XS at 3 / 4 -3 / -5 %, IQ2_S the same speed
 #define FEW_CHAIN(NT, v)                              \
     do {                                              \
         if constexpr (NT > 1) __asm__("" : "+x"(v));  \

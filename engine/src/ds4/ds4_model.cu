@@ -42,6 +42,7 @@
 #endif
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_iq.cuh"
+#include "ds4_iq_repack.hpp"    // (MAYA_DS4_IQ_REPACK: experts in planes in VRAM)
 #include "ds4_q6k_repack.hpp"   // (w3q6k: DS4_Q6K_REPACK)
 #include "ds4_kernels.cuh"
 #include "ds4_lane_parity.hpp"
@@ -1152,6 +1153,7 @@ struct Layer {
     int grp = 0, nm = 1, mi = 0;
     std::vector<Layer> mates;
     x3::ExpertLayout hlay;
+    x3::ExpertLayout vlay;     // hlay as this member's VRAM slots hold it (MAYA_DS4_IQ_REPACK: some roles in planes)
     size_t hblob = 0;
     bool packed_host = false;  // NH1: consecutive GPU-ready member blobs in each resident host slot
     int ff0 = 0, ffn = 0;     // this member's FFN columns [ff0, ff0 + ffn) (split128 of n_ff; the whole one alone)
@@ -7389,6 +7391,7 @@ struct Model::Impl {
                 }
                 x.hlay.cb = l.lay.cb;
                 x.hlay.fmt = l.lay.fmt;
+                x.vlay = x.hlay;   // (iq_repack_plan)
                 x.hblob = off;
             }
         }
@@ -11563,13 +11566,14 @@ struct Model::Impl {
     bool run_vram(Dev& d, Chunk& c, const Layer& L0, const Layer& l, const Layer& x, const int* b, int i0, int i1, int T,
                   std::string& err) {
         const int m = std::min(i1, L0.n_main), t0 = std::max(i0, L0.n_main);
-        if (i0 < m && !run_set(d, c, l, x.vram_base, 0, unit(x), c.bounds, b, i0, m, T, err)) return false;
-        return t0 >= i1 || run_set(d, c, l, x.xbase, L0.n_main, x.xstep, c.bounds, b, t0, i1, T, err);
+        if (i0 < m && !run_set(d, c, l, x.vram_base, 0, unit(x), c.bounds, b, i0, m, T, err, true)) return false;
+        return t0 >= i1 || run_set(d, c, l, x.xbase, L0.n_main, x.xstep, c.bounds, b, t0, i1, T, err, true);
     }
     // the experts [i0, i1) of a sorted set (blobs at wbase + i * stride; bounds b on the host, d_bounds on the device)
-    // over the chunk's rows, in pieces of at most C rows, each added into acc in pick order
+    // over the chunk's rows, in pieces of at most C rows, each added into acc in pick order.  slots: the blobs are the
+    // layer's own VRAM slots (vlay), not ones streamed for the chunk (the GGUF's blocks)
     bool run_set(Dev& d, Chunk& c, const Layer& l, const uint8_t* wbase, int wb0, size_t stride, const int* d_bounds,
-                 const int* b, int i0, int i1, int T, std::string& err) {
+                 const int* b, int i0, int i1, int T, std::string& err, bool slots = false) {
         const int D = g.dim, FF = l.ffn;
         int split = 0;
         while (i0 < i1) {
@@ -11608,7 +11612,7 @@ struct Model::Impl {
 #endif
                 sa.wbase = wbase + (size_t) (i0 - wb0) * stride;   // (wbase: set member wb0's blob)
                 sa.stride = stride;
-                sa.lay = l.nm > 1 ? l.hlay : l.lay;
+                sa.lay = l.nm > 1 ? (slots ? l.vlay : l.hlay) : l.lay;
                 if (l.n_cls > 1 && wbase == l.vram_base) {   // (a mixed layer: its experts' own addresses, slot = expert)
                     sa.mix = l.mix;
                     sa.eptr = l.d_maddr + i0;
@@ -13263,9 +13267,70 @@ struct Model::Impl {
         return true;
     }
 
+    // MAYA_DS4_IQ_REPACK=1 (off by default, at load only): the tensor-parallel layers' IQ1_S and IQ2_XXS experts lie in VRAM
+    // in planes (ds4_iq_repack.hpp: the same bytes, no VRAM more, read in fewer loads; ds4_iq_planes.cuh their token
+    // kernels) - the same sums, bit for bit.  Host copies, files, the prompts' ring and the CPU lane keep the GGUF's
+    // blocks: a member's part is repacked on its way into a slot or the prompts' room (vram_form) and back on its way out.
+    // Not beside the recent slots and the helper GPU, which copy experts past that way
+    void iq_repack_plan() {
+        const char* v = ds4_env("DS4_IQ_REPACK");
+        if (v == nullptr || std::atoi(v) == 0) return;
+        const auto no = [](const char* why) {
+            std::fprintf(stderr, "ds4: MAYA_DS4_IQ_REPACK stays off: %s\n", why);
+        };
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+        return no("its kernels are CUDA's");
+#endif
+        if (!pk.gguf) return no("it takes a GGUF");
+        if (helper_n > 0 || flow_helper) return no("a helper GPU holds experts");
+        for (const Layer& l : L)
+            if (l.rc_n > 0) return no("the recent slots are filled straight from the host's copies (DS4_RECENT=0 leaves them out)");
+        for (const Dev& d : devs) {
+            std::string e;
+            if (!gg::iq::planes_check(d.id, d.st, e)) return no(e.c_str());
+        }
+        int roles[2] = {0, 0}, layers = 0;
+        for (Layer& l : L) {
+            if (l.mtp || l.nm < 2 || l.n_cls > 1 || l.lay.fmt != gg::kFmtMXFP4) continue;
+            bool any = false;
+            for (int gu = 1; gu >= 0; --gu) {   // (gate and up together: one kernel reads both)
+                const int t = gg::expert_type(l.lay, gu ? 0 : 2), to = iqr::packed_of(t);
+                bool fits = to != 0 && (!gu || gg::expert_type(l.lay, 1) == t);
+                for (int m = 0; m < l.nm; ++m) {   // (whole groups of rows, whole blocks)
+                    const int ffn = member(l, m).ffn, n = gu ? ffn : g.dim, k = gu ? g.dim : ffn;
+                    fits = fits && n % 16 == 0 && k % 256 == 0;
+                }
+                if (!fits) continue;
+                for (int m = 0; m < l.nm; ++m) {
+                    x3::ExpertLayout& x = member(l, m).vlay;
+                    if (gu) x.gg_type[0] = x.gg_type[1] = to;
+                    else x.gg_type[2] = to;
+                }
+                ++roles[gu];
+                any = true;
+            }
+            layers += any;
+        }
+        if (layers == 0) return no("no tensor-parallel layer with IQ1_S or IQ2_XXS experts");
+        std::fprintf(stderr, "ds4: MAYA_DS4_IQ_REPACK=1: IQ1_S / IQ2_XXS experts in planes in VRAM (%d layers: gate and up of %d, "
+                             "down of %d; the same bytes, the kernels' bits verified on every GPU)\n", layers, roles[1], roles[0]);
+    }
+    // member m's part of an expert (laid out as its hlay) from the GGUF's blocks to what its VRAM slots hold, or back; in
+    // place, on any thread
+    void vram_form(const Layer& l, int m, uint8_t* part, bool back = false) const {
+        if (l.nm < 2) return;
+        const Layer& x = member(l, m);
+        for (int r = 0; r < 3; ++r) {
+            const int t = gg::expert_type(x.vlay, r);
+            if (iqr::packed(t))
+                (void) iqr::repack(t, part + x.hlay.trellis[r], r < 2 ? x.ffn : g.dim, r < 2 ? g.dim : x.ffn, back);
+        }
+    }
+
     // a GGUF's VRAM experts, in file order, by a few threads through pinned staging blobs (the CPU lane's stay in the
     // file: the mapping reads them on first use)
     bool load_experts_mx(std::string& err) {
+        iq_repack_plan();   // (before the first byte goes into a slot)
         struct Job {
             int layer, e;
             bool help;   // (into the helper GPU's pool)
@@ -13313,7 +13378,7 @@ struct Model::Impl {
                     for (int m = 0; m < l.nm && ok && !jobs[i].help; ++m) {   // (a group: each member its part)
                         const Layer& x = member(l, m);
                         cudaSetDevice(devs[(size_t) x.dev].id);
-                        if (l.nm > 1) blob_to_half(l, stage, m, stage2);
+                        if (l.nm > 1) blob_to_half(l, stage, m, stage2), vram_form(l, m, stage2);
                         const cudaError_t ce = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
                                                           unit(x), cudaMemcpyHostToDevice);
                         if (!(ok = ce == cudaSuccess))
@@ -18658,7 +18723,7 @@ struct Model::Impl {
             const Layer& x = member(l, m);
             if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess) return false;
             cudaStream_t cs = copy_st[(size_t) x.dev];
-            if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h);
+            if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h), vram_form(l, m, sw_h);
             return cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(x)), l.nm > 1 ? sw_h : sw_a, unit(x),
                                    cudaMemcpyHostToDevice, cs) == cudaSuccess &&
                    cudaStreamSynchronize(cs) == cudaSuccess;
@@ -18673,7 +18738,7 @@ struct Model::Impl {
                 got = got && cudaMemcpyAsync(l.nm > 1 ? sw_h : sw_b, sat(l, x, l.slot[(size_t) sw.out], unit(x)),
                                       unit(x), cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
                       cudaStreamSynchronize(cs) == cudaSuccess;
-                if (got && l.nm > 1) half_to_blob(l, sw_h, m, sw_b);
+                if (got && l.nm > 1) vram_form(l, m, sw_h, true), half_to_blob(l, sw_h, m, sw_b);
             }
             if (got) {
 #ifdef MAYA_DS4_TMPFS_CACHE
@@ -18696,7 +18761,7 @@ struct Model::Impl {
                 got = got && cudaMemcpyAsync(l.nm > 1 ? sw_h : sw_b, sat(l, x, l.slot[(size_t) sw.out], unit(x)), unit(x),
                                       cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
                       cudaStreamSynchronize(cs) == cudaSuccess;
-                if (got && l.nm > 1) half_to_blob(l, sw_h, m, sw_b);
+                if (got && l.nm > 1) vram_form(l, m, sw_h, true), half_to_blob(l, sw_h, m, sw_b);
             }
             const uint8_t* src[3] = {sw_b + l.lay.trellis[0], sw_b + l.lay.trellis[1], sw_b + l.lay.trellis[2]};
             if (got) store->put(l.il, sw.out, src);
@@ -18709,7 +18774,7 @@ struct Model::Impl {
                 ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess;
                 if (ok) ok = cudaMemcpy(l.nm > 1 ? h.data() : dev.data(), sat(l, x, l.spare_vram, unit(x)), unit(x),
                                         cudaMemcpyDeviceToHost) == cudaSuccess;
-                if (ok && l.nm > 1) half_to_blob(l, h.data(), m, dev.data());
+                if (ok && l.nm > 1) vram_form(l, m, h.data(), true), half_to_blob(l, h.data(), m, dev.data());
             }
             ok = ok && read_mx_file(l, sw.in, file.data());
             for (int r = 0; r < 3 && ok; ++r)
@@ -18908,6 +18973,7 @@ struct Model::Impl {
             if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess ||
                 cudaMemcpy(have.data(), room.base[m] + p.at[m], unit(x), cudaMemcpyDeviceToHost) != cudaSuccess)
                 return false;
+            if (l.nm > 1) vram_form(l, m, have.data(), true);
             for (int r = 0; r < 3; ++r) {
                 const size_t n = l.nm == 1 ? mx_part_bytes(l, r)
                                  : r < 2   ? (size_t) x.ffn * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
@@ -18927,7 +18993,7 @@ struct Model::Impl {
             for (int m = 0; m < 2 && ok; ++m) {
                 if (room_part(l, m) == 0) continue;
                 const Layer& x = room_layer(l, m);
-                if (l.nm > 1) ram_to_half(l, from, m, s.half[m]);
+                if (l.nm > 1) ram_to_half(l, from, m, s.half[m]), vram_form(l, m, s.half[m]);
                 else ram_to_blob(l, from, s.half[m]);
                 ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess &&
                      cudaMemcpyAsync(room.base[m] + p.at[m], s.half[m], unit(x), cudaMemcpyHostToDevice, s.st[m]) == cudaSuccess;
@@ -19770,7 +19836,7 @@ struct Model::Impl {
                 x3::MoeArgs ma;
                 ma.plan_ptr = dp;
                 ma.plan_w = dw;
-                ma.lay = xm.hlay;
+                ma.lay = xm.vlay;
                 ma.k = l.k_exp;
                 ma.n_embd = D;
                 ma.n_ff = FF;
@@ -29722,6 +29788,7 @@ struct Model::Impl {
                         for (int m = 0; m < l.nm && ok; ++m) {
                             const Layer& x = member(l, m);
                             blob_to_half(l, stage, m, half);
+                            vram_form(l, m, half);
                             ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess &&
                                  cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), half, unit(x),
                                             cudaMemcpyHostToDevice) == cudaSuccess;
@@ -34432,7 +34499,7 @@ struct Model::Impl {
             if (!trace_post(ds4_trace::Experts)) return false;
             if (sxm != 2 && !shared_go(sxm == 1 ? d.sx : s)) return false;
             prof_mark(d, 2);
-            const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
+            const x3::ExpertLayout& lay = nm > 1 ? l.vlay : l.lay;   // (the slots' and the room's experts)
             // (a tensor-parallel group: every member sums its own FF band, so every member adds its own part of the
             //  lane's picks and every member waits for the answer - the lane writes a part a member)
             const bool lane_m = lane_par && nm > 1 && lane_picks != nullptr;

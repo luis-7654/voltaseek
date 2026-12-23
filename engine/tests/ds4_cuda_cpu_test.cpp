@@ -2,6 +2,9 @@
 // bit for bit against the kernels they replace.  No GPU, no model.
 //   q6    the repacked Q6_K matrices (ds4_q6k_repack.*): every kernel q6r_mv picks, for every column count and switch,
 //         against mv_kernel on the GGUF's own bytes; the FP16 rows
+//   iq1, iq2       MAYA_DS4_IQ_REPACK: IQ1_S and IQ2_XXS experts in planes (ds4_iq_repack.hpp, ds4_iq_planes.cuh) against
+//   set1, set2     the kernels on the GGUF's bytes - token and window experts; the light and the tile sets of a prompt
+//   check1, check2 the check the engine makes of all of them on its GPUs before it loads one
 // Build: g++ -O2 -std=c++20 -ffp-contract=off -I tests/cuda_cpu -I src/ds4 -I include -I third_party/ggml
 #define DS4_CUDA_CPU 1
 #define DS4_PLUGIN_SDK 1
@@ -30,6 +33,8 @@ struct Bytes {
     explicit Bytes(size_t n = 0) : v((n + 15) / 16) {}
     uint8_t* p() { return reinterpret_cast<uint8_t*>(v.data()); }
 };
+
+constexpr int block_bytes_of(int type) { return iqr::block_bytes(type); }
 
 // ---------------------------------------------------------------- Q6_K
 struct Q6Mat {
@@ -157,6 +162,179 @@ void test_q6() {
     std::printf("q6: %d launches\n", runs);
 }
 
+// ---------------------------------------------------------------- experts in planes
+struct Mat {   // n rows of k values: the GGUF's bytes, and the same in planes
+    Bytes raw, planes;
+};
+Mat expert_matrix(int type, int k, int n, std::mt19937& rng) {
+    const int B = block_bytes_of(type);
+    const size_t bytes = (size_t) n * (k / 256) * B;
+    Mat m{Bytes(bytes), Bytes(bytes)};
+    for (size_t i = 0; i < bytes; ++i) m.raw.p()[i] = (uint8_t) rng();
+    for (size_t b = 0; b < bytes; b += (size_t) B) {   // (a scale near an expert's, some negative, zero or subnormal)
+        const uint16_t d = b / B % 53 == 7 ? 0 : b / B % 47 == 3 ? 0x0123 : (uint16_t) ((rng() & 0x83ff) | 0x1c00 | (rng() & 3) << 10);
+        std::memcpy(m.raw.p() + b, &d, 2);
+    }
+    std::memcpy(m.planes.p(), m.raw.p(), bytes);
+    expect(iqr::repack(iqr::packed_of(type), m.planes.p(), n, k), "repack refused");
+    // (the places the header names, block by block)
+    const int nb = k / 256, R = iqr::packed_of(type);
+    for (int r = 0; r < n; ++r)
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t *x = m.raw.p() + ((size_t) r * nb + b) * B, *g = m.planes.p() + (size_t) (r & ~7) * nb * B;
+            const int o = nb < 8 ? (r & 7) * 32 + b * 256 : (r & 7) * nb * 32 + b * 32;
+            const bool ok = type == kIQ1_S
+                ? !std::memcmp(g + o, x + 2, 32) && !std::memcmp(g + 256 * nb + o / 2, x + 34, 16) && !std::memcmp(g + 384 * nb + o / 16, x, 2)
+                : !std::memcmp(g + 2 * o, x + 2, 64) && !std::memcmp(g + 512 * nb + o / 16, x, 2);
+            expect(ok, "a block is not where the layout puts it");
+        }
+    Bytes back(bytes);
+    std::memcpy(back.p(), m.planes.p(), bytes);
+    expect(iqr::repack(R, back.p(), n, k, true) && !std::memcmp(back.p(), m.raw.p(), bytes), "the way back from the planes");
+    return m;
+}
+template <int T, int R>
+int window_case(int E, int FF, int groups, int most, bool plan, std::mt19937& rng) {
+    // (experts one after another: gate, up, down each at a multiple of 256 bytes)
+    const auto up256 = [](size_t v) { return (v + 255) / 256 * 256; };
+    const size_t gb = up256(row_bytes_t<T>(E) * (size_t) FF), db = up256(row_bytes_t<T>(FF) * (size_t) E), blob = 2 * gb + db;
+    Bytes raw((size_t) groups * blob), planes((size_t) groups * blob);
+    std::vector<unsigned long long> pr((size_t) groups), pp((size_t) groups);
+    std::vector<int> start{0}, ent;
+    const int W = 10;   // (window rows)
+    for (int g = 0; g < groups; ++g) {
+        size_t at = (size_t) g * blob;
+        for (int r = 0; r < 3; ++r) {
+            const Mat m = expert_matrix(T, r < 2 ? E : FF, r < 2 ? FF : E, rng);
+            const size_t n = r < 2 ? row_bytes_t<T>(E) * (size_t) FF : row_bytes_t<T>(FF) * (size_t) E;
+            std::memcpy(raw.p() + at, const_cast<Mat&>(m).raw.p(), n), std::memcpy(planes.p() + at, const_cast<Mat&>(m).planes.p(), n);
+            at += gb;
+        }
+        pr[(size_t) g] = (unsigned long long) (uintptr_t) (raw.p() + (size_t) g * blob);
+        pp[(size_t) g] = (unsigned long long) (uintptr_t) (planes.p() + (size_t) g * blob);
+        const int n = plan ? 1 : 1 + (g * 3 + 1) % most;
+        for (int i = 0; i < n; ++i) ent.push_back(((g + i * 3) % W) * 8 + (g + i) % 8);   // (entry e: window row e >> 3)
+        start.push_back((int) ent.size());
+    }
+    if (plan) pr.back() = pp.back() = 0ull;   // (an expert that is not here)
+    const int entries = W * 8, n_groups = groups;
+    Bytes xq((size_t) W * E), hq((size_t) entries * FF);
+    std::vector<float> xd((size_t) W * E / 32), hd((size_t) entries * FF / 32);
+    std::normal_distribution<float> N(0.0f, 1.0f);
+    for (size_t i = 0; i < (size_t) W * E; ++i) xq.p()[i] = (uint8_t) rng();
+    for (size_t i = 0; i < (size_t) entries * FF; ++i) hq.p()[i] = (uint8_t) rng();
+    for (float& v : xd) v = 0.01f * N(rng);
+    for (float& v : hd) v = 0.01f * N(rng);
+    std::vector<float> h0((size_t) entries * FF, 7.0f), h1 = h0, y0((size_t) entries * E, 7.0f), y1 = y0;
+    Args a;
+    a.tr[0] = 0, a.tr[1] = gb, a.tr[2] = 2 * gb;
+    a.n_embd = E, a.n_ff = FF, a.limit = 10.0f;
+    a.xq = (const int8_t*) xq.p(), a.xd = xd.data(), a.hq = (const int8_t*) hq.p(), a.hd = hd.data();
+    if (!plan) a.grp_start = start.data(), a.grp_ent = ent.data(), a.n_groups = &n_groups;
+    Args b = a;
+    (plan ? a.plan_ptr : a.grp_ptr) = pr.data(), (plan ? b.plan_ptr : b.grp_ptr) = pp.data();
+    a.h = h0.data(), b.h = h1.data(), a.part = y0.data(), b.part = y1.data();
+    a.tg = a.td = T, b.tg = b.td = R;
+    pdl_launch(gate_up_kernel<T, 8>, dim3((unsigned) (FF / 8), (unsigned) groups), kThreads, 0, nullptr, a, groups);
+    pdl_launch(down_kernel<T, 8>, dim3((unsigned) (E / 16), (unsigned) groups), kThreads, 0, nullptr, a, groups);
+    const std::string what = std::string(T == kIQ1_S ? "IQ1_S" : "IQ2_XXS") + ", " + std::to_string(FF) + " wide, up to " + std::to_string(most) +
+                             (plan ? " (a token's plan)" : " entries");
+    int runs = 0, real = 0;
+    for (float v : h0) real += std::isfinite(v) && v != 7.0f && std::fabs(v) > 1e-6f;
+    expect(real > (int) ent.size() * FF / 4, what + ": the reference is hardly a computation (" + std::to_string(real) + " values)");
+    for (int ne : {1, 2, 4, 10}) {
+        std::fill(h1.begin(), h1.end(), 7.0f), std::fill(y1.begin(), y1.end(), 7.0f);
+        expect(launch_planes<true>(b, groups, ne, nullptr) && launch_planes<false>(b, groups, ne, nullptr), what + ": refused");
+        expect(same(h0, h1), what + ": gate / up in planes, passes of " + std::to_string(std::min(ne, 4)));
+        expect(same(y0, y1), what + ": down in planes, passes of " + std::to_string(std::min(ne, 4)));
+        runs += 2;
+    }
+    return runs;
+}
+// a prompt's sets: experts of 3, 9 and 70 rows through the light kernels, the FP32 and the tensor-core tiles
+template <int T, int R>
+int set_case(int E, int FF, std::mt19937& rng) {
+    const auto up256 = [](size_t v) { return (v + 255) / 256 * 256; };
+    const size_t gb = up256(row_bytes_t<T>(E) * (size_t) FF), db = up256(row_bytes_t<T>(FF) * (size_t) E), blob = 2 * gb + db;
+    const std::vector<int> bounds{0, 3, 12, 82};
+    const int ne = 3, rows = bounds.back();
+    Bytes raw(ne * blob), planes(ne * blob);
+    for (int e = 0; e < ne; ++e)
+        for (int r = 0; r < 3; ++r) {
+            Mat m = expert_matrix(T, r < 2 ? E : FF, r < 2 ? FF : E, rng);
+            const size_t n = r < 2 ? row_bytes_t<T>(E) * (size_t) FF : row_bytes_t<T>(FF) * (size_t) E, at = (size_t) e * blob + r * gb;
+            std::memcpy(raw.p() + at, m.raw.p(), n), std::memcpy(planes.p() + at, m.planes.p(), n);
+        }
+    std::vector<int> idx((size_t) rows);
+    for (int& i : idx) i = (int) (rng() % 40);
+    std::normal_distribution<float> N(0.0f, 1.0f);
+    std::vector<uint4> xf4((size_t) 40 * E / 4), xh4((size_t) 40 * E / 8), hin4((size_t) rows * FF / 8);
+    float* xf = reinterpret_cast<float*>(xf4.data());
+    uint16_t *xh = reinterpret_cast<uint16_t*>(xh4.data()), *hin = reinterpret_cast<uint16_t*>(hin4.data());
+    for (int i = 0; i < 40 * E; ++i) xf[i] = N(rng), xh[i] = cuda_cpu::f2h(xf[i]);
+    for (int i = 0; i < rows * FF; ++i) hin[i] = cuda_cpu::f2h(0.1f * N(rng));
+    const int KM = std::max(E, FF);
+    std::vector<uint4> lq((size_t) ne * kLightRows * KM / 16);
+    std::vector<float> ld((size_t) ne * kLightRows * KM / 32);
+    std::vector<uint16_t> h[2];
+    std::vector<float> y[2];
+    int runs = 0;
+    SetArgs s;
+    s.stride = blob, s.tr[0] = 0, s.tr[1] = gb, s.tr[2] = 2 * gb;
+    s.bounds = bounds.data(), s.n_exp = ne, s.n_embd = E, s.n_ff = FF, s.limit = 10.0f, s.idx = idx.data(), s.xh_vec = 1;
+    const auto pair = [&](const char* what, bool gu, auto kr, auto kp, dim3 grid, auto... more) {
+        for (int k = 0; k < 2; ++k) {
+            h[k].assign((size_t) rows * FF, 7), y[k].assign((size_t) rows * E, 7.0f);
+            SetArgs t = s;
+            t.wbase = k ? planes.p() : raw.p(), t.tg = t.td = k ? R : T;
+            t.xf = gu ? xf : nullptr, t.xh = gu ? xh : hin, t.ldx = gu ? E : FF, t.ldo = gu ? FF : E, t.h = h[k].data(), t.y = y[k].data();
+            if constexpr (sizeof...(more) > 0) {   // (the light kernels: the rows' int8 first)
+                pdl_launch(light_q8_kernel, dim3((unsigned) ((gu ? E : FF) / 256), (unsigned) (ne * kLightRows)), kThreads, 0, nullptr, t.xf,
+                           gu ? nullptr : t.xh, t.idx, t.ldx, gu ? E : FF, t.bounds, 0, (int8_t*) lq.data(), ld.data());
+                if (k) pdl_launch(kp, grid, kThreads, 0, nullptr, t, (const int8_t*) lq.data(), (const float*) ld.data());
+                else pdl_launch(kr, grid, kThreads, 0, nullptr, t, (const int8_t*) lq.data(), (const float*) ld.data());
+            } else if (k) pdl_launch(kp, grid, kThreads, 0, nullptr, t);
+            else pdl_launch(kr, grid, kThreads, 0, nullptr, t);
+        }
+        expect(gu ? same(h[0], h[1]) : same(y[0], y[1]), std::string(what) + (gu ? ", gate / up" : ", down") + " out of planes");
+        bool wrote = false;
+        for (uint16_t v : h[0]) wrote = wrote || v != 7;
+        for (float v : y[0]) wrote = wrote || v != 7.0f;
+        expect(wrote, std::string(what) + " wrote nothing");
+        ++runs;
+    };
+    const unsigned gx = (unsigned) (FF / 8), dx = (unsigned) (E / 8);
+    pair("light set", true, light_kernel<T, 16, true>, light_kernel<R, 16, true>, dim3(gx, (unsigned) ne), 1);
+    pair("light set", false, light_kernel<T, 16, false>, light_kernel<R, 16, false>, dim3(dx, (unsigned) ne), 1);
+    pair("FP32 tiles", true, set_kernel<T, true>, set_kernel<R, true>, dim3(2, (unsigned) (FF / BN), (unsigned) ne));
+    pair("FP32 tiles", false, set_kernel<T, false>, set_kernel<R, false>, dim3(2, (unsigned) (E / BN), (unsigned) ne));
+    pair("tensor-core tiles", true, set_tc_kernel<T, true>, set_tc_kernel<R, true>, dim3(2, (unsigned) (FF / BN), (unsigned) ne));
+    pair("tensor-core tiles", false, set_tc_kernel<T, false, 0, 2>, set_tc_kernel<R, false, 0, 2>, dim3(1, (unsigned) (E / BN), (unsigned) ne));
+    return runs;
+}
+template <int T, int R>
+void test_iq(const char* name) {
+    std::mt19937 rng(20261223);
+    int runs = 0;
+    // (the trunk's rows are 5120 = 20 blocks, here 2560 and 2048 of 10 and 8 too; a member's down rows 3 to 6 blocks)
+    runs += window_case<T, R>(2560, 1536, 2, 5, false, rng);
+    runs += window_case<T, R>(5120, 768, 2, 3, false, rng);
+    runs += window_case<T, R>(2048, 1280, 1, 2, false, rng);
+    runs += window_case<T, R>(2048, 1024, 2, 1, true, rng);
+    std::printf("%s: %d launches\n", name, runs);
+}
+template <int T, int R>
+void test_sets(const char* name) {
+    std::mt19937 rng(20261223);
+    std::printf("%s: %d launches\n", name, set_case<T, R>(2048, 256, rng));
+}
+template <int T, int R>
+void test_check(const char* name) {   // (the engine's own before it loads an expert in planes)
+    const std::string err = planes_twins_t<T, R>(nullptr);
+    expect(err.empty(), std::string(name) + ": " + err);
+    std::printf("%s: the engine's own check\n", name);
+}
+
 }  // namespace
 }  // namespace maya::ds4::gguf::iq
 
@@ -166,6 +344,12 @@ int main(int argc, char** argv) {
     for (unsigned seed : {1u, 2u}) {   // (two interleavings of the threads)
         cuda_cpu::seed() = seed;
         if (only.empty() || only == "q6") test_q6();
+        if (only.empty() || only == "iq1") test_iq<kIQ1_S, kIQ1_SR>("iq1");
+        if (only.empty() || only == "iq2") test_iq<kIQ2_XXS, kIQ2_XXSR>("iq2");
+        if (only.empty() || only == "set1") test_sets<kIQ1_S, kIQ1_SR>("set1");
+        if (only.empty() || only == "set2") test_sets<kIQ2_XXS, kIQ2_XXSR>("set2");
+        if (seed == 1 && (only.empty() || only == "check1")) test_check<kIQ1_S, kIQ1_SR>("check1");
+        if (seed == 1 && (only.empty() || only == "check2")) test_check<kIQ2_XXS, kIQ2_XXSR>("check2");
     }
     if (g_fail) return std::printf("%d failures\n", g_fail), 1;
     std::printf("bit for bit\n");
