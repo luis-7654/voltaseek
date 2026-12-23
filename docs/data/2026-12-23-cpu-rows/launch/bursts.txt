@@ -1,0 +1,18 @@
+# Dec 23, 2026, 07:16-07:40 UTC+1, real requests, read-only: kernel compaction bursts while writing
+# seconds in the burst | TLB interrupts a second on a lane CPU | rounds a second against the 4 s before and after
+3.5 84894 +2.5
+0.8 74623 -5.6
+0.9 70956 -14.8
+0.8 63986 -5.7
+1.5 81021 +0.4
+1.2 90664 -7.0
+0.9 79428 -18.2
+1.0 61123 -3.0
+1.1 97409 -1.9
+1.0 64457 -8.2
+1.0 89955 -14.8
+1.0 63368 -3.3
+1.9 89915 -7.6
+1.9 84504 -7.7
+# mean over 14 bursts: -6.8 %, median -6.4 %
+# 95 % range: -9.9 to -3.9 %; share of the writing time in bursts 6.4 %

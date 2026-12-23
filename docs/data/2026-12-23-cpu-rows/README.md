@@ -90,8 +90,18 @@ Four CPUs beside the lane's (34, 35, 48, 49) were free for them. A likely cause 
 kernel cuts the search for an idle CPU short. In 7.5 % of the samples GPU 0's thread sat on a lane worker's CPU, and the
 worst-off lane worker of a window waited 30 ms a second on average.
 
-`launch_free` names the free CPUs for both threads. **What that is worth is not known.** The host launches ahead of the
-GPU, so part of the wait may cost nothing.
+`launch_free` names the free CPUs for both threads. **Expect little of it.** In 732 more one-second windows of real writing
+the same morning, rounds were no slower where the launch threads or the lane waited longer. The threads mostly wait by
+`sched_yield`: that and other kernel time is a third of their samples. This compares moments of different requests, it is
+no A/B.
+
+## Bursts of kernel memory compaction
+
+About every half minute `kcompactd` tries for one to four seconds to move memory pages, and nearly all of the moves fail. Each failed page
+interrupts every CPU the engine runs on, 60,000–100,000 times a second, to flush its TLB. All 38 samples with many such interrupts
+fell into its runs, none of 256 others did. In 14 bursts ([launch/bursts.txt](launch/bursts.txt)) the engine finished 6.8 % fewer
+rounds a second than in the seconds around them (95 % range 3.9–9.9 %). Bursts are 6.4 % of the writing time, so this
+costs about 0.4 % on average. The remedy would be the host setting `vm.compaction_proactiveness=0` (now 20). It is untested.
 
 ## Why the old rows were slow
 
