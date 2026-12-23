@@ -8,13 +8,14 @@
 Measured on two E5-2680 v4 with synthetic weights past the caches, the production engine idle. **Not measured in the engine
 yet:** no tokens per second, and not the lane's 38 threads.
 
-Four live switches, all off by default. None changes a result.
+Five live switches, all off by default. None changes a result.
 
 | Switch | What it does |
 |---|---|
 | `TLLX_LIVE_rows_few=1` | IQ2_XXS, IQ2_XS and IQ2_S rows for calls of a few tokens ([iq_few.cpp](../../../engine/src/kernels/cpu/iq_few.cpp)) |
 | `TLLX_LIVE_q8k_fast=1` | ggml's scalar `quantize_row_q8_K` in AVX2 ([ds4_q8k_avx2.hpp](../../../engine/src/ds4/ds4_q8k_avx2.hpp)) |
 | `TLLX_LIVE_lane_tail=1` | a call's last expert in row bands that shrink, the ones before it in coarse ones ([ds4_lane_bands.hpp](../../../engine/src/ds4/ds4_lane_bands.hpp)) |
+| `TLLX_LIVE_launch_free=1` | while a conversation writes, each GPU's launch thread runs on its node's CPUs without a lane worker ([ds4_launch_cpus.hpp](../../../engine/src/ds4/ds4_launch_cpus.hpp)) |
 | `TLLX_LIVE_read_spin=<us>` | the lane's idle workers sleep after that long while a prompt is read, instead of 20 ms |
 
 ## Rows
@@ -57,6 +58,28 @@ quantizer, `+one` the new rows.
 | 2 | 1259 µs | 1268 µs (+0.7 %) | 1243 µs (-1.2 %) | 1183 µs (-6.0 %) | 1174 µs (-6.8 %) |
 | 3 | 1877 µs | 1893 µs (+0.8 %) | 1854 µs (-1.2 %) | 1768 µs (-5.8 %) | 1743 µs (-7.2 %) |
 
+**Under memory load** the gain stays. With three more cores of the socket reading RAM at 26 GB/s together, IQ2_XXS went from
+28.9 to 31.1 ns with the old rows and from 25.0 to 25.3 ns with a prototype of the new ones; IQ1_S from 22.1 to 23.3 ns
+(core alone, workbench kernels, two runs).
+
+## Launch threads
+
+The lane's workers are pinned and spin between calls, so their CPUs never look idle. The thread that launches on a GPU may
+run anywhere on its node. In 21 one-second windows of real writing ([launch/wait.txt](launch/wait.txt), read from
+`/proc`) it was runnable but without a CPU for:
+
+| Thread | Mean | Median | Worst window |
+|---|---:|---:|---:|
+| GPU 0's launch thread | 52 ms a second | 46 | 216 |
+| GPU 1's launch thread | 14 ms a second | 5 | 109 |
+
+Four CPUs beside the lane's (34, 35, 48, 49) were free for them. A likely cause is `SIS_UTIL`: on a node this busy the
+kernel cuts the search for an idle CPU short. In 7.5 % of the samples GPU 0's thread sat on a lane worker's CPU, and the
+worst-off lane worker of a window waited 30 ms a second on average.
+
+`launch_free` names the free CPUs for both threads. **What that is worth is not known.** The host launches ahead of the
+GPU, so part of the wait may cost nothing.
+
 ## Why the old rows were slow
 
 Hardware counters on one core, IQ1_S with one token and its weights in the cache: 2.97 uops issued a cycle of 4 possible,
@@ -88,6 +111,10 @@ as many as the old ones.
 | CPU governor and energy bias | all cores run at 2.8 GHz under load, 93 of 120 W |
 | Summing the answers on the pools | 3.3 µs an expert on one thread, no faster on seven |
 | Helping the other socket (`lane_steal`) | under 0.5 % in the model |
+| 2 MB pages for the weights (now 4 KB in tmpfs) | rows from RAM on seven threads −1 to +3 %, no gain |
+| Prefetching 1, 3, 4 or 8 rows ahead instead of 2 | no faster under full memory load |
+| Table entries by ready-made pointers and blends | up to 58 % slower, IQ2_XS excepted, where the new rows are faster still |
+| Three bit planes with table lookups | 3.2 instead of 2.1 bits a weight: bound by memory, and the RAM is full (estimate) |
 | The recode cache | serves about 1 % of the lane's rows, its experts moved to VRAM |
 
 ## Reproduce
