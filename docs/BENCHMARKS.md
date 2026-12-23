@@ -1,6 +1,22 @@
 # Benchmarks
 
-**Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
+**Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
+
+## V100 TP2 decode & prefill switches, Dec 23 (`w112`–`w115`)
+
+All new switches are off by default; production stayed on `main-93773d24f85d`. Full sanitized counters, `gpu_trace` breakdowns and `DS4_PP_PROF=1` logs are in [data/2026-12-23-v100-decode-prefill/](data/2026-12-23-v100-decode-prefill/).
+
+- **100% lossless decode (`w115`, paired 2 mirrored rounds `vram` → `best`):** combines PR #84 (`TLLX_LIVE_rows_few=1`, `TLLX_LIVE_q8k_fast=1`), existing `w112` winners (`DS4_AR_POST=1`, `DS4_KV_ONE=1`, `DS4_FIN_FOLD=1`), vectorized combine/routing (`TLLX_LIVE_combine_vec=1`), early Engram prefetch (`TLLX_LIVE_eg_early=1`), sharded Markov sampling (`TLLX_LIVE_mk_sample=1`), fused HC + `q8_planes` (`TLLX_LIVE_hc_msn=1`), and eager router fast-path (`TLLX_LIVE_router_fast=2`) on top of balanced TP VRAM reclaim (`17×3,6 + 23×6,3`, `--reserve-mib 256`, `MAYA_VRAM_LATE_MB=64`, graphs off).
+  - **1 user thinking (`think0/3/5/7`, 3.21 tok/R):** `68.0 → 60.9 ms/R` (−10.4%), `47.3 → 52.6 tok/s` (+11.2%; +13.9% vs `w113 alt` `46.2 tok/s`).
+  - **1 user code (`code*`):** `66.4 → 57.1 ms/R` (−14.0%), `73.0 → 79.8 tok/s` (+9.3%).
+  - **1 user mixed (`kurz2`):** `67.4 → 59.4 ms/R` (−11.9%), `57.4 → 63.4 tok/s` (+10.6%).
+  - **2 users sum (`p2`):** `75.8 → 68.3 ms/R` norm. (−9.9%), `74.4 → 86.5 tok/s` (+16.3%; +18.0% vs `w113 alt` `73.3 tok/s`).
+  - **3 users sum (`t3`):** `101.9 → 94.5 ms/R` (−7.3%, CPU lane `74 → 62 ms`, −16.2%); `88.3 → 89.1 tok/s` (lower random acceptance `2.72` vs `3.05 tok/R`; `w113`/`w114` measured `92.6–92.9 tok/s` at equal acceptance).
+- **Prefill (`w115`, 13,280-token `lang`, `DS4_PP_PROF=1`):**
+  - `DS4_PP_AR_POST=1` (100% bit-exact, fuses `hc_post_inplace` into `ar2_kernel`): −34 ms attention + −80–90 ms post (~100–120 ms / +1.2%).
+  - `DS4_PP_AR2=2` (FP16 all-reduce wire, same precision as production decode `DS4_AR2_DECODE=2`, off by default): cuts **~1,135 ms** deterministically (`attention` −600 ms, `post` −535 ms), lifting 13.3K prefill from `1,468 → 1,721 tok/s` (+17.2%, pass 1) and `1,551 → 1,762 tok/s` (peak `1,774`, +13.6%, pass 2); client `read_ms` `1,515 → 1,703 tok/s`.
+- **Quality (`w115`):** `edit` `148.0 tok/s`, 24-task 3-user suite **23/24 correct** (0 truncated) for both `best` (bit-exact, `80.5 tok/s`) and `ppf16` (`+ DS4_PP_AR2=2`, identical 23 passes and single miss `#7`, `86.0 tok/s`).
+- **Rejected & removed:** `combine_peer`, `hc_msn=2` (`share_fn`), `iq1_ldg`, `iq1_rp4`, `DS4_W4_LANE_MEMBER=1`, `moe_skinny`, `MAYA_DS4_EG_JOINT`.
 
 ## How far the answers are from exact routing
 

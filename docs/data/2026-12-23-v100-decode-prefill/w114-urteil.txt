@@ -1,0 +1,11 @@
+nicht gewertet (fremde Last oder SSD): hc-1 think3+think5, w2-2 think3+think5
+w1, 2 Nutzer: 76.6 -> 84.2 Tokens/s (+9.9 %, +6.3 bis +14.8), ms je Runde 77.7 -> 70.9 (bei gleichen Zeilen 71.0), Lane 47 -> 42 ms, CPU-Anteil 13.8 -> 13.9 %
+w1, 3 Nutzer: 84.8 -> 92.9 Tokens/s (+9.5 %, +6.2 bis +13.1), ms je Runde 98.8 -> 92.7 (bei gleichen Zeilen 90.6), Lane 68 -> 63 ms, CPU-Anteil 14.6 -> 15.0 %
+w1, 1 Nutzer: 59.5 -> 63.6 Tokens/s (+6.8 %, +3.4 bis +11.0), ms je Runde 65.6 -> 61.7, Lane 41 -> 36 ms, CPU-Anteil 14.8 -> 14.8 %
+hc, 2 Nutzer: 76.6 -> 84.4 Tokens/s (+10.2 %, +4.4 bis +15.2), ms je Runde 77.7 -> 71.1 (bei gleichen Zeilen 70.2), Lane 47 -> 41 ms, CPU-Anteil 13.8 -> 13.7 %
+hc, 3 Nutzer: 84.8 -> 92.8 Tokens/s (+9.4 %, +5.1 bis +13.8), ms je Runde 98.8 -> 93.7 (bei gleichen Zeilen 90.4), Lane 68 -> 63 ms, CPU-Anteil 14.6 -> 14.8 %
+hc, 1 Nutzer: 59.5 -> 64.0 Tokens/s (+7.6 %, +3.7 bis +11.7), ms je Runde 65.6 -> 61.2, Lane 41 -> 36 ms, CPU-Anteil 14.8 -> 14.4 %
+w2, 2 Nutzer: 76.6 -> 83.7 Tokens/s (+9.2 %, +2.5 bis +14.1), ms je Runde 77.7 -> 72.7 (bei gleichen Zeilen 72.0), Lane 47 -> 42 ms, CPU-Anteil 13.8 -> 13.3 %
+w2, 3 Nutzer: 84.8 -> 92.1 Tokens/s (+8.6 %, +4.4 bis +13.3), ms je Runde 98.8 -> 94.4 (bei gleichen Zeilen 91.6), Lane 68 -> 61 ms, CPU-Anteil 14.6 -> 14.7 %
+w2, 1 Nutzer: 59.5 -> 60.4 Tokens/s (+1.5 %, -1.7 bis +5.8), ms je Runde 65.6 -> 64.2, Lane 41 -> 36 ms, CPU-Anteil 14.8 -> 14.5 %
+BESTER hc 1.100

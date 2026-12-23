@@ -1,0 +1,15 @@
+{
+  "title": "V100 TP2 13.3K prefill rate",
+  "kind": "GPU benchmark",
+  "subtitle": "dl380 · 2x V100 · w115 lang (13,280 tok) · FP16 AR wire",
+  "before": "FP32 AR (DS4_AR2=1)",
+  "after": "FP16 AR + AR_POST",
+  "unit": " tok/s",
+  "decimals": 0,
+  "lower_is_better": false,
+  "rows": [
+    ["Pass 1 engine (pp_prof)", 1468.2, 1721.2],
+    ["Pass 2 engine (pp_prof)", 1551.3, 1761.9],
+    ["Pass 2 client (read_ms)", 1514.9, 1702.9]
+  ]
+}
