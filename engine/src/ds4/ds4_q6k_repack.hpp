@@ -140,26 +140,27 @@ struct RowOff {
     int step;
 };
 Q6R_HD constexpr int d_apart(int G) { return G == 8 ? 16 : 2; }
-Q6R_HD RowOff row_off(int k, int G, int i) {
+Q6R_HD RowOff row_off(int k, int G, int i, int step) {   // (step: d_apart(G), where the caller has it as a constant)
     const size_t nsb = (size_t) k / 32, nb = (size_t) k / 256;
     RowOff o;
-    o.step = d_apart(G);
+    o.step = step;
     o.qa = (size_t) i * nsb * 16;
     o.qb = (size_t) G * nsb * 16 + (size_t) i * nsb * 8;
-    o.sc = (size_t) G * nsb * 24 + (size_t) i * (G == 8 ? 16 : nsb * 2);
-    o.d = (size_t) G * nsb * 26 + (size_t) i * (G == 8 ? 2 : nb * 2);
+    o.sc = (size_t) G * nsb * 24 + (size_t) i * (step == 16 ? 16 : nsb * 2);
+    o.d = (size_t) G * nsb * 26 + (size_t) i * (step == 16 ? 2 : nb * 2);
     return o;
 }
+Q6R_HD RowOff row_off(int k, int G, int i) { return row_off(k, G, i, d_apart(G)); }
 /// sub-block kb's two scales, its block's d: bytes past the row's sc / d.  (kb step apart but for a part that kb & 7 alone
 /// sets: a lane, whose sub-blocks lie 8 n apart, adds that once - sc_lane - and has one multiplication a load)
 Q6R_HD int sc_lane(int kb, int step) { return (kb & 7) * (2 - step); }
 Q6R_HD int sc_step(int kb, int step) { return kb * step + sc_lane(kb, step); }
 Q6R_HD int d_step(int kb, int step) { return (kb >> 3) * step; }
 /// row r of a repacked matrix at w (rows ld = row_bytes(k) apart in the original's terms): its planes' addresses
-Q6R_HD RowOff row_at(int k, int r, size_t ld) {
+Q6R_HD RowOff row_at(int k, int r, size_t ld, int step) {
     const int G = group_rows(k);
     const int i = r % G;
-    RowOff o = row_off(k, G, i);
+    RowOff o = row_off(k, G, i, step);
     const size_t base = (size_t) (r - i) * ld;
     o.qa += base;
     o.qb += base;
@@ -167,6 +168,7 @@ Q6R_HD RowOff row_at(int k, int r, size_t ld) {
     o.d += base;
     return o;
 }
+Q6R_HD RowOff row_at(int k, int r, size_t ld) { return row_at(k, r, ld, d_apart(group_rows(k))); }
 
 Q6R_HD uint32_t leftover(uint32_t a, uint32_t b, uint32_t c) {
     constexpr uint32_t M = 0x03030303u;

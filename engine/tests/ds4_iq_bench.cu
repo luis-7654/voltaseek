@@ -20,6 +20,13 @@
 #else
 #define DS4_PLUGIN_HOOKS 0
 #endif
+// The kernels for experts that VRAM holds in planes (MAYA_DS4_IQ_REPACK, ds4_iq_planes.cuh): in ds4's own CUDA build and
+// the CPU's test of them (tests/cuda_cpu)
+#if defined(DS4_CUDA_CPU) || !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL) && !defined(MAYA_DS4_IQ_ONLY) && !defined(DS4_PLUGIN_SDK) && !defined(DS4_Q6_BENCH)
+#define DS4_IQ_PLANES 1
+#else
+#define DS4_IQ_PLANES 0
+#endif
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 #if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)   // (#354; maya-mm3 builds ds4_iq.cu without it)
 #include "maya/prefill/moe_mmq.hpp"
@@ -253,7 +260,8 @@ __device__ __forceinline__ auto row_at(const uint8_t* m, int row, size_t rb, int
         return m + (size_t) row * rb;
     }
 }
-// a sub-block's words out of the planes: IQ1_S_R's as iq1_load's; IQ2_XXS_R: q4 its four indices, h its signs and scale
+// a sub-block's words out of the planes.  IQ1_S_R: q4 its word in QS, h the one in QH (iqr::Iq1); IQ2_XXS_R: q4 its four
+// indices, h its signs and scale
 template <int T>
 __device__ __forceinline__ void iq1_load(const PRow& w, int kb, Raw1& r) {
     const int o = (kb >> 3) * w.block, ib = kb & 7;
@@ -274,14 +282,16 @@ template <int T, bool CT = false>
 __device__ __forceinline__ void iq1_decode(const Raw1& r, int kb, const uint32_t* tab, Sub& s) {
     const int ib = kb & 7;
     if constexpr (kValues<T> == kIQ1_S) {
-        const uint32_t bias = iq1_bias(r.h & 0x8000u);
+        constexpr bool R = T == kIQ1_SR;
+        const uint32_t bias = iq1_bias(R ? iqr::iq1_neg(r.h) : r.h & 0x8000u);
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint32_t g = tab[((r.q4 >> (8 * l)) & 255u) | (((r.h >> (3 * l)) & 7u) << 8)];
+            const uint32_t g = tab[R ? iqr::iq1_index(r.q4, r.h, l)
+                                     : ((r.q4 >> (8 * l)) & 255u) | (((r.h >> (3 * l)) & 7u) << 8)];
             s.q[2 * l] = iq1c(g << 3, bias);       // values 8 l .. 8 l + 3: the low nibbles
             s.q[2 * l + 1] = iq1c(g >> 1, bias);   // 8 l + 4 .. 8 l + 7: the high ones
         }
-        s.s0 = s.s1 = 2 * (int) ((r.h >> 12) & 7u) + 1;
+        s.s0 = s.s1 = R ? (int) iqr::iq1_scale(r.h) : 2 * (int) ((r.h >> 12) & 7u) + 1;
         s.d = __half2float(__ushort_as_half((unsigned short) r.s01)) * 0.125f;
     } else {
 #pragma unroll
@@ -682,8 +692,8 @@ __device__ __forceinline__ void deq8(const PRow& row, int kb, int p, const uint3
     iq1_load<T>(row, kb, r);
     const float d = __half2float(__ushort_as_half((unsigned short) r.s01));
     if constexpr (T == kIQ1_SR) {   // (deq8<kIQ1_S>'s lines)
-        const uint32_t g = tab[((r.q4 >> (8 * p)) & 255u) | (((r.h >> (3 * p)) & 7u) << 8)];
-        const float dl = d * (float) (2 * (int) ((r.h >> 12) & 7u) + 1), dt = r.h & 0x8000u ? -IQ1S_DELTA : IQ1S_DELTA;
+        const uint32_t g = tab[iqr::iq1_index(r.q4, r.h, p)];
+        const float dl = d * (float) (int) iqr::iq1_scale(r.h), dt = iqr::iq1_neg(r.h) ? -IQ1S_DELTA : IQ1S_DELTA;
 #pragma unroll
         for (int j = 0; j < 8; ++j) w[j] = dl * ((float) ((int) ((g >> (8 * (j & 3) + 4 * (j >> 2))) & 15u) - 1) + dt);
     } else {   // (deq8<kIQ2_XXS>'s)
@@ -1267,7 +1277,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
     }
 }
 
-#if !defined(MAYA_USE_HIP)
+#if DS4_IQ_PLANES
 #include "ds4_iq_planes.cuh"   // (the token / window experts whose matrices are in planes)
 #endif
 
@@ -2117,7 +2127,7 @@ bool tc_ok() {
 #endif
 }
 
-#if !defined(MAYA_USE_HIP) && !defined(DS4_Q6_BENCH) && !defined(MAYA_DS4_IQ_ONLY) && !defined(DS4_PLUGIN_SDK) || defined(DS4_CUDA_CPU)
+#if DS4_IQ_PLANES
 #include "ds4_iq_planes_check.cuh"
 #endif
 
@@ -2136,10 +2146,15 @@ bool tc_ok() {
 #define DS4_IQ_SWITCH_EXP(t, F) switch (t) { default: return false; }
 
 // ... and those in planes (MAYA_DS4_IQ_REPACK): the clamped SwiGLU in one pass, the down, the FP16 rows
-#if defined(MAYA_USE_HIP)
+#if !DS4_IQ_PLANES
 #define DS4_IQ_SWITCH_VRAM(t, F) DS4_IQ_SWITCH_EXP(t, F)
 #else
-#define DS4_IQ_SWITCH_VRAM(t, F) switch (t) { default: return false; }
+#define DS4_IQ_SWITCH_VRAM(t, F)             \
+    switch (t) {                             \
+        case kIQ1_SR: F(kIQ1_SR); break;     \
+        case kIQ2_XXSR: F(kIQ2_XXSR); break; \
+        default: DS4_IQ_SWITCH_EXP(t, F)     \
+    }
 #endif
 
 // IQ1's token / window kernels: RP rows passes a block (1 or 4), AH the loads a step ahead - measured per platform
@@ -2934,7 +2949,7 @@ const char* name(int t) {
 
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (!k_whole(a.n_embd, 0, a.tg, a.tu, 0) || a.n_ff % (kWarps * kGuRW) != 0) return false;
-#if !defined(MAYA_USE_HIP) && !defined(DS4_Q6_BENCH)
+#if DS4_IQ_PLANES
     if (iqr::packed(a.tg))
         return a.act == kActSwiglu && (a.tu == 0 || a.tu == a.tg) && launch_planes<true>(a, groups, ne_max, s);
 #endif
@@ -2972,7 +2987,7 @@ bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
 
 bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (a.n_ff % block_values(a.td) != 0 || a.n_embd % (kWarps * kDnRW) != 0) return false;
-#if !defined(MAYA_USE_HIP) && !defined(DS4_Q6_BENCH)
+#if DS4_IQ_PLANES
     if (iqr::packed(a.td)) return launch_planes<false>(a, groups, ne_max, s);
 #endif
     const dim3 grid((unsigned) (a.n_embd / (kWarps * kDnRW)), (unsigned) groups);
@@ -3554,7 +3569,7 @@ void q6k_repack_tail_set(int value) {
 #endif
 }
 bool planes_check(int dev, cudaStream_t s, std::string& err) {
-#if !defined(MAYA_USE_HIP) && !defined(DS4_Q6_BENCH) && !defined(MAYA_DS4_IQ_ONLY)
+#if DS4_IQ_PLANES
     return planes_twins(dev, s, err);
 #else
     return err = "CUDA only", false;
@@ -3702,18 +3717,20 @@ bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, 
 #if !defined(MAYA_USE_HIP)
     if (type == kQ6_KR) {   // (w3q6k: whole groups of rows from w - the loader's matrices and views)
         if (((uintptr_t) w & 15) != 0 || n % q6r::group_rows(k) != 0) return false;
+        const bool by_block = q6r::d_apart(q6r::group_rows(k)) == 16;   // (STEP)
         if (q6r::f16_warp.on() && k > 0 && k <= 65535 * 1024) {
             const int threads = k % 1280 == 0 ? 160 : 128;
             const dim3 grid(n, (k / 8 + threads - 1) / threads);
-            pdl_launch(q6r_f16_warp_kernel, grid, threads, 0, s, w, k, q6r::group_rows(k), dst, ldd);
+            pdl_launch(by_block ? q6r_f16_warp_kernel<16> : q6r_f16_warp_kernel<2>, grid, threads, 0, s, w, k,
+                       q6r::group_rows(k), dst, ldd);
         } else {
-            pdl_launch(q6r_f16_rows_kernel, blocks, kThreads, 0, s, w, k, n, dst, ldd);
+            pdl_launch(by_block ? q6r_f16_rows_kernel<16> : q6r_f16_rows_kernel<2>, blocks, kThreads, 0, s, w, k, n, dst, ldd);
         }
         return cudaGetLastError() == cudaSuccess;
     }
 #endif
 #define FR_(T) pdl_launch(f16_rows_kernel<T>, blocks, kThreads, 0, s, w, k, n, dst, ldd)
-#if !defined(MAYA_USE_HIP)
+#if DS4_IQ_PLANES
     if (iqr::packed(type)) {   // (whole groups of rows from w)
         if (n % iqr::kRows != 0) return false;
         DS4_IQ_SWITCH_VRAM(type, FR_)

@@ -62,19 +62,31 @@ template <int NC>
 void q6_ref(const Jobs& J, int nj, int max_n) {
     pdl_launch(mv_kernel<kQ6_K, NC>, dim3((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj), kThreads, 0, nullptr, J);
 }
-int q6_shape(const char* name, int k, std::vector<int> rows, int cols, std::mt19937& rng) {
-    const int nj = (int) rows.size(), nsb = k / 32;
+struct Q6Job {   // a matrix of n rows of k values, the inputs of the call's columns at `at` values
+    int k, n;
+    size_t at = 0;
+};
+int q6_shape(const char* name, std::vector<Q6Job> jobs, int cols, std::mt19937& rng) {
+    const int nj = (int) jobs.size();
     std::vector<Q6Mat> m;
     int total = 0, max_n = 0;
-    for (int n : rows) m.push_back(q6_matrix(k, n, rng)), total += n, max_n = std::max(max_n, n);
-    Bytes xq((size_t) nj * cols * k), xp((size_t) nj * cols * k);
-    std::vector<float> xd((size_t) nj * cols * nsb), bias((size_t) max_n);
-    for (size_t i = 0; i < (size_t) nj * cols * k; ++i) xq.p()[i] = (uint8_t) rng();
+    size_t values = 0;
+    bool pairs = cols == 2;
+    for (Q6Job& q : jobs) {
+        m.push_back(q6_matrix(q.k, q.n, rng));
+        total += q.n, max_n = std::max(max_n, q.n), pairs = pairs && q.k % 1024 == 0;
+        q.at = values, values += (size_t) cols * q.k;
+    }
+    Bytes xq(values), xp(values);
+    std::vector<float> xd(values / 32), bias((size_t) max_n);
+    for (size_t i = 0; i < values; ++i) xq.p()[i] = (uint8_t) rng();
     std::uniform_real_distribution<float> U(-3.0f, 3.0f);
     for (float& v : xd) v = std::ldexp(U(rng), -(int) (rng() % 12));
     for (float& v : bias) v = U(rng);
-    for (int c = 0; c < nj * cols; ++c)
-        for (int h = 0; h < k; ++h) xp.p()[(size_t) c * k + q6r::x_index(k, h / 32, h % 32)] = xq.p()[(size_t) c * k + h];
+    for (const Q6Job& q : jobs)
+        for (int c = 0; c < cols; ++c)
+            for (int h = 0; h < q.k; ++h)
+                xp.p()[q.at + (size_t) c * q.k + q6r::x_index(q.k, h / 32, h % 32)] = xq.p()[q.at + (size_t) c * q.k + h];
     Jobs J{};
     std::vector<float> y0((size_t) total * cols), y1(y0.size());
     const auto fill = [&](std::vector<float>& y, bool rep, bool planes) {
@@ -82,15 +94,16 @@ int q6_shape(const char* name, int k, std::vector<int> rows, int cols, std::mt19
         int at = 0;
         for (int j = 0; j < nj; ++j) {
             MvJob& b = J.j[j];
+            const auto [k, n, x] = jobs[(size_t) j];
             b = MvJob{};
             b.w = rep ? m[(size_t) j].rep.p() : m[(size_t) j].raw.p();
             b.ld = q6r::row_bytes(k);
             b.type = rep ? kQ6_KR : kQ6_K;
             b.k = k;
-            b.n = rows[(size_t) j];
+            b.n = n;
             b.ncol = cols;
-            b.xq = (const int8_t*) (planes ? xp.p() : xq.p()) + (size_t) j * cols * k;
-            b.xd = xd.data() + (size_t) j * cols * nsb;
+            b.xq = (const int8_t*) (planes ? xp.p() : xq.p()) + x;
+            b.xd = xd.data() + x / 32;
             b.y = y.data() + (size_t) at * cols;
             b.ycs = (size_t) b.n;
             if (j & 1) b.bias = bias.data(), b.alpha = 0.70710677f;
@@ -121,13 +134,15 @@ int q6_shape(const char* name, int k, std::vector<int> rows, int cols, std::mt19
         // (a switch that fell back would compare a kernel with itself)
         const void* const ran = cuda_cpu::st().last;
         const bool pair = ran == (const void*) q6r_pair_kernel<2, true> || ran == (const void*) q6r_pair_kernel<2, false>;
-        expect(pair == (s.v5 && k % 1024 == 0 && cols == 2),
+        expect(pair == (s.v5 && pairs),
                std::string(name) + " columns " + std::to_string(cols) + ": " + s.what + " ran another kernel");
         ++runs;
     }
     if (cols <= 2) {   // the FP16 rows (whole groups)
-        std::vector<uint4> f0((size_t) rows[0] * k / 8), f1(f0.size()), f2(f0.size());
-        for (int r = 0; r < rows[0]; ++r)   // (deq8's values rounded: f16_rows_kernel's, which the SDK build leaves out)
+        const int k = jobs[0].k, n = jobs[0].n, nsb = k / 32, threads = k % 1280 == 0 ? 160 : 128;
+        const bool by_block = q6r::group_rows(k) == 8;
+        std::vector<uint4> f0((size_t) n * k / 8), f1(f0.size()), f2(f0.size());
+        for (int r = 0; r < n; ++r)   // (deq8's values rounded: f16_rows_kernel's, which the SDK build leaves out)
             for (int kb = 0; kb < nsb; ++kb)
                 for (int p = 0; p < 4; ++p) {
                     float w8[8];
@@ -135,11 +150,11 @@ int q6_shape(const char* name, int k, std::vector<int> rows, int cols, std::mt19
                     uint16_t* o = reinterpret_cast<uint16_t*>(f0.data()) + (size_t) r * k + kb * 32 + 8 * p;
                     for (int i = 0; i < 8; ++i) o[i] = __half_as_ushort(__float2half_rn(w8[i]));
                 }
-        const int n = rows[0], threads = k % 1280 == 0 ? 160 : 128;
-        pdl_launch(q6r_f16_rows_kernel, dim3((unsigned) ((n * (k / 8) + 255) / 256)), kThreads, 0, nullptr, m[0].rep.p(), k, n,
-                   reinterpret_cast<uint16_t*>(f1.data()), k);
-        pdl_launch(q6r_f16_warp_kernel, dim3((unsigned) n, (unsigned) ((k / 8 + threads - 1) / threads)), threads, 0, nullptr,
-                   m[0].rep.p(), k, q6r::group_rows(k), reinterpret_cast<uint16_t*>(f2.data()), k);
+        pdl_launch(by_block ? q6r_f16_rows_kernel<16> : q6r_f16_rows_kernel<2>, dim3((unsigned) ((n * (k / 8) + 255) / 256)),
+                   kThreads, 0, nullptr, m[0].rep.p(), k, n, reinterpret_cast<uint16_t*>(f1.data()), k);
+        pdl_launch(by_block ? q6r_f16_warp_kernel<16> : q6r_f16_warp_kernel<2>,
+                   dim3((unsigned) n, (unsigned) ((k / 8 + threads - 1) / threads)), threads, 0, nullptr, m[0].rep.p(), k,
+                   q6r::group_rows(k), reinterpret_cast<uint16_t*>(f2.data()), k);
         expect(same(f0, f1), std::string(name) + ": FP16 rows differ");
         expect(same(f0, f2), std::string(name) + ": FP16 warp rows differ");
         runs += 2;
@@ -150,11 +165,12 @@ void test_q6() {
     std::mt19937 rng(20261223);
     int runs = 0;
     for (int cols = 1; cols <= 8; ++cols) {
-        runs += q6_shape("qa_kv", 5120, {24, 10}, cols, rng);
-        runs += q6_shape("qb", 1280, {40}, cols, rng);
-        runs += q6_shape("oa", 4096, {9, 8, 8, 8}, cols, rng);
-        runs += q6_shape("engram", 6144, {11}, cols, rng);
-        runs += q6_shape("k768", 768, {24}, cols, rng);
+        runs += q6_shape("qa_kv", {{5120, 24}, {5120, 10}}, cols, rng);
+        runs += q6_shape("qb", {{1280, 40}}, cols, rng);
+        runs += q6_shape("oa", {{4096, 9}, {4096, 8}, {4096, 8}, {4096, 8}}, cols, rng);
+        runs += q6_shape("engram", {{6144, 11}}, cols, rng);
+        runs += q6_shape("k768", {{768, 24}}, cols, rng);
+        runs += q6_shape("both kinds of rows", {{5120, 8}, {1280, 16}, {768, 8}}, cols, rng);
     }
     std::string err;   // (the engine's own check before it takes the switch)
     expect(q6r_v5_twins(0, nullptr, err), "q6r_v5_twins");
@@ -183,9 +199,17 @@ Mat expert_matrix(int type, int k, int n, std::mt19937& rng) {
         for (int b = 0; b < nb; ++b) {
             const uint8_t *x = m.raw.p() + ((size_t) r * nb + b) * B, *g = m.planes.p() + (size_t) (r & ~7) * nb * B;
             const int o = nb < 8 ? (r & 7) * 32 + b * 256 : (r & 7) * nb * 32 + b * 32;
-            const bool ok = type == kIQ1_S
-                ? !std::memcmp(g + o, x + 2, 32) && !std::memcmp(g + 256 * nb + o / 2, x + 34, 16) && !std::memcmp(g + 384 * nb + o / 16, x, 2)
-                : !std::memcmp(g + 2 * o, x + 2, 64) && !std::memcmp(g + 512 * nb + o / 16, x, 2);
+            bool ok = !std::memcmp(g + (type == kIQ1_S ? 384 : 512) * nb + o / 16, x, 2);
+            if (type != kIQ1_S) ok = ok && !std::memcmp(g + 2 * o, x + 2, 64);
+            for (int i = 0; i < 8 && type == kIQ1_S; ++i) {   // (the four indices, the scale, the delta's sign)
+                uint32_t q, qs;
+                uint16_t h, qh;
+                std::memcpy(&q, x + 2 + 4 * i, 4), std::memcpy(&h, x + 34 + 2 * i, 2);
+                std::memcpy(&qs, g + o + 4 * i, 4), std::memcpy(&qh, g + 256 * nb + o / 2 + 2 * i, 2);
+                const uint32_t f[4] = {qs >> 2 & 2047u, qs >> 13 & 2047u, qh >> 2 & 2047u, qs >> 24 | (qs & 3u) << 8 | (qh & 1u) << 10};
+                for (int l = 0; l < 4; ++l) ok = ok && f[l] == ((q >> 8 * l & 255u) | (h >> 3 * l & 7u) << 8);
+                ok = ok && qh >> 13 == (h >> 12 & 7) && (qh >> 1 & 1) == h >> 15;
+            }
             expect(ok, "a block is not where the layout puts it");
         }
     Bytes back(bytes);
@@ -316,8 +340,8 @@ template <int T, int R>
 void test_iq(const char* name) {
     std::mt19937 rng(20261223);
     int runs = 0;
-    // (the trunk's rows are 5120 = 20 blocks, here 2560 and 2048 of 10 and 8 too; a member's down rows 3 to 6 blocks)
-    runs += window_case<T, R>(2560, 1536, 2, 5, false, rng);
+    // (the trunk's rows are 5120 = 20 blocks, here 3072 and 2048 of 12 and 8 too; a member's down rows 3 to 6 blocks)
+    runs += window_case<T, R>(3072, 1536, 2, 5, false, rng);
     runs += window_case<T, R>(5120, 768, 2, 3, false, rng);
     runs += window_case<T, R>(2048, 1280, 1, 2, false, rng);
     runs += window_case<T, R>(2048, 1024, 2, 1, true, rng);

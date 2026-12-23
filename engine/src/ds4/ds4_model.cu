@@ -13296,10 +13296,8 @@ struct Model::Impl {
             for (int gu = 1; gu >= 0; --gu) {   // (gate and up together: one kernel reads both)
                 const int t = gg::expert_type(l.lay, gu ? 0 : 2), to = iqr::packed_of(t);
                 bool fits = to != 0 && (!gu || gg::expert_type(l.lay, 1) == t);
-                for (int m = 0; m < l.nm; ++m) {   // (whole groups of rows, whole blocks)
-                    const int ffn = member(l, m).ffn, n = gu ? ffn : g.dim, k = gu ? g.dim : ffn;
-                    fits = fits && n % 16 == 0 && k % 256 == 0;
-                }
+                for (int m = 0; m < l.nm; ++m)
+                    fits = fits && (gu ? iqr::takes(true, member(l, m).ffn, g.dim) : iqr::takes(false, g.dim, member(l, m).ffn));
                 if (!fits) continue;
                 for (int m = 0; m < l.nm; ++m) {
                     x3::ExpertLayout& x = member(l, m).vlay;

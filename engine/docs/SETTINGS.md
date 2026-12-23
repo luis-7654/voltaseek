@@ -1600,6 +1600,26 @@ key restores its environment value. See the [V100 tests](../../docs/data/2026-12
 | `MAYA_DS4_Q6K_X_PLANES` | off | Use two Q8 input planes and one output row per warp for eligible repacked batches. This overrides the fast, rows and tail choices for these batches. Requires batched Q8 rounding. |
 | `MAYA_DS4_Q6K_F16_WARP` | off | Expand one block of 256 repacked weights per warp for FP16 prompt GEMMs. |
 
+## DeepSeek: kernels cut to a decode step's size
+
+For two V100s (sm_70) and a Broadwell CPU lane. Every path gives the bits of the one it replaces. The `TLLX_LIVE_`
+keys are read from `DS4_LIVE_TUNE` between requests. The first three check themselves when they are first switched on:
+their kernels run against the old ones on every GPU, and where a bit differs, or the check cannot run, the log says
+`refused` and the old ones stay.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `TLLX_LIVE_q6r_v5` | off (0) | `1`: with `MAYA_DS4_Q6K_REPACK=1`, the two-column GEMVs whose rows lie in groups of one or two take two rows a warp |
+| `TLLX_LIVE_direct_ring` | off (0) | `1`: with `TLLX_LIVE_sparse_v2=1`, `2` or `3`, the attention decodes the window's rows straight from the KV ring, so they are not unpacked into the window buffer first. Checked for each mode of sparse v2 |
+| `TLLX_LIVE_ar2_one` | off (0) | `1` to `4`: with `DS4_AR2_DECODE=2`, an all-reduce of at most 32,768 values (64 KB in FP16) is exchanged by that many blocks of 512 threads, each with one flag, instead of 15 to 30 blocks with a flag each |
+| `MAYA_DS4_Q4X_NT_GATE` | on (1) | An expert's recoded copy is used only at token counts where the gain table has it faster than the raw rows. The built-in table was timed on a Haswell E5-2699 v3: give this box's own with `MAYA_DS4_Q4X_GAIN` (`ds4_lane_bench --gain-calibrate`). `0`: at every count, as before. Live override `TLLX_LIVE_q4x_nt_gate` |
+| `MAYA_DS4_Q4X_SKIP_ROOM` | by the room cache | The recode cache's preload leaves out the experts the room cache is going to hold in VRAM, which the CPU lane then never computes. Unset: when `MAYA_DS4_ROOM_CACHE=1` or the live file has `TLLX_LIVE_room_cache=1` at the start. `1`: always, `0`: never |
+| `TLLX_LIVE_smt_sched` | off (0) | `1`: a lane worker that shares a core with another leaves a call's last bands to the threads with a core of their own and sleeps in the kernel instead of spinning. For a lane whose CPUs include both threads of some cores |
+| `MAYA_DS4_IQ_REPACK` | off (0) | `1`, at the start only: tensor-parallel layers hold their IQ1_S and IQ2_XXS experts in VRAM in planes of 8 rows (the same bytes), read in fewer loads. Refused beside recent slots (`DS4_RECENT=0` leaves them out), beside a helper GPU, and where the check at load finds other bits |
+
+Without a switch: the finish, KV and compressor kernels are built for the vector lengths a step has (512, 1280). They
+are compared with the general ones at load, which stay in use where a bit differs.
+
 ## DeepSeek: Q8_0 GEMVs on the tensor cores
 
 A GGUF pack's Q8_0 matrices (the attention's projections, the shared expert, the output head) are read by `q8_mv`, one

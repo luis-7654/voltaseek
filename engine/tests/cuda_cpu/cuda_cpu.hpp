@@ -341,6 +341,9 @@ inline int __popc(unsigned v) { return __builtin_popcount(v); }
 inline unsigned __funnelshift_r(unsigned lo, unsigned hi, unsigned sh) {
     return (unsigned) ((((uint64_t) hi << 32) | lo) >> (sh & 31u));
 }
+inline unsigned __funnelshift_l(unsigned lo, unsigned hi, unsigned sh) {
+    return (unsigned) ((((uint64_t) hi << 32 | lo) << (sh & 31u)) >> 32);
+}
 inline unsigned __byte_perm(unsigned x, unsigned y, unsigned s) {
     const uint64_t v = ((uint64_t) y << 32) | x;
     unsigned r = 0;
