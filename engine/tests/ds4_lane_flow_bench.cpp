@@ -6,7 +6,8 @@
 //                       [--spin-us 20000]
 //
 // The first CPU of --cpus0 is the caller's.  Arms: `wave` MAYA_DS4_LANE_WAVE=1's bands (production), `small`
-// TLLX_LIVE_lane_small=24,64, `tail` TLLX_LIVE_lane_tail; `+q` with TLLX_LIVE_q8k_fast.  Set the kernels' switches
+// TLLX_LIVE_lane_small=24,64, `tail` TLLX_LIVE_lane_tail; `+q` with TLLX_LIVE_q8k_fast.  After each call the answer's
+// weighted sum as the service thread does it, one row a token, once by the caller and once over the pools: `sum`.  Set the kernels' switches
 // (MAYA_DS4_IQ1_PF, MAYA_DS4_IQ2_FAST, ...) as the engine has them.  No model, no GPU.
 #include "../src/ds4/ds4_gguf_cpu.hpp"
 #include "../src/ds4/ds4_lane_bands.hpp"
@@ -182,6 +183,19 @@ int main(int argc, char** argv) {
         for (int X = 0; X < NH; ++X) pools[X]->wait();
         return now_us() - t0;
     };
+    // the answer: every expert's row is one token's here (o = 0 + w y), or all of them one token's (o += w y in order)
+    std::vector<float> ans((size_t) kMaxNe * E), ans2((size_t) kMaxNe * E);
+    const auto add = [&](float* o, int ne, bool one, int r0, int r1) {
+        for (int e = 0; e < ne; ++e) {
+            float* t = o + (size_t) (one ? 0 : e) * E;
+            const float* v = y.data() + (size_t) e * E;
+            const float w = .1f + .05f * (float) e;
+            if (e == 0 || !one)
+                for (int r = r0; r < r1; ++r) t[r] = 0.f;
+            for (int r = r0; r < r1; ++r) t[r] += w * v[r];
+        }
+    };
+    std::vector<std::vector<double>> sums(nes.size() * 2);
     std::vector<std::vector<double>> us(nes.size() * kArms);
     int order[kArms], next = 0;
     long long calls = 0;
@@ -204,6 +218,26 @@ int main(int argc, char** argv) {
                 for (const double t = now_us() + gap; now_us() < t;) cpu_relax();
                 const double t = call(p, nes[n], base, a);
                 if (round >= 4) us[n * kArms + (size_t) order[k]].push_back(t);
+                {   // (the outputs still lie in the workers' caches: serial or over the pools, taking turns)
+                    const bool one = round & 1, par = (round / 2 + k) & 1;
+                    const double s0 = now_us();
+                    if (!par) add(ans.data(), nes[n], one, 0, E);
+                    else {
+                        constexpr int B = 320;
+                        std::function<void(int)> f[2];
+                        for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { add(ans2.data(), nes[n], one, X * Eh + j * B, X * Eh + (j + 1) * B); };
+                        for (int X = 0; X < NH; ++X) pools[X]->start(Eh / B, f[X]);
+                        pools[0]->help();
+                        for (int X = 0; X < NH; ++X) pools[X]->wait();
+                    }
+                    const double s1 = now_us() - s0;
+                    if (round >= 4) sums[n * 2 + (size_t) par].push_back(s1);
+                    if (par) {
+                        add(ans.data(), nes[n], one, 0, E);
+                        if (std::memcmp(ans.data(), ans2.data(), (size_t) (one ? 1 : nes[n]) * E * 4) != 0)
+                            return std::fprintf(stderr, "FAIL: the sums differ\n"), 3;
+                    }
+                }
                 ++calls;
                 if (want.empty()) want.assign(y.begin(), y.begin() + (size_t) nes[n] * E);
                 else if (std::memcmp(want.data(), y.data(), want.size() * 4) != 0)
@@ -227,6 +261,11 @@ int main(int argc, char** argv) {
             const double m = v[v.size() / 2];
             if (k == 0) m0 = m;
             std::printf("  %5.0f %+5.1f%% (%.0f)", m, 100 * (m / m0 - 1), s / (double) v.size());
+        }
+        for (int k = 0; k < 2; ++k) {
+            auto& v = sums[n * 2 + (size_t) k];
+            std::sort(v.begin(), v.end());
+            std::printf("  %s %.1f", k ? "over the pools" : "| sum: caller", v.empty() ? 0. : v[v.size() / 2]);
         }
         std::printf("\n");
     }
