@@ -71,6 +71,8 @@ public:
         for (Pool* p : sib)
             if (p != nullptr && p != this && nsib_ < 4) sib_[nsib_++] = p;
     }
+    // how long an idle worker spins before it sleeps, from its next look at the clock on
+    void set_spin(int us) { spin_us_.store(us, std::memory_order_relaxed); }
     void set_active(int n) { active_.store(n <= 0 ? 0x7fffffff : n, std::memory_order_relaxed); }
     int active() const {
         const int a = active_.load(std::memory_order_relaxed);
@@ -224,7 +226,8 @@ private:
                 // (w10lane set_active: a parked worker sleeps at once - its core's sibling keeps the core's ports)
                 const bool parked = idx >= active_.load(std::memory_order_relaxed);
                 if (parked || ((++spin & 0xffu) == 0 &&
-                               std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_))) {
+                               std::chrono::steady_clock::now() - t0 >
+                                   std::chrono::microseconds(spin_us_.load(std::memory_order_relaxed)))) {
                     std::unique_lock<std::mutex> lk(mu_);
                     sleeping_.fetch_add(1);
                     cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });
@@ -239,7 +242,7 @@ private:
     }
 
     std::vector<std::thread> th_;
-    int spin_us_;
+    std::atomic<int> spin_us_;
     bool fetch_;
     int n_ = 0;   // the current batch's size (the caller's side)
     const std::function<void(int)>* fn_ = nullptr;

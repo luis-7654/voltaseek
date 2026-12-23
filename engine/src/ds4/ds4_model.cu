@@ -2943,6 +2943,24 @@ struct Model::Impl {
     int reader_free_live = 0;  // (w10lane) TLLX_LIVE_reader_free: the prompt readers on CPUs no lane worker takes
     // (w10lane) TLLX_LIVE_lane_small=<gu>,<down>[,<ne>] (0: the lane_rows choice)
     std::atomic<int> lane_small_gu{0}, lane_small_dn{0}, lane_small_ne{2};
+    // TLLX_LIVE_read_spin=<us> (0: off): while a prompt chunk run is under way the lane's idle workers sleep after that
+    // long instead of lane_spin_us's 20 ms - the run's launch, copy and read threads otherwise share the few CPUs no
+    // spinning worker holds.  Only who computes when changes, no sum
+    std::atomic<int> read_spin{0};
+    struct ReadSpin {
+        std::vector<std::unique_ptr<Pool>>* pools = nullptr;
+        ReadSpin(std::vector<std::unique_ptr<Pool>>& p, int us) {
+            if (us <= 0 || us >= lane_spin_us()) return;
+            pools = &p;
+            for (auto& q : p) q->set_spin(us);
+        }
+        ~ReadSpin() {
+            if (pools != nullptr)
+                for (auto& q : *pools) q->set_spin(lane_spin_us());
+        }
+        ReadSpin(const ReadSpin&) = delete;
+        ReadSpin& operator=(const ReadSpin&) = delete;
+    };
     std::atomic<bool> lane_tail{false};   // (TLLX_LIVE_lane_tail=1: a call's last expert in shrinking bands, ds4_lane_bands.hpp)
     std::vector<std::vector<int>> lane_pinned;   // (w10lane) each lane pool's workers' CPUs (part 0: and svc)
     std::vector<int> reader_free_taken;          // (w10lane) the free CPUs already given to a device's readers
@@ -3056,6 +3074,7 @@ struct Model::Impl {
         int reader_free_new = 0;                   // (w10lane: TLLX_LIVE_reader_free)
         int small_gu_new = 0, small_dn_new = 0, small_ne_new = 2;   // (w10lane: lane_small)
         bool tail_new = false;                                      // (TLLX_LIVE_lane_tail)
+        int read_spin_new = 0;                                      // (TLLX_LIVE_read_spin)
         int pause_new = 1;                                                          // (w10lane: lane_pause)
         int skip_auto_new = 0;
         bool skip_join_new = false, skip_size_new = false;
@@ -3262,6 +3281,7 @@ struct Model::Impl {
                     small_gu_new = a, small_dn_new = b, small_ne_new = c;
             } else if (std::strcmp(k, "TLLX_LIVE_lane_tail") == 0)   // (a call's last expert in shrinking bands)
                 tail_new = v[0] == '1';
+            else if (std::strcmp(k, "TLLX_LIVE_read_spin") == 0) read_spin_new = std::max(0, std::min(20000, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_lane_pause") == 0)   // (w10lane: pauses an idle poll, 1 as before)
                 pause_new = std::max(1, std::min(256, std::atoi(v)));
             else if (std::strcmp(k, "DS4_IQ_STATS_EVERY") == 0) {
@@ -3399,6 +3419,8 @@ struct Model::Impl {
             lane_small_ne.load() != small_ne_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_lane_small=%d,%d,%d (w10lane; 0,0: as before)\n", small_gu_new,
                          small_dn_new, small_ne_new);
+        if (read_spin.exchange(read_spin_new) != read_spin_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_read_spin=%d\n", read_spin_new);
         if (lane_tail.exchange(tail_new) != tail_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_lane_tail=%d\n", (int) tail_new);
         lane_small_ne.store(small_ne_new);
@@ -29390,6 +29412,7 @@ struct Model::Impl {
         const double trc_eg0 = st.engram_ms;   // (DS4_TURN_TRACE: the run's Engram waits, the lead rank's)
         blas_wait();   // (the prompt path's GEMM warm-up, if it still runs: finished first)
         warm_end();   // (the last prompt's warm-up: this one streams what it needs)
+        const ReadSpin short_spin(pools, read_spin.load(std::memory_order_relaxed));
         // (DS4_SETTLE_MS: the profile's counts before the run - what the run picked is the difference)
         const bool settle = settle_on();
         // P.from belongs to the request, unlike pos which advances on every piece.
