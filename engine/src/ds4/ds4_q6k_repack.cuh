@@ -134,8 +134,9 @@ __global__ void __launch_bounds__(kThreads, (PLANES && NC <= 4) ? 4 : 2) q6r_ker
     pdl_trigger();
     const MvJob& b = J.j[blockIdx.y];
     const int lane = threadIdx.x & 31;
-    // (a block past a shorter job's rows - the KV's 512 beside Q-A's 1280, 96 of 160 - leaves before it stages anything)
-    if ((int) blockIdx.x * kWarps * R >= b.n) return;
+    // (a block past a shorter job's rows - the KV's 512 beside Q-A's 1280, 96 of 160 - leaves before it stages anything.
+    //  Without STAGE its warps leave below: this test there cost four columns 48 bytes of stack)
+    if (STAGE && (int) blockIdx.x * kWarps * R >= b.n) return;
     const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R;
     // Share all NC columns between the eight warps, including the
     // partial CTA at the end of a shorter job. Keep only one weight
