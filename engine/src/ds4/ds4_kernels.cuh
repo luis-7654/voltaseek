@@ -127,6 +127,8 @@ struct HcMsn {
     HcFuse f;
 };
 void hc_msn(const HcMsn& a, cudaStream_t s, int T);
+/// (Wave 4, TLLX_LIVE_hc_msn=2) 256-thread wide grid dim3(T, n_mix + 1): 75 blocks on 80 SMs at T=3, L2-shared fn, bit-exact.
+void hc_msn_wide_set(bool on);
 /// Abliteration: y[t] -= scale * r (r . y[t]) for each of the T rows (r unit length, [dim]).
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s);
 /// A chunk's hc_mix: the dots of each row with the n_mix weights already in mixes (a GEMM's, rows 32 apart), times
@@ -248,6 +250,8 @@ struct Rows {
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt = kKvFp4p, bool tc = true, bool tile128 = false);
+/// (Wave 4, TLLX_LIVE_index_v7=1) Volta sm_70 FP16-WMMA tensor-core indexer for kKvFp4p (heads=32, hd=128).
+void index_v7_set(bool on);
 /// index_score_rows' keys a row each: row t's conversation's own array.  Passed by value with the launch, so the
 /// caller may fill the next layer's at once (#1743: a pinned host array uploaded with cudaMemcpyAsync and filled again
 /// for the next layer before the copy ran gave a row another layer's keys)
@@ -313,6 +317,8 @@ struct AttnRows {
 };
 /// (DS4_V7_WSYNC, live) the prompt's tensor-core attention (sparse_attn_v7_kernel) with phase 1 synchronised by warps
 void set_v7_wsync(bool on);
+/// (Wave 4, TLLX_LIVE_sparse_v2=1|2|3) 1=orig 128t FP32, 2=zero-spill 256t FP32, 3=Volta FP16-WMMA split-K tensor cores
+void sparse_v2_mode_set(int mode);
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
@@ -579,6 +585,8 @@ void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const ui
 /// share's rows give markov_add_q8's bits for them.
 void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const int* tok, int V, int R, cudaStream_t s);
 void markov_share_q8(float* logits, const uint8_t* Hq, const uint16_t* erow, int vn, int R, cudaStream_t s);
+/// (Wave 4, TLLX_LIVE_mk_dp4a=1) Q8_0-quantized erow + Volta __dp4a path for markov_share_q8(_multi).
+void markov_dp4a_set(bool on);
 /// (TLLX_LIVE_mk_sample) batched markov_share_q8 over 1..4 conversations at once: each Q8_0 block of Hq read once.
 struct MkMultiArgs {
     float* logits[4] = {};

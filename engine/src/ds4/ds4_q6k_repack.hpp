@@ -57,13 +57,25 @@ inline Switch x_planes{"MAYA_DS4_Q6K_X_PLANES", "DS4_Q6K_X_PLANES"};
 inline Switch f16_warp{"MAYA_DS4_Q6K_F16_WARP", "DS4_Q6K_F16_WARP"};
 inline Switch qb8{"MAYA_DS4_Q6K_QB8", "DS4_Q6K_QB8"};
 inline Switch triplet{"MAYA_DS4_Q6K_TRIPLET", "DS4_Q6K_TRIPLET"};
+inline Switch stage_all{"MAYA_DS4_Q6K_STAGE", "DS4_Q6K_STAGE"};
 
 constexpr int kTripletMaxK = 6144;
+Q6R_HD constexpr int stage_entries(int nc) {
+    return nc <= 3 ? 3 * (kTripletMaxK / 32) : nc <= 6 ? nc * 160 : nc * 128;
+}
 template <typename Job>
 inline bool can_triplet(const Job* jobs, int count) {
     if (count < 1 || count > 8) return false;
     for (int j = 0; j < count; ++j)
         if (jobs[j].ncol != 3 || jobs[j].k <= 0 || jobs[j].k > kTripletMaxK || jobs[j].k % 256) return false;
+    return true;
+}
+template <typename Job>
+inline bool can_stage(const Job* jobs, int count, int nc) {
+    if (count < 1 || count > 8 || nc < 2 || nc > 8) return false;
+    const int cap = stage_entries(nc);
+    for (int j = 0; j < count; ++j)
+        if (jobs[j].ncol != nc || jobs[j].k <= 0 || jobs[j].k % 256 || nc * (jobs[j].k / 32) > cap) return false;
     return true;
 }
 

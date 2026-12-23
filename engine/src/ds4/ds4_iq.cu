@@ -1018,9 +1018,14 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
                 if (row >= a.n_ff) continue;   // (a whole warp: n_ff % (8 RW) == 0)
                 const uint8_t* g = blob + a.tr[kRole0<EPI>] + (size_t) row * rb;
                 const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
-                float ag[NE], au[NE], bg[NE], bu[NE];
+                float ag[NE], au[TWO ? NE : 1], bg[PAIR ? NE : 1], bu[(PAIR && TWO) ? NE : 1];
 #pragma unroll
-                for (int i = 0; i < NE; ++i) ag[i] = au[i] = bg[i] = bu[i] = 0.0f;
+                for (int i = 0; i < NE; ++i) {
+                    ag[i] = 0.0f;
+                    if constexpr (TWO) au[i] = 0.0f;
+                    if constexpr (PAIR) bg[i] = 0.0f;
+                    if constexpr (PAIR && TWO) bu[i] = 0.0f;
+                }
                 bool odd = false;   // (PAIR: this step's sum - kb's (kb - lane) / 16 odd: the second)
                 Ahead<T, AH, CT, LUT> pg, pu;
                 if (lane < nsb) {
@@ -1033,23 +1038,44 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
                         ng.load(g, kb + LPR);
                         if constexpr (TWO) nu.load(u, kb + LPR);
                     }
-                    Sub sg, su;
-                    pg.get(g, kb, tab, sg);
-                    if constexpr (TWO) pu.get(u, kb, tab, su);
+                    // Decode gate first, run its dots, then reuse Sub registers for up (cuts 11 live regs on sm_70;
+                    // a.xq / a.xd are small enough to stay L1-resident; exact same FMA order -> bit-identical).
+                    {
+                        Sub sg;
+                        pg.get(g, kb, tab, sg);
 #pragma unroll
-                    for (int i = 0; i < NE; ++i)
-                        if (i < ne) {
-                            const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) kb * 32);
-                            const int4 xa = xp[0], xb = xp[1];
-                            const float dx = a.xd[(size_t) xr[i] * nsb + kb];
-                            if (PAIR && odd) {
-                                bg[i] = fma_no_contract(dx, sub_dot<T, EPI == 3 ? kMinU : kMinG>(sg, xa, xb), bg[i]);
-                                if constexpr (TWO) bu[i] = fma_no_contract(dx, sub_dot<T, kMinU>(su, xa, xb), bu[i]);
-                            } else {
-                                ag[i] = fma_no_contract(dx, sub_dot<T, EPI == 3 ? kMinU : kMinG>(sg, xa, xb), ag[i]);
-                                if constexpr (TWO) au[i] = fma_no_contract(dx, sub_dot<T, kMinU>(su, xa, xb), au[i]);
+                        for (int i = 0; i < NE; ++i)
+                            if (i < ne) {
+                                const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) kb * 32);
+                                const int4 xa = xp[0], xb = xp[1];
+                                const float dx = a.xd[(size_t) xr[i] * nsb + kb];
+                                const float dot = sub_dot<T, EPI == 3 ? kMinU : kMinG>(sg, xa, xb);
+                                if constexpr (PAIR) {
+                                    if (odd) bg[i] = fma_no_contract(dx, dot, bg[i]);
+                                    else ag[i] = fma_no_contract(dx, dot, ag[i]);
+                                } else {
+                                    ag[i] = fma_no_contract(dx, dot, ag[i]);
+                                }
                             }
-                        }
+                    }
+                    if constexpr (TWO) {
+                        Sub su;
+                        pu.get(u, kb, tab, su);
+#pragma unroll
+                        for (int i = 0; i < NE; ++i)
+                            if (i < ne) {
+                                const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) kb * 32);
+                                const int4 xa = xp[0], xb = xp[1];
+                                const float dx = a.xd[(size_t) xr[i] * nsb + kb];
+                                const float dot = sub_dot<T, kMinU>(su, xa, xb);
+                                if constexpr (PAIR) {
+                                    if (odd) bu[i] = fma_no_contract(dx, dot, bu[i]);
+                                    else au[i] = fma_no_contract(dx, dot, au[i]);
+                                } else {
+                                    au[i] = fma_no_contract(dx, dot, au[i]);
+                                }
+                            }
+                    }
                     pg = ng;
                     if constexpr (TWO) pu = nu;
                     if constexpr (PAIR) odd = !odd;

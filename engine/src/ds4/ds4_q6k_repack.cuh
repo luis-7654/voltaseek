@@ -122,22 +122,22 @@ __device__ __forceinline__ void q6r_x(const MvJob& b, int c, int kb, int nsb, in
 __host__ __device__ constexpr int q6r_pow2(int n) { return n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : n <= 8 ? 8 : 16; }
 
 template <int NC, int R, bool TAIL, bool PLANES = false, bool STAGE = false>
-__global__ void __launch_bounds__(kThreads) q6r_kernel(const Jobs J) {
+__global__ void __launch_bounds__(kThreads, (PLANES && NC <= 4) ? 4 : 2) q6r_kernel(const Jobs J) {
     static_assert(!PLANES || (R == 1 && !TAIL));
-    static_assert(!STAGE || (PLANES && NC == 3));
+    static_assert(!STAGE || (PLANES && NC >= 2 && NC <= 8));
     pdl_wait();
     pdl_trigger();
     const MvJob& b = J.j[blockIdx.y];
     const int lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R;
-    // Share all three columns between the eight warps, including the
+    // Share all NC columns between the eight warps, including the
     // partial CTA at the end of a shorter job. Keep only one weight
     // chain per warp. A second chain cost 99 registers on sm_70.
-    constexpr int entries = STAGE ? 3 * q6r::kTripletMaxK / 32 : 1;
+    constexpr int entries = STAGE ? q6r::stage_entries(NC) : 1;
     __shared__ int4 xq[2 * entries];
     __shared__ float scale[entries];
     if constexpr (STAGE) {
-        const int n = 3 * (b.k / 32);
+        const int n = NC * (b.k / 32);
         for (int i = threadIdx.x; i < 2 * n; i += kThreads) xq[i] = __ldg(reinterpret_cast<const int4*>(b.xq) + i);
         for (int i = threadIdx.x; i < n; i += kThreads) scale[i] = __ldg(b.xd + i);
         __syncthreads();
@@ -252,16 +252,15 @@ __global__ void __launch_bounds__(128) q6r_qb8_kernel(const Jobs J) {
     const MvJob& b = J.j[0];
     const int row = blockIdx.x * 16 + (threadIdx.x >> 3), lane = threadIdx.x & 7;
     constexpr int K = 1280, G = 8;
-    // Three positions fit in 120 of 128 threads. Load all five sub-block
-    // groups once per CTA, then broadcast each operand to the 16 rows.
-    // A final half block still needs both warps in the producer phase.
-    static_assert(!STAGE || NC == 3);
+    // Stage all NC columns (NC * 40 entries) once per CTA into shared memory,
+    // then broadcast each operand to the 16 rows.
+    static_assert(!STAGE || (NC >= 2 && NC <= 8));
     constexpr int entries = STAGE ? NC * (K / 32) : 1;
     __shared__ int4 low[entries], high[entries];
     __shared__ float scale[entries];
     if constexpr (STAGE) {
-        const int i = threadIdx.x;
-        if (i < entries) q6r_x<true>(b, i / 40, i % 40, 40, low[i], high[i], scale[i]);
+        for (int i = (int) threadIdx.x; i < entries; i += 128)
+            q6r_x<true>(b, i / 40, i % 40, 40, low[i], high[i], scale[i]);
         __syncthreads();
     }
     if (row >= b.n) return;   // whole warps only, n is a multiple of eight
@@ -434,10 +433,16 @@ static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, 
     const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
     if (planes) {
         const bool triplet = max_c == 3 && q6r::triplet.on() && q6r::can_triplet(J.j, nj);
+        const bool staged = (q6r::stage_all.on() && q6r::can_stage(J.j, nj, max_c)) || triplet;
         if (q6r::qb8.on() && q6r::can_qb8(nj, J.j[0].k, max_n, max_c)) {
             const dim3 grid((unsigned) ((max_n + 15) / 16));
-            if (triplet) {
-                pdl_launch(q6r_qb8_kernel<3, true>, grid, 128, 0, s, J);
+            if (staged && max_c >= 2 && max_c <= 8) {
+#define QB8S_(N) case N: pdl_launch(q6r_qb8_kernel<N, true>, grid, 128, 0, s, J); break
+                switch (max_c) {
+                    QB8S_(2); QB8S_(3); QB8S_(4); QB8S_(5); QB8S_(6); QB8S_(7); QB8S_(8);
+                    default: break;
+                }
+#undef QB8S_
                 return true;
             }
 #define QB8_(N) case N: pdl_launch(q6r_qb8_kernel<N>, grid, 128, 0, s, J); break
@@ -449,8 +454,13 @@ static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, 
 #undef QB8_
             return true;
         }
-        if (triplet) {
-            pdl_launch(q6r_kernel<3, 1, false, true, true>, g1, kThreads, 0, s, J);
+        if (staged && max_c >= 2 && max_c <= 8) {
+#define Q6PS_(N) case N: pdl_launch(q6r_kernel<N, 1, false, true, true>, g1, kThreads, 0, s, J); break
+            switch (max_c) {
+                Q6PS_(2); Q6PS_(3); Q6PS_(4); Q6PS_(5); Q6PS_(6); Q6PS_(7); Q6PS_(8);
+                default: break;
+            }
+#undef Q6PS_
             return true;
         }
         // All jobs have the same NC. Keep the production R=1 chain even
