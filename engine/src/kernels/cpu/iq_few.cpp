@@ -28,11 +28,19 @@
 #define FEW_INLINE __attribute__((always_inline, target("avx2,fma,f16c")))   // (a lambda)
 #define FEW_UNROLL(n) _Pragma(FEW_STR(GCC unroll n))
 #define FEW_STR(x) #x
+// a token's running sum, kept a chain: GCC makes a tree of a block's additions and holds the products on the stack until
+// their turn (16 registers) - 32 to 38 of its 260 to 292 instructions at three tokens.  Integers: the same bits.  E5-2680
+// v4, the mean of 12 processes: IQ2_XXS at 2 / 3 tokens -5 / -3 %, IQ2_XS at 3 / 4 -3 / -5 %, IQ2_S the same speed
+#define FEW_CHAIN(NT, v)                              \
+    do {                                              \
+        if constexpr (NT > 1) __asm__("" : "+x"(v));  \
+    } while (0)
 #else
 #define FEW_ATTR
 #define FEW_FI __forceinline
 #define FEW_INLINE
 #define FEW_UNROLL(n)
+#define FEW_CHAIN(NT, v) ((void) 0)
 #endif
 
 namespace maya::kernels::cpu::iq_few {
@@ -188,6 +196,7 @@ FEW_ATTR void iq2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* 
                 for (int t = 0; t < NT; ++t) {
                     const __m256i p = _mm256_maddubs_epi16(g, _mm256_sign_epi8(load(y[t][i].qs + 32 * c), neg));
                     sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(p, cv));
+                    FEW_CHAIN(NT, sum[t]);
                 }
             }
             for (int t = 0; t < NT; ++t) acc[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(d[t] + i), _mm256_cvtepi32_ps(sum[t]), acc[t]);
@@ -263,8 +272,10 @@ FEW_ATTR void iq1s(const uint8_t* w, size_t rb, int nb, const block_q8_K* const*
                 const __m256i sc = (c & 3) == 0 ? _mm256_shuffle_epi32(sv, 0x00) : (c & 3) == 1 ? _mm256_shuffle_epi32(sv, 0x55)
                                  : (c & 3) == 2 ? _mm256_shuffle_epi32(sv, 0xAA) : _mm256_shuffle_epi32(sv, 0xFF);
                 FEW_UNROLL(4)
-                for (int t = 0; t < NT; ++t)
+                for (int t = 0; t < NT; ++t) {
                     sum[t] = _mm256_add_epi16(sum[t], _mm256_maddubs_epi16(sc, _mm256_sign_epi8(load(y[t][i].qs + 32 * c), g)));
+                    FEW_CHAIN(NT, sum[t]);
+                }
             }
             for (int t = 0; t < NT; ++t) {
                 const __m256 dv = _mm256_broadcast_ss(d[t] + i);

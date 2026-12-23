@@ -4,7 +4,7 @@
 //
 // Included by ds4_kernels.cu (inside namespace maya::ds4, after its helpers) and by the standalone microbenchmark
 // (w7sparse/bench), which defines the same helpers: bf16f, e4m3_value, e2m1_val14, kv_row_bytes, kKvFp4, AttnRows,
-// pdl_wait / pdl_trigger, Finish, finish_vec<false>, kThreads (256), kFinMax.
+// ue8m0_val, RingWin, pdl_wait / pdl_trigger, Finish, finish_vec<false, 2>, kThreads (256).
 //
 // What a block does: query t (blockIdx.z), heads g * 16 .. + 16 (blockIdx.y; 4 warps, 4 heads each), rows
 // [s * chunk, (s + 1) * chunk) of the query's window + selected rows (blockIdx.x = s of S splits; chunk from the
@@ -25,6 +25,10 @@
 // of 64, splits merged by exp(m_s - M)).  Not bit-identical to sparse_attn_kernel; the difference is FP32 rounding
 // of re-associated sums (see w7sparse/README.md for the measured bound).
 #pragma once
+
+#if defined(__CUDACC__) && !defined(MAYA_USE_HIP)
+#include <mma.h>
+#endif
 
 constexpr int kV2Heads = 16;                               // heads a block
 constexpr int kV2Threads = 128;                            // 4 warps, 4 heads each
@@ -50,10 +54,43 @@ __device__ __forceinline__ void v2_rows(const AttnRows& ar, int t, int& n_win, i
 // a split's rows: the total over S splits, a multiple of 4 (both kernels compute it the same way)
 __device__ __forceinline__ int v2_chunk(int total, int S) { return ((total + S - 1) / S + 3) & ~3; }
 
+// ---- a query's window rows out of the window buffer (BF16: `win` + w0 rows), or (TLLX_LIVE_direct_ring) out of its
+// conversation's ring as they are stored there (kKvFp8: 512 E4M3 codes, 16 scale bytes) - 528 bytes a row instead of
+// 1024, and nobody unpacks 128 rows into the window buffer first.  Window row j is the buffer's row e = w0 + j: position
+// p0 - n + e, which is the ring's row (p0 + e) % n for the old rows (e < n) and the new ones (n + i) alike.  The rows
+// this window replaced - e < T: their slots hold the new rows by now - are read from the window's backups.
+struct V2Ring {
+    const uint8_t *ring, *bak;
+    int at, rep, mask, w0;
+    __device__ __forceinline__ const uint8_t* row(int j) const {
+        const int e = w0 + j;
+        return e < rep ? bak + (size_t) e * kv_row_bytes(kKvFp8, 512) : ring + (size_t) ((at + e) & mask) * kv_row_bytes(kKvFp8, 512);
+    }
+};
+__device__ __forceinline__ const uint16_t* v2_window(const uint16_t* __restrict__ win, int, int w0) {
+    return win + (size_t) w0 * 512;
+}
+__device__ __forceinline__ V2Ring v2_window(const RingWin& r, int t, int w0) {
+    return V2Ring{r.ring[t], r.bak[t], r.at[t], r.rep[t], r.n - 1, w0};
+}
+// four E4M3 codes as F32 times 2^(their scale byte - 127), k: that power times 256.  A code's sign, exponent and mantissa
+// are an FP16's at bits 15 and 13 .. 7, 2^-8 of its value - subnormals too - so the conversion and the power of two are
+// exact: the BF16 value ring_row_to_ext writes, as bf16f reads it back, bit for bit (ds4_kv_cpu_test: every code at every
+// scale a row can hold; 0x7f, a NaN, is never stored: finish_vec saturates at 448)
+__device__ __forceinline__ float4 v2_fp8x4(uint32_t w, float k) {
+    const uint32_t e = w & 0x00ff00ffu, o = (w >> 8) & 0x00ff00ffu;
+    const uint32_t he = ((e & 0x00800080u) << 8) | ((e & 0x007f007fu) << 7);
+    const uint32_t ho = ((o & 0x00800080u) << 8) | ((o & 0x007f007fu) << 7);
+    return make_float4(__half2float(__ushort_as_half((unsigned short) (he & 0xffffu))) * k,
+                       __half2float(__ushort_as_half((unsigned short) (ho & 0xffffu))) * k,
+                       __half2float(__ushort_as_half((unsigned short) (he >> 16))) * k,
+                       __half2float(__ushort_as_half((unsigned short) (ho >> 16))) * k);
+}
+
 struct V2Raw {
     uint4 a[4];
     uint32_t sc;
-    int kind;   // 0 none, 1 a window row (BF16), 2 a compressed row (kKvFp4)
+    int kind;   // 0 none, 1 a window row (BF16), 2 a compressed row (kKvFp4), 3 a ring's row (kKvFp8)
 };
 
 // row j of the query (window rows first, then the selected ones) as the staging thread p (0 .. 15) of that row needs
@@ -75,9 +112,38 @@ __device__ __forceinline__ void v2_fetch(V2Raw& r, int j, int end, int n_win, co
         r.kind = 2;
     }
 }
+// ... a window row out of the ring: its values 32 p .. 32 p + 31 and their scale
+__device__ __forceinline__ void v2_fetch(V2Raw& r, int j, int end, int n_win, const V2Ring& wr,
+                                         const uint8_t* __restrict__ ckv, const int* __restrict__ sl, int p) {
+    if (j >= end) {
+        r.kind = 0;
+    } else if (j < n_win) {
+        const uint8_t* rr = wr.row(j);
+        r.a[0] = *(const uint4*) (rr + 32 * p);
+        r.a[1] = *(const uint4*) (rr + 32 * p + 16);
+        r.sc = rr[512 + p];
+        r.kind = 3;
+    } else {
+        const uint8_t* rr = ckv + (size_t) sl[j - n_win] * kv_row_bytes(kKvFp4, 512);
+        r.a[0] = *(const uint4*) (rr + 16 * p);
+        r.sc = *(const uint16_t*) (rr + 256 + 2 * p);
+        r.kind = 2;
+    }
+}
 // ... and into the staged row as FP32: the values unpack32 / bf16f give, bit for bit
+template <bool RING = false>
 __device__ __forceinline__ void v2_put(const V2Raw& r, float* __restrict__ row, int p) {
-    if (r.kind == 1) {
+    if constexpr (RING) {
+        if (r.kind == 3) {
+            const float k = ue8m0_val(r.sc) * 256.0f;
+            const uint32_t wv[8] = {r.a[0].x, r.a[0].y, r.a[0].z, r.a[0].w, r.a[1].x, r.a[1].y, r.a[1].z, r.a[1].w};
+            float* dst = row + v2_pad(32 * p);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) *(float4*) (dst + 4 * i) = v2_fp8x4(wv[i], k);
+            return;
+        }
+    }
+    if (!RING && r.kind == 1) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const uint4 u = r.a[k];
@@ -136,7 +202,11 @@ __device__ __forceinline__ float v2_reduce16(float (&x)[16], int lane) {
     return v + __shfl_xor_sync(0xffffffffu, v, 1);
 }
 
-__device__ __forceinline__ void v2_attention(const float* __restrict__ q, const uint16_t* __restrict__ win,
+// W: the window's rows - the window buffer (const uint16_t*) or the rings (RingWin)
+template <class W>
+constexpr bool kV2Ring = std::is_same_v<W, RingWin>;
+template <class W>
+__device__ __forceinline__ void v2_attention(const float* __restrict__ q, const W& win,
                                             const uint8_t* __restrict__ ckv, const int* __restrict__ sel,
                                             int sel_stride, const AttnRows& ar, int heads, int S, float scale,
                                             float* __restrict__ part) {
@@ -159,13 +229,13 @@ __device__ __forceinline__ void v2_attention(const float* __restrict__ q, const 
     for (int h = 0; h < 4; ++h)
 #pragma unroll
         for (int k = 0; k < 4; ++k) qv[h][k] = *(const float4*) (q + ((size_t) t * heads + h0 + h) * 512 + 4 * lane + 128 * k);
-    const uint16_t* wbase = win + (size_t) w0 * 512;
+    const auto wbase = v2_window(win, t, w0);
     const int* sl = sel + (size_t) t * sel_stride;
     const int sr = threadIdx.x >> 4, sp = threadIdx.x & 15;   // the staging: a thread's row of the tile, its part
     const int ntile = (re - rb + kV2Rows - 1) / kV2Rows;
     V2Raw raw;
     v2_fetch(raw, rb + sr, re, n_win, wbase, ckv, sl, sp);
-    v2_put(raw, ks[0] + sr * kV2Ld, sp);
+    v2_put<kV2Ring<W>>(raw, ks[0] + sr * kV2Ld, sp);
     if (ntile > 1) v2_fetch(raw, rb + kV2Rows + sr, re, n_win, wbase, ckv, sl, sp);
     __syncthreads();
     float4 o[4][4];
@@ -264,7 +334,7 @@ __device__ __forceinline__ void v2_attention(const float* __restrict__ q, const 
         }
         __syncwarp();   // (pw read before the next tile writes it)
         if (it + 1 < ntile) {   // the next tile into the other buffer, the one after that's loads in flight
-            v2_put(raw, ks[(it + 1) & 1] + sr * kV2Ld, sp);
+            v2_put<kV2Ring<W>>(raw, ks[(it + 1) & 1] + sr * kV2Ld, sp);
             if (it + 2 < ntile) v2_fetch(raw, rb + (it + 2) * kV2Rows + sr, re, n_win, wbase, ckv, sl, sp);
         }
         __syncthreads();
@@ -295,9 +365,9 @@ __global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_kernel(const float* _
 // e^(sink - M)), M the largest m_s (-1e30 with no rows: as sparse_attn_kernel's start).  kThreads threads, a thread
 // output values 2 c, 2 c + 1 as sparse_attn_kernel; kFin: then finish_vec on the vector (DS4_FIN_FOLD)
 template <bool kFin>
-__global__ void __launch_bounds__(kThreads) sparse_v2_combine_kernel(const float* __restrict__ part, AttnRows ar,
-                                                                     const float* __restrict__ sink, int heads, int S,
-                                                                     float* __restrict__ out, Finish fin) {
+__global__ void __launch_bounds__(kThreads, 4) sparse_v2_combine_kernel(const float* __restrict__ part, AttnRows ar,
+                                                                        const float* __restrict__ sink, int heads, int S,
+                                                                        float* __restrict__ out, Finish fin) {
     pdl_wait();
     pdl_trigger();
     const int h = blockIdx.x, t = blockIdx.y, g = h / kV2Heads, hh = h % kV2Heads, gN = heads / kV2Heads;
@@ -325,8 +395,8 @@ __global__ void __launch_bounds__(kThreads) sparse_v2_combine_kernel(const float
     if (kFin) {   // (DS4_FIN_FOLD) finish_kernel<false>'s vector v = t heads + h, its code
         __syncthreads();
         const long long v = (long long) t * heads + h;
-        finish_vec<false>(ov, 512, fin, fin.rd > 0 ? fin.pos + (int) (v / fin.vpp) * fin.pos_step : 0,
-                          fin.dst != nullptr ? fin.dst + v * fin.dst_stride : nullptr, v);
+        finish_vec<false, 2>(ov, 512, fin, fin.rd > 0 ? fin.pos + (int) (v / fin.vpp) * fin.pos_step : 0,
+                             fin.dst != nullptr ? fin.dst + v * fin.dst_stride : nullptr, v);
     }
 }
 
@@ -343,4 +413,565 @@ static inline int v2_splits(int T, int heads, size_t floats, int blocks, int fix
     const size_t cap = floats / ((size_t) kV2Slot * (size_t) gT);
     if ((size_t) S > cap) S = (int) cap;
     return S;
+}
+
+// ---------------------------------------------------------------- Wave 4: 256-thread zero-spill FP32 sparse_v2 (mode 2)
+// 8 warps x 2 heads/warp = 16 heads/block (halves per-thread Q/O register footprint from 128 to 64 regs -> zero local
+// memory spill on sm_70 and 2x active warps/SM vs sparse_v2_kernel's 237 regs + 128 B spill).  Same kV2Slot partial
+// layout, merged by sparse_v2_combine_kernel.
+constexpr int kV2_256_Threads = 256;
+
+struct V2Raw256 {
+    uint4 a[2];
+    uint32_t sc;
+    int kind;   // 0 none, 1 window row (BF16), 2 compressed row (kKvFp4), 3 a ring's row (kKvFp8)
+};
+
+// 32 staging threads per row (p = 0..31): each fetches 16 values of a 512-dim row.
+__device__ __forceinline__ void v2_fetch_256(V2Raw256& r, int j, int end, int n_win, const uint16_t* __restrict__ wbase,
+                                             const uint8_t* __restrict__ ckv, const int* __restrict__ sl, int p) {
+    if (j >= end) {
+        r.kind = 0;
+    } else if (j < n_win) {
+        const uint4* src = (const uint4*) (wbase + (size_t) j * 512);
+        r.a[0] = src[p];
+        r.a[1] = src[p + 32];
+        r.kind = 1;
+    } else {
+        const uint8_t* rr = ckv + (size_t) sl[j - n_win] * kv_row_bytes(kKvFp4, 512);
+        const uint2 c = *(const uint2*) (rr + 8 * p);
+        r.a[0] = make_uint4(c.x, c.y, 0u, 0u);
+        r.sc = rr[256 + p];
+        r.kind = 2;
+    }
+}
+
+// ... a window row out of the ring: its values 16 p .. 16 p + 15 and their group's scale
+__device__ __forceinline__ void v2_fetch_256(V2Raw256& r, int j, int end, int n_win, const V2Ring& wr,
+                                             const uint8_t* __restrict__ ckv, const int* __restrict__ sl, int p) {
+    if (j >= end) {
+        r.kind = 0;
+    } else if (j < n_win) {
+        const uint8_t* rr = wr.row(j);
+        r.a[0] = *(const uint4*) (rr + 16 * p);
+        r.sc = rr[512 + (p >> 1)];
+        r.kind = 3;
+    } else {
+        const uint8_t* rr = ckv + (size_t) sl[j - n_win] * kv_row_bytes(kKvFp4, 512);
+        const uint2 c = *(const uint2*) (rr + 8 * p);
+        r.a[0] = make_uint4(c.x, c.y, 0u, 0u);
+        r.sc = rr[256 + p];
+        r.kind = 2;
+    }
+}
+
+template <bool RING = false>
+__device__ __forceinline__ void v2_put_256(const V2Raw256& r, float* __restrict__ row, int p) {
+    if constexpr (RING) {
+        if (r.kind == 3) {
+            const float k = ue8m0_val(r.sc) * 256.0f;
+            float* dst = row + v2_pad(16 * p);
+            *(float4*) dst = v2_fp8x4(r.a[0].x, k);
+            *(float4*) (dst + 4) = v2_fp8x4(r.a[0].y, k);
+            *(float4*) (dst + 8) = v2_fp8x4(r.a[0].z, k);
+            *(float4*) (dst + 12) = v2_fp8x4(r.a[0].w, k);
+            return;
+        }
+    }
+    if (!RING && r.kind == 1) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const uint4 u = r.a[k];
+            const int d0 = 8 * (p + 32 * k);
+            float* dst = row + v2_pad(d0);
+            *(float4*) dst = make_float4(bf16f((uint16_t) (u.x & 0xffffu)), bf16f((uint16_t) (u.x >> 16)),
+                                         bf16f((uint16_t) (u.y & 0xffffu)), bf16f((uint16_t) (u.y >> 16)));
+            *(float4*) (dst + 4) = make_float4(bf16f((uint16_t) (u.z & 0xffffu)), bf16f((uint16_t) (u.z >> 16)),
+                                               bf16f((uint16_t) (u.w & 0xffffu)), bf16f((uint16_t) (u.w >> 16)));
+        }
+    } else if (r.kind == 2) {
+        const float ks = e4m3_value((uint8_t) (r.sc & 0xffu)) * 16384.0f;
+        const uint32_t wv[2] = {r.a[0].x, r.a[0].y};
+        float* dst = row + v2_pad(16 * p);
+#pragma unroll
+        for (int i2 = 0; i2 < 4; ++i2) {
+            float v[4];
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int i = 2 * i2 + e;
+                const uint32_t b = wv[i >> 2] >> (8 * (i & 3));
+                const float lo = e2m1_val14(b) * ks, hi = e2m1_val14(b >> 4) * ks;
+                v[2 * e] = __uint_as_float(__float_as_uint(lo) & 0xffff0000u);
+                v[2 * e + 1] = __uint_as_float(__float_as_uint(hi) & 0xffff0000u);
+            }
+            *(float4*) (dst + 4 * i2) = make_float4(v[0], v[1], v[2], v[3]);
+        }
+    }
+}
+
+// x[i] (i = row * 2 + head, 4 rows x 2 heads = 8 values) reduced across 32 lanes:
+// lane l ends with index ((l >> 3) & 3) * 2 + ((l >> 2) & 1) (4 lanes share each value).
+__device__ __forceinline__ float v2_reduce8(float (&x)[8], int lane) {
+    const bool b4 = (lane >> 4) & 1, b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
+    float y[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {   // rows {0, 1} | {2, 3}
+        const float send = b4 ? x[i] : x[i + 4], keep = b4 ? x[i + 4] : x[i];
+        y[i] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
+    }
+    float z[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {   // row even | odd
+        const float send = b3 ? y[i] : y[i + 2], keep = b3 ? y[i + 2] : y[i];
+        z[i] = keep + __shfl_xor_sync(0xffffffffu, send, 8);
+    }
+    const float send = b2 ? z[0] : z[1], keep = b2 ? z[1] : z[0];   // head 0 | 1
+    float v = keep + __shfl_xor_sync(0xffffffffu, send, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    return v + __shfl_xor_sync(0xffffffffu, v, 1);
+}
+
+template <class W>
+__device__ __forceinline__ void v2_attention_256(const float* __restrict__ q, const W& win,
+                                                 const uint8_t* __restrict__ ckv, const int* __restrict__ sel,
+                                                 int sel_stride, const AttnRows& ar, int heads, int S, float scale,
+                                                 float* __restrict__ part) {
+    pdl_wait();
+    pdl_trigger();
+    const int s = blockIdx.x, g = blockIdx.y, t = blockIdx.z, gN = gridDim.y;
+    int n_win, n_sel, w0;
+    v2_rows(ar, t, n_win, n_sel, w0);
+    const int total = n_win + n_sel, chunk = v2_chunk(total, S);
+    const int rb = s * chunk;
+    if (rb >= total) return;
+    const int re = min(total, rb + chunk);
+    __shared__ __align__(16) float ks[2][kV2Rows * kV2Ld];
+    __shared__ __align__(16) float pw[8][kV2Rows][2];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int h0 = g * kV2Heads + w * 2;
+    const int lo = 4 * lane + 4 * (lane >> 3);
+    float4 qv[2][4];
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            qv[h][k] = *(const float4*) (q + ((size_t) t * heads + h0 + h) * 512 + 4 * lane + 128 * k);
+    const auto wbase = v2_window(win, t, w0);
+    const int* sl = sel + (size_t) t * sel_stride;
+    const int sr = threadIdx.x >> 5, sp = threadIdx.x & 31;
+    const int ntile = (re - rb + kV2Rows - 1) / kV2Rows;
+    V2Raw256 raw;
+    v2_fetch_256(raw, rb + sr, re, n_win, wbase, ckv, sl, sp);
+    v2_put_256<kV2Ring<W>>(raw, ks[0] + sr * kV2Ld, sp);
+    if (ntile > 1) v2_fetch_256(raw, rb + kV2Rows + sr, re, n_win, wbase, ckv, sl, sp);
+    __syncthreads();
+    float4 o[2][4];
+    float M[2], L[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        M[h] = -1e30f, L[h] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) o[h][k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    const int my_h = (lane >> 2) & 1, my_r = (lane >> 3) & 3;
+    for (int it = 0; it < ntile; ++it) {
+        const float* kt = ks[it & 1];
+        const int nr = min(kV2Rows, re - rb - it * kV2Rows);
+        float sv[2];
+#pragma unroll
+        for (int grp = 0; grp < 2; ++grp) {
+            const int r0 = grp * 4;
+            if (r0 < nr) {
+                float x[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) x[i] = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+#pragma unroll
+                    for (int rr = 0; rr < 4; ++rr) {
+                        const float4 v = *(const float4*) (kt + (r0 + rr) * kV2Ld + lo + 144 * k);
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            float a = x[rr * 2 + h];
+                            a = fmaf(qv[h][k].x, v.x, a);
+                            a = fmaf(qv[h][k].y, v.y, a);
+                            a = fmaf(qv[h][k].z, v.z, a);
+                            a = fmaf(qv[h][k].w, v.w, a);
+                            x[rr * 2 + h] = a;
+                        }
+                    }
+                }
+                const float d = v2_reduce8(x, lane);
+                sv[grp] = r0 + my_r < nr ? d * scale : -INFINITY;
+            } else {
+                sv[grp] = -INFINITY;
+            }
+        }
+        float tm = fmaxf(sv[0], sv[1]);
+        tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, 8));
+        tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, 16));
+        const float m_old = my_h == 0 ? M[0] : M[1];
+        const float m_new = fmaxf(m_old, tm);
+        const float p0 = expf(sv[0] - m_new), p1 = expf(sv[1] - m_new);
+        float psum = p0 + p1;
+        psum += __shfl_xor_sync(0xffffffffu, psum, 8);
+        psum += __shfl_xor_sync(0xffffffffu, psum, 16);
+        if ((lane & 3) == 0) {
+            pw[w][my_r][my_h] = p0;
+            pw[w][4 + my_r][my_h] = p1;
+        }
+        const float c_own = expf(m_old - m_new);
+        float c[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const float mn = __shfl_sync(0xffffffffu, m_new, 4 * h);
+            const float sm = __shfl_sync(0xffffffffu, psum, 4 * h);
+            c[h] = __shfl_sync(0xffffffffu, c_own, 4 * h);
+            L[h] = L[h] * c[h] + sm;
+            M[h] = mn;
+        }
+        __syncwarp();
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+            if (c[h] != 1.0f)
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    o[h][k].x *= c[h];
+                    o[h][k].y *= c[h];
+                    o[h][k].z *= c[h];
+                    o[h][k].w *= c[h];
+                }
+        for (int r = 0; r < nr; ++r) {
+            const float2 pp = *(const float2*) pw[w][r];
+            const float pa[2] = {pp.x, pp.y};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float4 v = *(const float4*) (kt + r * kV2Ld + lo + 144 * k);
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    o[h][k].x = fmaf(pa[h], v.x, o[h][k].x);
+                    o[h][k].y = fmaf(pa[h], v.y, o[h][k].y);
+                    o[h][k].z = fmaf(pa[h], v.z, o[h][k].z);
+                    o[h][k].w = fmaf(pa[h], v.w, o[h][k].w);
+                }
+            }
+        }
+        __syncwarp();
+        if (it + 1 < ntile) {
+            v2_put_256<kV2Ring<W>>(raw, ks[(it + 1) & 1] + sr * kV2Ld, sp);
+            if (it + 2 < ntile) v2_fetch_256(raw, rb + (it + 2) * kV2Rows + sr, re, n_win, wbase, ckv, sl, sp);
+        }
+        __syncthreads();
+    }
+    float* po = part + ((size_t) (t * gN + g) * S + s) * kV2Slot;
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) *(float4*) (po + (w * 2 + h) * 512 + 4 * lane + 128 * k) = o[h][k];
+    if (lane == 0)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            po[kV2Heads * 512 + w * 2 + h] = M[h];
+            po[kV2Heads * 512 + kV2Heads + w * 2 + h] = L[h];
+        }
+}
+
+__global__ void __launch_bounds__(kV2_256_Threads, 2) sparse_v2_256_kernel(
+    const float* __restrict__ q, const uint16_t* __restrict__ win, const uint8_t* __restrict__ ckv,
+    const int* __restrict__ sel, int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
+    v2_attention_256(q, win, ckv, sel, sel_stride, ar, heads, S, scale, part);
+}
+
+// ---------------------------------------------------------------- Wave 4: Volta FP16-WMMA Split-K decode sparse attention (mode 3)
+// Flash-decoding split-K over Volta sm_70 FP16 tensor cores (nvcuda::wmma 16x16x16) with FP16 hi+lo splitting of Q and P
+// (22-bit mantissa -> FP32-grade accuracy).  Each 32-row KV tile is unpacked ONCE into shared memory (33 KB) and reused
+// for both Q*K^T and P*V.  Outputs exact kV2Slot partials merged by sparse_v2_combine_kernel.
+constexpr int kV7SkThreads = 256;
+constexpr int kV7SkBr = 32;
+constexpr int kV7SkLdQ = 520;
+constexpr int kV7SkLdS = 32;
+constexpr float kV7SkRowScale = 0.0625f;
+constexpr float kV7SkPScale = 16384.0f;
+constexpr size_t kV7SkOffQl = (size_t) 16 * kV7SkLdQ * 2;               // 16640
+constexpr size_t kV7SkOffKV = kV7SkOffQl + (size_t) 16 * kV7SkLdQ * 2;  // 33280
+constexpr size_t kV7SkOffSt = kV7SkOffKV + (size_t) kV7SkBr * kV7SkLdQ * 2; // 66560
+constexpr size_t kV7SkOffS  = kV7SkOffSt + (size_t) 4 * 16 * kV7SkLdS * 4;  // 74752
+constexpr size_t kV7SkOffPh = kV7SkOffS  + (size_t) 16 * kV7SkLdS * 4;      // 76800
+constexpr size_t kV7SkOffPl = kV7SkOffPh + (size_t) 16 * kV7SkLdS * 2;      // 77824
+constexpr size_t kV7SkSmem  = kV7SkOffPl + (size_t) 16 * kV7SkLdS * 2;      // 78848 (< 96 KB sm_70 opt-in)
+static_assert(kV7SkSmem <= 92 * 1024, "fits V100 96 KB opt-in shared memory");
+
+template <class W>
+__device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q, const W& win,
+                                                    const uint8_t* __restrict__ ckv, const int* __restrict__ sel,
+                                                    int sel_stride, const AttnRows& ar, int heads, int S_splits,
+                                                    float scale, float* __restrict__ part) {
+    pdl_wait();
+    pdl_trigger();
+#if !defined(MAYA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    namespace wm = nvcuda::wmma;
+    const int s = blockIdx.x, g = blockIdx.y, t = blockIdx.z, gN = gridDim.y;
+    int n_win, n_sel, w0;
+    v2_rows(ar, t, n_win, n_sel, w0);
+    const int total = n_win + n_sel, chunk = v2_chunk(total, S_splits);
+    const int rb = s * chunk;
+    if (rb >= total) return;
+    const int re = min(total, rb + chunk);
+
+#if defined(DS4_CUDA_CPU)   // (tests/cuda_cpu: a launch's dynamic shared memory)
+    unsigned char* const sk_smem = cuda_cpu::smem();
+#else
+    extern __shared__ __align__(32) unsigned char sk_smem[];
+#endif
+    __half* Qh = (__half*) sk_smem;
+    __half* Ql = (__half*) (sk_smem + kV7SkOffQl);
+    __half* KV = (__half*) (sk_smem + kV7SkOffKV);
+    float* S_tmp = (float*) (sk_smem + kV7SkOffSt);
+    float* S_mat = (float*) (sk_smem + kV7SkOffS);
+    __half* Ph = (__half*) (sk_smem + kV7SkOffPh);
+    __half* Pl = (__half*) (sk_smem + kV7SkOffPl);
+
+    __shared__ float qf[16], M_s[16], L_s[16], resc_s[16];
+    __shared__ int any_resc_s;
+
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int hb = g * kV2Heads;
+
+    // 0. Load & hi+lo split Q (8 warps x 2 heads = 16 heads)
+    for (int hj = 0; hj < 2; ++hj) {
+        const int hh = warp * 2 + hj;
+        const float* qr = q + ((size_t) t * heads + hb + hh) * 512;
+        float a = 0.0f;
+        for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
+        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+        const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+        const float up = ldexpf(1.0f, 12 - e);
+        for (int c = lane; c < 512; c += 32) {
+            const float v = qr[c] * up;
+            const __half hi = __float2half_rn(v);
+            Qh[hh * kV7SkLdQ + c] = hi;
+            Ql[hh * kV7SkLdQ + c] = __float2half_rn(v - __half2float(hi));
+        }
+        if (lane == 0) {
+            qf[hh] = scale / (up * kV7SkRowScale);
+            M_s[hh] = -1e30f;
+            L_s[hh] = 0.0f;
+        }
+    }
+
+    // Each of 8 warps holds 64 columns of O (4 WMMA 16x16 FP32 accumulators = 32 regs)
+    wm::fragment<wm::accumulator, 16, 16, 16, float> o[4];
+#pragma unroll
+    for (int f = 0; f < 4; ++f) wm::fill_fragment(o[f], 0.0f);
+    __syncthreads();
+
+    const auto wbase = v2_window(win, t, w0);
+    const int* sl = sel + (size_t) t * sel_stride;
+    const size_t crow = kv_row_bytes(kKvFp4, 512);
+    const int rr = tid >> 3, rp = tid & 7;   // 32 rows x 8 threads/row (64 values/thread)
+    const int wg = warp >> 2, wk = warp & 3; // Phase 1: 2 row-tiles x 4 k-slices
+
+    union H8 {
+        uint4 v;
+        __half2 h[4];
+    };
+
+    for (int r0 = rb; r0 < re; r0 += kV7SkBr) {
+        const int nr = min(kV7SkBr, re - r0);
+        // 1. Cooperative unpack of 32 KV rows into KV[32][520] (__half scaled by 2^-4)
+        {
+            const int j = r0 + rr;
+            __half* dst = KV + rr * kV7SkLdQ + rp * 64;
+            if (j >= re) {
+#pragma unroll
+                for (int u = 0; u < 8; ++u) *(uint4*) (dst + 8 * u) = make_uint4(0u, 0u, 0u, 0u);
+            } else if (j < n_win) {
+                if constexpr (kV2Ring<W>) {   // (the ring's row: 64 codes and their two scales a thread)
+                    const uint8_t* rowp = wbase.row(j);
+                    const uint32_t sc2 = *(const uint16_t*) (rowp + 512 + rp * 2);
+#pragma unroll
+                    for (int g4 = 0; g4 < 4; ++g4) {
+                        const uint4 c = *(const uint4*) (rowp + rp * 64 + g4 * 16);
+                        const float k = ue8m0_val(g4 < 2 ? sc2 & 0xffu : sc2 >> 8) * 256.0f;
+                        const float4 f[4] = {v2_fp8x4(c.x, k), v2_fp8x4(c.y, k), v2_fp8x4(c.z, k), v2_fp8x4(c.w, k)};
+#pragma unroll
+                        for (int u = 0; u < 2; ++u) {
+                            H8 out8;
+#pragma unroll
+                            for (int i = 0; i < 2; ++i) {
+                                const float4 v = f[2 * u + i];
+                                out8.h[2 * i] = __floats2half2_rn(v.x * kV7SkRowScale, v.y * kV7SkRowScale);
+                                out8.h[2 * i + 1] = __floats2half2_rn(v.z * kV7SkRowScale, v.w * kV7SkRowScale);
+                            }
+                            *(uint4*) (dst + 8 * (2 * g4 + u)) = out8.v;
+                        }
+                    }
+                } else {
+                    const uint4* src = (const uint4*) (wbase + (size_t) j * 512 + rp * 64);
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        const uint4 raw = src[u];
+                        const uint16_t* bv = (const uint16_t*) &raw;
+                        H8 out8;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            out8.h[i] = __floats2half2_rn(bf16f(bv[2 * i]) * kV7SkRowScale,
+                                                          bf16f(bv[2 * i + 1]) * kV7SkRowScale);
+                        *(uint4*) (dst + 8 * u) = out8.v;
+                    }
+                }
+            } else {
+                const uint8_t* rowp = ckv + (size_t) sl[j - n_win] * crow;
+                const uint4 c0 = *(const uint4*) (rowp + rp * 32);
+                const uint4 c1 = *(const uint4*) (rowp + rp * 32 + 16);
+                const uint32_t sc4 = *(const uint32_t*) (rowp + 256 + rp * 4);
+                const uint32_t wv[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+#pragma unroll
+                for (int grp = 0; grp < 4; ++grp) {
+                    const float ks = e4m3_value((uint8_t) ((sc4 >> (8 * grp)) & 0xffu)) * (16384.0f * kV7SkRowScale);
+#pragma unroll
+                    for (int w2 = 0; w2 < 2; ++w2) {
+                        const uint32_t word = wv[2 * grp + w2];
+                        H8 out8;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const uint32_t b = word >> (8 * i);
+                            out8.h[i] = __floats2half2_rn(e2m1_val14(b) * ks, e2m1_val14(b >> 4) * ks);
+                        }
+                        *(uint4*) (dst + 8 * (2 * grp + w2)) = out8.v;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // 2. Phase 1: S = Q * K^T on Volta FP16 Tensor Cores (4 k-slices x 2 row-tiles)
+        {
+            wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+            wm::fill_fragment(acc, 0.0f);
+            if (wg * 16 < nr) {
+#pragma unroll
+                for (int kk = 0; kk < 128; kk += 16) {
+                    const int kc = wk * 128 + kk;
+                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah, al;
+                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
+                    wm::load_matrix_sync(ah, Qh + kc, kV7SkLdQ);
+                    wm::load_matrix_sync(al, Ql + kc, kV7SkLdQ);
+                    wm::load_matrix_sync(b, KV + (wg * 16) * kV7SkLdQ + kc, kV7SkLdQ);
+                    wm::mma_sync(acc, ah, b, acc);
+                    wm::mma_sync(acc, al, b, acc);
+                }
+            }
+            wm::store_matrix_sync(S_tmp + wk * (16 * kV7SkLdS) + wg * 16, acc, kV7SkLdS, wm::mem_row_major);
+        }
+        __syncthreads();
+
+        for (int i = tid; i < 16 * kV7SkLdS; i += kV7SkThreads)
+            S_mat[i] = S_tmp[i] + S_tmp[512 + i] + S_tmp[1024 + i] + S_tmp[1536 + i];
+        if (tid == 0) any_resc_s = 0;
+        __syncthreads();
+
+        // 3. Phase 2: Online FP32 softmax + hi/lo split P (8 warps x 2 heads, 32 lanes = 32 rows)
+        for (int hj = 0; hj < 2; ++hj) {
+            const int hh = warp * 2 + hj;
+            const float sv = lane < nr ? S_mat[hh * kV7SkLdS + lane] * qf[hh] : -INFINITY;
+            float tm = sv;
+            for (int off = 16; off > 0; off >>= 1) tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, off));
+            const float m_old = M_s[hh];
+            const float m_new = fmaxf(m_old, tm);
+            const float p = lane < nr ? expf(sv - m_new) : 0.0f;
+            float psum = p;
+            for (int off = 16; off > 0; off >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, off);
+            const float pv = p * kV7SkPScale;
+            const __half phi = __float2half_rn(pv);
+            Ph[hh * kV7SkLdS + lane] = phi;
+            Pl[hh * kV7SkLdS + lane] = __float2half_rn(pv - __half2float(phi));
+            if (lane == 0) {
+                const float c = m_new > m_old ? expf(m_old - m_new) : 1.0f;
+                resc_s[hh] = c;
+                L_s[hh] = L_s[hh] * c + psum;
+                M_s[hh] = m_new;
+                if (r0 > rb && c != 1.0f) any_resc_s = 1;
+            }
+        }
+        __syncthreads();
+
+        // 4. Phase 3: Rescale O (only on tiles that raise max) + O += P * V on Volta Tensor Cores
+        if (any_resc_s != 0) {
+            float* ts = S_tmp + warp * 256;
+#pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                wm::store_matrix_sync(ts, o[f], 16, wm::mem_row_major);
+                __syncwarp();
+                for (int idx = lane; idx < 256; idx += 32) ts[idx] *= resc_s[idx >> 4];
+                __syncwarp();
+                wm::load_matrix_sync(o[f], ts, 16, wm::mem_row_major);
+            }
+        }
+        for (int rt = 0; rt < nr; rt += 16) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah, al;
+            wm::load_matrix_sync(ah, Ph + rt, kV7SkLdS);
+            wm::load_matrix_sync(al, Pl + rt, kV7SkLdS);
+#pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::row_major> b;
+                wm::load_matrix_sync(b, KV + rt * kV7SkLdQ + warp * 64 + f * 16, kV7SkLdQ);
+                wm::mma_sync(o[f], ah, b, o[f]);
+                wm::mma_sync(o[f], al, b, o[f]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 5. Epilogue: unscale and store to kV2Slot partial buffer
+    float* po = part + ((size_t) (t * gN + g) * S_splits + s) * kV2Slot;
+    const float unscale = 1.0f / (kV7SkPScale * kV7SkRowScale);
+    float* ts = S_tmp + warp * 256;
+#pragma unroll
+    for (int f = 0; f < 4; ++f) {
+        wm::store_matrix_sync(ts, o[f], 16, wm::mem_row_major);
+        __syncwarp();
+        for (int idx = lane; idx < 64; idx += 32) {
+            const int row = idx >> 2, c4 = idx & 3;
+            float4 v = ((const float4*) ts)[idx];
+            v.x *= unscale;
+            v.y *= unscale;
+            v.z *= unscale;
+            v.w *= unscale;
+            *(float4*) (po + row * 512 + warp * 64 + f * 16 + c4 * 4) = v;
+        }
+        __syncwarp();
+    }
+    if (tid < 16) {
+        po[kV2Heads * 512 + tid] = M_s[tid];
+        po[kV2Heads * 512 + kV2Heads + tid] = L_s[tid];
+    }
+#else
+    (void) q, (void) win, (void) ckv, (void) sel, (void) sel_stride, (void) ar, (void) heads, (void) S_splits,
+        (void) scale, (void) part;
+#endif
+}
+
+__global__ void __launch_bounds__(kV7SkThreads, 1) sparse_v7_splitk_kernel(
+    const float* __restrict__ q, const uint16_t* __restrict__ win, const uint8_t* __restrict__ ckv,
+    const int* __restrict__ sel, int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
+    v7_splitk_attention(q, win, ckv, sel, sel_stride, ar, heads, S, scale, part);
+}
+
+// ---------------------------------------------------------------- TLLX_LIVE_direct_ring: the three kernels above with the
+// window's rows out of the rings (V2Ring), each query's compressed rows from its own conversation's cache (one or several)
+__global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_ring_kernel(
+    const float* __restrict__ q, const RingWin win, AttnCkv c, const int* __restrict__ sel, int sel_stride,
+    AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
+    v2_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
+}
+__global__ void __launch_bounds__(kV2_256_Threads, 2) sparse_v2_256_ring_kernel(
+    const float* __restrict__ q, const RingWin win, AttnCkv c, const int* __restrict__ sel, int sel_stride,
+    AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
+    v2_attention_256(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
+}
+__global__ void __launch_bounds__(kV7SkThreads, 1) sparse_v7_splitk_ring_kernel(
+    const float* __restrict__ q, const RingWin win, AttnCkv c, const int* __restrict__ sel, int sel_stride,
+    AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
+    v7_splitk_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
 }

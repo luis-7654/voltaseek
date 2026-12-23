@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <string>
 
 namespace maya::ds4::gguf::iq {
 
@@ -28,6 +29,10 @@ constexpr int kQ8_0 = 8, kQ6_K = 14;
 /// (w3q6k, DS4_Q6K_REPACK=1) a Q6_K matrix in the repacked layout (ds4_q6k_repack.hpp): not a ggml type id - its
 /// GEMVs (mv) and FP16 rows (f16_rows) only, 210 bytes a 256 values as Q6_K; every other path refuses it
 constexpr int kQ6_KR = 114;
+/// (MAYA_DS4_IQ_REPACK=1) an IQ2_XXS / IQ1_S expert matrix in planes (ds4_iq_repack.hpp): not ggml type ids - what VRAM
+/// holds, the same bytes a block.  The routed experts' kernels with the clamped SwiGLU in one pass (gate_up, down, the
+/// light and the set forms) and f16_rows take them, nothing else does
+constexpr int kIQ2_XXSR = 116, kIQ1_SR = 119;
 
 /// The routed experts' activation between gate / up and down (Args::act, SetArgs::act):
 ///   kActSwiglu  DeepSeek's clamped SwiGLU: g = min(g, limit), u = clamp(u, -limit, limit), silu(g) u (limit 0: none)
@@ -178,6 +183,12 @@ void q6k_repack_rows_set(int rows);
 /// (w3q6k) TLLX_LIVE_q6k_repack_tail: 1 the TAIL kernel for K with 8 / 16 sub-blocks past the last 32 (K = 1280), 0 the
 /// general kernel (q6k_repack_rows rows a warp, a part step), -1 the start value (DS4_Q6K_REPACK_TAIL, default 1)
 void q6k_repack_tail_set(int value);
+/// (MAYA_DS4_IQ_REPACK) the kernels that read IQ1_S and IQ2_XXS experts in planes against those for the GGUF's blocks on
+/// GPU `dev` (s: its idle stream), bit for bit, on random experts
+bool planes_check(int dev, cudaStream_t s, std::string& err);
+/// (TLLX_LIVE_q6r_v5, q6r::v5) the plane GEMV that switch adds against the one it replaces on GPU `dev` (s: its idle
+/// stream), bit for bit; the switch itself is left as it was
+bool q6r_v5_check(int dev, cudaStream_t s, std::string& err);
 /// DS4_LIVE_TUNE: DS4_IQ_TC_RM (the prompt sets' tile rows, 1 / 2 / 4) and MAYA_IQ_MV_ROWS (the Q6_K / Q8_0 GEMVs'
 /// rows a warp, 1 / 2 / 4) between requests - 0: the start's (the environment's, else the device's default)
 void tc_rm_set(int value);

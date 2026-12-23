@@ -52,6 +52,15 @@ std::vector<Put> pack(std::vector<Want> want, const size_t (&room)[2], Size size
     return out;
 }
 
+// The plan's experts as a table, [layer x experts + expert] 1 where the room holds one.
+inline std::vector<char> marks(const std::vector<Put>& plan, size_t layers, size_t experts) {
+    std::vector<char> in(layers * experts, 0);
+    for (const Put& p : plan)
+        if (p.layer >= 0 && (size_t) p.layer < layers && p.expert >= 0 && (size_t) p.expert < experts)
+            in[(size_t) p.layer * experts + (size_t) p.expert] = 1;
+    return in;
+}
+
 // One owner, several copying threads. After end() returned, no thread touches the rooms and nothing of that filling is
 // reported any more.
 class Filler {

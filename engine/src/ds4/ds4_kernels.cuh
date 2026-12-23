@@ -14,6 +14,7 @@
 #include "maya/kernels/sampler.hpp"
 #include "ds4_logprobs.hpp"
 
+#include <string>
 #include <vector>
 
 namespace maya::ds4 {
@@ -71,6 +72,11 @@ static_assert(sizeof(Finish) == 104, "Finish must have no implicit padding bytes
 /// a packed FP4 row's bytes (Finish::pdst): len / 2 of codes, a scale byte a group (quant 2: 16 values, quant 3: 32)
 constexpr size_t fp4_row_bytes(int len, int quant) { return (size_t) len / 2 + (size_t) len / (quant == 2 ? 16 : 32); }
 void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cudaStream_t s);
+/// The finish, KV and compressor kernels cut to their vectors' length and ratio, against the general ones on GPU `dev`,
+/// bit for bit (random rows, every rounding, rope and packed form; s: its idle stream).  false (err): other bits, the
+/// general ones are used from here on, on every GPU; true with err set: the check itself could not run.  No window may
+/// run meanwhile
+bool tiers_check(int dev, cudaStream_t s, std::string& err);
 
 /// Hyper-Connections, row t of each [T][..] array: mixes[t][m] = (h_flat . fn[m]) * rsqrt(mean(h_flat^2) + eps), then
 /// pre / post / comb as hc_split_sinkhorn (comb[t][j * hc + k], j the source stream, k the destination).  Strides: mixes
@@ -127,6 +133,8 @@ struct HcMsn {
     HcFuse f;
 };
 void hc_msn(const HcMsn& a, cudaStream_t s, int T);
+/// (Wave 4, TLLX_LIVE_hc_msn=2) 256-thread wide grid dim3(T, n_mix + 1): 75 blocks on 80 SMs at T=3, L2-shared fn, bit-exact.
+void hc_msn_wide_set(bool on);
 /// Abliteration: y[t] -= scale * r (r . y[t]) for each of the T rows (r unit length, [dim]).
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s);
 /// A chunk's hc_mix: the dots of each row with the n_mix weights already in mixes (a GEMM's, rows 32 apart), times
@@ -248,6 +256,8 @@ struct Rows {
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt = kKvFp4p, bool tc = true, bool tile128 = false);
+/// (Wave 4, TLLX_LIVE_index_v7=1) Volta sm_70 FP16-WMMA tensor-core indexer for kKvFp4p (heads=32, hd=128).
+void index_v7_set(bool on);
 /// index_score_rows' keys a row each: row t's conversation's own array.  Passed by value with the launch, so the
 /// caller may fill the next layer's at once (#1743: a pinned host array uploaded with cudaMemcpyAsync and filled again
 /// for the next layer before the copy ran gave a row another layer's keys)
@@ -313,10 +323,31 @@ struct AttnRows {
 };
 /// (DS4_V7_WSYNC, live) the prompt's tensor-core attention (sparse_attn_v7_kernel) with phase 1 synchronised by warps
 void set_v7_wsync(bool on);
+/// (Wave 4, TLLX_LIVE_sparse_v2=1|2|3) 1=orig 128t FP32, 2=zero-spill 256t FP32, 3=Volta FP16-WMMA split-K tensor cores
+void sparse_v2_mode_set(int mode);
+/// (TLLX_LIVE_direct_ring) the window rows' other source: query t's out of its conversation's ring as the window left it
+/// (kKvFp8 rows, n of them, a power of two) - AttnRows::win0[t] + j is still row e of a window buffer of its own run
+/// (e < n: the ring's row (at + e) % n, positions p0 - n + e; e >= n: the window's new row e - n, in the ring already),
+/// at = p0 % n.  The first rep rows were replaced by the window's own: read from its backups bak (ext_to_ring's)
+struct RingWin {
+    const uint8_t* ring[kWin] = {};
+    const uint8_t* bak[kWin] = {};
+    int at[kWin] = {}, rep[kWin] = {};
+    int n = 0, pad_ = 0;
+};
+/// Whether sparse_attn's / sparse_attn_v2_rows' v2 kernels take T queries of `heads` heads with this scratch - what
+/// kv_rows' and kv_rows_runs' `direct` needs to know first: nothing else reads the window's rows from the rings.
+bool sparse_v2_takes(int T, int heads, const AttnScratch* scr);
+bool sparse_v2_rows_takes(int T, int heads, const AttnScratch& scr);
+/// (TLLX_LIVE_direct_ring) on GPU `dev` (s, scr: its idle stream and the windows' own scratch): the KV rows' launch without
+/// the unpacked window and sparse v2 (the mode set now) out of the rings, against the window buffer's - rings, backups and
+/// outputs, one conversation's windows and two conversations' where the scratch takes those, bit for bit
+bool direct_ring_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err);
+/// (rw: the window's rows from there, `win` unread - only where sparse_v2_takes said so)
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
-                 const Finish* fin = nullptr, bool* fin_done = nullptr, bool v2 = false);
+                 const Finish* fin = nullptr, bool* fin_done = nullptr, bool v2 = false, const RingWin* rw = nullptr);
 /// (v2, w7sparse - TLLX_LIVE_sparse_v2=1; CUDA, kKvFp4, a.gen 0, heads_per_block 0 / -1, heads % 16 == 0, T <= kWin and
 /// a scratch) one pass over the packed rows, 16 heads a block, the rows split over blocks and merged by a second
 /// launch, the splits' partials in scr's memory: the same values up to FP32 re-association (not the old path's bits).
@@ -337,7 +368,7 @@ struct AttnCkv {
 // Multiple conversation bases with the same fixed number of v2 splits as each separate run.
 bool sparse_attn_v2_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                          const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
-                         cudaStream_t s, const AttnScratch& scr);
+                         cudaStream_t s, const AttnScratch& scr, const RingWin* rw = nullptr);
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
                       cudaStream_t s, bool one, const AttnScratch* scr);
@@ -350,9 +381,11 @@ void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, c
 /// same bits; false (nothing launched) where it does not cover the case (packed / int8 finish, T > n, d % 32)
 /// (DS4_FIN_FOLD) qx: q's nq vectors (len values, qstride apart) finished by fq in the same launch, past the window's
 /// blocks (finish's code, the same bits); false (nothing launched) where fq is packed / int8
+/// (direct, TLLX_LIVE_direct_ring) the n old rows left packed - ext holds the T new ones alone; the attention reads the
+/// ring (RingWin).  Needs the backups for T > 1 and vectors of at most 512 values (false otherwise)
 bool kv_rows(uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, float* x, int T, int len, long long stride,
              const Finish& f, uint8_t* backup, cudaStream_t s, float* qx = nullptr, int nq = 0, long long qstride = 0,
-             const Finish* fq = nullptr);
+             const Finish* fq = nullptr, bool direct = false);
 void ext_to_ring(const uint16_t* ext, uint8_t* ring, int64_t p0, int n, int T, int d, cudaStream_t s,
                  uint8_t* backup = nullptr);
 
@@ -371,7 +404,8 @@ void ring_to_ext_runs(const RingRuns& r, uint16_t* ext, int n, int d, cudaStream
 void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cudaStream_t s);
 /// Fuse the three KV launches for disjoint, consecutive trunk runs. No launch
 /// on an unsupported layout. The drafter uses a different ring origin.
-bool kv_rows_runs(const RingRuns& r, int n, int d, float* x, const Finish& f, cudaStream_t s);
+/// (direct: as kv_rows')
+bool kv_rows_runs(const RingRuns& r, int n, int d, float* x, const Finish& f, cudaStream_t s, bool direct = false);
 /// (DS4_MULTI_ATTN) finish over the rows of several conversations: vector v is row v / f.vpp's, which takes the rope
 /// position pos[row] (f.pos and f.pos_step not read) and with f.dst writes to f.dst + (dst[row] f.vpp + v % f.vpp)
 /// f.dst_stride - each vector finish's own code.  No pdst, no q8 (false, nothing launched; also more than kWin rows)
@@ -579,6 +613,8 @@ void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const ui
 /// share's rows give markov_add_q8's bits for them.
 void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const int* tok, int V, int R, cudaStream_t s);
 void markov_share_q8(float* logits, const uint8_t* Hq, const uint16_t* erow, int vn, int R, cudaStream_t s);
+/// (Wave 4, TLLX_LIVE_mk_dp4a=1) Q8_0-quantized erow + Volta __dp4a path for markov_share_q8(_multi).
+void markov_dp4a_set(bool on);
 /// (TLLX_LIVE_mk_sample) batched markov_share_q8 over 1..4 conversations at once: each Q8_0 block of Hq read once.
 struct MkMultiArgs {
     float* logits[4] = {};
@@ -643,10 +679,22 @@ struct ArGroup {
     // (2: FP16 on the wire)
     unsigned* pflags = nullptr;
     int ar2 = 0;
+    int sig = 0;   // (ar2_one) the group's first signal word, from cnt + kAr2OneWord on: kAr2OneMaxBlocks a slot
 };
 constexpr int kArBlocks = 64;
 constexpr int kAr2Blocks = 64;
 constexpr int kAr2Piece = 8192;   // (float4s a piece: 128 KB of F32 rows, 64 KB on an FP16 wire)
+/// (TLLX_LIVE_ar2_one=1 .. 4) ar2_kernel's exchange of a decode window's rows - n / 4 <= kAr2OneMax float4s, FP16 on the
+/// wire - by that many blocks of 512 threads (one: one system fence, one flag out and one waited for, where ar2_kernel
+/// launches a block a 256 float4s, each with its own), 0: ar2_kernel.  Both members must launch alike: set between
+/// windows only.  The same sums; ar2_kernel's flags and sequence, so the two may follow each other.
+constexpr int kAr2OneMax = 8192, kAr2OneThreads = 512, kAr2OneMaxBlocks = 4;
+/// the counter allreduce / allreduce_post get (cnt): word 0 xfer_put's, from kAr2OneWord on the fused hc_post's signals -
+/// each group's slots their own (ArGroup::sig: a chunk's and a window's all-reduce may be under way on two streams)
+constexpr int kArCntWords = 64, kAr2OneWord = 8;
+void ar2_one_set(int blocks);
+/// ar2_one's sums against ar2_kernel's over the group's two GPUs (devs, their idle streams), plain and with hc_post
+bool ar2_one_check(const int devs[2], const cudaStream_t s[2], int blocks, std::string& err);
 /// *pairs[2i] = pairs[2i + 1] for i < n (pairs: host-mapped or device memory): table entries set in one launch
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s);
 /// A group of two with pflags (DS4_AR2): ar2_kernel, the put and the sums in one pipelined launch

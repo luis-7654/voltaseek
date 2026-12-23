@@ -1,0 +1,392 @@
+// tests/ds4_kv_cpu_test.cpp - parts of src/ds4/ds4_kernels.cu and ds4_sparse_v2.cuh themselves, run on the CPU
+// (tests/cuda_cpu), bit for bit against the kernels they replace.  No GPU, no model.
+//   fp8     every E4M3 code at every scale: the ring rows' new decode (v2_fp8x4) against ring_row_to_ext's BF16 value
+//   finish  the kernels cut to a vector's length (fin_tier) against the general one, every rounding, rope, packed rows
+//   comp    the compressor with its ratio known against the general one
+//   ring    TLLX_LIVE_direct_ring: kv_rows without the window's unpacked rows, then sparse v2 (its three modes) out of
+//           the ring, against kv_rows and the window buffer - one conversation, several, verify windows, a young ring
+//   ar2     TLLX_LIVE_ar2_one: both members' sums and fused hc_post against ar2_kernel's, on two OS threads; the two
+//           kernels in turns on the same words; small windows for 2^19 all-reduces, then a large one
+//   check   the checks the engine itself makes on its GPUs before it uses these kernels, their host parts included
+// ds4_kernels_cpu.inc: tools/ds4/cpu_test_parts.py's extract of ds4_kernels.cu
+#define DS4_CUDA_CPU 1
+#include "../src/ds4/ds4_kernels.cuh"
+#include "../src/ds4/ds4_numerics.cuh"
+#include "../src/ds4/ds4_pdl.cuh"
+#include "../src/ds4/ds4_twin_check.cuh"
+#include "../src/ds4/ds4_q6k_repack.hpp"
+#include <mma.h>
+
+#include <atomic>
+#include <chrono>
+#include <random>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+namespace maya::ds4 {
+#if defined(DS4_KERNELS_CPU_INC)
+#include DS4_KERNELS_CPU_INC
+#else
+#include "ds4_kernels_cpu.inc"
+#endif
+namespace {
+int g_fail = 0;
+void expect(bool ok, const std::string& what) {
+    if (ok) return;
+    if (++g_fail <= 20) std::printf("FAIL: %s\n", what.c_str());
+}
+template <class T>
+bool same(const std::vector<T>& a, const std::vector<T>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
+}
+std::mt19937 rng(20261223);
+template <class T>
+struct Buf {   // (16-byte aligned, as the device's allocations)
+    std::vector<uint4> v;
+    size_t n;
+    explicit Buf(size_t c = 0) : v((c * sizeof(T) + 15) / 16), n(c) {}
+    T* p() { return reinterpret_cast<T*>(v.data()); }
+    T& operator[](size_t i) { return p()[i]; }
+};
+template <class T>
+bool same(Buf<T>& a, Buf<T>& b) { return a.n == b.n && std::memcmp(a.p(), b.p(), a.n * sizeof(T)) == 0; }
+Buf<float> noise(size_t n, float amp) {
+    Buf<float> b(n);
+    std::normal_distribution<float> N(0.0f, amp);
+    for (size_t i = 0; i < n; ++i) b[i] = i % 97 == 5 ? 0.0f : i % 89 == 3 ? -0.0f : i % 211 == 7 ? 40.0f * N(rng) : N(rng);
+    return b;
+}
+
+void test_fp8() {
+    int n = 0;
+    // (a stored group's scale: 0 in a row never written, else 88 or more - finish_vec's smallest value is 2^-31, its
+    //  group's exponent then 88 - and far below 247, where the scale times 256 leaves F32)
+    for (int sc = 0; sc < 247; ++sc)
+        for (int c = 0; c < 256 && (sc == 0 || sc >= 24); ++c) {
+            if ((c & 127) == 127) continue;   // (NaN: never stored)
+            const float want = bf16f(f2bf16(e4m3_value((uint8_t) c) * ue8m0_val((uint32_t) sc)));
+            const uint32_t w = (uint32_t) c * 0x01010101u;
+            const float4 f = v2_fp8x4(w, ue8m0_val((uint32_t) sc) * 256.0f);
+            const float4 g = v2_fp8x4((uint32_t) c << 8 | 0x3cu << 16, ue8m0_val((uint32_t) sc) * 256.0f);   // (one lane alone)
+            for (float x : {f.x, f.y, f.z, f.w, g.y})
+                expect(__float_as_uint(x) == __float_as_uint(want), "fp8 code " + std::to_string(c) + " scale " + std::to_string(sc));
+            ++n;
+        }
+    std::printf("fp8: %d codes and scales\n", n);
+}
+
+struct FinCase { int len, quant, rd, inverse, vpp, dst, q8; bool norm, pack; };
+void test_finish() {
+    const FinCase cases[] = {{512, 1, 64, 0, 1, 1, 0, true, false},  {512, 1, 128, 1, 32, 0, 0, false, false},
+                             {512, 2, 64, 0, 1, 0, 0, false, true},  {128, 3, 32, 0, 1, 0, 0, true, true},
+                             {128, 3, 32, 0, 32, 0, 0, false, false}, {1280, 0, 0, 0, 1, 0, 1, true, false},
+                             {1280, 0, 0, 0, 1, 0, 0, true, false},  {512, 1, 64, 0, 1, 2, 0, true, false},
+                             {512, 1, 0, 0, 1, 0, 0, true, true},    {1024, 3, 256, 0, 2, 0, 0, true, true},
+                             {5120, 0, 0, 0, 1, 0, 1, true, false}};
+    int runs = 0;
+    for (const FinCase& c : cases) {
+        const int nv = 5, ng = c.quant == 2 ? 16 : 32;
+        Buf<float> x0 = noise((size_t) nv * c.len, 3.0f), w = noise((size_t) c.len, 1.0f), fr((size_t) std::max(1, c.rd / 2));
+        for (size_t i = 0; i < fr.n; ++i) fr[i] = std::pow(10000.0f, -(float) i / (float) fr.n);
+        struct Out { Buf<float> x; Buf<uint16_t> d; Buf<uint8_t> p; Buf<int8_t> q; Buf<float> qd; };
+        auto run = [&](int tier) {
+            Out o{x0, Buf<uint16_t>((size_t) nv * c.len), Buf<uint8_t>((size_t) nv * (c.len + c.len / 16)),
+                  Buf<int8_t>((size_t) nv * c.len), Buf<float>((size_t) nv * c.len / 32)};
+            Finish f;
+            f.w = c.norm ? w.p() : nullptr;
+            f.rd = c.rd, f.freqs = fr.p(), f.pos = 100003, f.pos_step = 7, f.inverse = c.inverse, f.vpp = c.vpp, f.quant = c.quant;
+            if (c.dst) f.dst = o.d.p(), f.dst_stride = c.len, f.dst_f16 = c.dst == 2;
+            if (c.pack) f.pdst = o.p.p(), f.pdst_stride = c.quant == 1 ? c.len + c.len / 32 : c.len / 2 + c.len / ng;
+            if (c.q8) f.q8 = o.q.p(), f.q8d = o.qd.p(), f.q8_planes = c.len % 256 == 0;
+            FinishRows r;
+            for (int t = 0; t < nv; ++t) r.pos[t] = 77 * t + 5, r.dst[t] = nv - 1 - t;
+            const auto go = [&](auto plain, auto pack, auto rows) {
+                if (c.pack) pdl_launch(pack, nv, kThreads, 0, nullptr, o.x.p(), c.len, (long long) c.len, f);
+                else if (c.vpp == 1 && !c.q8 && c.dst == 1) pdl_launch(rows, nv, kThreads, 0, nullptr, o.x.p(), c.len, (long long) c.len, f, r);
+                else pdl_launch(plain, nv, kThreads, 0, nullptr, o.x.p(), c.len, (long long) c.len, f);
+            };
+            if (tier == 2) go(finish_kernel<false, 2>, finish_kernel<true, 2>, finish_rows_kernel<2>);
+            else if (tier == 5) go(finish_kernel<false, 5>, finish_kernel<true, 5>, finish_rows_kernel<5>);
+            else go(finish_kernel<false, kFinMax>, finish_kernel<true, kFinMax>, finish_rows_kernel<kFinMax>);
+            ++runs;
+            return o;
+        };
+        Out a = run(kFinMax), b = run(fin_tier(c.len));
+        expect(same(a.x, b.x) && same(a.d, b.d) && same(a.p, b.p) && same(a.q, b.q) && same(a.qd, b.qd),
+               "finish of " + std::to_string(c.len) + " values, rounding " + std::to_string(c.quant));
+    }
+    expect(fin_tier(128) == 2 && fin_tier(512) == 2 && fin_tier(513) == 5 && fin_tier(1280) == 5 && fin_tier(1281) == kFinMax,
+           "fin_tier");
+    std::printf("finish: %d launches\n", runs);
+}
+
+template <int R>
+void comp_case(int T, int p0) {
+    const int d = 512;
+    Buf<float> kv = noise((size_t) T * d, 2.0f), sc = noise((size_t) T * d, 4.0f), w = noise((size_t) d, 1.0f);
+    Buf<float> k0 = noise((size_t) R * d, 2.0f), s0 = noise((size_t) R * d, 4.0f), k1 = k0, s1 = s0;
+    Buf<float> l0((size_t) T * d), l1((size_t) T * d);
+    pdl_launch(compress_kernel<0>, 1, 512, 0, nullptr, kv.p(), sc.p(), k0.p(), s0.p(), R, p0, T, d, w.p(), 1e-20f, l0.p());
+    pdl_launch(compress_kernel<R>, 1, 512, 0, nullptr, kv.p(), sc.p(), k1.p(), s1.p(), R, p0, T, d, w.p(), 1e-20f, l1.p());
+    expect(same(k0, k1) && same(s0, s1) && same(l0, l1), "compressor, ratio " + std::to_string(R));
+}
+void test_comp() {
+    for (int T : {1, 3, 6, 16})
+        for (int p0 : {0, 5, 1022}) comp_case<2>(T, p0), comp_case<4>(T, p0), comp_case<8>(T, p0), comp_case<16>(T, p0);
+    std::printf("comp: 96 launches\n");
+}
+
+// ---- the window's attention, one conversation's or several's
+constexpr int kN = 128, kD = 512, kHeads = 32;
+struct Conv {
+    long long p0;
+    int T;
+    Buf<uint8_t> ring, bak;
+};
+// a conversation at position p0: the ring as p0 finished rows left it
+Conv conv(long long p0, int T) {
+    const size_t rb = kv_row_bytes(kKvFp8, kD);
+    Conv c{p0, T, Buf<uint8_t>(kN * rb), Buf<uint8_t>((size_t) kWin * rb)};
+    Buf<uint16_t> ext((size_t) (kN + kWin) * kD);
+    Buf<float> fr(32);
+    for (int i = 0; i < 32; ++i) fr[(size_t) i] = std::pow(10000.0f, -(float) i / 32.0f);
+    for (long long p = std::max(0ll, p0 - kN); p < p0; p += 16) {   // (its last rows, 16 a launch)
+        const int m = (int) std::min(16ll, p0 - p);
+        Buf<float> x = noise((size_t) m * kD, 3.0f);
+        Finish f;
+        f.rd = 64, f.freqs = fr.p(), f.pos = (int) p, f.quant = 1, f.dst = ext.p() + (size_t) kN * kD, f.dst_stride = kD;
+        pdl_launch(kv_rows_kernel<kFinMax, false>, kN, kThreads, 0, nullptr, c.ring.p(), ext.p(), p, kN, kD, x.p(), kD, (long long) kD, f, m,
+                   (uint8_t*) nullptr, (float*) nullptr, 0ll, Finish());
+    }
+    return c;
+}
+int attn_case(std::vector<Conv> cs, int lo, int mode, bool backups) {
+    const size_t rb = kv_row_bytes(kKvFp8, kD), cb = kv_row_bytes(kKvFp4, kD);
+    int T = 0;
+    for (const Conv& c : cs) T += c.T;
+    const int nr = (int) cs.size(), S = 16, sel_n = 40, stride = 64;
+    std::vector<Conv> cd = cs;   // (the direct path's own rings)
+    Buf<float> x = noise((size_t) T * kD, 3.0f), xd = x, w = noise(kD, 1.0f), fr(32), q = noise((size_t) T * kHeads * kD, 0.6f), qd = q;
+    for (int i = 0; i < 32; ++i) fr[(size_t) i] = std::pow(10000.0f, -(float) i / 32.0f);
+    Buf<uint8_t> ckv((size_t) 200 * cb);
+    for (size_t i = 0; i < ckv.n; ++i) ckv[i] = (uint8_t) rng();
+    for (size_t r = 0; r < 200; ++r)
+        for (size_t i = 256; i < cb; ++i) ckv[r * cb + i] = (uint8_t) (0x28 + rng() % 24);   // (finite scales)
+    Buf<int> sel((size_t) T * stride);
+    Buf<float> sink = noise(kHeads, 1.0f);
+    AttnRows a{}, b{};
+    AttnCkv ck;
+    RingWin rw;
+    rw.n = kN;
+    Buf<uint16_t> ext((size_t) (nr * kN + T) * kD), exd((size_t) (nr * kN + T) * kD);
+    RingRuns rr, rd;
+    rr.runs = rd.runs = nr;
+    int t = 0;
+    for (int k = 0; k < nr; ++k) {
+        Conv &c = cs[(size_t) k], &e = cd[(size_t) k];
+        const int e0 = k * kN + t;
+        rr.ring[k] = c.ring.p(), rr.bak[k] = backups ? c.bak.p() : nullptr, rr.p0[k] = c.p0, rr.e0[k] = e0, rr.T[k] = c.T;
+        rd = rd, rd.ring[k] = e.ring.p(), rd.bak[k] = backups ? e.bak.p() : nullptr, rd.p0[k] = c.p0, rd.e0[k] = e0, rd.T[k] = c.T;
+        for (int i = 0; i < c.T; ++i, ++t) {
+            const int first = (int) std::max<long long>(kN - c.p0 + lo, i + 1);
+            a.win0[t] = e0 + first, b.win0[t] = first;
+            a.nwin[t] = b.nwin[t] = kN + i - first + 1;
+            a.nsel[t] = b.nsel[t] = (t * 7 + 13) % (sel_n + 1);
+            for (int s = 0; s < a.nsel[t]; ++s) sel[(size_t) t * stride + s] = (int) (rng() % 200);
+            ck.ckv[t] = ckv.p();
+            rw.ring[t] = e.ring.p(), rw.bak[t] = backups ? e.bak.p() : nullptr, rw.at[t] = (int) (c.p0 % kN), rw.rep[t] = c.T;
+        }
+    }
+    Finish f, fq;
+    f.w = w.p(), f.rd = 64, f.freqs = fr.p(), f.quant = 1, f.dst_stride = kD;
+    fq.rd = 64, fq.freqs = fr.p(), fq.vpp = kHeads, fq.quant = 1;
+    if (nr == 1) {   // (kv_rows: DS4_KV_ONE with q's rotation folded in)
+        const Conv &c = cs[0], &e = cd[0];
+        const int nq = T * kHeads;
+        f.pos = (int) c.p0, fq.pos = (int) c.p0;
+        Finish fd = f;
+        f.dst = ext.p() + (size_t) kN * kD, fd.dst = exd.p() + (size_t) kN * kD;
+        pdl_launch(kv_rows_kernel<2, false>, kN + nq, kThreads, 0, nullptr, rr.ring[0], ext.p(), c.p0, kN, kD, x.p(), kD, (long long) kD, f,
+                   T, rr.bak[0], q.p(), (long long) kD, fq);
+        pdl_launch(kv_rows_kernel<2, true>, T + nq, kThreads, 0, nullptr, rd.ring[0], exd.p(), e.p0, kN, kD, xd.p(), kD, (long long) kD, fd,
+                   T, rd.bak[0], qd.p(), (long long) kD, fq);
+        expect(same(q, qd), "kv_rows: q's rotation differs without the unpacked rows");
+    } else {
+        int most = 0;
+        for (const Conv& c : cs) most = std::max(most, c.T);
+        Finish fd = f;
+        f.dst = ext.p(), fd.dst = exd.p();
+        pdl_launch(kv_rows_runs_kernel<2, false>, dim3(kN, (unsigned) nr), kThreads, 0, nullptr, rr, kN, kD, x.p(), f);
+        pdl_launch(kv_rows_runs_kernel<2, true>, dim3((unsigned) most, (unsigned) nr), kThreads, 0, nullptr, rd, kN, kD, xd.p(), fd);
+    }
+    for (int k = 0; k < nr; ++k)
+        expect(same(cs[(size_t) k].ring, cd[(size_t) k].ring) && same(cs[(size_t) k].bak, cd[(size_t) k].bak),
+               "kv_rows: a ring or its backups differ without the unpacked rows");
+    Buf<float> p0((size_t) T * (kHeads / kV2Heads) * S * kV2Slot), p1(p0.n), o0((size_t) T * kHeads * kD), o1(o0.n);
+    const float scale = 1.0f / std::sqrt((float) kD);
+    const dim3 grid((unsigned) S, kHeads / kV2Heads, (unsigned) T);
+    const auto go = [&](auto ext_k, auto ring_k, int threads) {
+        pdl_launch(ext_k, grid, threads, 0, nullptr, q.p(), ext.p(), ck, sel.p(), stride, a, kHeads, S, scale, p0.p());
+        pdl_launch(ring_k, grid, threads, 0, nullptr, q.p(), rw, ck, sel.p(), stride, b, kHeads, S, scale, p1.p());
+    };
+    if (mode == 1) go(sparse_v2_rows_kernel, sparse_v2_ring_kernel, kV2Threads);
+    else if (mode == 2) go(sparse_v2_256_rows_kernel, sparse_v2_256_ring_kernel, kV2_256_Threads);
+    else go(sparse_v7_splitk_rows_kernel, sparse_v7_splitk_ring_kernel, kV7SkThreads);
+    pdl_launch(sparse_v2_combine_kernel<false>, dim3(kHeads, (unsigned) T), kThreads, 0, nullptr, (const float*) p0.p(), a, sink.p(), kHeads, S,
+               o0.p(), Finish());
+    pdl_launch(sparse_v2_combine_kernel<false>, dim3(kHeads, (unsigned) T), kThreads, 0, nullptr, (const float*) p1.p(), b, sink.p(), kHeads, S,
+               o1.p(), Finish());
+    bool finite = true;
+    for (size_t i = 0; i < o0.n; ++i) finite = finite && std::isfinite(o0[i]);
+    expect(finite, "the reference attention is not finite");
+    expect(same(p0, p1) && same(o0, o1), "sparse v2 mode " + std::to_string(mode) + " out of the ring, " + std::to_string(nr) +
+                                             " conversations, " + std::to_string(T) + " rows, first position " + std::to_string(cs[0].p0));
+    (void) rb;
+    return 1;
+}
+void test_ring() {
+    int n = 0;
+    for (int mode : {1, 2, 3}) {
+        for (long long p0 : {1000ll, 4096ll, 4099ll, 127ll, 128ll, 3ll, 60ll})   // (young rings too: the window starts at 0)
+            for (int T : {1, 3}) n += attn_case({conv(p0, T)}, 0, mode, T > 1);
+        n += attn_case({conv(1021, 8)}, 0, mode, true);   // (new rows on both sides of the ring's end)
+        n += attn_case({conv(777, 3)}, 700, mode, true);   // (a truncated prompt's consumer layer: rows from position 700 on)
+        n += attn_case({conv(5000, 3), conv(131, 1), conv(90, 2)}, 0, mode, true);
+        n += attn_case({conv(255, 1), conv(256, 1)}, 0, mode, false);
+    }
+    std::printf("ring: %d windows\n", n);
+}
+
+// ---- two members' all-reduce
+struct Pair {
+    static constexpr int kSlots = 4;
+    int D, Tmax;
+    Buf<float> data;
+    Buf<unsigned> flags;
+    unsigned sig[2][kArCntWords] = {};
+    size_t stride;
+    Pair(int d, int t) : D(d), Tmax(t), data((size_t) 2 * kSlots * d * t), flags((size_t) 2 * kSlots * kAr2Blocks * 16), stride((size_t) d * t) {}
+};
+struct ArOut { Buf<float> x[2], out[2]; };
+// one all-reduce of T rows; nx 0: ar2_kernel; late: member 1 starts later by that many ms
+ArOut ar_run(Pair& P, const Buf<float> (&x)[2], Buf<float>& res, Buf<float>& post, Buf<float>& comb, int T, unsigned seq, int nx, bool fuse, int late = 0) {
+    ArOut o{{x[0], x[1]}, {Buf<float>((size_t) T * 4 * P.D), Buf<float>((size_t) T * 4 * P.D)}};
+    const int n4 = T * P.D / 4, slot = (int) (seq % Pair::kSlots);
+    std::thread th[2];
+    for (int m = 0; m < 2; ++m)
+        th[m] = std::thread([&, m] {
+            if (m == 1 && late) std::this_thread::sleep_for(std::chrono::milliseconds(late));
+            HcPost hp;
+            if (fuse) hp.res = res.p(), hp.post = post.p(), hp.comb = comb.p(), hp.dim = P.D, hp.hc = 4, hp.out = o.out[m].p();
+            const int blocks = std::max(1, std::min(kAr2Blocks, (n4 + kThreads - 1) / kThreads));
+            if (nx == 0) {
+                if (fuse) raw_launch(ar2_kernel<true, true>, blocks, kThreads, 0, nullptr, o.x[m].p(), n4, P.data.p(), P.stride, P.flags.p(), m, slot, Pair::kSlots, seq, hp);
+                else raw_launch(ar2_kernel<true, false>, blocks, kThreads, 0, nullptr, o.x[m].p(), n4, P.data.p(), P.stride, P.flags.p(), m, slot, Pair::kSlots, seq, hp);
+            } else if (fuse)
+                raw_launch(ar2_one_kernel<true>, nx + (n4 + kAr2OneThreads - 1) / kAr2OneThreads, kAr2OneThreads, 0, nullptr, o.x[m].p(), n4, P.data.p(),
+                           P.stride, P.flags.p(), m, slot, Pair::kSlots, seq, nx, P.sig[m] + kAr2OneWord, hp);
+            else
+                raw_launch(ar2_one_kernel<false>, nx, kAr2OneThreads, 0, nullptr, o.x[m].p(), n4, P.data.p(), P.stride, P.flags.p(), m, slot,
+                           Pair::kSlots, seq, nx, (unsigned*) nullptr, HcPost());
+        });
+    for (auto& t : th) t.join();
+    return o;
+}
+// what the sums are, apart from any kernel
+Buf<float> ar_want(const Buf<float> (&x)[2], int n) {
+    Buf<float> w((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        float s = 0.0f;
+        for (int m = 0; m < 2; ++m) {
+            const float v = const_cast<Buf<float>&>(x[m])[(size_t) i];
+            const float h = cuda_cpu::h2f(cuda_cpu::f2h(std::fmin(std::fmax(v, -65504.0f), 65504.0f)));
+            s = m == 0 ? h : s + h;
+        }
+        w[(size_t) i] = s;
+    }
+    return w;
+}
+void test_ar2() {
+    const int D = 1280;   // (a quarter of the model's: T up to 6 of 5120 is n4 7680)
+    Pair P(D, 64);
+    unsigned seq = 0;
+    int runs = 0;
+    for (int T : {1, 4, 12, 24, 25}) {   // (25: 8000 float4s, just under kAr2OneMax)
+        const Buf<float> x[2] = {noise((size_t) T * D, 30.0f), noise((size_t) T * D, 30.0f)};
+        Buf<float> res = noise((size_t) T * 4 * D, 2.0f), post = noise((size_t) T * 8, 1.0f), comb = noise((size_t) T * 64, 1.0f);
+        const Buf<float> want = ar_want(x, T * D);
+        for (bool fuse : {false, true}) {
+            ArOut r = ar_run(P, x, res, post, comb, T, ++seq, 0, fuse);
+            expect(std::memcmp(r.x[0].p(), const_cast<Buf<float>&>(want).p(), (size_t) T * D * 4) == 0, "ar2_kernel's sums");
+            for (int nx : {1, 2, 4}) {
+                ArOut o = ar_run(P, x, res, post, comb, T, ++seq, nx, fuse);
+                expect(same(r.x[0], o.x[0]) && same(r.x[1], o.x[1]) && same(o.x[0], o.x[1]),
+                       "ar2_one's sums, " + std::to_string(T) + " rows, blocks " + std::to_string(nx));
+                expect(!fuse || (same(r.out[0], o.out[0]) && same(r.out[1], o.out[1])),
+                       "ar2_one's hc_post, " + std::to_string(T) + " rows, blocks " + std::to_string(nx));
+                ++runs;
+            }
+        }
+    }
+    // the words of blocks that stood still for more than 2^19 all-reduces: a window of all 64 blocks waits all the same
+    // (that is, but for the one word in 2^20 whose number has come round)
+    for (unsigned gap : {(1u << 19) + 1u, (3u << 18), (1u << 20) - 300u, (1u << 20) - 20u, (1u << 20) + 4u, 700000u}) {
+        Buf<float> none(16);
+        const Buf<float> big[2] = {noise((size_t) 64 * D, 30.0f), noise((size_t) 64 * D, 30.0f)};
+        for (int i = 0; i < Pair::kSlots; ++i) (void) ar_run(P, big, none, none, none, 64, ++seq, 0, false);   // (every word fresh)
+        const Buf<float> small[2] = {noise((size_t) D, 30.0f), noise((size_t) D, 30.0f)}, next[2] = {noise((size_t) 64 * D, 30.0f), noise((size_t) 64 * D, 30.0f)};
+        seq += gap;
+        for (int i = 0; i < Pair::kSlots; ++i) (void) ar_run(P, small, none, none, none, 1, ++seq, 1, false);
+        ArOut o = ar_run(P, next, none, none, none, 64, ++seq, 0, false, 30);
+        const Buf<float> want = ar_want(next, 64 * D);
+        expect(std::memcmp(o.x[0].p(), const_cast<Buf<float>&>(want).p(), (size_t) 64 * D * 4) == 0 && same(o.x[0], o.x[1]),
+               "a large window after " + std::to_string(gap) + " all-reduces of small ones read rows that were not there yet");
+        ++runs;
+    }
+    std::printf("ar2: %d windows\n", runs);
+}
+
+void test_check() {
+    std::string err;
+    const auto pass = [&](bool ok, const std::string& what) { expect(ok, what + ": " + err), err.clear(); };
+    pass(tiers_check(0, nullptr, err), "tiers_check");
+    pass(tiers_on(), "tiers_check left the general kernels on");
+    AttnScratch scr;   // (as the model allocates it: 7 queries' rows, and the partials of 8 fixed splits)
+    constexpr int kSel = 96, kHd = 512, kNh = 32, kSplits = 8;
+    Buf<uint16_t> rows((size_t) kAttnScratchT * kSel * kHd);
+    Buf<float> v2((size_t) kSplits * (kNh / kV2Heads) * kWin * kV2Slot);
+    scr.rows = rows.p(), scr.max_t = kAttnScratchT, scr.cap = kSel, scr.v2 = v2.p(), scr.v2_floats = v2.n;
+    for (int mode : {1, 2, 3}) {
+        sparse_v2_mode_set(mode);
+        pass(direct_ring_check(0, nullptr, kNh, kSel, scr, err), "direct_ring_check, mode " + std::to_string(mode));
+    }
+    const int devs[2] = {0, 1};
+    const cudaStream_t s[2] = {nullptr, nullptr};
+    for (int nx : {1, 2, 4}) pass(ar2_one_check(devs, s, nx, err), "ar2_one_check, blocks " + std::to_string(nx));
+    pass(g_ar2_one.load() == 0, "ar2_one_check left its switch on");
+    std::printf("check: the engine's own checks pass\n");
+}
+}  // namespace
+}  // namespace maya::ds4
+
+int main(int argc, char** argv) {
+    using namespace maya::ds4;
+    setenv("DS4_SPARSE_V2_SPLITS", "8", 1);   // (several conversations' windows: a fixed split count, as in production)
+    setenv("DS4_SPARSE_V2_BLOCKS", "96", 1);
+    const std::string only = argc > 1 ? argv[1] : "";
+    const auto want = [&](const char* n) { return only.empty() || only == n; };
+    if (want("fp8")) test_fp8();
+    for (unsigned seed : {1u, 2u}) {   // (two interleavings of a block's threads)
+        cuda_cpu::seed() = seed;
+        if (want("finish")) test_finish();
+        if (want("comp")) test_comp();
+        if (want("ring")) test_ring();
+        if (want("ar2")) test_ar2();
+        if (want("check")) test_check();
+    }
+    if (g_fail) return std::printf("%d failures\n", g_fail), 1;
+    std::printf("bit for bit\n");
+    return 0;
+}

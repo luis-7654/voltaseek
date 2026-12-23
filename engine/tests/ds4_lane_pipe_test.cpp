@@ -192,10 +192,12 @@ static void balance_three() {
 }
 
 static void tp_balance() {
-    for (const char* v : {"", "0", "4", "-1", "12", "2x", " 3"}) REQUIRE(lp::balance_mode(v) == 0);
+    for (const char* v : {"", "0", "16", "-1", "99", "2x", " 3"}) REQUIRE(lp::balance_mode(v) == 0);
     REQUIRE(lp::balance_mode(nullptr) == 0);
     REQUIRE(lp::balance_mode("1") == 1 && lp::balance_mode("2 \r\n") == 2 && lp::balance_mode("3") == 3);
-    for (int mode = 0; mode <= 3; ++mode) {
+    REQUIRE(lp::balance_mode("4") == 4 && lp::balance_mode("5") == 5 && lp::balance_mode("8") == 8 &&
+            lp::balance_mode("15") == 15);
+    for (int mode = 0; mode <= 15; ++mode) {
         for (bool split : {false, true}) for (bool same : {false, true}) {
             unsigned next = 61;
             int ring[64] = {};
@@ -204,8 +206,14 @@ static void tp_balance() {
                 const bool a = lp::publishes(mode, split, 0, seq, same);
                 const bool b = lp::publishes(mode, split, 1, seq, same);
                 REQUIRE(int(a) + int(b) == int(seq != 0));
+                const bool ca = lp::consumes(mode, split, 0, layer, seq);
+                const bool cb = lp::consumes(mode, split, 1, layer, seq);
+                REQUIRE(int(ca) + int(cb) == int(seq != 0));
                 if (seq) {
-                    REQUIRE(b == (split && same && (mode == 1 || mode == 3)));
+                    REQUIRE(b == (split && same && ((mode & lp::PeerPublish) != 0)));
+                    const bool want_cb = split && ((mode & lp::AltConsume) ? ((layer & 1) != 0)
+                                                                           : ((mode & lp::PeerConsume) != 0));
+                    REQUIRE(cb == want_cb);
                     REQUIRE(!ring[seq % 64]);
                     ring[seq % 64] = 2 * layer + side + 1;
                 }
@@ -224,7 +232,7 @@ static void tp_balance() {
         }
         for (int flags = 0; flags < 16; ++flags) {
             const bool enabled = lp::kv_side(mode, flags & 1, flags & 2, flags & 4, flags & 8);
-            REQUIRE(enabled == (mode >= 2 && flags == 8));
+            REQUIRE(enabled == (((mode & lp::KvSide) != 0) && flags == 8));
         }
     }
 }

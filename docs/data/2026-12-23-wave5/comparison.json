@@ -1,0 +1,37 @@
+{
+  "title": "Tokens a second, noon to evening",
+  "kind": "2x V100",
+  "subtitle": "Dec 23 \u00b7 per user \u00b7 separate test windows",
+  "before": "Production, 12:06 UTC",
+  "after": "Production, 19:15 UTC",
+  "unit": " tok/s",
+  "decimals": 1,
+  "lower_is_better": false,
+  "rows": [
+    [
+      "Solo code",
+      79.8,
+      83.47372425411662
+    ],
+    [
+      "Solo reasoning",
+      52.6,
+      57.009241732546485
+    ],
+    [
+      "Solo edits",
+      148.0,
+      152.5884419168688
+    ],
+    [
+      "Two users, each",
+      43.3,
+      44.45993295230321
+    ],
+    [
+      "Three users, each",
+      29.7,
+      31.737894842578186
+    ]
+  ]
+}

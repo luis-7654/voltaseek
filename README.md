@@ -18,33 +18,31 @@ A [Project Maya](https://github.com/mw00/project-maya) fork tuned for Volta GPUs
 Same [HPE DL380 Gen9](docs/HARDWARE.md), same DeepSeek V4.1 Flash 1214 weights (`UD-IQ1_M`).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/data/2026-12-23-v100-decode-prefill/maya-dark.svg">
-  <img src="docs/data/2026-12-23-v100-decode-prefill/maya-light.svg" width="680" alt="Maya and Voltaseek in tokens per second. Single-user code decode measured 20.4–22.7 and 79.8. Cold prefill measured 171 and 1,703.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/data/2026-12-23-wave5/maya-dark.svg">
+  <img src="docs/data/2026-12-23-wave5/maya-light.svg" width="680" alt="Maya and Voltaseek in tokens per second. Single-user code decode measured 20.4–22.7 and 83.5. Cold prefill measured 171 and 1,367.">
 </picture>
 
-[Maya 1.2.17 · Dec 15](docs/HISTORY.md#dec-15-getting-it-running) · [Voltaseek · Dec 23 (`w115`)](docs/data/2026-12-23-v100-decode-prefill/)
+[Maya 1.2.17 · Dec 15](docs/HISTORY.md#dec-15-getting-it-running) · [Voltaseek · Dec 23](docs/data/2026-12-23-wave5/)
 
 These December 2026 measurements used different workloads and routing settings.
 The early Maya build already included local CPU optimizations. Voltaseek decoded Python
-code in the solo test. The cold prompts were about 3,700 tokens for Maya and 13,280 for Voltaseek.
-The 1,703 needs `DS4_PP_AR2=2`, which rounds the prompt's all-reduce to FP16 and is **off in production**.
-Without it the same prompt was read at 1,521 tokens/s.
+code in the solo test. The cold prompts were about 3,700 tokens for Maya and 13,282 for Voltaseek.
+Both Voltaseek values use the settings production runs.
 
 ## Current speed
 
-Tokens/s per user. The new version is in production since Dec 23, 12:06 UTC.
-[Dec 21](docs/data/2026-12-21-expert-exchange/) and [Dec 23](docs/data/2026-12-23-v100-decode-prefill/) come from separate test windows.
+Tokens/s per user with production's settings since Dec 23, 19:15 UTC.
+[Dec 21](docs/data/2026-12-21-expert-exchange/) and [Dec 23](docs/data/2026-12-23-wave5/) come from separate test windows.
 
-| | Dec 21 | Dec 23 | Goal |
+| | Dec 21 | Now | Goal |
 |---|---:|---:|---:|
-| Solo code | 69.4 | **79.8** | 100 |
-| Solo reasoning | 42.4 | **52.6** | 100 |
-| Complete solo edits | 142.1 | **148.0** | 100 |
-| Two reasoning users | 30.9 | **37.2** | 45 |
-| Three users | 23.3 | **29.7** | 40–50 |
+| Solo code | 69.4 | **83.5** | 100 |
+| Solo reasoning | 42.4 | **57.0** | 100 |
+| Complete solo edits | 142.1 | **152.6** | 100 |
+| Two reasoning users | 30.9 | **38.5** | 45 |
+| Three users | 23.3 | **31.7** | 40–50 |
 
-The prompts for three users were not the same on both days. Against the same prompts
-in the same window, the new version made their rounds 7 % shorter.
+The prompts for three users were not the same on both days.
 
 The [adaptive verification results](docs/data/2026-12-21-verify-prefix/) explain how
 draft acceptance affected solo speed. The [latest GPU and CPU profile](docs/data/2026-12-21-profile-c/)

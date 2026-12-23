@@ -3,6 +3,7 @@
 // preload: candidates from layers, the plan's picks as regions of the slab) checked against the plain greedy it replaces.
 // CPU only, no model, no GPU.
 #include "../src/ds4/ds4_recode_plan.hpp"
+#include "../src/ds4/ds4_room.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -468,6 +469,76 @@ void test_hook() {
     }
 }
 
+// TLLX_LIVE_q4x_nt_gate: which entries a copy serves, and the plan's saving when the copies stay unused where they lose
+void test_gate() {
+    const rp::NtGate g(rp::GainTable::builtin());
+    for (int role : {rp::kGu, rp::kDn}) {   // (iq1x: from 3 tokens an entry on; q4x: from 7 - by the built-in times)
+        for (int nt = 1; nt <= 16; ++nt) {
+            CHECK(g(role, 2, nt) == (nt >= 3));
+            CHECK(g(role, 1, nt) == (nt >= 7));
+        }
+        CHECK(g.from(role, 2) == 3 && g.from(role, 1) == 7);
+    }
+    CHECK(!g(rp::kGu, 5, 1) && !g(rp::kGu, 5, 6) && g(rp::kGu, 5, 7));
+    CHECK(g(rp::kDn, 5, 1));   // (not in the table: as without the gate)
+    CHECK(g(rp::kGu, 0, 1) && g(rp::kGu, 9, 1) && g(7, 2, 1) && g(rp::kGu, 2, 0) && g(rp::kGu, 2, 99));   // (outside: no gate)
+    const rp::NtGate open;
+    for (int nt = 1; nt <= 16; ++nt) CHECK(open(rp::kGu, 2, nt) && open(rp::kDn, 1, nt));
+    // this box's own times: iq1x wins from 2 tokens, its down never
+    rp::GainTable t;
+    std::string err;
+    t = rp::GainTable::builtin();
+    CHECK(t.parse("gain,gu,2,1,2.0,2.5\ngain,gu,2,2,2.5,2.4\ngain,dn,2,4,3.0,3.0\n", err));
+    const rp::NtGate own(t);
+    CHECK(!own(rp::kGu, 2, 1) && own(rp::kGu, 2, 2) && own(rp::kGu, 2, 16) && own.from(rp::kDn, 2) == 0);
+    // kind 2 gate+up: -1 ns at one token, +4 after.  Gated, the entries of one token cost nothing
+    const rp::GainTable m = make_table();
+    rp::Item it;
+    it.role = rp::kGu, it.kind = 2, it.bytes = 1000, it.blocks = 1000, it.rate = 1.0;
+    rp::Params p;
+    CHECK(std::fabs(rp::score_item(m, it, hist_of({3.0, 1.0}), p).save_step_us - 0.25) < 1e-9);
+    p.gate = true;
+    CHECK(std::fabs(rp::score_item(m, it, hist_of({3.0, 1.0}), p).save_step_us - 1.0) < 1e-9);
+    CHECK(rp::score_item(m, it, hist_of({1.0}), p).save_us == 0.0);
+}
+
+// MAYA_DS4_Q4X_SKIP_ROOM: the preload's own ranking against the prompts' room's (ds4_room.hpp) on a model of this shape -
+// 43 layers of 384 experts, the 40 hottest of each in VRAM, heat falling with the rank
+void test_skip_room() {
+    constexpr int NL = 43, NE = 384, kStatic = 40;
+    Lcg r(77);
+    std::vector<std::vector<double>> heat(NL, std::vector<double>(NE));
+    std::vector<ds4_room::Want> want;
+    for (int l = 0; l < NL; ++l) {
+        double sum = 0;
+        for (int e = 0; e < NE; ++e) sum += heat[(size_t) l][(size_t) e] = std::pow(1.0 + e, -1.1) * (0.9 + 0.2 * r.u());
+        for (int e = 0; e < NE; ++e) heat[(size_t) l][(size_t) e] *= 512.0 / sum;   // (the engine's starting heat: 512 a layer)
+        for (int e = kStatic; e < NE; ++e) want.push_back({(float) heat[(size_t) l][(size_t) e], l, e});
+    }
+    const size_t room[2] = {(size_t) 370 << 20, (size_t) 370 << 20};
+    const auto plan = ds4_room::pack(want, room, [](int, int) { return (size_t) 1 << 20; });
+    CHECK(plan.size() == 370);
+    const std::vector<char> in = ds4_room::marks(plan, NL, NE);
+    CHECK((size_t) std::count(in.begin(), in.end(), 1) == plan.size());
+    for (const ds4_room::Put& p : plan) CHECK(in[(size_t) p.layer * NE + (size_t) p.expert] == 1);
+    // the 137 hottest left on the CPU: nearly all of them the room's, unless its own are left out
+    const auto preload = [&](bool skip) {
+        std::vector<std::pair<double, int>> c;
+        for (int l = 0; l < NL; ++l)
+            for (int e = kStatic; e < NE; ++e)
+                if (!skip || !in[(size_t) l * NE + (size_t) e]) c.push_back({-heat[(size_t) l][(size_t) e], l * NE + e});
+        std::sort(c.begin(), c.end());
+        c.resize(137);
+        int hidden = 0;
+        for (const auto& x : c) hidden += in[(size_t) x.second];
+        return hidden;
+    };
+    CHECK(preload(false) == 137);
+    CHECK(preload(true) == 0);
+    // out of range entries are left alone
+    CHECK(ds4_room::marks({{-1, 0, {}}, {0, 9, {}}, {2, 0, {}}, {1, 3, {}}}, 2, 4) == std::vector<char>({0, 0, 0, 0, 0, 0, 0, 1}));
+}
+
 }  // namespace
 
 int main() {
@@ -478,6 +549,8 @@ int main() {
     test_ties();
     test_csv();
     test_hook();
+    test_gate();
+    test_skip_room();
     if (g_failed) {
         std::fprintf(stderr, "ds4_recode_plan_test: %d check(s) failed\n", g_failed);
         return 1;

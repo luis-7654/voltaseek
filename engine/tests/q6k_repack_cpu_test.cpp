@@ -156,10 +156,10 @@ static void q6r_load_dec(const Job& b, int row, int kb, RSub& s) {
     const uint8_t* a = b.w + o.qa + (size_t) kb * 16;
     const uint8_t* bq = b.w + o.qb + (size_t) kb * 8;
     q6r::q6r_words(rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(bq), rd32(bq + 4), s.q);
-    const uint8_t* sc = b.w + o.sc + (size_t) kb * 2;
+    const uint8_t* sc = b.w + o.sc + q6r::sc_step(kb, o.step);
     s.s0 = (int8_t) sc[0];
     s.s1 = (int8_t) sc[1];
-    const uint8_t* d = b.w + o.d + (size_t) (kb >> 3) * 2;
+    const uint8_t* d = b.w + o.d + q6r::d_step(kb, o.step);
     s.d4 = h2f((uint16_t) (d[0] | d[1] << 8)) * 0.25f;
 }
 static float q6r_dot(const RSub& s, const int* xa, const int* xb) {
@@ -354,8 +354,8 @@ static void new_f16(const uint8_t* w, int k, int n, std::vector<uint16_t>& out) 
             const uint8_t* bq = w + o.qb + (size_t) kb * 8;
             uint32_t qw[8];
             q6r::q6r_words(rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(bq), rd32(bq + 4), qw);
-            const int sc = (int8_t) w[o.sc + (size_t) kb * 2 + (p >> 1)];
-            const uint8_t* d = w + o.d + (size_t) (kb >> 3) * 2;
+            const int sc = (int8_t) w[o.sc + q6r::sc_step(kb, o.step) + (p >> 1)];
+            const uint8_t* d = w + o.d + q6r::d_step(kb, o.step);
             const float dl = h2f((uint16_t) (d[0] | d[1] << 8)) * (float) sc;
             for (int j = 0; j < 8; ++j) {
                 const int qv = ((int) (int8_t) (uint8_t) (qw[2 * p + (j >> 2)] >> (8 * (j & 3)))) >> 2;
@@ -381,8 +381,8 @@ static bool warp_f16(const uint8_t* w, int k, int n, const std::vector<uint16_t>
             for (int p = 0; p < 4; ++p) {
                 uint32_t lo, hi;
                 q6r::f16_words(p, word[p][0], word[p][1], word[0][0], word[0][1], word[1][0], word[1][1], lo, hi);
-                const int sc = (int8_t) base[o.sc + 2 * kb + (p >> 1)];
-                const uint8_t* d = base + o.d + (kb >> 3) * 2;
+                const int sc = (int8_t) base[o.sc + q6r::sc_step(kb, o.step) + (p >> 1)];
+                const uint8_t* d = base + o.d + q6r::d_step(kb, o.step);
                 const float dl = h2f((uint16_t) (d[0] | d[1] << 8)) * (float) sc;
                 for (int j = 0; j < 8; ++j) {
                     const int value = (int) (int8_t) ((j < 4 ? lo : hi) >> (8 * (j & 3))) >> 2;
@@ -393,6 +393,36 @@ static bool warp_f16(const uint8_t* w, int k, int n, const std::vector<uint16_t>
         if (std::memcmp(&out[(size_t) r * ldd], &ref[(size_t) r * k], k * sizeof(uint16_t))) return false;
         for (int j = k; j < ldd; ++j) if (out[(size_t) r * ldd + j] != 0x5a5a) return false;
     }
+    return true;
+}
+
+// the scales and d of 8-row groups: a block's 8 rows side by side, the eight-lane kernel's step (one block of 4 rows)
+// in one run of 64 + 8 bytes; other groups as rows; every byte of a group taken once
+static bool layout_check() {
+    for (int k : {256, 768, 1280, 1792, 1536, 4096, 5120, 6144}) {
+        const int G = q6r::group_rows(k), nsb = k / 32;
+        std::vector<int> seen((size_t) G * q6r::row_bytes(k), 0);
+        for (int i = 0; i < G; ++i) {
+            const auto o = q6r::row_off(k, G, i);
+            if (o.step != (G == 8 ? 16 : 2)) return false;
+            for (int kb = 0; kb < nsb; ++kb) {
+                for (int b = 0; b < 16; ++b) ++seen[o.qa + (size_t) kb * 16 + b];
+                for (int b = 0; b < 8; ++b) ++seen[o.qb + (size_t) kb * 8 + b];
+                for (int b = 0; b < 2; ++b) ++seen[o.sc + q6r::sc_step(kb, o.step) + b];
+                if (kb % 8 == 0) for (int b = 0; b < 2; ++b) ++seen[o.d + q6r::d_step(kb, o.step) + b];
+            }
+        }
+        for (int s : seen) if (s != 1) return false;
+    }
+    for (int step = 0; step < 5; ++step)
+        for (int half = 0; half < 2; ++half)
+            for (int r = 0; r < 4; ++r)
+                for (int lane = 0; lane < 8; ++lane) {
+                    const auto o = q6r::row_off(1280, 8, half * 4 + r), z = q6r::row_off(1280, 8, half * 4);
+                    const int kb = q6r::qb8_block(step, lane), k0 = q6r::qb8_block(step, 0);
+                    if (o.sc + q6r::sc_step(kb, o.step) != z.sc + q6r::sc_step(k0, z.step) + (size_t) (r * 8 + lane) * 2) return false;
+                    if (o.d + q6r::d_step(kb, o.step) != z.d + q6r::d_step(k0, z.step) + (size_t) r * 2) return false;
+                }
     return true;
 }
 
@@ -426,6 +456,7 @@ static bool dispatch_check() {
 
 int main(int argc, char** argv) {
     if (!dispatch_check()) return 1;
+    if (!layout_check()) return std::printf("the planes' layout is not a permutation of the group's bytes\n"), 1;
     const bool full_qb = argc > 1 && std::strcmp(argv[1], "--full-qb") == 0;
     const bool full = full_qb || (argc > 1 && std::strcmp(argv[1], "--full") == 0);
     std::mt19937_64 rng(20261219);

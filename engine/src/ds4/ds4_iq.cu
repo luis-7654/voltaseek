@@ -6,6 +6,7 @@
 #include "ds4_opt15.hpp"
 #include "ds4_iq.cuh"
 #include "ds4_iq1_codes.hpp"
+#include "ds4_iq_repack.hpp"
 #include "ds4_iq_dn_pair.hpp"
 #include "ds4_par_exp.h"
 #include "ds4_pdl.cuh"
@@ -17,6 +18,13 @@
 #include "ds4_plugin.hpp"
 #else
 #define DS4_PLUGIN_HOOKS 0
+#endif
+// The kernels for experts that VRAM holds in planes (MAYA_DS4_IQ_REPACK, ds4_iq_planes.cuh): in ds4's own CUDA build and
+// the CPU's test of them (tests/cuda_cpu)
+#if defined(DS4_CUDA_CPU) || !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL) && !defined(MAYA_DS4_IQ_ONLY) && !defined(DS4_PLUGIN_SDK) && !defined(DS4_Q6_BENCH)
+#define DS4_IQ_PLANES 1
+#else
+#define DS4_IQ_PLANES 0
 #endif
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 #if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)   // (#354; maya-mm3 builds ds4_iq.cu without it)
@@ -105,6 +113,12 @@ template <> struct Ty<kQ8_0> { static constexpr int B = 34, TAB = 0, MIN = 0; };
 // sets take it too
 constexpr int kMXFP4 = 39;
 template <> struct Ty<kMXFP4> { static constexpr int B = 17, TAB = 0, MIN = 0; };
+// the two that VRAM may hold in planes (MAYA_DS4_IQ_REPACK, ds4_iq_repack.hpp): the same bytes a block, the same codebook
+static_assert(kIQ2_XXSR == iqr::kXxsR && kIQ1_SR == iqr::kIq1sR && kIQ2_XXS == iqr::kXxs && kIQ1_S == iqr::kIq1s);
+template <> struct Ty<kIQ2_XXSR> : Ty<kIQ2_XXS> {};
+template <> struct Ty<kIQ1_SR> : Ty<kIQ1_S> {};
+template <int T> constexpr bool kPlanes = iqr::packed(T);
+template <int T> constexpr int kValues = T == kIQ2_XXSR ? kIQ2_XXS : T == kIQ1_SR ? kIQ1_S : T;   // whose codebook it reads
 template <int T> constexpr int kQK = T == kMXFP4 || T == kQ8_0 || T == kIQ4_NL ? 32 : 256;   // values a block
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_s) == 82 && sizeof(block_iq3_xxs) == 98 &&
                   sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 && sizeof(block_q4_K) == 144 &&
@@ -127,11 +141,12 @@ __device__ __forceinline__ void load_tab(uint32_t* tab) {
             tab[threadIdx.x] = (uint32_t) kv[0] | (uint32_t) kv[1] << 8 | (uint32_t) kv[2] << 16 | (uint32_t) kv[3] << 24;
         }
     } else if constexpr (Ty<T>::TAB > 0) {
-        const uint32_t* src = T == kIQ2_XXS                  ? (const uint32_t*) iq2xxs_grid
-                              : T == kIQ2_XS                  ? (const uint32_t*) iq2xs_grid
-                              : T == kIQ2_S                   ? (const uint32_t*) iq2s_grid
-                              : T == kIQ3_XXS                 ? (const uint32_t*) iq3xxs_grid
-                              : T == kIQ1_S || T == kIQ1_M    ? (const uint32_t*) iq1s_grid_gpu
+        constexpr int V = kValues<T>;
+        const uint32_t* src = V == kIQ2_XXS                  ? (const uint32_t*) iq2xxs_grid
+                              : V == kIQ2_XS                  ? (const uint32_t*) iq2xs_grid
+                              : V == kIQ2_S                   ? (const uint32_t*) iq2s_grid
+                              : V == kIQ3_XXS                 ? (const uint32_t*) iq3xxs_grid
+                              : V == kIQ1_S || V == kIQ1_M    ? (const uint32_t*) iq1s_grid_gpu
                                                               : (const uint32_t*) iq3s_grid;
         for (int i = threadIdx.x; i < Ty<T>::TAB; i += blockDim.x) tab[i] = src[i];
     }
@@ -225,20 +240,57 @@ __device__ __forceinline__ void iq1_load(const uint8_t* __restrict__ row, int kb
         r.s23 = ld4(b + 52);
     }
 }
+// A row of a matrix in planes: its place in each, and the bytes from a block to the next in QS (half of it in QH, a
+// sixteenth in D; IQ2_XXS_R's Q: twice)
+struct PRow {
+    const uint8_t *q, *h, *d;
+    int block;
+};
+// where decode, deq8 and iq1_load read row `row` of a matrix of type T at m, rows of k values, rb bytes each
+template <int T>
+__device__ __forceinline__ auto row_at(const uint8_t* m, int row, size_t rb, int k) {
+    if constexpr (kPlanes<T>) {
+        const int nb = k >> 8, i = row & (iqr::kRows - 1);
+        const iqr::Place p = iqr::place(nb);
+        const uint8_t* g = m + (size_t) (row - i) * rb;
+        const int o = i * p.row;
+        return PRow{g + (T == kIQ2_XXSR ? 2 * o : o), g + iqr::qh_at(nb) + (o >> 1), g + iqr::d_at(T, nb) + (o >> 4), p.block};
+    } else {
+        return m + (size_t) row * rb;
+    }
+}
+// a sub-block's words out of the planes.  IQ1_S_R: q4 its word in QS, h the one in QH (iqr::Iq1); IQ2_XXS_R: q4 its four
+// indices, h its signs and scale
+template <int T>
+__device__ __forceinline__ void iq1_load(const PRow& w, int kb, Raw1& r) {
+    const int o = (kb >> 3) * w.block, ib = kb & 7;
+    if constexpr (T == kIQ1_SR) {
+        r.q4 = *(const uint32_t*) (w.q + o + 4 * ib);
+        r.h = *(const uint16_t*) (w.h + (o >> 1) + 2 * ib);
+    } else {
+        const uint2 v = *(const uint2*) (w.q + 2 * o + 8 * ib);
+        r.q4 = v.x;
+        r.h = v.y;
+    }
+    r.s01 = *(const uint16_t*) (w.d + (o >> 4));
+    r.s23 = 0;
+}
 // CT: IQ1_M's codes from its code table (tab: kIq1mCodes entries of two words, the persistent kernels') - the grid
 // lookup and the delta's bias in one load, the same codes
 template <int T, bool CT = false>
 __device__ __forceinline__ void iq1_decode(const Raw1& r, int kb, const uint32_t* tab, Sub& s) {
     const int ib = kb & 7;
-    if constexpr (T == kIQ1_S) {
-        const uint32_t bias = iq1_bias(r.h & 0x8000u);
+    if constexpr (kValues<T> == kIQ1_S) {
+        constexpr bool R = T == kIQ1_SR;
+        const uint32_t bias = iq1_bias(R ? iqr::iq1_neg(r.h) : r.h & 0x8000u);
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint32_t g = tab[((r.q4 >> (8 * l)) & 255u) | (((r.h >> (3 * l)) & 7u) << 8)];
+            const uint32_t g = tab[R ? iqr::iq1_index(r.q4, r.h, l)
+                                     : ((r.q4 >> (8 * l)) & 255u) | (((r.h >> (3 * l)) & 7u) << 8)];
             s.q[2 * l] = iq1c(g << 3, bias);       // values 8 l .. 8 l + 3: the low nibbles
             s.q[2 * l + 1] = iq1c(g >> 1, bias);   // 8 l + 4 .. 8 l + 7: the high ones
         }
-        s.s0 = s.s1 = 2 * (int) ((r.h >> 12) & 7u) + 1;
+        s.s0 = s.s1 = R ? (int) iqr::iq1_scale(r.h) : 2 * (int) ((r.h >> 12) & 7u) + 1;
         s.d = __half2float(__ushort_as_half((unsigned short) r.s01)) * 0.125f;
     } else {
 #pragma unroll
@@ -492,6 +544,21 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
         s.d = h2f(b + 108);
     }
 }
+// ... out of the planes: the same codes, scales and d
+template <int T, bool CT = false, bool LUT = false>
+__device__ __forceinline__ void decode(const PRow& w, int kb, const uint32_t* tab, Sub& s) {
+    Raw1 r;
+    iq1_load<T>(w, kb, r);
+    if constexpr (T == kIQ1_SR) {
+        iq1_decode<T>(r, kb, tab, s);
+    } else {
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            signed_grid<T, LUT>(tab, ((const uint2*) tab)[(r.q4 >> (8 * l)) & 255u], r.h >> (7 * l), &s.q[2 * l]);
+        s.s0 = s.s1 = 2 * (int) (r.h >> 28) + 1;
+        s.d = __half2float(__ushort_as_half((unsigned short) r.s01)) * 0.125f;
+    }
+}
 __device__ __forceinline__ float fadd_no_fma(float a, float b) {
 #if DS4_IQ_STRICT_FP
 #pragma clang fp contract(off)
@@ -618,6 +685,27 @@ __device__ __forceinline__ float sub_dot(const Sub& s, const int4& xa, const int
 }
 
 // values [8 p, 8 p + 8) of sub-block kb, as F32 (the prompt sets' tiles): ggml's dequantize_row_* values
+template <int T>
+__device__ __forceinline__ void deq8(const PRow& row, int kb, int p, const uint32_t* tab, float* w) {   // (out of planes)
+    Raw1 r;
+    iq1_load<T>(row, kb, r);
+    const float d = __half2float(__ushort_as_half((unsigned short) r.s01));
+    if constexpr (T == kIQ1_SR) {   // (deq8<kIQ1_S>'s lines)
+        const uint32_t g = tab[iqr::iq1_index(r.q4, r.h, p)];
+        const float dl = d * (float) (int) iqr::iq1_scale(r.h), dt = iqr::iq1_neg(r.h) ? -IQ1S_DELTA : IQ1S_DELTA;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) w[j] = dl * ((float) ((int) ((g >> (8 * (j & 3) + 4 * (j >> 2))) & 15u) - 1) + dt);
+    } else {   // (deq8<kIQ2_XXS>'s)
+        const uint2 g = ((const uint2*) tab)[(r.q4 >> (8 * p)) & 255u];
+        const uint32_t v = (r.h >> (7 * p)) & 127u, sg = v | ((__popc(v) & 1u) << 7);
+        const float dl = d * (float) (2 * (int) (r.h >> 28) + 1) * 0.125f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float gv = (float) ((j < 4 ? g.x >> (8 * j) : g.y >> (8 * (j - 4))) & 255u);
+            w[j] = (sg >> j) & 1u ? -(dl * gv) : dl * gv;
+        }
+    }
+}
 template <int T>
 __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, int p, const uint32_t* tab, float* w) {
     const int ib = kb & 7;
@@ -944,7 +1032,7 @@ struct Ahead {
 #define DS4_IQ_PERSIST_BUILD 1
 #endif
 template <int T, int EPI>
-constexpr bool kPersist = DS4_IQ_PERSIST_BUILD && Ty<T>::TAB * 4 >= 8192 && EPI == 0;
+constexpr bool kPersist = DS4_IQ_PERSIST_BUILD && Ty<T>::TAB * 4 >= 8192 && EPI == 0 && !kPlanes<T>;
 // IQ1_M in a persistent kernel: its codes from a table of kIq1mCodes entries (ds4_iq1_codes.hpp), built once a block
 template <int T, bool PS>
 constexpr bool kCodes = PS && T == kIQ1_M;
@@ -1018,9 +1106,14 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
                 if (row >= a.n_ff) continue;   // (a whole warp: n_ff % (8 RW) == 0)
                 const uint8_t* g = blob + a.tr[kRole0<EPI>] + (size_t) row * rb;
                 const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
-                float ag[NE], au[NE], bg[NE], bu[NE];
+                float ag[NE], au[TWO ? NE : 1], bg[PAIR ? NE : 1], bu[(PAIR && TWO) ? NE : 1];
 #pragma unroll
-                for (int i = 0; i < NE; ++i) ag[i] = au[i] = bg[i] = bu[i] = 0.0f;
+                for (int i = 0; i < NE; ++i) {
+                    ag[i] = 0.0f;
+                    if constexpr (TWO) au[i] = 0.0f;
+                    if constexpr (PAIR) bg[i] = 0.0f;
+                    if constexpr (PAIR && TWO) bu[i] = 0.0f;
+                }
                 bool odd = false;   // (PAIR: this step's sum - kb's (kb - lane) / 16 odd: the second)
                 Ahead<T, AH, CT, LUT> pg, pu;
                 if (lane < nsb) {
@@ -1033,23 +1126,44 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
                         ng.load(g, kb + LPR);
                         if constexpr (TWO) nu.load(u, kb + LPR);
                     }
-                    Sub sg, su;
-                    pg.get(g, kb, tab, sg);
-                    if constexpr (TWO) pu.get(u, kb, tab, su);
+                    // Decode gate first, run its dots, then reuse Sub registers for up (cuts 11 live regs on sm_70;
+                    // a.xq / a.xd are small enough to stay L1-resident; exact same FMA order -> bit-identical).
+                    {
+                        Sub sg;
+                        pg.get(g, kb, tab, sg);
 #pragma unroll
-                    for (int i = 0; i < NE; ++i)
-                        if (i < ne) {
-                            const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) kb * 32);
-                            const int4 xa = xp[0], xb = xp[1];
-                            const float dx = a.xd[(size_t) xr[i] * nsb + kb];
-                            if (PAIR && odd) {
-                                bg[i] = fma_no_contract(dx, sub_dot<T, EPI == 3 ? kMinU : kMinG>(sg, xa, xb), bg[i]);
-                                if constexpr (TWO) bu[i] = fma_no_contract(dx, sub_dot<T, kMinU>(su, xa, xb), bu[i]);
-                            } else {
-                                ag[i] = fma_no_contract(dx, sub_dot<T, EPI == 3 ? kMinU : kMinG>(sg, xa, xb), ag[i]);
-                                if constexpr (TWO) au[i] = fma_no_contract(dx, sub_dot<T, kMinU>(su, xa, xb), au[i]);
+                        for (int i = 0; i < NE; ++i)
+                            if (i < ne) {
+                                const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) kb * 32);
+                                const int4 xa = xp[0], xb = xp[1];
+                                const float dx = a.xd[(size_t) xr[i] * nsb + kb];
+                                const float dot = sub_dot<T, EPI == 3 ? kMinU : kMinG>(sg, xa, xb);
+                                if constexpr (PAIR) {
+                                    if (odd) bg[i] = fma_no_contract(dx, dot, bg[i]);
+                                    else ag[i] = fma_no_contract(dx, dot, ag[i]);
+                                } else {
+                                    ag[i] = fma_no_contract(dx, dot, ag[i]);
+                                }
                             }
-                        }
+                    }
+                    if constexpr (TWO) {
+                        Sub su;
+                        pu.get(u, kb, tab, su);
+#pragma unroll
+                        for (int i = 0; i < NE; ++i)
+                            if (i < ne) {
+                                const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) kb * 32);
+                                const int4 xa = xp[0], xb = xp[1];
+                                const float dx = a.xd[(size_t) xr[i] * nsb + kb];
+                                const float dot = sub_dot<T, kMinU>(su, xa, xb);
+                                if constexpr (PAIR) {
+                                    if (odd) bu[i] = fma_no_contract(dx, dot, bu[i]);
+                                    else au[i] = fma_no_contract(dx, dot, au[i]);
+                                } else {
+                                    au[i] = fma_no_contract(dx, dot, au[i]);
+                                }
+                            }
+                    }
                     pg = ng;
                     if constexpr (TWO) pu = nu;
                     if constexpr (PAIR) odd = !odd;
@@ -1162,6 +1276,10 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
     }
 }
 
+#if DS4_IQ_PLANES
+#include "ds4_iq_planes.cuh"   // (the token / window experts whose matrices are in planes)
+#endif
+
 // ---------------------------------------------------------------- the prompt path's sets
 constexpr int BM = 64, BN = 64, TM = 4, TN = 4;
 static_assert((BM / TM) * (BN / TN) == kThreads, "one output tile a thread");
@@ -1204,11 +1322,11 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
         for (int j = 0; j < TN; ++j) ag[i][j] = au[i][j] = 0.0f;
     for (int kb = 0; kb < K / 32; ++kb) {
         float w8[8];
-        deq8<T>(blob + a.tr[GATE_UP ? kRole0<EPI> : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
+        deq8<T>(row_at<T>(blob + a.tr[GATE_UP ? kRole0<EPI> : 2], c0 + tr, rb, K), kb, tq, tab, w8);
 #pragma unroll
         for (int j = 0; j < 8; ++j) wg[tq * 8 + j][tr] = w8[j];
         if (TWO) {
-            deq8<T>(blob + a.tr[1] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
+            deq8<T>(row_at<T>(blob + a.tr[1], c0 + tr, rb, K), kb, tq, tab, w8);
 #pragma unroll
             for (int j = 0; j < 8; ++j) wu[tq * 8 + j][tr] = w8[j];
         }
@@ -1337,7 +1455,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     auto stage = [&](int kb, Tiles& Tl) {
         for (int m = 0; m < (TWO ? 2 : 1); ++m) {
             float w8[8];
-            deq8<T>(blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
+            deq8<T>(row_at<T>(blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2], c0 + tr, rb, K), kb, tq, tab, w8);
             __half* dst = m == 0 ? &Tl.wg[tr][tq * 8] : &Tl.wu[tr][tq * 8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) dst[j] = __float2half_rn(w8[j]);
@@ -1441,6 +1559,8 @@ struct Jobs {
 }  // namespace
 }  // namespace maya::ds4::gguf::iq
 #include "ds4_q6k_repack.hpp"
+#include "ds4_twin_check.cuh"
+#include <array>
 namespace maya::ds4::gguf::iq {
 namespace {
 namespace q6r = maya::ds4::q6r;
@@ -1900,8 +2020,8 @@ __global__ void __launch_bounds__(kThreads) light_kernel(const SetArgs a, const 
         const int row = bx * kWarps + (threadIdx.x >> 5);
         if (row >= N) continue;   // (a warp's)
         const uint8_t* blob = a.wbase + (size_t) e * a.stride;
-        const uint8_t* w0 = blob + a.tr[GATE_UP ? kRole0<EPI> : 2] + (size_t) row * rb;
-        const uint8_t* w1 = blob + a.tr[1] + (size_t) row * rb;
+        const auto w0 = row_at<T>(blob + a.tr[GATE_UP ? kRole0<EPI> : 2], row, rb, K);
+        const auto w1 = row_at<T>(blob + a.tr[1], row, rb, K);
         const size_t q0 = (size_t) e * kLightRows;
         float a0[NE], a1[NE];
 #pragma unroll
@@ -2006,6 +2126,10 @@ bool tc_ok() {
 #endif
 }
 
+#if DS4_IQ_PLANES
+#include "ds4_iq_planes_check.cuh"
+#endif
+
 #if defined(DS4_PLUGIN_SDK)
 // (a plugin's build, tools/ds4/plugin/: the types, decoders and kernel templates above, none of the dispatch below -
 //  the plugin compiles in seconds and instantiates only its own kernels)
@@ -2045,6 +2169,18 @@ bool tc_ok() {
         case kQ8_0: F(kQ8_0); break;       \
         default: DS4_IQ_SWITCH(t, F)       \
     }
+
+// ... and those in planes (MAYA_DS4_IQ_REPACK): the clamped SwiGLU in one pass, the down, the FP16 rows
+#if !DS4_IQ_PLANES
+#define DS4_IQ_SWITCH_VRAM(t, F) DS4_IQ_SWITCH_EXP(t, F)
+#else
+#define DS4_IQ_SWITCH_VRAM(t, F)             \
+    switch (t) {                             \
+        case kIQ1_SR: F(kIQ1_SR); break;     \
+        case kIQ2_XXSR: F(kIQ2_XXSR); break; \
+        default: DS4_IQ_SWITCH_EXP(t, F)     \
+    }
+#endif
 
 // IQ1's token / window kernels: RP rows passes a block (1 or 4), AH the loads a step ahead - measured per platform
 // (ds4_gguf_test --bench-q), the defaults below; DS4_IQ_RP=1|4 and DS4_IQ_AHEAD=0|1 choose (the same sums either way)
@@ -2513,7 +2649,7 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
             return true;
         }
 #define LG_(T) launch_light<T, true>(a, *b, s)
-        DS4_IQ_SWITCH_EXP(a.tg, LG_)
+        DS4_IQ_SWITCH_VRAM(a.tg, LG_)
 #undef LG_
     } else {
         if (a.td == kMXFP4) {
@@ -2521,7 +2657,7 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
             return true;
         }
 #define LD_(T) launch_light<T, false>(a, *b, s)
-        DS4_IQ_SWITCH_EXP(a.td, LD_)
+        DS4_IQ_SWITCH_VRAM(a.td, LD_)
 #undef LD_
     }
     return true;
@@ -2786,7 +2922,7 @@ void mv_heads_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t 
 bool supported(int t) { return t != kQ6_K && t != kQ6_KR && t != kQ8_0 && block_bytes(t) > 0; }
 bool down_supported(int t) { return expert_supported(t); }
 bool expert_supported(int t) { return t == kQ6_K || t == kQ8_0 || supported(t); }   // (not kQ6_KR)
-bool mv_supported(int t) { return block_bytes(t) > 0; }
+bool mv_supported(int t) { return block_bytes(t) > 0 && !iqr::packed(t); }
 
 int block_bytes(int t) {
     switch (t) {
@@ -2794,6 +2930,8 @@ int block_bytes(int t) {
         case kQ6_KR: return Ty<kQ6_K>::B;   // (the same bytes, repacked)
         case kQ8_0: return Ty<kQ8_0>::B;
         case kIQ2_XXS: return Ty<kIQ2_XXS>::B;
+        case kIQ2_XXSR: return Ty<kIQ2_XXSR>::B;   // (the same bytes, in planes)
+        case kIQ1_SR: return Ty<kIQ1_SR>::B;
         case kIQ2_XS: return Ty<kIQ2_XS>::B;
         case kQ5_K: return Ty<kQ5_K>::B;
         case kIQ2_S: return Ty<kIQ2_S>::B;
@@ -2816,6 +2954,8 @@ const char* name(int t) {
         case kQ6_KR: return "Q6_K_R";
         case kQ8_0: return "Q8_0";
         case kIQ2_XXS: return "IQ2_XXS";
+        case kIQ2_XXSR: return "IQ2_XXS_R";
+        case kIQ1_SR: return "IQ1_S_R";
         case kIQ2_XS: return "IQ2_XS";
         case kQ5_K: return "Q5_K";
         case kIQ2_S: return "IQ2_S";
@@ -2834,6 +2974,10 @@ const char* name(int t) {
 
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (!k_whole(a.n_embd, 0, a.tg, a.tu, 0) || a.n_ff % (kWarps * kGuRW) != 0) return false;
+#if DS4_IQ_PLANES
+    if (iqr::packed(a.tg))
+        return a.act == kActSwiglu && (a.tu == 0 || a.tu == a.tg) && launch_planes<true>(a, groups, ne_max, s);
+#endif
     const dim3 grid((unsigned) (a.n_ff / (kWarps * kGuRW)), (unsigned) groups);
     if (a.act != kActSwiglu) {   // MiniMax's swigluoai: one pass, or (gate and up of different types) two
         if (a.tu == 0 || a.tu == a.tg) {
@@ -2868,6 +3012,9 @@ bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
 
 bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (a.n_ff % block_values(a.td) != 0 || a.n_embd % (kWarps * kDnRW) != 0) return false;
+#if DS4_IQ_PLANES
+    if (iqr::packed(a.td)) return launch_planes<false>(a, groups, ne_max, s);
+#endif
     const dim3 grid((unsigned) (a.n_embd / (kWarps * kDnRW)), (unsigned) groups);
 #define DN_(T) dn_ne<T>(a, grid, ne_max, s)
     DS4_IQ_SWITCH_EXP(a.td, DN_)
@@ -3392,7 +3539,7 @@ bool set_gate_up(const SetArgs& a, cudaStream_t s) {
         return true;
     }
 #define SG_(T) launch_set<T, true>(t, grid, s)
-    DS4_IQ_SWITCH_EXP(a.tg, SG_)
+    DS4_IQ_SWITCH_VRAM(a.tg, SG_)
 #undef SG_
     return true;
 }
@@ -3421,7 +3568,7 @@ bool set_down(const SetArgs& a, cudaStream_t s) {
     }
     const dim3 grid((unsigned) ((a.max_rows + BM - 1) / BM), (unsigned) (a.n_embd / BN), (unsigned) a.n_exp);
 #define SD_(T) launch_set<T, false>(t, grid, s)
-    DS4_IQ_SWITCH_EXP(a.td, SD_)
+    DS4_IQ_SWITCH_VRAM(a.td, SD_)
 #undef SD_
     return true;
 }
@@ -3444,6 +3591,21 @@ void q6k_repack_rows_set(int rows) {
 void q6k_repack_tail_set(int value) {
 #if !defined(MAYA_USE_HIP)
     q6r_tail_override.store(value, std::memory_order_relaxed);
+#endif
+}
+bool planes_check(int dev, cudaStream_t s, std::string& err) {
+#if DS4_IQ_PLANES
+    return planes_twins(dev, s, err);
+#else
+    return err = "CUDA only", false;
+#endif
+}
+bool q6r_v5_check(int dev, cudaStream_t s, std::string& err) {
+    err.clear();
+#if !defined(MAYA_USE_HIP)
+    return q6r_v5_twins(dev, s, err);
+#else
+    return err = "CUDA only", false;
 #endif
 }
 void tc_rm_set(int value) { g_tc_rm_live.store(value >= 4 ? 4 : value >= 2 ? 2 : value >= 1 ? 1 : 0); }
@@ -3536,7 +3698,7 @@ __global__ void __launch_bounds__(kThreads) f16_rows_kernel(const uint8_t* __res
          i += (long long) gridDim.x * blockDim.x) {
         const int r = (int) (i / nq), q = (int) (i % nq);
         float w8[8];
-        deq8<T>(w + (size_t) r * rb, q >> 2, q & 3, tab, w8);
+        deq8<T>(row_at<T>(w, r, rb, k), q >> 2, q & 3, tab, w8);
         union {
             uint4 v;
             uint16_t h[8];
@@ -3580,17 +3742,26 @@ bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, 
 #if !defined(MAYA_USE_HIP)
     if (type == kQ6_KR) {   // (w3q6k: whole groups of rows from w - the loader's matrices and views)
         if (((uintptr_t) w & 15) != 0 || n % q6r::group_rows(k) != 0) return false;
+        const bool by_block = q6r::d_apart(q6r::group_rows(k)) == 16;   // (STEP)
         if (q6r::f16_warp.on() && k > 0 && k <= 65535 * 1024) {
             const int threads = k % 1280 == 0 ? 160 : 128;
             const dim3 grid(n, (k / 8 + threads - 1) / threads);
-            pdl_launch(q6r_f16_warp_kernel, grid, threads, 0, s, w, k, q6r::group_rows(k), dst, ldd);
+            pdl_launch(by_block ? q6r_f16_warp_kernel<16> : q6r_f16_warp_kernel<2>, grid, threads, 0, s, w, k,
+                       q6r::group_rows(k), dst, ldd);
         } else {
-            pdl_launch(q6r_f16_rows_kernel, blocks, kThreads, 0, s, w, k, n, dst, ldd);
+            pdl_launch(by_block ? q6r_f16_rows_kernel<16> : q6r_f16_rows_kernel<2>, blocks, kThreads, 0, s, w, k, n, dst, ldd);
         }
         return cudaGetLastError() == cudaSuccess;
     }
 #endif
 #define FR_(T) pdl_launch(f16_rows_kernel<T>, blocks, kThreads, 0, s, w, k, n, dst, ldd)
+#if DS4_IQ_PLANES
+    if (iqr::packed(type)) {   // (whole groups of rows from w)
+        if (n % iqr::kRows != 0) return false;
+        DS4_IQ_SWITCH_VRAM(type, FR_)
+        return cudaGetLastError() == cudaSuccess;
+    }
+#endif
     DS4_IQ_SWITCH_MV(type, FR_)
 #undef FR_
     return cudaGetLastError() == cudaSuccess;

@@ -51,9 +51,19 @@
 #if defined(IQ_X86) && (defined(__GNUC__) || defined(__clang__))
 #define IQ_AVX2 __attribute__((target("avx2,fma")))
 #define IQ_AVX1 __attribute__((target("avx,sse4.1,ssse3")))
+// A running sum over a block that the compiler may not rearrange (where `on`).  GCC makes a tree of the chain of vector
+// additions: every product then waits for its partner, most of them on the stack - 16 registers - a fifth of the
+// instructions of iq1x's loop at four tokens, a quarter at six.  Integer sums: the same bits in any order.  E5-2680 v4,
+// the mean of 12 processes: iq1x at 4 / 5 / 6 tokens -7 / -7 / -5 %, IQ2_XS at 3 / 4 -3 / -5 %, IQ1_S the same speed;
+// iq1x at 3 tokens was 12 % slower on a core of its own, and one token leaves registers over: the compiler's order there
+#define IQ_CHAIN(on, v)                          \
+    do {                                         \
+        if constexpr (on) __asm__("" : "+x"(v)); \
+    } while (0)
 #else
 #define IQ_AVX2
 #define IQ_AVX1
+#define IQ_CHAIN(on, v) ((void) 0)
 #endif
 
 namespace maya::ds4::gguf {
@@ -632,6 +642,7 @@ IQ_AVX2 void iq_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K*
                         const __m256i d1 = _mm256_sub_epi16(_mm256_maddubs_epi16(u1, g1), s1);
                         const __m256i d2 = _mm256_sub_epi16(_mm256_maddubs_epi16(u2, g2), s2);
                         sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(_mm256_madd_epi16(d1, c1), _mm256_madd_epi16(d2, c2)));
+                        IQ_CHAIN(NT > 1, sumi[t]);
                     }
                     continue;
                 }
@@ -640,6 +651,7 @@ IQ_AVX2 void iq_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K*
                     const __m256i d1 = _mm256_maddubs_epi16(g1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) q8), s1));
                     const __m256i d2 = _mm256_maddubs_epi16(g2, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 + 32)), s2));
                     sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(_mm256_madd_epi16(d1, c1), _mm256_madd_epi16(d2, c2)));
+                    IQ_CHAIN(NT > 1, sumi[t]);
                 }
             }
             const float dx = h2f(dh);
@@ -769,6 +781,7 @@ IQ_AVX2 void q4_wide_rows(const uint8_t* w, size_t rb, int nb, const block_q8_K*
                     for (int t = 0; t < NT; ++t) {
                         const __m256i d = _mm256_maddubs_epi16(buf[k].q[t], v);
                         sumi[t] = _mm256_add_epi32(sumi[t], _mm256_madd_epi16(d, c));
+                        IQ_CHAIN(NT > 1, sumi[t]);
                     }
                 }
             }
@@ -861,6 +874,7 @@ IQ_AVX2 void q4_fast_rows(const uint8_t* w, size_t rb, int nb, const block_q8_K*
                         const __m256i q = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + j * 32));
                         const __m256i d = _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(v, q));
                         sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(d, c));
+                        IQ_CHAIN(NT > 1, sum[t]);
                     }
                 }
             }
@@ -906,6 +920,7 @@ IQ_AVX2 void q4x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K
                     const __m256i d1 = _mm256_sub_epi16(_mm256_maddubs_epi16(u1, v1), s1);
                     const __m256i d2 = _mm256_sub_epi16(_mm256_maddubs_epi16(u2, v2), s2);
                     sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(_mm256_madd_epi16(d1, c1), _mm256_madd_epi16(d2, c2)));
+                    IQ_CHAIN(NT > 1, sumi[t]);
                 }
             }
             uint16_t dh;
@@ -1070,6 +1085,7 @@ IQ_AVX2 void q4x16_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8
                     const __m256i d1 = _mm256_maddubs_epi16(_mm256_abs_epi8(q1), _mm256_sign_epi8(v1, q1));
                     const __m256i d2 = _mm256_maddubs_epi16(_mm256_abs_epi8(q2), _mm256_sign_epi8(v2, q2));
                     sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(_mm256_madd_epi16(d1, c1), _mm256_madd_epi16(d2, c2)));
+                    IQ_CHAIN(NT > 1, sumi[t]);
                 }
             }
             uint16_t dh;
@@ -1370,6 +1386,7 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
                         const __m256i d1 = _mm256_maddubs_epi16(c1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) q8), g1));
                         const __m256i d2 = _mm256_maddubs_epi16(c2, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 + 32)), g2));
                         sumi[t] = _mm256_add_epi16(sumi[t], _mm256_add_epi16(d1, d2));
+                        IQ_CHAIN(NT > 1, sumi[t]);
                     }
                 }
                 const float dx = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) x[i].d)));   // (_cvtsh_ss: not in MSVC)
@@ -1509,6 +1526,7 @@ IQ_F16C void iq1x_rows_core(const uint8_t* w, size_t rb, int nb, const block_q8_
                                                      : buf[i * 8 + k].q[t];
                             const __m256i dot = _mm256_maddubs_epi16(scale, _mm256_sign_epi8(q, g));
                             pairs[t] = _mm256_add_epi16(pairs[t], dot);
+                            IQ_CHAIN(NT > 3, pairs[t]);
                         }
                     }
                 }
@@ -1629,6 +1647,7 @@ IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* cons
                     for (int t = 0; t < NT; ++t) {
                         const auto v = _mm256_sign_epi8(a[i].q[c][t], g[k]);
                         sums[t] = _mm256_add_epi16(sums[t], _mm256_maddubs_epi16(s, v));
+                        IQ_CHAIN(NT > 1, sums[t]);
                     }
                 }
             }
@@ -2198,6 +2217,7 @@ IQ_AVX2 void iq2xs_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8
                         const __m256i d1 = _mm256_maddubs_epi16(q2_1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 +  0)), sg1));
                         const __m256i d2 = _mm256_maddubs_epi16(q2_2, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 + 32)), sg2));
                         sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(_mm256_madd_epi16(d1, sc1), _mm256_madd_epi16(d2, sc2)));
+                        IQ_CHAIN(NT > 1, sumi[t]);
                     }
                 }
                 {
@@ -2214,6 +2234,7 @@ IQ_AVX2 void iq2xs_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8
                         const __m256i d3 = _mm256_maddubs_epi16(q2_3, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 +  0)), sg3));
                         const __m256i d4 = _mm256_maddubs_epi16(q2_4, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 + 32)), sg4));
                         sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(_mm256_madd_epi16(d3, sc3), _mm256_madd_epi16(d4, sc4)));
+                        IQ_CHAIN(NT > 1, sumi[t]);
                     }
                 }
             }

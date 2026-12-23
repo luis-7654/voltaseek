@@ -1,0 +1,10 @@
+{
+  "solo_code": 83.47,
+  "solo_reasoning": 57.01,
+  "edits": 152.59,
+  "two_reasoning": 38.5,
+  "two": 44.46,
+  "three": 31.74,
+  "prefill_13k": 1367.32,
+  "prefill_99k": 1385.4
+}

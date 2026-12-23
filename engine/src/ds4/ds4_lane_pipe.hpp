@@ -11,20 +11,35 @@
 namespace ds4_lane_pipe {
 
 // TLLX_LIVE_tp_balance, also DS4_TP_BALANCE for standalone parity checks.
-enum BalanceBits { PeerPublish = 1, KvSide = 2 };
+// Bit 1: PeerPublish (GPU 1 publishes routing requests).
+// Bit 2: KvSide (GPU 0 KV chain on st2).
+// Bit 4: PeerConsume (GPU 1 consumes CPU-lane answers in win_combine, off GPU 0's slower PCIe link).
+// Bit 8: AltConsume (even layers consume on GPU 0, odd layers on GPU 1).
+enum BalanceBits { PeerPublish = 1, KvSide = 2, PeerConsume = 4, AltConsume = 8 };
 
 inline int balance_mode(const char* v) {
-    if (!v || *v < '0' || *v > '3') return 0;
-    const int mode = *v++ - '0';
+    if (!v || *v < '0' || *v > '9') return 0;
+    int mode = 0;
+    while (*v >= '0' && *v <= '9') {
+        mode = mode * 10 + (*v++ - '0');
+        if (mode > 15) return 0;
+    }
     for (; *v; ++v)
         if (*v != ' ' && *v != '\t' && *v != '\r' && *v != '\n') return 0;
     return mode;
 }
 
 // Both workers choose from the same layer metadata. Only the producer moves.
-// The consumer still adds the CPU result once, before the TP reduction.
 inline bool publishes(int mode, bool split, int rank, unsigned seq, bool same_prior) {
     return seq != 0 && rank == (split && (mode & PeerPublish) && same_prior ? 1 : 0);
+}
+
+// Which TP2 rank waits for and adds the CPU-lane answer before the MoE all-reduce.
+inline bool consumes(int mode, bool split, int rank, int layer, unsigned seq) {
+    if (seq == 0) return false;
+    if (split && (mode & AltConsume)) return rank == (layer & 1);
+    if (split && (mode & PeerConsume)) return rank == 1;
+    return rank == 0;
 }
 
 inline bool kv_side(int mode, int rank, bool multi_run, bool folded_q, bool scratch_free) {
