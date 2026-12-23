@@ -26,24 +26,25 @@ Same [HPE DL380 Gen9](docs/HARDWARE.md), same DeepSeek V4.1 Flash 1214 weights (
 
 These December 2026 measurements used different workloads and routing settings.
 The early Maya build already included local CPU optimizations. Voltaseek decoded Python
-code (`code*`, 100% bit-exact) in the solo test and a fresh 13,280-token prompt (`lang`,
-client `read_ms` with `DS4_PP_AR2=2`; `1,521 tok/s` with FP32 chunk AR, `1,762 tok/s` engine wall)
-for cold prefill (Maya measured ~3,700 tokens).
+code in the solo test. The cold prompts were about 3,700 tokens for Maya and 13,280 for Voltaseek.
+The 1,703 needs `DS4_PP_AR2=2`, which rounds the prompt's all-reduce to FP16 and is **off in production**.
+Without it the same prompt was read at 1,521 tokens/s.
 
 ## Current speed
 
-Tokens/s **per user** on `dl380` (2× Tesla V100-PCIE-16GB). Dec 21 column is [expert exchange](docs/data/2026-12-21-expert-exchange/); Dec 23 column is [window `w115`](docs/data/2026-12-23-v100-decode-prefill/) on PR #85 (stacked on #84, all decode rows 100% bit-exact, new switches off by default until deployed).
+Tokens/s per user. The new version is in production since Dec 23, 12:06 UTC.
+[Dec 21](docs/data/2026-12-21-expert-exchange/) and [Dec 23](docs/data/2026-12-23-v100-decode-prefill/) come from separate test windows.
 
-| | Dec 21 | Dec 23 (`w115`) | Goal |
+| | Dec 21 | Dec 23 | Goal |
 |---|---:|---:|---:|
 | Solo code | 69.4 | **79.8** | 100 |
-| Solo reasoning (`think*`) | 42.4 | **52.6** | 100 |
+| Solo reasoning | 42.4 | **52.6** | 100 |
 | Complete solo edits | 142.1 | **148.0** | 100 |
-| Two users (`p2`, per user / sum) | 30.9 | **43.3** (`86.5` sum) | 45 |
-| Three users (`t3`, per user / sum) | 23.3 | **29.7–31.0** (`89.1–92.9` sum) | 40–50 |
-| Cold 13.3K prefill (client `read_ms`) | 1,144* | **1,521** / **1,703** (`DS4_PP_AR2=2`) | — |
+| Two reasoning users | 30.9 | **37.2** | 45 |
+| Three users | 23.3 | **29.7** | 40–50 |
 
-*\*Dec 21 cold prefill measured a 2,510-token prompt ([Dec 21 morning](docs/data/2026-12-21-q6k-production/)).*
+The prompts for three users were not the same on both days. Against the same prompts
+in the same window, the new version made their rounds 7 % shorter.
 
 The [adaptive verification results](docs/data/2026-12-21-verify-prefix/) explain how
 draft acceptance affected solo speed. The [latest GPU and CPU profile](docs/data/2026-12-21-profile-c/)

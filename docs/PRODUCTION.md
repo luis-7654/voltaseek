@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **22 December 2026, after the rollout of 9083518 (05:49 UTC)**, and how to build the engine binary. Keys,
+What the production box runs, read on **23 December 2026, after the rollout of 7a99e61 (12:06 UTC)**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -17,14 +17,14 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:main-90835189b206`, image ID `sha256:8872cec129abb1b1741daf703e448cd263771ad8e473671a04b231e42cfcde2e`. The same image as `conf-dbc72dbeccab`. |
-| Binary | `/opt/maya/build/maya-ds4`, SHA256 `a90fd5ce2848fd69fc019351a8452a6856042b825c2c75429753d4ed6f7c8a6b`, build ID `ee53614-sf3` |
-| Source | [9083518](https://github.com/luis-7654/voltaseek/commit/90835189b2060085903b5a8da3545bafe602b6b0) has the same engine sources as the production build of [dbc72db](https://github.com/luis-7654/voltaseek/pull/77). |
+| Image | `tllx-ds4-bridge:main-7a99e61ece78`, image ID `sha256:86688e7384a9462fe8879e06acb07760a8d35fded6175e22d7789f9ab70d6524`. The same image as `wave3-4de327758cba`. |
+| Binary | `/opt/maya/build/maya-ds4`, SHA256 `db632718f7e0467cda1c8146b5cfbe1b6461b5129b4f3745648032e948ebb675`, build ID `ee53614-sf3` |
+| Source | [7a99e61](https://github.com/luis-7654/voltaseek/commit/7a99e61ece786d9d40201aad2385d13c6528798a) has the same engine sources as [4de3277](https://github.com/luis-7654/voltaseek/pull/85), which the `prod-sm70` workflow built. |
 | Concurrent slots | Three in the engine, bridge, readiness check, backend and Console worker. The launch file is mounted read-only. |
-| Container cpuset | `0-12,14-26,28-40,42-54` (52 logical CPUs; 13, 27, 41, 55 stay free for the host's ZFS ARC threads) |
+| Container cpuset | `0-12,14-26,28-35,42-49` (42 logical CPUs) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
-| Command line | `maya-ds4 --serve --pack /data/UD-IQ1_M/maya-ds4 --gpus 0,1 --tp 2 --cpu-threads 38 --mmap-experts off --dspark on --dspark-conf 0.30 --vision on --max-context 262144 --parallel 3 --serve --layer-split auto --profile-readonly` (started by the image's `serve.py`). Without `--no-expert-cache` since 21 Dec, 23:16 UTC. |
-| CPU priority | `cpu_shares: 262144` in Compose since 21 Dec, 22:24 UTC. The other containers keep the default weight and share 40 of the 52 CPUs. |
+| Command line | `maya-ds4 --serve --pack /data/UD-IQ1_M/maya-ds4 --gpus 0,1 --tp 2 --cpu-threads 38 --mmap-experts off --dspark on --dspark-conf 0.30 --vision on --max-context 262144 --parallel 3 --serve --layer-split auto --profile-readonly --reserve-mib 256` (started by the image's `serve.py`). Without `--no-expert-cache` since 21 Dec, 23:16 UTC. |
+| CPU priority | `cpu_shares: 262144` in Compose since 21 Dec, 22:24 UTC. The other containers keep the default weight. |
 | Expert pages | The least used experts lie in the slow memory range, physical 66–82 GB on node 0 and 146–162 GB on node 1. [Why and how](data/2026-12-21-expert-exchange/#the-slow-part-of-the-memory). Repeat after every restart of the host. |
 | Model | unsloth DeepSeek-V4.1-Flash `UD-IQ1_M` GGUF, packed for maya-ds4 (`tools/ds4/pack_gguf.py`), Engram table mounted read-only |
 
@@ -99,7 +99,7 @@ DS4_SOLO_STATS=1
 DS4_SPARSE_V2_SPLITS=16
 DS4_SPEC_Q=0.98
 DS4_STREAM_WIN=0
-DS4_TP_SHARES=3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3
+DS4_TP_SHARES=3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:3,6:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3:6,3
 DS4_XW_CHECK=0
 DS4_X_EARLY=0
 DS4_YOCO_MIN=256
@@ -118,13 +118,14 @@ MAYA_DS4_FLY_MIN_P=0.02
 MAYA_DS4_FLY_NO_REPEAT=1
 MAYA_DS4_FLY_TOPK=8
 MAYA_DS4_FLY_WINDOW=1
-MAYA_DS4_GRAPHS=1
+MAYA_DS4_GPU_NEAR=7
+MAYA_DS4_GRAPHS=0
 MAYA_DS4_GRAPHS_WINS=8
 MAYA_DS4_IQ1_PF=1
 MAYA_DS4_IQ2_FAST=1
 MAYA_DS4_IQ2_SELECTIVE=1
 MAYA_DS4_LANE_LPT=1
-MAYA_DS4_LANE_PIPE_GRAPHS=1
+MAYA_DS4_LANE_PIPE_GRAPHS=0
 MAYA_DS4_LANE_WAVE=1
 MAYA_DS4_LANE_XQ=1
 MAYA_DS4_MULTI_STATS=1
@@ -164,7 +165,7 @@ MAYA_LOOP_GUARD_PARALLEL=1
 MAYA_REUSE_CHECK=1
 MAYA_SAVINGS_PATH=off
 MAYA_UPDATE_CHECK=0
-MAYA_VRAM_LATE_MB=128
+MAYA_VRAM_LATE_MB=64
 TLLX_BRIDGE_FAULT_RECOVER_S=30
 TLLX_BRIDGE_SLOTS=3
 TLLX_PREWARM=1
@@ -173,7 +174,7 @@ TLLX_PREWARM=1
 ### Live-tune file
 
 `DS4_LIVE_TUNE` is read between requests. These are its active entries on
-21 December. The [Q6_K_R comparison](data/2026-12-21-q6k-production/) used FLy 0 for
+23 December. The [Q6_K_R comparison](data/2026-12-21-q6k-production/) used FLy 0 for
 the greedy response checks and the production value of 1 for timing.
 
 ```sh
@@ -254,6 +255,20 @@ TLLX_LIVE_skip_auto=60
 TLLX_LIVE_skip_join=1
 TLLX_LIVE_skip_size=1
 MAYA_DS4_VERIFY_CONF=1
+TLLX_LIVE_one_stream=2
+TLLX_LIVE_room_cache=1
+TLLX_LIVE_solo_eager=1
+TLLX_LIVE_rows_few=1
+TLLX_LIVE_q8k_fast=1
+DS4_AR_POST=1
+DS4_KV_ONE=1
+DS4_FIN_FOLD=1
+TLLX_LIVE_combine_vec=1
+TLLX_LIVE_eg_early=1
+TLLX_LIVE_mk_sample=1
+TLLX_LIVE_hc_msn=1
+TLLX_LIVE_router_fast=2
+DS4_PP_AR_POST=1
 ```
 
 The eight entries before `MAYA_DS4_SOLO_COPY` select [configuration C](data/2026-12-21-verify-prefix/).
@@ -273,6 +288,17 @@ without a restart.
 
 After the [Dec 21 comparison](data/2026-12-21-q6k-production/), production runs with both Q6_K_R switches enabled.
 Set either live key to `0` to restore its original path. Full DSpark and the cache identity are unchanged.
+
+The entries from `TLLX_LIVE_rows_few` to `DS4_PP_AR_POST` are on since 23 December, 12:06 UTC
+([measurements](data/2026-12-23-v100-decode-prefill/)). All of them give the same bits as before; removing a line turns
+it off without a restart. `DS4_PP_AR2=2` is **off**: it reads long prompts about 14 % faster, but rounds the prompt's
+all-reduce to FP16, so it waits for the owner's word.
+
+The same rollout moved experts between the cards (`DS4_TP_SHARES`), cut the VRAM reserve (`--reserve-mib 256`,
+`MAYA_VRAM_LATE_MB=64`) and turned the unused CUDA graphs off. After a 13,000-token prompt 445 MiB were free on GPU 0
+and 195 MiB on GPU 1. **The planned check with a 100,000-token prompt beside two other users was skipped** to open
+sooner. The way back is `main-93773d24f85d` with the Compose, launch, lifecycle and live-tune files in
+`/root/ds4-backup-w116-rollout-261223`.
 
 Live since 19 Dec 2026 (see [the windows' results](results/2026-12-19-claude24/README.md)):
 `TLLX_LIVE_index_tile128=1` (indexer −0.19 ms a step) and `TLLX_LIVE_n8_hc=1` (combine −0.27 ms a step) since 15:40 UTC,
