@@ -18,27 +18,32 @@ A [Project Maya](https://github.com/mw00/project-maya) fork tuned for Volta GPUs
 Same [HPE DL380 Gen9](docs/HARDWARE.md), same DeepSeek V4.1 Flash 1214 weights (`UD-IQ1_M`).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/data/2026-12-21-q6k-production/maya-dark.svg">
-  <img src="docs/data/2026-12-21-q6k-production/maya-light.svg" width="680" alt="Maya and Voltaseek in tokens per second. Single-user decode measured 20.4–22.7 and 62.7. Cold prefill measured 171 and 1,144.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/data/2026-12-23-v100-decode-prefill/maya-dark.svg">
+  <img src="docs/data/2026-12-23-v100-decode-prefill/maya-light.svg" width="680" alt="Maya and Voltaseek in tokens per second. Single-user code decode measured 20.4–22.7 and 79.8. Cold prefill measured 171 and 1,703.">
 </picture>
 
-[Maya 1.2.17 · Dec 15](docs/HISTORY.md#dec-15-getting-it-running) · [Voltaseek · Dec 21 morning](docs/data/2026-12-21-q6k-production/)
+[Maya 1.2.17 · Dec 15](docs/HISTORY.md#dec-15-getting-it-running) · [Voltaseek · Dec 23 (`w115`)](docs/data/2026-12-23-v100-decode-prefill/)
 
 These December 2026 measurements used different workloads and routing settings.
 The early Maya build already included local CPU optimizations. Voltaseek decoded Python
-code in the solo test. The cold prompts were about 3,700 tokens for Maya and 2,510 for Voltaseek.
+code (`code*`, 100% bit-exact) in the solo test and a fresh 13,280-token prompt (`lang`,
+client `read_ms` with `DS4_PP_AR2=2`; `1,521 tok/s` with FP32 chunk AR, `1,762 tok/s` engine wall)
+for cold prefill (Maya measured ~3,700 tokens).
 
 ## Current speed
 
-Production since Dec 21, 23:16 UTC. Tokens/s per user on the [same prompts](docs/data/2026-12-21-expert-exchange/) as the version before.
+Tokens/s **per user** on `dl380` (2× Tesla V100-PCIE-16GB). Dec 21 column is [expert exchange](docs/data/2026-12-21-expert-exchange/); Dec 23 column is [window `w115`](docs/data/2026-12-23-v100-decode-prefill/) on PR #85 (stacked on #84, all decode rows 100% bit-exact, new switches off by default until deployed).
 
-| | Before | Now | Goal |
+| | Dec 21 | Dec 23 (`w115`) | Goal |
 |---|---:|---:|---:|
-| Solo code | 64.9 | **69.4** | 100 |
-| Solo reasoning | 41.8 | **42.4** | 100 |
-| Complete solo edits | 92.9 | **142.1** | 100 |
-| Two reasoning users | 27.9 | **30.9** | 45 |
-| Three users | 21.9 | **23.3** | 40–50 |
+| Solo code | 69.4 | **79.8** | 100 |
+| Solo reasoning (`think*`) | 42.4 | **52.6** | 100 |
+| Complete solo edits | 142.1 | **148.0** | 100 |
+| Two users (`p2`, per user / sum) | 30.9 | **43.3** (`86.5` sum) | 45 |
+| Three users (`t3`, per user / sum) | 23.3 | **29.7–31.0** (`89.1–92.9` sum) | 40–50 |
+| Cold 13.3K prefill (client `read_ms`) | 1,144* | **1,521** / **1,703** (`DS4_PP_AR2=2`) | — |
+
+*\*Dec 21 cold prefill measured a 2,510-token prompt ([Dec 21 morning](docs/data/2026-12-21-q6k-production/)).*
 
 The [adaptive verification results](docs/data/2026-12-21-verify-prefix/) explain how
 draft acceptance affected solo speed. The [latest GPU and CPU profile](docs/data/2026-12-21-profile-c/)
