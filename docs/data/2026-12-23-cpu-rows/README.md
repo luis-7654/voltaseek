@@ -62,6 +62,19 @@ quantizer, `+one` the new rows.
 28.9 to 31.1 ns with the old rows and from 25.0 to 25.3 ns with a prototype of the new ones; IQ1_S from 22.1 to 23.3 ns
 (core alone, workbench kernels, two runs).
 
+**A waiting neighbour costs almost as much as a working one.** Best time a block of each run, median over the runs, one
+token, workbench kernels ([rows/neighbour.txt](rows/neighbour.txt)):
+
+| Rows | Other thread asleep | It spins, polling with `PAUSE` | It computes |
+|---|---:|---:|---:|
+| IQ1_S, today | 19.9 ns | 32.5 ns | 38.6 ns |
+| IQ2_XXS, today | 26.1 ns | 41.6 ns | 45.4 ns |
+| IQ2_XXS, new form | 22.8 ns | 35.6 ns | 40.1 ns |
+
+More `PAUSE`s between two looks (`TLLX_LIVE_lane_pause`) change nothing. Broadwell probably splits its load buffer and
+reorder buffer for as long as both threads are awake. Letting the lane's idle siblings sleep still gains little: the queue
+model, refitted with this factor (error 2.2–2.9 %), gives −0.8 % lane time, and −14.7 instead of −12.3 % with `lane_tail`.
+
 ## Launch threads
 
 The lane's workers are pinned and spin between calls, so their CPUs never look idle. The thread that launches on a GPU may
