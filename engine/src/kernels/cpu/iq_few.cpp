@@ -26,11 +26,13 @@
 #if defined(__GNUC__) || defined(__clang__)
 #define FEW_ATTR __attribute__((target("avx2,fma,f16c")))
 #define FEW_FI inline __attribute__((always_inline, target("avx2,fma,f16c")))
+#define FEW_INLINE __attribute__((always_inline, target("avx2,fma,f16c")))   // (a lambda)
 #define FEW_UNROLL(n) _Pragma(FEW_STR(GCC unroll n))
 #define FEW_STR(x) #x
 #else
 #define FEW_ATTR
 #define FEW_FI __forceinline
+#define FEW_INLINE
 #define FEW_UNROLL(n)
 #endif
 
@@ -217,9 +219,7 @@ FEW_ATTR void iq1s(const uint8_t* w, size_t rb, int nb, const block_q8_K* const*
             for (int t = 0; t < NT; ++t)
                 for (int k = 0; k < 4; ++k) m[t][k] = _mm256_setzero_si256();
             uint64_t h = 0;
-            const int ne = nb - i4 < 4 ? nb - i4 : 4;
-            for (int k = 0; k < ne; ++k) {
-                const int i = i4 + k;
+            const auto block = [&](int i, int k) FEW_INLINE {
                 const __m256i v = load(x[i].qs);
                 const __m256i q = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) x[i].qh)), twice);
                 store(even[i], _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi16(v, 3), lo), _mm256_and_si256(_mm256_mullo_epi16(q, me), hi)));
@@ -230,7 +230,10 @@ FEW_ATTR void iq1s(const uint8_t* w, size_t rb, int nb, const block_q8_K* const*
                 const __m256i sl = _mm256_sign_epi16(s, _mm256_or_si256(q, k1));
                 for (int t = 0; t < NT; ++t) m[t][k] = _mm256_madd_epi16(sl, load(y[t][i].bsums));
                 h |= (uint64_t) x[i].d << (16 * k);
-            }
+            };
+            if (nb - i4 >= 4) block(i4, 0), block(i4 + 1, 1), block(i4 + 2, 2), block(i4 + 3, 3);
+            else
+                for (int k = 0; i4 + k < nb; ++k) block(i4 + k, k);
             const __m128 dx = f16x4(h);
             for (int t = 0; t < NT; ++t) {
                 const __m256i v = _mm256_hadd_epi32(_mm256_hadd_epi32(m[t][0], m[t][1]), _mm256_hadd_epi32(m[t][2], m[t][3]));

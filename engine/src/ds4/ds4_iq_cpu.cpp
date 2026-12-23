@@ -3379,7 +3379,7 @@ static bool fast_iq2xxs_use(int nt) {
 
 #if defined(IQ_X86)
 // MAYA_DS4_ROWS_FEW=1 (DS4_ROWS_FEW; live TLLX_LIVE_rows_few), off by default: kernels/cpu/iq_few.cpp's rows for a call
-// of up to MAYA_DS4_ROWS_FEW_NT (2) tokens, once a type's have given ggml-cpu's bits here
+// of a few tokens, once a type's have given ggml-cpu's bits here
 static bool rows_few_ok(int type) {
     if (!isa().avx2 || !isa().f16c || !kc::iq_few::has(type) || !own(type)) return false;   // (own: IQ1_S's float steps)
     const auto check = [type] {
@@ -3400,10 +3400,13 @@ static bool rows_few_ok(int type) {
     return ok;
 }
 static bool rows_few_use(int type, int n, int nt) {
-    static const int most = [] {
+    // (the calls each type wins on an E5-2680 v4, five cores, weights past the caches; MAYA_DS4_ROWS_FEW_NT: another
+    //  most for every type, to measure)
+    static const int all = [] {
         const char* v = std::getenv("MAYA_DS4_ROWS_FEW_NT");
-        return v == nullptr ? 2 : std::max(1, std::min(kc::iq_few::kMaxNt, std::atoi(v)));
+        return v == nullptr ? 0 : std::max(1, std::min(kc::iq_few::kMaxNt, std::atoi(v)));
     }();
+    const int most = all > 0 ? all : type == GGML_TYPE_IQ1_S ? 1 : type == GGML_TYPE_IQ2_S ? 2 : type == GGML_TYPE_IQ2_XXS ? 3 : 4;
     if (nt < 1 || nt > most || n > kc::iq_few::kMaxN || n % QK_K != 0) return false;
     tllx_live_poll();
     static const bool env = iq_switch("MAYA_DS4_ROWS_FEW", "DS4_ROWS_FEW");
