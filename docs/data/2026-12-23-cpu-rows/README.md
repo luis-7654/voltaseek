@@ -5,8 +5,8 @@
   <img width="720" src="comparison-light.png" alt="CPU rows for one token before and after, ns a block, gate and up. Core alone: IQ2_XXS 27.1 to 23.4, IQ2_XS 28.8 to 27.2, IQ2_S 26.5 to 25.0. Core shared by two threads: 49.6 to 44.2, 52.1 to 47.0, 47.0 to 45.8. Lower is better.">
 </picture>
 
-Measured on two E5-2680 v4 with synthetic weights past the caches, the production engine idle. **Not measured in the engine
-yet:** no tokens per second, and not the lane's 38 threads.
+The chart shows the rows alone, measured on two E5-2680 v4 with synthetic weights past the caches. In the engine
+`rows_few` with `q8k_fast` made **rounds 2.7 % shorter**; `lane_tail` added nothing. See [In the engine](#in-the-engine).
 
 Five live switches, all off by default. None changes a result.
 
@@ -17,6 +17,37 @@ Five live switches, all off by default. None changes a result.
 | `TLLX_LIVE_lane_tail=1` | a call's last expert in row bands that shrink, the ones before it in coarse ones ([ds4_lane_bands.hpp](../../../engine/src/ds4/ds4_lane_bands.hpp)) |
 | `TLLX_LIVE_launch_free=1` | while a conversation writes, each GPU's launch thread runs on its node's CPUs without a lane worker ([ds4_launch_cpus.hpp](../../../engine/src/ds4/ds4_launch_cpus.hpp)) |
 | `TLLX_LIVE_read_spin=<us>` | the lane's idle workers sleep after that long while a prompt is read, instead of 20 ms |
+
+## In the engine
+
+Dec 23, one restart of the production engine on this branch's build (ee4a66b), then only live switches. Four passes an arm in
+turn: 4 pairs, 4 trios and 8 single prompts of 160–192 tokens each. Change against the same prompts in the same pass, 95 %
+interval from resampling the prompt groups.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="engine/comparison-dark.png">
+  <img width="720" src="engine/comparison-light.png" alt="Mean time per round in the engine with rows_few and q8k_fast off and on. 1 user: 65.1 to 63.6 ms. 2 users: 75.9 to 73.4 ms. 3 users: 98.3 to 95.5 ms. Lower is better.">
+</picture>
+
+| Against all off | ms a round | CPU-lane time | Tokens a round | Tokens/s |
+|---|---:|---:|---:|---:|
+| `rows_few` + `q8k_fast` | **−2.7 %** [−3.8, −1.6] | −9.5 % [−11.2, −7.7] | +0.7 % [−2.3, +3.6] | +3.5 % [+0.9, +6.1] |
+| the same + `lane_tail` | −2.4 % [−3.3, −1.6] | −13.0 % [−14.7, −11.1] | +0.0 % [−2.7, +3.1] | +2.6 % [−0.2, +5.4] |
+| `lane_tail` on top | +0.2 % [−0.8, +1.3] | −3.9 % [−5.7, −1.9] | −0.7 % [−3.3, +1.9] | −0.9 % [−3.3, +1.5] |
+
+- **Read the ms a round.** The switches do not change a result, so tokens a round differ only by chance, and that chance is
+  in the tokens/s. A round 2.7 % shorter is worth about 2.8 % more tokens/s.
+- **The first pass after the restart favours the switches:** the baseline ran first and was still slow. Without that pass it is
+  −2.3 % [−3.3, −1.2] for the rows and −1.9 % [−2.8, −0.9] with `lane_tail`.
+- **For three users the rows' interval touches zero** (−2.8 % [−5.3, +0.4]).
+- **`lane_tail` shortens the lane but not the round.** The lane then waits for something else. Leave it off.
+- **`read_spin=200` shows no gain:** four prompts of 13,280 tokens read at 1,397 tokens/s, against 1,350 without it. The
+  four runs without it spread from 1,264 to 1,446.
+- 22 of 24 checkable tasks were right with all three switches on. One answer was 71.3 instead of 71.2, the same wrong answer as
+  in the three earlier runs with this question. One ran into the token limit. No error lines in the engine log.
+- `launch_free` was not part of this test.
+
+[engine/rounds.csv](engine/rounds.csv) holds every group and pass, `python3 engine/paired.py` prints the table.
 
 ## Rows
 
@@ -116,15 +147,11 @@ as many as the old ones.
 
 ## What is not known
 
-- **The band cut is a prediction.** A queue model of the lane, fitted to six timings of Dec 19 within 1.4 %, says −14 % lane
-  time on the 38 production threads, a third of which share a core. With seven unshared threads there is little to gain
-  and little was measured. The 14 CPUs outside the engine were too busy for a test with shared cores.
-- **There is evidence against it.** The older `TLLX_LIVE_lane_small=24,64` also cut small calls finer. It shortened single
-  calls by 11–17 % in a bench, but in the engine the rounds were 2–7 % longer in both pairs of
-  [Dec 19](../../results/2026-12-19-claude24/README.md). Measure `lane_tail` apart from the rows.
+- **The band cut did not hold what the model said.** A queue model of the lane, fitted to six timings of Dec 19 within 1.4 %,
+  said −14 % lane time for `lane_tail`. In the engine it was about −4 % on top of the new rows, and nothing for the round.
 - **Lane time is not round time.** Over 544 real one-user requests of Dec 22 a round was 0.37–0.54 ms longer for each ms of
   lane time. That is a correlation between requests.
-- `read_spin` is built on one observation: for one second of a prompt read, the two launch threads were runnable but
+- `read_spin` was built on one observation: for one second of a prompt read, the two launch threads were runnable but
   waiting for a CPU a quarter of the time.
 
 ## Looked at and dropped
