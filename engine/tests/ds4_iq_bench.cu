@@ -2117,7 +2117,7 @@ bool tc_ok() {
 #endif
 }
 
-#if !defined(MAYA_USE_HIP) && !defined(DS4_Q6_BENCH) && !defined(MAYA_DS4_IQ_ONLY) || defined(DS4_CUDA_CPU)
+#if !defined(MAYA_USE_HIP) && !defined(DS4_Q6_BENCH) && !defined(MAYA_DS4_IQ_ONLY) && !defined(DS4_PLUGIN_SDK) || defined(DS4_CUDA_CPU)
 #include "ds4_iq_planes_check.cuh"
 #endif
 

@@ -13,7 +13,7 @@
 //   D   [G][nb][2]    at G nsb 26       the block's F16 d
 // (G = 8, K = 1280: SC [nb][G][8][2] and D [nb][G][2] - block by block, the 8 rows of each side by side.  The eight-lane
 // Q-B kernel takes one block of 4 rows a step: 64 contiguous bytes of scales and 8 of d, where 4 rows' 16 + 2 bytes 80
-// apart pulled a 32-byte sector each.  RowOff::sh, sc_step, d_step: every reader's one formula)
+// apart pulled a 32-byte sector each.  RowOff::step, sc_step, d_step: every reader's one formula)
 // A sub-block's 32 codes v (0..63, ggml's ql / qh) become u = v ^ 32 = (v - 32) & 63, the 6-bit two's complement of
 // q = v - 32, kept in 6 words W0..W5: byte e of W_t (t < 6) is u[4 t + e] << 2 | f(t, e), and the 2-bit leftovers f
 // hold the last 8 values: u[24 + e] = f(0, e) + 4 f(1, e) + 16 f(2, e), u[28 + e] = f(3, e) + 4 f(4, e) + 16 f(5, e).
@@ -133,26 +133,28 @@ Q6R_HD int group_rows(int k) {
 }
 Q6R_HD size_t row_bytes(int k) { return (size_t) (k / 256) * kBlockBytes; }
 
-/// row i (of G) of a group: its planes' offsets from the group's first byte.  sh: log2 of the rows whose scales lie side
-/// by side in a block (3: SC and D by block, G = 8; 0: a row's blocks one after another)
+/// row i (of G) of a group: its planes' offsets from the group's first byte.  step: D's bytes from a block of the row to
+/// its next, an eighth of SC's (16: the 8 rows' blocks side by side, SC and D by block, G = 8; 2: a row's own together)
 struct RowOff {
     size_t qa, qb, sc, d;
-    int sh;
+    int step;
 };
-Q6R_HD constexpr int by_block(int G) { return G == 8 ? 3 : 0; }
+Q6R_HD constexpr int d_apart(int G) { return G == 8 ? 16 : 2; }
 Q6R_HD RowOff row_off(int k, int G, int i) {
     const size_t nsb = (size_t) k / 32, nb = (size_t) k / 256;
     RowOff o;
-    o.sh = by_block(G);
+    o.step = d_apart(G);
     o.qa = (size_t) i * nsb * 16;
     o.qb = (size_t) G * nsb * 16 + (size_t) i * nsb * 8;
-    o.sc = (size_t) G * nsb * 24 + (size_t) i * (o.sh ? 16 : nsb * 2);
-    o.d = (size_t) G * nsb * 26 + (size_t) i * (o.sh ? 2 : nb * 2);
+    o.sc = (size_t) G * nsb * 24 + (size_t) i * (G == 8 ? 16 : nsb * 2);
+    o.d = (size_t) G * nsb * 26 + (size_t) i * (G == 8 ? 2 : nb * 2);
     return o;
 }
-/// sub-block kb's two scales, its block's d: bytes past the row's sc / d
-Q6R_HD int sc_step(int kb, int sh) { return ((kb & ~7) << (1 + sh)) + (kb & 7) * 2; }
-Q6R_HD int d_step(int kb, int sh) { return (kb >> 3) << (1 + sh); }
+/// sub-block kb's two scales, its block's d: bytes past the row's sc / d.  (kb step apart but for a part that kb & 7 alone
+/// sets: a lane, whose sub-blocks lie 8 n apart, adds that once - sc_lane - and has one multiplication a load)
+Q6R_HD int sc_lane(int kb, int step) { return (kb & 7) * (2 - step); }
+Q6R_HD int sc_step(int kb, int step) { return kb * step + sc_lane(kb, step); }
+Q6R_HD int d_step(int kb, int step) { return (kb >> 3) * step; }
 /// row r of a repacked matrix at w (rows ld = row_bytes(k) apart in the original's terms): its planes' addresses
 Q6R_HD RowOff row_at(int k, int r, size_t ld) {
     const int G = group_rows(k);
@@ -236,10 +238,10 @@ inline void repack_group(const uint8_t* src, uint8_t* dst, int k, int G) {
             encode_sub(v, w);
             std::memcpy(dst + o.qa + (size_t) kb * 16, w, 16);
             std::memcpy(dst + o.qb + (size_t) kb * 8, w + 16, 8);
-            std::memcpy(dst + o.sc + sc_step(kb, o.sh), blk + 192 + 2 * (kb & 7), 2);
+            std::memcpy(dst + o.sc + sc_step(kb, o.step), blk + 192 + 2 * (kb & 7), 2);
         }
         for (int b = 0; b < nb; ++b)
-            std::memcpy(dst + o.d + d_step(8 * b, o.sh), row + (size_t) b * kBlockBytes + 208, 2);
+            std::memcpy(dst + o.d + d_step(8 * b, o.step), row + (size_t) b * kBlockBytes + 208, 2);
     }
 }
 /// the inverse: the original Q6_K bytes of a group
@@ -262,10 +264,10 @@ inline void unpack_group(const uint8_t* src, uint8_t* dst, int k, int G) {
                 blk[64 * hf + 32 * (qt & 1) + j] |= (uint8_t) ((v[j] & 15) << (4 * (qt >> 1)));
                 blk[128 + 32 * hf + j] |= (uint8_t) (((v[j] >> 4) & 3) << (2 * qt));
             }
-            std::memcpy(blk + 192 + 2 * ib, src + o.sc + sc_step(kb, o.sh), 2);
+            std::memcpy(blk + 192 + 2 * ib, src + o.sc + sc_step(kb, o.step), 2);
         }
         for (int b = 0; b < nb; ++b)
-            std::memcpy(row + (size_t) b * kBlockBytes + 208, src + o.d + d_step(8 * b, o.sh), 2);
+            std::memcpy(row + (size_t) b * kBlockBytes + 208, src + o.d + d_step(8 * b, o.step), 2);
     }
 }
 /// a whole matrix of n rows (n a multiple of group_rows(k)) in place, through one group's scratch (<= 8 rows) a thread;

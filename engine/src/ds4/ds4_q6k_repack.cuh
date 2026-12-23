@@ -6,7 +6,7 @@
 // exact integer: here 4 times it, with d / 4), and a row's 32 lane sums are added as warp_sum's xor tree (16, 8, 4, 2, 1).
 // What differs is only who computes what:
 //   * a lane's 26.25 bytes a sub-block come in 4 coalesced loads (QA 16 B, QB 8 B, SC 2 B, D 2 B shared by 8 lanes; K =
-//     1280's SC and D by block, q6r::RowOff::sh);
+//     1280's SC and D by block, q6r::RowOff::step);
 //     the warp reads 512 + 256 + 64 + 8 contiguous bytes a step, where the GGUF blocks took 18 scalar loads a lane;
 //   * the decode is 18 integer ops a sub-block (the Q6_K decode about 80), the activations of a sub-block are loaded
 //     once for R rows, and the next step's weights are loaded before this step's dots (registers, double-buffered);
@@ -67,8 +67,8 @@ struct Q6rSub {
     int s0, s1;
 };
 struct Q6rRow {
-    const uint8_t *qa, *qb, *sc, *d;
-    int sh;   // (q6r::RowOff::sh)
+    const uint8_t *qa, *qb, *sc, *d;   // (sc: with this lane's own part of the way, q6r::sc_lane)
+    int step;                          // (q6r::RowOff::step)
 };
 template <bool PLANES = false>
 __device__ __forceinline__ Q6rRow q6r_row(const MvJob& b, int r) {
@@ -76,17 +76,18 @@ __device__ __forceinline__ Q6rRow q6r_row(const MvJob& b, int r) {
         const int group = q6r::group_rows(b.k), i = r & (group - 1);
         const auto o = q6r::row_off(b.k, group, i);
         const uint8_t* base = b.w + (size_t) (r - i) * b.ld;
-        return Q6rRow{base + o.qa, base + o.qb, base + o.sc, base + o.d, o.sh};
+        return Q6rRow{base + o.qa, base + o.qb, base + o.sc + q6r::sc_lane((int) threadIdx.x, o.step), base + o.d, o.step};
     } else {
         const q6r::RowOff o = q6r::row_at(b.k, r, b.ld);
-        return Q6rRow{b.w + o.qa, b.w + o.qb, b.w + o.sc, b.w + o.d, o.sh};
+        return Q6rRow{b.w + o.qa, b.w + o.qb, b.w + o.sc + q6r::sc_lane((int) threadIdx.x, o.step), b.w + o.d, o.step};
     }
 }
+// (kb & 7 is the lane's number's, in every kernel here)
 __device__ __forceinline__ void q6r_load(const Q6rRow& w, int kb, Q6rRaw& r) {
     r.a = __ldg(reinterpret_cast<const uint4*>(w.qa) + kb);
     r.b = __ldg(reinterpret_cast<const uint2*>(w.qb) + kb);
-    r.sc = __ldg(reinterpret_cast<const unsigned short*>(w.sc + q6r::sc_step(kb, w.sh)));
-    r.d = __ldg(reinterpret_cast<const unsigned short*>(w.d + q6r::d_step(kb, w.sh)));
+    r.sc = __ldg(reinterpret_cast<const unsigned short*>(w.sc + kb * w.step));
+    r.d = __ldg(reinterpret_cast<const unsigned short*>(w.d + q6r::d_step(kb, w.step)));
 }
 __device__ __forceinline__ void q6r_dec(const Q6rRaw& r, Q6rSub& s) {
     q6r::q6r_words(r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, s.q);
@@ -272,7 +273,8 @@ __global__ void __launch_bounds__(128) q6r_qb8_kernel(const Jobs J) {
     if (row >= b.n) return;   // whole warps only, n is a multiple of eight
     const auto o = q6r::row_off(K, G, row & 7);
     const uint8_t* base = b.w + (size_t) (row & ~7) * q6r::row_bytes(K);
-    const Q6rRow w{base + o.qa, base + o.qb, base + o.sc, base + o.d, q6r::by_block(G)};
+    constexpr int step = q6r::d_apart(G);
+    const Q6rRow w{base + o.qa, base + o.qb, base + o.sc + q6r::sc_lane(lane, step), base + o.d, step};
     // Keep the five steps in a loop for wide batches. On sm_70 a fully
     // unrolled B=10 uses 78 registers and exceeds the 64-register tier.
     float acc[NC], odd[NC];
@@ -473,8 +475,8 @@ __global__ void __launch_bounds__(kThreads) q6r_f16_rows_kernel(const uint8_t* _
         const uint2 bq = *reinterpret_cast<const uint2*>(w + o.qb + (size_t) kb * 8);
         uint32_t qw[8];
         q6r::q6r_words(a.x, a.y, a.z, a.w, bq.x, bq.y, qw);
-        const int sc = (int) (int8_t) w[o.sc + q6r::sc_step(kb, o.sh) + (p >> 1)];
-        const float dl = __fmul_rn(h2f(w + o.d + q6r::d_step(kb, o.sh)), (float) sc);
+        const int sc = (int) (int8_t) w[o.sc + q6r::sc_step(kb, o.step) + (p >> 1)];
+        const float dl = __fmul_rn(h2f(w + o.d + q6r::d_step(kb, o.step)), (float) sc);
         union {
             uint4 v;
             uint16_t h[8];
@@ -509,8 +511,8 @@ __global__ void __launch_bounds__(160) q6r_f16_warp_kernel(const uint8_t* __rest
     const uint32_t w3 = __shfl_sync(0xffffffffu, pair.y, 1, 4);
     uint32_t lo, hi;
     q6r::f16_words(p, pair.x, pair.y, w0, w1, w2, w3, lo, hi);
-    const int sc = (int8_t) base[o.sc + q6r::sc_step(kb, o.sh) + (p >> 1)];
-    const float dl = __fmul_rn(h2f(base + o.d + q6r::d_step(kb, o.sh)), (float) sc);
+    const int sc = (int8_t) base[o.sc + q6r::sc_step(kb, o.step) + (p >> 1)];
+    const float dl = __fmul_rn(h2f(base + o.d + q6r::d_step(kb, o.step)), (float) sc);
     union { uint4 v; uint16_t h[8]; } out;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {

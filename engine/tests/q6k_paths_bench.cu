@@ -269,7 +269,7 @@ int main(int argc, char** argv) {
         for (int r = 0; r < rows; ++r) {
             const auto o = q6r::row_at(k, r, ld);
             for (int b = 0; b < k / 256; ++b) {
-                uint8_t& hi = w[o.d + q6r::d_step(8 * b, o.sh) + 1];
+                uint8_t& hi = w[o.d + q6r::d_step(8 * b, o.step) + 1];
                 hi = (hi & 0x83u) | 0x2cu;
             }
         }

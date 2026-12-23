@@ -29,9 +29,10 @@ std::string planes_twins_t(cudaStream_t s) {
     const int xd = t.floats((size_t) W * E / 32, 0.01f), hd = t.floats((size_t) kEnt * FF / 32, 0.01f);
     // three launches' outputs side by side: passes of 1, 2 and 4 entries
     const int h = t.floats((size_t) 3 * kEnt * FF, 0.0f, true), part = t.floats((size_t) 3 * kEnt * E, 0.0f, true);
+    // (the ids below are no constants: cudafe++ 12.9 aborts where it copies a const int's initialiser with a lambda in it)
     int i = 0;
-    const int start = t.add<int>(kExp + 1, false, [&] { return std::array{0, 5, 7}[(size_t) i++]; });
-    const int ent = t.add<int>(7, false, [&] { return i++ * 7 % kEnt; }), count = t.add<int>(1, false, [&] { return (int) kExp; });
+    int start = t.add<int>(kExp + 1, false, [&] { return std::array{0, 5, 7}[(size_t) i++]; });
+    int ent = t.add<int>(7, false, [&] { return i++ * 7 % kEnt; }), count = t.add<int>(1, false, [&] { return (int) kExp; });
     if (!t.ok()) return "no memory for the check, or a call failed";
     int ptr[2];
     for (int k = 0; k < 2; ++k) {
@@ -39,12 +40,13 @@ std::string planes_twins_t(cudaStream_t s) {
         ptr[k] = t.add<unsigned long long>(kExp, false, [&] { return (unsigned long long) (uintptr_t) (t.at<uint8_t>(w[k], k) + e++ * blob); });
     }
     // a prompt's sets: an expert of 5 rows (light), one of 70 (tiles)
-    const int rows = 75, bounds = t.add<int>(kExp + 1, false, [n = 0]() mutable { return std::array{0, 5, 75}[(size_t) n++]; });
-    const int idx = t.add<int>(rows, false, [&] { return (int) (t.bits() % 40u); }), xf = t.floats((size_t) 40 * E, 1.0f);
+    constexpr int rows = 75;
+    int bounds = t.add<int>(kExp + 1, false, [n = 0]() mutable { return std::array{0, 5, 75}[(size_t) n++]; });
+    int idx = t.add<int>(rows, false, [&] { return (int) (t.bits() % 40u); }), xf = t.floats((size_t) 40 * E, 1.0f);
     const auto half = [&] { return (uint16_t) ((t.bits() & 0x87ffu) | 0x3000u); };
     const int xh = t.add<uint16_t>((size_t) 40 * E, false, half), hin = t.add<uint16_t>((size_t) rows * FF, false, half);
-    const int h16 = t.add<uint16_t>((size_t) 2 * rows * FF, true, [] { return (uint16_t) 0; }), y = t.floats((size_t) 2 * rows * E, 0.0f, true);
-    const int lq = t.add<uint8_t>((size_t) kExp * kLightRows * E, false, [] { return (uint8_t) 0; }), ld = t.floats((size_t) kExp * kLightRows * E / 32, 0.0f);
+    int h16 = t.add<uint16_t>((size_t) 2 * rows * FF, true, [] { return (uint16_t) 0; }), y = t.floats((size_t) 2 * rows * E, 0.0f, true);
+    int lq = t.add<uint8_t>((size_t) kExp * kLightRows * E, false, [] { return (uint8_t) 0; }), ld = t.floats((size_t) kExp * kLightRows * E / 32, 0.0f);
     if (!t.ok()) return "no memory for the check, or a call failed";
     for (int k = 0; k < 2; ++k) {
         Args a;
