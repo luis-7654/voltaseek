@@ -81,7 +81,7 @@ static int check(int tg, int td, int E, int FF, int nt) {
 }
 
 int main(int argc, char** argv) {
-    setenv("MAYA_DS4_ROWS_FEW_NT", "4", 1);   // (the engine's own: 1 to 4 by type)
+    setenv("MAYA_DS4_ROWS_FEW_NT", "4", 1);   // (the engine's own: 2 to 4 by type)
     ggml_cpu_init();
     const int types[] = {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S};
     if (!gg::iq_cpu_live_set("rows_few", 0)) return std::printf("FAIL: no rows_few switch\n"), 1;

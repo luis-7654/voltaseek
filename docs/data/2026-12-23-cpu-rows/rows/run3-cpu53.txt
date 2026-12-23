@@ -1,0 +1,21 @@
+ds4: rows for a few tokens (iq_few), type 19: ggml's bits
+ds4: rows for a few tokens (iq_few), type 16: ggml's bits
+ds4: rows for a few tokens (iq_few), type 17: ggml's bits
+ds4: rows for a few tokens (iq_few), type 22: ggml's bits
+rows for a few tokens: ggml's bits
+  type 19, 1 tokens: gate / up 23.42 -> 22.00 ns a block (-6.1 %), down 24.63 -> 23.77 (-3.5 %)
+  type 19, 2 tokens: gate / up 29.47 -> 28.20 ns a block (-4.3 %), down 30.10 -> 28.41 (-5.6 %)
+  type 19, 3 tokens: gate / up 38.69 -> 38.09 ns a block (-1.5 %), down 36.93 -> 35.75 (-3.2 %)
+  type 19, 4 tokens: gate / up 50.51 -> 49.92 ns a block (-1.2 %), down 45.87 -> 46.57 (+1.5 %)
+  type 16, 1 tokens: gate / up 26.21 -> 22.44 ns a block (-14.4 %), down 26.41 -> 23.08 (-12.6 %)
+  type 16, 2 tokens: gate / up 33.36 -> 29.77 ns a block (-10.8 %), down 32.53 -> 30.44 (-6.4 %)
+  type 16, 3 tokens: gate / up 39.84 -> 34.84 ns a block (-12.5 %), down 39.05 -> 35.26 (-9.7 %)
+  type 16, 4 tokens: gate / up 47.06 -> 44.29 ns a block (-5.9 %), down 42.11 -> 44.22 (+5.0 %)
+  type 17, 1 tokens: gate / up 25.65 -> 23.73 ns a block (-7.5 %), down 26.30 -> 24.23 (-7.9 %)
+  type 17, 2 tokens: gate / up 41.42 -> 30.46 ns a block (-26.5 %), down 36.43 -> 30.89 (-15.2 %)
+  type 17, 3 tokens: gate / up 49.49 -> 38.85 ns a block (-21.5 %), down 42.21 -> 38.64 (-8.5 %)
+  type 17, 4 tokens: gate / up 58.06 -> 48.92 ns a block (-15.7 %), down 50.64 -> 48.55 (-4.1 %)
+  type 22, 1 tokens: gate / up 26.57 -> 24.51 ns a block (-7.8 %), down 27.24 -> 24.86 (-8.7 %)
+  type 22, 2 tokens: gate / up 32.07 -> 30.20 ns a block (-5.8 %), down 32.52 -> 31.37 (-3.5 %)
+  type 22, 3 tokens: gate / up 38.92 -> 37.92 ns a block (-2.6 %), down 38.94 -> 37.97 (-2.5 %)
+  type 22, 4 tokens: gate / up 48.59 -> 48.34 ns a block (-0.5 %), down 49.40 -> 46.51 (-5.9 %)

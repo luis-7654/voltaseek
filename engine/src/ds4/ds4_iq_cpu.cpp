@@ -3406,7 +3406,7 @@ static bool rows_few_use(int type, int n, int nt) {
         const char* v = std::getenv("MAYA_DS4_ROWS_FEW_NT");
         return v == nullptr ? 0 : std::max(1, std::min(kc::iq_few::kMaxNt, std::atoi(v)));
     }();
-    const int most = all > 0 ? all : type == GGML_TYPE_IQ1_S ? 1 : type == GGML_TYPE_IQ2_S ? 2 : type == GGML_TYPE_IQ2_XXS ? 3 : 4;
+    const int most = all > 0 ? all : type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ2_S ? 2 : type == GGML_TYPE_IQ2_XXS ? 3 : 4;
     if (nt < 1 || nt > most || n > kc::iq_few::kMaxN || n % QK_K != 0) return false;
     tllx_live_poll();
     static const bool env = iq_switch("MAYA_DS4_ROWS_FEW", "DS4_ROWS_FEW");

@@ -1,0 +1,5 @@
+4 + 3 threads, 4845 calls, every arm the same bits; us a call: median (mean)
+experts             wave            small           tail+q         wave+one       tail+q+one
+      1    649  +0.0% (695)    662  +2.0% (674)    642  -1.0% (667)    617  -4.8% (642)    601  -7.4% (644)  | sum: caller 3.3  over the pools 5.1
+      2   1273  +0.0% (1487)   1266  -0.5% (1490)   1249  -1.9% (1412)   1182  -7.2% (1225)   1168  -8.3% (1347)  | sum: caller 5.9  over the pools 6.3
+      3   1890  +0.0% (2037)   1897  +0.3% (1953)   1879  -0.6% (1992)   1758  -7.0% (1808)   1735  -8.2% (1812)  | sum: caller 9.0  over the pools 7.8

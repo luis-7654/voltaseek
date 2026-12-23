@@ -1,0 +1,27 @@
+{
+  "title": "CPU-lane call, one token an expert",
+  "kind": "2 \u00d7 E5-2680 v4, 7 threads",
+  "subtitle": "Median \u00b5s a call, 3 runs \u00b7 synthetic weights \u00b7 same bits",
+  "before": "Production rows and bands",
+  "after": "All three switches",
+  "unit": " \u00b5s",
+  "decimals": 0,
+  "lower_is_better": true,
+  "rows": [
+    [
+      "1 expert",
+      652.3333333333334,
+      601.6666666666666
+    ],
+    [
+      "2 experts",
+      1272.3333333333333,
+      1170.3333333333333
+    ],
+    [
+      "3 experts",
+      1892.3333333333333,
+      1736.0
+    ]
+  ]
+}
