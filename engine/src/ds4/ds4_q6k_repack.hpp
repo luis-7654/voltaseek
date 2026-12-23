@@ -146,8 +146,8 @@ Q6R_HD RowOff row_off(int k, int G, int i, int step) {   // (step: d_apart(G), w
     o.step = step;
     o.qa = (size_t) i * nsb * 16;
     o.qb = (size_t) G * nsb * 16 + (size_t) i * nsb * 8;
-    o.sc = (size_t) G * nsb * 24 + (size_t) i * (step == 16 ? 16 : nsb * 2);
-    o.d = (size_t) G * nsb * 26 + (size_t) i * (step == 16 ? 2 : nb * 2);
+    o.sc = (size_t) G * nsb * 24 + (step == 16 ? (size_t) i * 16 : (size_t) i * nsb * 2);
+    o.d = (size_t) G * nsb * 26 + (step == 16 ? (size_t) i * 2 : (size_t) i * nb * 2);
     return o;
 }
 Q6R_HD RowOff row_off(int k, int G, int i) { return row_off(k, G, i, d_apart(G)); }

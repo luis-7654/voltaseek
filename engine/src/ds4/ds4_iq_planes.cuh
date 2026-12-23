@@ -32,17 +32,18 @@ struct Lane {
         h = iqr::qh_at(nb) + o / 2 + (2 - S / 2) * ib;
         d = iqr::d_at(T, nb) + o / 16;
     }
-    // sub-block kb of the matrix whose group of rows begins at m
+    // sub-block kb of the matrix whose group of rows begins at m (the sums are never negative; unsigned, they need no sign
+    // extended into an address)
     __device__ __forceinline__ void load(const uint8_t* m, int kb, Raw1& r) const {
         if constexpr (T == kIQ1_SR) {
-            r.q4 = __ldg((const uint32_t*) (m + (q + S * kb)));
-            r.h = __ldg((const uint16_t*) (m + (h + S / 2 * kb)));
+            r.q4 = __ldg((const uint32_t*) (m + (uint32_t) (q + S * kb)));
+            r.h = __ldg((const uint16_t*) (m + (uint32_t) (h + S / 2 * kb)));
         } else {
-            const uint2 v = __ldg((const uint2*) (m + 2 * (q + S * kb)));
+            const uint2 v = __ldg((const uint2*) (m + (uint32_t) (2 * (q + S * kb))));
             r.q4 = v.x;
             r.h = v.y;
         }
-        r.s01 = __ldg((const uint16_t*) (m + (d + S / 2 * (kb >> 3))));
+        r.s01 = __ldg((const uint16_t*) (m + (uint32_t) (d + S / 2 * (kb >> 3))));
     }
 };
 template <int T>

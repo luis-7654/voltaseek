@@ -83,13 +83,14 @@ __device__ __forceinline__ Q6rRow q6r_row(const MvJob& b, int r) {
         return Q6rRow{b.w + o.qa, b.w + o.qb, b.w + o.sc + q6r::sc_lane((int) threadIdx.x, STEP), b.w + o.d};
     }
 }
-// (kb & 7 is the lane's number's, in every kernel here)
+// (kb & 7 is the lane's number's, in every kernel here.  Counted in 16-bit values: an address is one IMAD.WIDE so, where
+//  an int product of bytes had to be widened first)
 template <int STEP>
 __device__ __forceinline__ void q6r_load(const Q6rRow& w, int kb, Q6rRaw& r) {
     r.a = __ldg(reinterpret_cast<const uint4*>(w.qa) + kb);
     r.b = __ldg(reinterpret_cast<const uint2*>(w.qb) + kb);
-    r.sc = __ldg(reinterpret_cast<const unsigned short*>(w.sc + kb * STEP));
-    r.d = __ldg(reinterpret_cast<const unsigned short*>(w.d + q6r::d_step(kb, STEP)));
+    r.sc = __ldg(reinterpret_cast<const unsigned short*>(w.sc) + kb * (STEP / 2));
+    r.d = __ldg(reinterpret_cast<const unsigned short*>(w.d) + (kb >> 3) * (STEP / 2));
 }
 __device__ __forceinline__ void q6r_dec(const Q6rRaw& r, Q6rSub& s) {
     q6r::q6r_words(r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, s.q);
@@ -135,7 +136,7 @@ __global__ void __launch_bounds__(kThreads, (PLANES && NC <= 4) ? 4 : 2) q6r_ker
     const MvJob& b = J.j[blockIdx.y];
     const int lane = threadIdx.x & 31;
     // (a block past a shorter job's rows - the KV's 512 beside Q-A's 1280, 96 of 160 - leaves before it stages anything.
-    //  Without STAGE its warps leave below: this test there cost four columns 48 bytes of stack)
+    //  Without STAGE its warps leave below)
     if (STAGE && (int) blockIdx.x * kWarps * R >= b.n) return;
     const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R;
     // Share all NC columns between the eight warps, including the
