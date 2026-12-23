@@ -1145,6 +1145,51 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
                 a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f);
 }
 
+// (TLLX_LIVE_combine_vec) grid (n_embd / 512, T): 4 floats per thread (16-byte coalesced PCIe reads of cpu_part,
+// 4x fewer blocks = 4x fewer cpu_flag PCIe reads, plan_ptr/plan_w cached in shared memory). Exact same FMA/FADD order.
+__global__ void __launch_bounds__(128) mx_combine_vec_kernel(const CombArgs a) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = blockIdx.y;
+    const int q = blockIdx.x * 128 + threadIdx.x;
+    const int r = q * 4;
+    __shared__ int s_cf;
+    __shared__ unsigned long long s_ptr[8];
+    __shared__ float s_w[8];
+    if (threadIdx.x == 0) s_cf = a.cpu_flag != nullptr ? a.cpu_flag[t] : 0;
+    if ((int) threadIdx.x < a.k) {
+        const int e = t * 8 + (int) threadIdx.x;
+        s_ptr[threadIdx.x] = a.plan_ptr[e];
+        s_w[threadIdx.x] = a.plan_w[e];
+    }
+    __syncthreads();
+    if (r >= a.n_embd) return;
+    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+    for (int i = 0; i < a.k; ++i) {
+        float4 pv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (s_ptr[i] != 0ull) {
+            const int e = t * 8 + i;
+            pv = ((const float4*) (a.part + (size_t) e * a.n_embd))[q];
+        }
+        const float wi = s_w[i];
+        m0 = __fmaf_rn(wi, pv.x, m0);
+        m1 = __fmaf_rn(wi, pv.y, m1);
+        m2 = __fmaf_rn(wi, pv.z, m2);
+        m3 = __fmaf_rn(wi, pv.w, m3);
+    }
+    if (s_cf) {
+        const float4 cv = ((const float4*) (a.cpu_part + (size_t) t * a.cpu_stride))[q];
+        m0 = __fadd_rn(m0, cv.x);
+        m1 = __fadd_rn(m1, cv.y);
+        m2 = __fadd_rn(m2, cv.z);
+        m3 = __fadd_rn(m3, cv.w);
+    }
+    const float4 sv = a.sh_out != nullptr ? ((const float4*) (a.sh_out + (size_t) t * a.n_embd))[q]
+                                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    ((float4*) (a.out + (size_t) t * a.out_stride))[q] =
+        make_float4(__fadd_rn(m0, sv.x), __fadd_rn(m1, sv.y), __fadd_rn(m2, sv.z), __fadd_rn(m3, sv.w));
+}
+
 // late (or null): takes v when the wait has to start, so the host learns that its answer came after it was needed
 __global__ void mx_wait_kernel(const unsigned* p, unsigned v, unsigned* late) {
     pdl_wait();
@@ -2112,11 +2157,15 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
     // At this point both the Q6_K_R layout and the solitary reader are
     // known. A disabled batch, different stride or other consumer keeps
     // its original rounding. In particular HC's ordinary Q8 never aliases.
-    if (planes && n == 1 && pre && pre->qb_planes && pre->q && pre->d &&
-        jobs[0].xf == pre->x && IJ[0].k == pre->k && IJ[0].ncol == pre->rows &&
-        (pre->rows == 1 || jobs[0].xf_cs == (size_t) pre->k)) {
-        IJ[0].xq = pre->q;
-        IJ[0].xd = pre->d;
+    if (planes && QR.n == 1 && nij > 0 && pre && pre->qb_planes && pre->q && pre->d &&
+        QR.J.j[0].x == pre->x && QR.J.j[0].k == pre->k && QR.J.j[0].rows == pre->rows &&
+        (pre->rows == 1 || QR.J.j[0].ldx == (size_t) pre->k)) {
+        for (int k = 0; k < nij; ++k) {
+            if (IJ[k].xq == QR.J.j[0].q) {
+                IJ[k].xq = pre->q;
+                IJ[k].xd = pre->d;
+            }
+        }
     } else {
         QR.flush(s, planes);
     }
@@ -2357,6 +2406,84 @@ __global__ void mx_late_kernel(const unsigned* p, unsigned v, unsigned* late) {
 }
 }  // namespace
 
+namespace {
+std::atomic<bool> g_combine_vec{false};
+}  // namespace
+
+void combine_vec_set(bool on) { g_combine_vec.store(on, std::memory_order_relaxed); }
+bool combine_vec_on() { return g_combine_vec.load(std::memory_order_relaxed); }
+
+bool combine_vec_check(int dev, std::string& err) {
+    if (cudaSetDevice(dev) != cudaSuccess) { err = "combine_vec_check: cudaSetDevice failed"; return false; }
+    constexpr int T = 4, K = 8, D = 5120;
+    unsigned long long* d_ptr = nullptr;
+    float *d_w = nullptr, *d_part = nullptr, *d_sh = nullptr, *d_o0 = nullptr, *d_o1 = nullptr;
+    float* h_cpu = nullptr;
+    int* h_cf = nullptr;
+    auto free_all = [&] {
+        if (d_ptr) cudaFree(d_ptr);
+        if (d_w) cudaFree(d_w);
+        if (d_part) cudaFree(d_part);
+        if (d_sh) cudaFree(d_sh);
+        if (d_o0) cudaFree(d_o0);
+        if (d_o1) cudaFree(d_o1);
+        if (h_cpu) cudaFreeHost(h_cpu);
+        if (h_cf) cudaFreeHost(h_cf);
+    };
+    if (cudaMalloc(&d_ptr, (size_t) T * K * sizeof(unsigned long long)) != cudaSuccess ||
+        cudaMalloc(&d_w, (size_t) T * K * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_part, (size_t) T * K * D * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_sh, (size_t) T * D * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_o0, (size_t) T * D * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_o1, (size_t) T * D * sizeof(float)) != cudaSuccess ||
+        cudaHostAlloc(&h_cpu, (size_t) T * D * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostAlloc(&h_cf, (size_t) T * sizeof(int), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        free_all();
+        err = "combine_vec_check: allocation failed";
+        return false;
+    }
+    std::vector<unsigned long long> h_ptr((size_t) T * K);
+    std::vector<float> h_w((size_t) T * K), h_part((size_t) T * K * D), h_sh((size_t) T * D);
+    uint32_t st = 0x12345678u;
+    auto next_f = [&] {
+        st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+        return ((float) (int) (st & 0xffffu) - 32768.0f) * 1e-4f;
+    };
+    for (int t = 0; t < T; ++t) {
+        h_cf[t] = (t & 1) ? 1 : 0;
+        for (int i = 0; i < K; ++i) {
+            h_ptr[(size_t) t * K + i] = ((t + i) % 3 == 0) ? 0ull : 1ull;
+            h_w[(size_t) t * K + i] = 0.05f + 0.03f * (float) i;
+        }
+    }
+    for (float& v : h_part) v = next_f();
+    for (float& v : h_sh) v = next_f();
+    for (size_t i = 0; i < (size_t) T * D; ++i) h_cpu[i] = next_f();
+    if (cudaMemcpy(d_ptr, h_ptr.data(), h_ptr.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_part, h_part.data(), h_part.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_sh, h_sh.data(), h_sh.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        free_all();
+        err = "combine_vec_check: H2D copy failed";
+        return false;
+    }
+    CombArgs c{};
+    c.plan_ptr = d_ptr; c.plan_w = d_w; c.part = d_part;
+    c.cpu_part = h_cpu; c.cpu_stride = D; c.cpu_flag = h_cf;
+    c.sh_out = d_sh; c.out = d_o0; c.out_stride = D; c.k = K; c.n_embd = D;
+    mx_combine_kernel<<<dim3((D + 127) / 128, T), 128>>>(c);
+    c.out = d_o1;
+    mx_combine_vec_kernel<<<dim3((D / 4 + 127) / 128, T), 128>>>(c);
+    std::vector<uint32_t> r0((size_t) T * D), r1((size_t) T * D);
+    const bool ok = cudaDeviceSynchronize() == cudaSuccess &&
+                    cudaMemcpy(r0.data(), d_o0, r0.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(r1.data(), d_o1, r1.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    free_all();
+    if (!ok) { err = "combine_vec_check: kernel or D2H failed"; return false; }
+    if (r0 != r1) { err = "combine_vec_check: bit mismatch against mx_combine_kernel"; return false; }
+    return true;
+}
+
 void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* valid, bool hw_wait) {
     graphs::Dyn dyn;
     if (a.wait_ptr != nullptr) {
@@ -2382,7 +2509,15 @@ void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* 
     c.out_stride = a.out_stride;
     c.k = a.k;
     c.n_embd = a.n_embd;
-    pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
+    const bool use_vec = combine_vec_on() && c.cpu_picks == nullptr && c.k <= 8 && (c.n_embd & 3) == 0 &&
+                         (c.cpu_stride & 3) == 0 && (c.out_stride & 3) == 0 &&
+                         ((uintptr_t) c.part & 15u) == 0 && ((uintptr_t) c.out & 15u) == 0 &&
+                         (c.cpu_part == nullptr || ((uintptr_t) c.cpu_part & 15u) == 0) &&
+                         (c.sh_out == nullptr || ((uintptr_t) c.sh_out & 15u) == 0);
+    if (use_vec)
+        pdl_launch(mx_combine_vec_kernel, dim3((unsigned) ((c.n_embd / 4 + 127) / 128), (unsigned) a.T), 128, 0, s, c);
+    else
+        pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
 }
 
 namespace {

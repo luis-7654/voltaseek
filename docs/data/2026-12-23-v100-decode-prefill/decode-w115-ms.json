@@ -1,0 +1,16 @@
+{
+  "title": "V100 TP2 decode round time",
+  "kind": "GPU benchmark",
+  "subtitle": "dl380 · 2x V100 · w115 paired (2 mirrored rounds, 100% bit-exact)",
+  "before": "VRAM reclaim (vram)",
+  "after": "Lossless Wave 3 (best)",
+  "unit": " ms",
+  "decimals": 1,
+  "lower_is_better": true,
+  "rows": [
+    ["1 user thinking", 68.0, 60.9],
+    ["1 user code", 66.4, 57.1],
+    ["2 users (p2 norm.)", 75.8, 68.3],
+    ["3 users (t3)", 101.9, 94.5]
+  ]
+}

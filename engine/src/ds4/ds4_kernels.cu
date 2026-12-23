@@ -2,6 +2,8 @@
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_opt15.hpp"
 #include "ds4_kernels.cuh"
+#include "ds4_mk_sample.hpp"
+#include "maya/kernels/sampler.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
 #include "ds4_numerics.cuh"
@@ -648,7 +650,8 @@ __global__ void __launch_bounds__(1024) hc_split_pre_norm_kernel(const HcFuse a)
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
             const float sc = am / 127.0f;
-            q[e] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+            const int at = a.q8_planes ? q6r::x_index(dim, e / 32, e & 31) : e;
+            q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
             if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
         }
         return;
@@ -745,11 +748,21 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
                 ss += v * v;
             }
         const float inv = rsqrtf(block_sum(ss) / (float) dim + f.eps);
-        if (four && q == nullptr) {
+        if (four) {
 #pragma unroll
             for (int u = 0; u < 8; ++u) {
                 const int e = (int) threadIdx.x + u * (int) blockDim.x;
-                if (e < dim) x[e] = f.w != nullptr ? r[u] * inv * wn[u] : r[u];
+                if (e >= dim) continue;
+                const float v = f.w != nullptr ? r[u] * inv * wn[u] : r[u];
+                x[e] = v;
+                if (q == nullptr) continue;
+                float am = fabsf(v);
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                const float sc = am / 127.0f;
+                const int at = f.q8_planes ? q6r::x_index(dim, e / 32, e & 31) : e;
+                q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+                if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
             }
             return;
         }
@@ -762,7 +775,8 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
             const float sc = am / 127.0f;
-            q[e] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+            const int at = f.q8_planes ? q6r::x_index(dim, e / 32, e & 31) : e;
+            q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
             if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
         }
         return;
@@ -1358,7 +1372,8 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
 // array (blocks of kThreads from 0, n % 32 == 0: a warp all in or all past n).  The old kernel stays as it is:
 // decode_trim_check (ds4_model.cu) compares the two
 __global__ void swiglu_q8_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float lim,
-                                 float* __restrict__ h, int8_t* __restrict__ q, float* __restrict__ qd) {
+                                 float* __restrict__ h, int8_t* __restrict__ q, float* __restrict__ qd,
+                                 int row_len, int q8_planes) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float gv = g[i], uv = u[i];
@@ -1372,7 +1387,8 @@ __global__ void swiglu_q8_kernel(const float* __restrict__ g, const float* __res
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     const float sc = am / 127.0f;
-    q[i] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+    const int at = q8_planes ? (i / row_len) * row_len + q6r::x_index(row_len, (i % row_len) / 32, i & 31) : i;
+    q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
     if ((threadIdx.x & 31) == 0) qd[i / 32] = sc;
 }
 // (DS4_DECODE_TRIM 4) region blockIdx.y's 4-byte words, the grid's x blocks striding over them
@@ -3508,6 +3524,320 @@ __global__ void __launch_bounds__(kThreads) markov_share_q8_kernel(float* __rest
     const float a = markov_row_q8(Hq + (size_t) v * (size_t) (R / 32) * 34, er, R, lane);
     if (lane == 0) logits[v] += a;
 }
+// (TLLX_LIVE_mk_sample) batched markov_share_q8 over 1..4 conversations at once: reads each Q8_0 block of Hq once
+__global__ void __launch_bounds__(kThreads) markov_share_q8_multi_kernel(const MkMultiArgs a,
+                                                                         const uint8_t* __restrict__ Hq, int vn,
+                                                                         int R) {
+    pdl_wait();
+    pdl_trigger();
+    extern __shared__ float er[];
+    for (int u = 0; u < a.na; ++u) {
+        const uint16_t* src = a.erow[u];
+        float* dst = er + (size_t) u * R;
+        for (int i = threadIdx.x; i < R; i += blockDim.x) dst[i] = bf16f(src[i]);
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int v = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    if (v >= vn) return;
+    const uint8_t* hr = Hq + (size_t) v * (size_t) (R / 32) * 34;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int c = lane * 8; c < R; c += 32 * 8) {
+        const uint8_t* blk = hr + (size_t) (c >> 5) * 34;
+        const float d = __half2float(__ushort_as_half(*(const uint16_t*) blk));
+        const uint16_t* q = (const uint16_t*) (blk + 2 + (c & 31));
+        float w0[4], w1[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint16_t val = q[i];
+            w0[i] = (float) (int8_t) (val & 0xffu);
+            w1[i] = (float) (int8_t) (val >> 8);
+        }
+        for (int u = 0; u < a.na; ++u) {
+            const float* eu = er + (size_t) u * R + c;
+            float t = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                t = fmaf(w0[i], eu[2 * i], t);
+                t = fmaf(w1[i], eu[2 * i + 1], t);
+            }
+            acc[u] = fmaf(d, t, acc[u]);
+        }
+    }
+    for (int u = 0; u < a.na; ++u) {
+        const float s = warp_sum(acc[u]);
+        if (lane == 0) a.logits[u][v] += s;
+    }
+}
+// (TLLX_LIVE_mk_sample) shard top-k selection matching sampler.cu's exact composite order (ordered(val) << 32) | ~id
+__global__ void __launch_bounds__(1024) topk_share_kernel(const float* __restrict__ row, int vn, int v0, int k_req,
+                                                          MkTopkSlot* slot, unsigned seq) {
+    pdl_wait();
+    pdl_trigger();
+    const int k = min(min(k_req, kMkTopkMax), vn);
+    if (k <= 0) {
+        if (threadIdx.x == 0) {
+            slot->count = 0;
+            __threadfence_system();
+            *(volatile unsigned*) &slot->seq = seq;
+        }
+        return;
+    }
+    constexpr int kBins = 2048, kCap = 1024;
+    __shared__ unsigned int pool[kBins + 1024];
+    __shared__ unsigned int sh_prefix, sh_remaining, sh_ncand, sh_tie_base, sh_ncoarse;
+    __shared__ int sh_bin;
+    unsigned int* coarse = pool;
+    unsigned int* ccand_u = pool;
+    int* ccand_i = (int*) pool + kCap;
+    unsigned int* hist = pool;
+    unsigned int* cand_u = pool + 256;
+    int* cand_i = (int*) pool + 256 + kMkTopkMax;
+    unsigned int* scan = pool + kBins;
+
+    for (int b = threadIdx.x; b < kBins; b += blockDim.x) coarse[b] = 0u;
+    if (threadIdx.x == 0) sh_ncoarse = 0u;
+    __syncthreads();
+    for (int v = threadIdx.x; v < vn; v += blockDim.x) atomicAdd(&coarse[mk_ordered(row[v]) >> 21], 1u);
+    __syncthreads();
+    {
+        const int nt = (int) blockDim.x, per = (kBins + nt - 1) / nt;
+        const int b_hi = kBins - 1 - (int) threadIdx.x * per;
+        unsigned int mine = 0u;
+        for (int j = 0; j < per && b_hi - j >= 0; ++j) mine += coarse[b_hi - j];
+        scan[threadIdx.x] = mine;
+        __syncthreads();
+        for (int off = 1; off < nt; off <<= 1) {
+            const unsigned int add = (int) threadIdx.x >= off ? scan[threadIdx.x - off] : 0u;
+            __syncthreads();
+            scan[threadIdx.x] += add;
+            __syncthreads();
+        }
+        unsigned int above = scan[threadIdx.x] - mine;
+        if (above < (unsigned int) k && above + mine >= (unsigned int) k) {
+            for (int j = 0; j < per && b_hi - j >= 0; ++j) {
+                above += coarse[b_hi - j];
+                if (above >= (unsigned int) k) { sh_bin = b_hi - j; sh_tie_base = above; break; }
+            }
+        }
+        __syncthreads();
+    }
+    const int bin = sh_bin;
+    if (sh_tie_base <= (unsigned int) kCap) {
+        for (int v = threadIdx.x; v < vn; v += blockDim.x) {
+            const unsigned int u = mk_ordered(row[v]);
+            if ((int) (u >> 21) >= bin) {
+                const unsigned int at = atomicAdd(&sh_ncoarse, 1u);
+                if (at < (unsigned int) kCap) { ccand_u[at] = u; ccand_i[at] = v; }
+            }
+        }
+        __syncthreads();
+        const int nc = (int) min(sh_ncoarse, (unsigned int) kCap);
+        for (int i = threadIdx.x; i < nc; i += blockDim.x) {
+            const unsigned int ui = ccand_u[i];
+            const int ii = ccand_i[i];
+            int r = 0;
+            for (int j = 0; j < nc && r < k; ++j) {
+                const unsigned int uj = ccand_u[j];
+                r += uj > ui || (uj == ui && ccand_i[j] < ii);
+            }
+            if (r < k) {
+                slot->val[r] = row[ii];
+                slot->id[r] = v0 + ii;
+            }
+        }
+    } else {
+        if (threadIdx.x == 0) {
+            sh_prefix = 0u;
+            sh_remaining = (unsigned int) k;
+            sh_ncand = 0u;
+        }
+        unsigned int mask = 0u;
+        for (int pass = 0; pass < 4; ++pass) {
+            const int shift = 24 - 8 * pass;
+            for (int b = threadIdx.x; b < 256; b += blockDim.x) hist[b] = 0u;
+            __syncthreads();
+            const unsigned int prefix = sh_prefix;
+            for (int v = threadIdx.x; v < vn; v += blockDim.x) {
+                const unsigned int u = mk_ordered(row[v]);
+                if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255u], 1u);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                unsigned int cum = 0u, rem = sh_remaining;
+                int d = 255;
+                for (; d > 0; --d) {
+                    if (cum + hist[d] >= rem) break;
+                    cum += hist[d];
+                }
+                sh_remaining = rem - cum;
+                sh_prefix = prefix | ((unsigned int) d << shift);
+            }
+            mask |= 255u << shift;
+            __syncthreads();
+        }
+        const unsigned int T = sh_prefix;
+        const unsigned int need = sh_remaining;
+        for (int v = threadIdx.x; v < vn; v += blockDim.x) {
+            const unsigned int u = mk_ordered(row[v]);
+            if (u > T) {
+                const unsigned int at = atomicAdd(&sh_ncand, 1u);
+                if (at < (unsigned int) kMkTopkMax) { cand_u[at] = u; cand_i[at] = v; }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) sh_tie_base = sh_ncand;
+        {
+            const int nt = (int) blockDim.x;
+            const int chunk = (vn + nt - 1) / nt;
+            const int lo = (int) threadIdx.x * chunk, hi = min(vn, lo + chunk);
+            unsigned int mine = 0u;
+            for (int v = lo; v < hi; ++v) mine += mk_ordered(row[v]) == T;
+            scan[threadIdx.x] = mine;
+            __syncthreads();
+            for (int off = 1; off < nt; off <<= 1) {
+                const unsigned int add = (int) threadIdx.x >= off ? scan[threadIdx.x - off] : 0u;
+                __syncthreads();
+                scan[threadIdx.x] += add;
+                __syncthreads();
+            }
+            unsigned int rank = scan[threadIdx.x] - mine;
+            for (int v = lo; v < hi && rank < need; ++v)
+                if (mk_ordered(row[v]) == T) {
+                    const unsigned int at = sh_tie_base + rank;
+                    if (at < (unsigned int) kMkTopkMax) { cand_u[at] = T; cand_i[at] = v; }
+                    ++rank;
+                }
+        }
+        __syncthreads();
+        if ((int) threadIdx.x < k) {
+            const unsigned int ui = cand_u[threadIdx.x];
+            const int ii = cand_i[threadIdx.x];
+            int r = 0;
+            for (int j = 0; j < k; ++j) {
+                const unsigned int uj = cand_u[j];
+                r += uj > ui || (uj == ui && cand_i[j] < ii);
+            }
+            slot->val[r] = row[ii];
+            slot->id[r] = v0 + ii;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        slot->count = k;
+        __threadfence_system();
+        *(volatile unsigned*) &slot->seq = seq;
+    }
+}
+// (TLLX_LIVE_mk_sample) merge nm <= 4 shards' top-k lists, run exact sample_draft epilogue, broadcast pick, load E[pick]
+__global__ void __launch_bounds__(256) markov_sample_pick_kernel(const MkTopkSlot* slots, int nm, unsigned seq,
+                                                                 const MarkSampleParams p,
+                                                                 maya::kernels::SpecList* ql, int* tok,
+                                                                 unsigned* bcast_slot, const uint16_t* E,
+                                                                 uint16_t* erow, int R) {
+    pdl_wait();
+    __shared__ int cnts[4];
+    __shared__ int offs[4];
+    __shared__ int total_nc;
+    __shared__ float cand_v[256];
+    __shared__ unsigned int cand_u[256];
+    __shared__ int cand_i[256];
+    __shared__ float sel_val[kMkTopkMax];
+    __shared__ int sel_ids[kMkTopkMax];
+    __shared__ int s_pick;
+    if ((int) threadIdx.x < nm) {
+        while ((int) (*(volatile const unsigned*) &slots[threadIdx.x].seq - seq) < 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(32);
+#endif
+        }
+        __threadfence_system();
+        int c = *(volatile const int*) &slots[threadIdx.x].count;
+        if (c < 0) c = 0;
+        if (c > kMkTopkMax) c = kMkTopkMax;
+        cnts[threadIdx.x] = c;
+    }
+    __syncthreads();
+    pdl_trigger();
+    if (threadIdx.x == 0) {
+        int tot = 0;
+        for (int m = 0; m < nm; ++m) {
+            offs[m] = tot;
+            tot += cnts[m];
+        }
+        total_nc = tot;
+    }
+    __syncthreads();
+    for (int m = 0; m < nm; ++m) {
+        const int c = cnts[m];
+        if ((int) threadIdx.x < c) {
+            const float v = *(volatile const float*) &slots[m].val[threadIdx.x];
+            const int id = *(volatile const int*) &slots[m].id[threadIdx.x];
+            const int dst = offs[m] + (int) threadIdx.x;
+            cand_v[dst] = v;
+            cand_u[dst] = mk_ordered(v);
+            cand_i[dst] = id;
+        }
+    }
+    __syncthreads();
+    const int nc = total_nc;
+    const int eff_k = mk_effective_k(p.top_k, nc);
+    if ((int) threadIdx.x < nc) {
+        const unsigned int ui = cand_u[threadIdx.x];
+        const int ii = cand_i[threadIdx.x];
+        int r = 0;
+        for (int j = 0; j < nc && r < eff_k; ++j) {
+            const unsigned int uj = cand_u[j];
+            r += uj > ui || (uj == ui && cand_i[j] < ii);
+        }
+        if (r < eff_k) {
+            sel_ids[r] = ii;
+            sel_val[r] = cand_v[threadIdx.x];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int pick = eff_k > 0 ? mk_sample_epilogue(sel_ids, sel_val, eff_k, p, &ql->n, ql->ids, ql->p) : 0;
+        s_pick = pick;
+        *tok = pick;
+        if (bcast_slot != nullptr) {
+            bcast_slot[1] = (unsigned) pick;
+            __threadfence_system();
+            *(volatile unsigned*) (bcast_slot + 2) = seq;
+        }
+    }
+    __syncthreads();
+    const int pick = s_pick;
+#if defined(MAYA_USE_HIP)
+    for (int i = threadIdx.x; i < R; i += blockDim.x) erow[i] = E[(size_t) pick * R + i];
+#else
+    for (int i = threadIdx.x; i < R; i += blockDim.x) erow[i] = __ldcv(E + (size_t) pick * R + i);
+#endif
+}
+// (TLLX_LIVE_mk_sample) non-lead member receives lead's sampled pick and loads E[pick] into erow
+__global__ void __launch_bounds__(256) markov_follow_kernel(const unsigned* bcast_slot, unsigned seq, int* tok,
+                                                            const uint16_t* E, uint16_t* erow, int R) {
+    pdl_wait();
+    __shared__ int s_pick;
+    if (threadIdx.x == 0) {
+        while ((int) (*(volatile const unsigned*) (bcast_slot + 2) - seq) < 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(32);
+#endif
+        }
+        const int pick = (int) *(volatile const unsigned*) (bcast_slot + 1);
+        s_pick = pick;
+        if (tok != nullptr) *tok = pick;
+    }
+    __syncthreads();
+    pdl_trigger();
+    const int pick = s_pick;
+#if defined(MAYA_USE_HIP)
+    for (int i = threadIdx.x; i < R; i += blockDim.x) erow[i] = E[(size_t) pick * R + i];
+#else
+    for (int i = threadIdx.x; i < R; i += blockDim.x) erow[i] = __ldcv(E + (size_t) pick * R + i);
+#endif
+}
 // the share's argmax (the greedy sampler's rule: the larger value, on a tie the lower index) -> slot {value, v0 + i,
 // seq}, the seq last
 __global__ void __launch_bounds__(1024) argmax_share_kernel(const float* __restrict__ row, int vn, int v0,
@@ -3705,7 +4035,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                                                             unsigned long long* plan_ptr, Req* req,
                                                             const float* __restrict__ bias_vl, unsigned vl,
                                                             int* cpu_any, float rs_w, int rs_k,
-                                                            unsigned* count, float prior) {
+                                                            unsigned* count, float prior, int x_vec) {
     pdl_wait();
     pdl_trigger();
     __shared__ float sc[1024], bs[1024];
@@ -3774,8 +4104,16 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     // the token's FFN input to the host only where the CPU lane reads it (a pick of its on the CPU lane): each row
     // 20 KB over PCIe, where most windows have none
     __syncthreads();
-    if (req != nullptr && on_cpu)
-        for (int i = threadIdx.x; i < dim; i += blockDim.x) req->x[t][i] = x[(size_t) t * dim + i];
+    if (req != nullptr && on_cpu) {
+        if (x_vec && (dim & 3) == 0 && ((uintptr_t) req->x[t] & 15u) == 0 && ((uintptr_t) x & 15u) == 0) {
+            const int d4 = dim >> 2;
+            const float4* xs = (const float4*) (x + (size_t) t * dim);
+            float4* xd = (float4*) req->x[t];
+            for (int i = threadIdx.x; i < d4; i += blockDim.x) xd[i] = xs[i];
+        } else {
+            for (int i = threadIdx.x; i < dim; i += blockDim.x) req->x[t][i] = x[(size_t) t * dim + i];
+        }
+    }
 }
 
 // a later layer's m likely picks (route_kernel's choice from its logits) into req->ahead[t][off ..)
@@ -3930,8 +4268,16 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
             on_cpu = cpu;
         }
         __syncthreads();
-        if (a.req != nullptr && on_cpu && a.x_sent == 0)
-            for (int i = threadIdx.x; i < a.dim; i += blockDim.x) a.req->x[t][i] = a.x[(size_t) t * a.dim + i];
+        if (a.req != nullptr && on_cpu && a.x_sent == 0) {
+            if (a.x_vec && (a.dim & 3) == 0 && ((uintptr_t) a.req->x[t] & 15u) == 0 && ((uintptr_t) a.x & 15u) == 0) {
+                const int d4 = a.dim >> 2;
+                const float4* xs = (const float4*) (a.x + (size_t) t * a.dim);
+                float4* xd = (float4*) a.req->x[t];
+                for (int i = threadIdx.x; i < d4; i += blockDim.x) xd[i] = xs[i];
+            } else {
+                for (int i = threadIdx.x; i < a.dim; i += blockDim.x) a.req->x[t][i] = a.x[(size_t) t * a.dim + i];
+            }
+        }
         route_pair_arrive(a);
         return;
     }
@@ -4847,6 +5193,12 @@ void set_resident_skip(float w, int k) {
     live.k.store(std::max(0, std::min(kPicks, k)), std::memory_order_relaxed);
 }
 
+namespace {
+std::atomic<bool> g_route_vec{false};
+}  // namespace
+
+void route_vec_set(bool on) { g_route_vec.store(on, std::memory_order_relaxed); }
+
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
@@ -4856,8 +5208,9 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
     if (req == nullptr || host_done == nullptr) resp = nullptr;
     if (resp == nullptr) cpu_any = nullptr;
     const ResidentSkip rs = resident_skip();
+    const int x_vec = g_route_vec.load(std::memory_order_relaxed) ? 1 : 0;
     pdl_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
-               vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, prior > 0.0f ? prior : 0.0f);
+               vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, prior > 0.0f ? prior : 0.0f, x_vec);
     if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done);
 }
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s) {
@@ -4878,6 +5231,7 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
     }();
     b.warp_topk = warp_env;
+    b.x_vec = g_route_vec.load(std::memory_order_relaxed) ? 1 : 0;
     static const int pub_env = [] {   // DS4_PUB_FOLD=1 (opt-in): route_pair's last block publishes, no publish launch
         const char* e = std::getenv("DS4_PUB_FOLD");
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
@@ -5045,7 +5399,9 @@ void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T) {
     raw_launch(hc_split_pre_norm_kernel, dim3(2, (unsigned) std::max(1, T)), 1024, 0, s, a);
 }
 void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
-    if (T > 0) pdl_launch(hc_msn_kernel, dim3((a.n_mix + 3) / 4 + 1, T), 1024, 0, s, a);
+    if (T <= 0) return;
+    const int nmb = (a.n_mix + 3) / 4;
+    pdl_launch(hc_msn_kernel, dim3(nmb + 1, T), 1024, 0, s, a);
 }
 void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd, float* out, cudaStream_t s, int fmt) {
     if (T > 0) pdl_launch(engram_dequant_tok_kernel, T * cols, kThreads, 0, s, src, per, cols, hd, out, fmt);
@@ -5151,7 +5507,11 @@ void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, 
 
 // DS4_ROUTER_ROWS (upstream #1140): 1 (unset) the rows kernel for every T > 1, 2 a decode window's rows (T <= kWin) on
 // the one-token kernel, 0 the one-token kernel for every T - read once for gemv_f32_t and gemv_f32_pair_t
+static std::atomic<int> g_router_rows{-1};
+void router_rows_set(int v) { g_router_rows.store(v, std::memory_order_relaxed); }
 static int router_rows_env() {
+    const int lv = g_router_rows.load(std::memory_order_relaxed);
+    if (lv >= 0) return lv;
     static const int v = [] {
         const char* e = std::getenv("DS4_ROUTER_ROWS");
         return e != nullptr ? std::atoi(e) : 1;
@@ -5255,9 +5615,11 @@ void prompt_skip_singleton(int* idx, float* w, int T, int k, int n, const int* v
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s) {
     if (n > 0) pdl_launch(swiglu_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h);
 }
-bool swiglu_q8(const float* g, const float* u, int n, float lim, float* h, int8_t* q, float* qd, cudaStream_t s) {
+bool swiglu_q8(const float* g, const float* u, int n, float lim, float* h, int8_t* q, float* qd, cudaStream_t s,
+               int row_len, int q8_planes) {
     if (n % 32 != 0 || q == nullptr || qd == nullptr) return false;
-    if (n > 0) raw_launch(swiglu_q8_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h, q, qd);
+    if (q8_planes != 0 && (row_len <= 0 || row_len % 256 != 0 || n % row_len != 0)) return false;
+    if (n > 0) raw_launch(swiglu_q8_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h, q, qd, row_len, q8_planes);
     return true;
 }
 bool copy_regions(const CopyRegions& r, cudaStream_t s) {
@@ -6203,6 +6565,24 @@ void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const in
 void markov_share_q8(float* logits, const uint8_t* Hq, const uint16_t* erow, int vn, int R, cudaStream_t s) {
     pdl_launch(markov_share_q8_kernel, cdiv(vn, kThreads / 32), kThreads, (size_t) R * sizeof(float), s, logits, Hq,
                erow, vn, R);
+}
+void markov_share_q8_multi(const MkMultiArgs& a, const uint8_t* Hq, int vn, int R, cudaStream_t s) {
+    if (a.na <= 0 || a.na > 4) return;
+    pdl_launch(markov_share_q8_multi_kernel, cdiv(vn, kThreads / 32), kThreads, (size_t) a.na * R * sizeof(float), s, a,
+               Hq, vn, R);
+}
+void topk_share(const float* row, int vn, int v0, int k, MkTopkSlot* slot, unsigned seq, cudaStream_t s) {
+    pdl_launch(topk_share_kernel, 1, 1024, 0, s, row, vn, v0, k, slot, seq);
+}
+void markov_sample_pick(const MkTopkSlot* slots, int nm, unsigned seq, const MarkSampleParams& p,
+                        void* ql_spec_list, int* tok, unsigned* bcast_slot, const uint16_t* E, uint16_t* erow,
+                        int R, cudaStream_t s) {
+    pdl_launch(markov_sample_pick_kernel, 1, 256, 0, s, slots, nm, seq, p,
+               (maya::kernels::SpecList*) ql_spec_list, tok, bcast_slot, E, erow, R);
+}
+void markov_follow(const unsigned* bcast_slot, unsigned seq, int* tok, const uint16_t* E, uint16_t* erow,
+                   int R, cudaStream_t s) {
+    pdl_launch(markov_follow_kernel, 1, 256, 0, s, bcast_slot, seq, tok, E, erow, R);
 }
 void argmax_share(const float* row, int vn, int v0, unsigned* slot, unsigned seq, cudaStream_t s) {
     pdl_launch(argmax_share_kernel, 1, 1024, 0, s, row, vn, v0, slot, seq);

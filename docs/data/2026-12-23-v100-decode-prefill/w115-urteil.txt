@@ -1,0 +1,5 @@
+nicht gewertet (fremde Last oder SSD): vram-1 code0+code5
+best, 2 Nutzer: 74.4 -> 86.5 Tokens/s (+16.3 %, +8.3 bis +21.0), ms je Runde 75.8 -> 68.9 (bei gleichen Zeilen 68.3), Lane 48 -> 42 ms, CPU-Anteil 14.2 -> 13.8 %
+best, 3 Nutzer: 88.3 -> 89.1 Tokens/s (+0.8 %, -6.8 bis +9.5), ms je Runde 101.9 -> 94.5 (bei gleichen Zeilen 97.0), Lane 74 -> 62 ms, CPU-Anteil 15.0 -> 14.8 %
+best, 1 Nutzer: 57.4 -> 63.4 Tokens/s (+10.6 %, +4.9 bis +16.7), ms je Runde 67.4 -> 59.4, Lane 41 -> 36 ms, CPU-Anteil 14.8 -> 14.6 %
+BESTER best 1.080

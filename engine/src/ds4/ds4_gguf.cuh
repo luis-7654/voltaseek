@@ -102,6 +102,10 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skinny = false);
 // hw_wait: the stream waits for the CPU lane's answer in hardware where the driver takes it (eager launches only).
 void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready = nullptr, bool* valid = nullptr,
                  bool hw_wait = false);
+// TLLX_LIVE_combine_vec (off by default): float4-vectorized mx_combine (4x fewer blocks and PCIe loads, bit-identical).
+void combine_vec_set(bool on);
+bool combine_vec_on();
+bool combine_vec_check(int dev, std::string& err);
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
                  cudaStream_t s, const uint16_t* x16 = nullptr);   // (x16: x's rows_f16, ldx apart - the low-bit tiles read it)
 void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s);
