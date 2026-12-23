@@ -7,8 +7,7 @@
 //  - the indices then loaded two at a time where they are 16 bits;
 //  - a chunk's four table entries by two movq + pinsrq pairs and an insert (five registers; broadcasts and blends: seven);
 //  - one prefetch a cache line of the row after next.
-// ns a block of 256 weights on that CPU, one token, weights in DRAM, seven threads: IQ1_S 23.1 -> 21.2, IQ2_XXS 29.2 -> 24.5,
-// IQ2_XS 33.2 -> 26.4, IQ2_S 29.2 -> 26.8.
+// Timings, alone on a core and beside another thread, and why the lane leaves IQ1_S out: docs/data/2026-12-23-cpu-rows.
 #include "maya/kernels/cpu/iq_few.hpp"
 
 #if (defined(__x86_64__) || defined(_M_X64))

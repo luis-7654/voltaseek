@@ -2,59 +2,60 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="comparison-dark.png">
-  <img width="720" src="comparison-light.png" alt="Median time of a CPU-lane call before and after: one expert 652 to 602 µs, two 1272 to 1170, three 1892 to 1736. Lower is better.">
+  <img width="720" src="comparison-light.png" alt="CPU rows for one token before and after, ns a block, gate and up. Core alone: IQ2_XXS 27.1 to 23.4, IQ2_XS 28.8 to 27.2, IQ2_S 26.5 to 25.0. Core shared by two threads: 49.6 to 44.2, 52.1 to 47.0, 47.0 to 45.8. Lower is better.">
 </picture>
 
-Measured on two E5-2680 v4 with seven threads (cores 9–12 of one socket and 23–25 of the other, through their second
-hardware threads), synthetic weights past the caches, the production engine idle. **Not measured in the engine yet:** no
-tokens per second, and not the lane's 38 threads.
+Measured on two E5-2680 v4 with synthetic weights past the caches, the production engine idle. **Not measured in the engine
+yet:** no tokens per second, and not the lane's 38 threads.
 
 Four live switches, all off by default. None changes a result.
 
 | Switch | What it does |
 |---|---|
-| `TLLX_LIVE_rows_few=1` | IQ1_S, IQ2_XXS, IQ2_XS and IQ2_S rows for calls of a few tokens ([iq_few.cpp](../../../engine/src/kernels/cpu/iq_few.cpp)) |
+| `TLLX_LIVE_rows_few=1` | IQ2_XXS, IQ2_XS and IQ2_S rows for calls of a few tokens ([iq_few.cpp](../../../engine/src/kernels/cpu/iq_few.cpp)) |
 | `TLLX_LIVE_q8k_fast=1` | ggml's scalar `quantize_row_q8_K` in AVX2 ([ds4_q8k_avx2.hpp](../../../engine/src/ds4/ds4_q8k_avx2.hpp)) |
 | `TLLX_LIVE_lane_tail=1` | a call's last expert in row bands that shrink, the ones before it in coarse ones ([ds4_lane_bands.hpp](../../../engine/src/ds4/ds4_lane_bands.hpp)) |
 | `TLLX_LIVE_read_spin=<us>` | the lane's idle workers sleep after that long while a prompt is read, instead of 20 ms |
 
 ## Rows
 
-Median of 15 runs on five cores against the rows production uses today (`ds4_rows_few_test --bench 3`), the range in
-parentheses. The switch takes IQ1_S and IQ2_S up to two tokens, IQ2_XXS up to three and IQ2_XS up to four.
+Median ns a block of 256 weights against the rows production uses today. `alone`: the thread has its core to itself.
+`shared`: two threads run the same rows on one core, as 12 of the lane's 38 workers do. 6 runs alone and 12 shared.
 
-| Type | Tokens | Gate / up ns a block | Change (range) | Down ns a block | Change (range) |
-|---|---:|---:|---:|---:|---:|
-| IQ1_S | 1 | 22.7 → 21.3 | -5.7 % (-10 to -3) | 23.2 → 22.9 | -2.4 % (-8 to +2) |
-| IQ2_XXS | 1 | 28.9 → 23.9 | -17.6 % (-23 to -13) | 28.2 → 24.6 | -12.8 % (-16 to -10) |
-| IQ2_XS | 1 | 28.1 → 26.5 | -4.7 % (-7 to -2) | 28.7 → 27.2 | -4.1 % (-11 to -1) |
-| IQ2_S | 1 | 28.3 → 26.7 | -6.1 % (-10 to -1) | 28.6 → 27.6 | -5.5 % (-9 to -1) |
-| IQ1_S | 2 | 30.1 → 28.8 | -3.9 % (-8 to +0) | 30.7 → 30.1 | -0.8 % (-6 to +2) |
-| IQ2_XXS | 2 | 35.8 → 30.9 | -12.4 % (-16 to -11) | 33.8 → 32.2 | -4.5 % (-9 to +0) |
-| IQ2_XS | 2 | 44.0 → 32.3 | -26.7 % (-30 to -24) | 37.9 → 33.6 | -11.6 % (-20 to -8) |
-| IQ2_S | 2 | 34.7 → 33.3 | -4.7 % (-8 to -1) | 35.0 → 34.2 | -2.6 % (-9 to +3) |
-| IQ1_S | 3 | 41.7 → 40.1 | -2.4 % (-7 to -1) | 38.2 → 39.2 | +1.1 % (-4 to +7) |
-| IQ2_XXS | 3 | 43.1 → 37.6 | -10.5 % (-16 to -9) | 43.1 → 39.1 | -9.9 % (-13 to +2) |
-| IQ2_XS | 3 | 51.7 → 40.0 | -22.6 % (-30 to -18) | 43.5 → 40.5 | -7.9 % (-14 to +3) |
-| IQ2_S | 3 | 41.9 → 41.8 | -1.2 % (-4 to +5) | 41.6 → 42.0 | -0.5 % (-6 to +5) |
-| IQ1_S | 4 | 52.9 → 52.7 | +0.3 % (-2 to +2) | 48.9 → 49.4 | +0.4 % (-5 to +4) |
-| IQ2_XXS | 4 | 50.8 → 49.0 | -3.8 % (-6 to +4) | 45.5 → 47.7 | +5.0 % (+1 to +10) |
-| IQ2_XS | 4 | 61.3 → 50.9 | -16.8 % (-19 to -14) | 51.7 → 48.8 | -4.5 % (-8 to -2) |
-| IQ2_S | 4 | 53.0 → 52.6 | -0.9 % (-5 to +1) | 51.5 → 49.3 | -4.3 % (-9 to +0) |
+| Type | Tokens | Core | Gate / up ns a block | Change | Down ns a block | Change |
+|---|---:|---|---:|---:|---:|---:|
+| IQ2_XXS | 1 | alone | 27.1 → 23.4 | -13 % | 26.8 → 23.1 | -14 % |
+| IQ2_XXS | 1 | shared | 49.6 → 44.2 | -11 % | 46.9 → 44.1 | -6 % |
+| IQ2_XS | 1 | alone | 28.8 → 27.2 | -5 % | 27.3 → 27.5 | +1 % |
+| IQ2_XS | 1 | shared | 52.1 → 47.0 | -10 % | 49.8 → 46.5 | -7 % |
+| IQ2_S | 1 | alone | 26.5 → 25.0 | -6 % | 26.0 → 24.9 | -4 % |
+| IQ2_S | 1 | shared | 47.0 → 45.8 | -2 % | 46.6 → 44.6 | -4 % |
+| IQ2_XXS | 2 | alone | 33.1 → 33.7 | +2 % | 31.4 → 31.2 | -1 % |
+| IQ2_XXS | 2 | shared | 59.2 → 53.6 | -9 % | 53.2 → 49.9 | -6 % |
+| IQ2_XS | 2 | alone | 43.4 → 33.0 | -24 % | 36.7 → 31.1 | -15 % |
+| IQ2_XS | 2 | shared | 72.9 → 61.0 | -16 % | 64.8 → 56.8 | -12 % |
+| IQ2_S | 2 | alone | 33.9 → 31.2 | -8 % | 32.1 → 29.9 | -7 % |
+| IQ2_S | 2 | shared | 61.4 → 61.4 | +0 % | 56.6 → 58.6 | +3 % |
 
-Weighted by the lane's bytes in the [census of Dec 19](../night-2026-12-19/), one-token rows take about 9 % less time.
+Weighted by the lane's bytes in the [census of Dec 19](../night-2026-12-19/) and half shared, one-token rows take 5–6 % less
+time. The switch takes IQ2_S up to two tokens, IQ2_XXS up to three and IQ2_XS up to four.
+
+**IQ1_S keeps its present rows.** A new form was 4–6 % faster alone. On a shared core it was between 3 % faster and 1 % slower,
+in one mixed run 7–10 % slower. IQ1_S is 36 % of the lane's bytes, so this is where the gain ends.
+
 The quantizer takes 1.7 instead of 7.9 µs for 5120 values and 0.7 instead of 3.6 µs for 2304.
 
 ## Whole calls
 
-Mean of three runs' medians (`ds4_lane_flow_bench`): the engine's flow, one token an expert, every output compared bit for
-bit. `small` is the older `TLLX_LIVE_lane_small=24,64`, `tail+q` the band cut and the quantizer, `+one` the new rows.
+Mean of three runs' medians on seven threads, each alone on its core (`ds4_lane_flow_bench`): the engine's flow, one token an
+expert, every output compared bit for bit. `small` is the older `TLLX_LIVE_lane_small=24,64`, `tail+q` the band cut and the
+quantizer, `+one` the new rows.
 
 | Experts a call | wave | small | tail+q | wave+one | tail+q+one |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 652 µs | 664 µs (+1.8 %) | 638 µs (-2.2 %) | 615 µs (-5.8 %) | 602 µs (-7.8 %) |
-| 2 | 1272 µs | 1274 µs (+0.1 %) | 1250 µs (-1.8 %) | 1182 µs (-7.1 %) | 1170 µs (-8.0 %) |
-| 3 | 1892 µs | 1898 µs (+0.3 %) | 1889 µs (-0.2 %) | 1758 µs (-7.1 %) | 1736 µs (-8.3 %) |
+| 1 | 650 µs | 659 µs (+1.3 %) | 638 µs (-1.9 %) | 614 µs (-5.5 %) | 605 µs (-7.0 %) |
+| 2 | 1259 µs | 1268 µs (+0.7 %) | 1243 µs (-1.2 %) | 1183 µs (-6.0 %) | 1174 µs (-6.8 %) |
+| 3 | 1877 µs | 1893 µs (+0.8 %) | 1854 µs (-1.2 %) | 1768 µs (-5.8 %) | 1743 µs (-7.2 %) |
 
 ## Why the old rows were slow
 
@@ -62,13 +63,16 @@ Hardware counters on one core, IQ1_S with one token and its weights in the cache
 no port busier than 0.74, nothing issued in a quarter of the cycles. The stalls came from the load buffer and the vector
 register file (`RESOURCE_STALLS`, `RESOURCE_STALLS2`). The new rows prepare a row's indices, signs and scales in vectors
 first, load 16-bit indices in pairs and build each table vector from fewer registers. Broadcast-and-blend assembly needs
-more registers and was slower for every type.
+more registers and was slower.
+
+Where two threads share a core, both together issue about 3.4 uops a cycle (from the times, at 2.8 GHz). There only fewer uops help, and the new IQ1_S rows have
+as many as the old ones.
 
 ## What is not known
 
 - **The band cut is a prediction.** A queue model of the lane, fitted to six timings of Dec 19 within 1.4 %, says −14 % lane
   time on the 38 production threads, a third of which share a core. With seven unshared threads there is little to gain
-  and little was measured.
+  and little was measured. The 14 CPUs outside the engine were too busy for a test with shared cores.
 - **There is evidence against it.** The older `TLLX_LIVE_lane_small=24,64` also cut small calls finer. It shortened single
   calls by 11–17 % in a bench, but in the engine the rounds were 2–7 % longer in both pairs of
   [Dec 19](../../results/2026-12-19-claude24/README.md). Measure `lane_tail` apart from the rows.
@@ -93,9 +97,11 @@ The `ds4-cpu-benches` artifact of the `build` workflow brings its libraries. Set
 ```sh
 export MAYA_DS4_IQ1_PF=1 MAYA_DS4_IQ2_FAST=1 MAYA_DS4_IQ2_SELECTIVE=1 MAYA_IQ1S_MULTI=1 MAYA_IQ2S_V1=1
 run="lib/ld-linux-x86-64.so.2 --library-path lib"
-taskset -c 37 $run ./ds4_rows_few_test --bench 3
-$run ./ds4_lane_flow_bench --cpus0 37,38,39,40 --cpus1 51,52,53 --seconds 30 --ne 1,2,3
+# --hold <ggml type> <tokens> <switch off or on> <seconds>; the two lines together for a shared core
+taskset -c 13 $run ./ds4_rows_few_test --hold 16 1 1 0.35 &
+taskset -c 41 $run ./ds4_rows_few_test --hold 16 1 1 0.35 ; wait
+$run ./ds4_lane_flow_bench --cpus0 37,38,39,40 --cpus1 51,52,53 --seconds 13 --ne 1,2,3
 python3 summary.py
 ```
 
-Raw output in [rows](rows/) (a file a run and core) and [calls](calls/).
+Raw output in [rows](rows/hold.txt) (`allein`: alone, `paar`: shared) and [calls](calls/).
