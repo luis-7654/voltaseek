@@ -2,6 +2,11 @@
 
 Times in UTC, 2026.
 
+**Dec 23, 12:06 UTC.** The CPU rows of [#84](data/2026-12-23-cpu-rows/) and the decode switches of
+[#85](data/2026-12-23-v100-decode-prefill/) went live on `7a99e61`, all of them bit for bit. First pass after the
+restart: 73.9 tok/s solo code, 50.3 solo reasoning, 85.5 for two users together and 93.0 for three.
+`DS4_PP_AR2=2` stayed off.
+
 **Dec 23, 11:46 UTC.** [Measured V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) on `dl380` (all new switches off by default, production restored to `main-93773d24f85d`). Same-window paired `w115` 100% lossless decode (`best` vs `vram`): 1-user thinking `68.0 → 60.9 ms/R` (`47.3 → 52.6 tok/s`, +13.9% vs `w113 alt`), 1-user code `66.4 → 57.1 ms/R` (`73.0 → 79.8 tok/s`), 2-user sum `74.4 → 86.5 tok/s` (+16.3%, `75.8 → 68.3 ms/R` norm.), 3-user round `101.9 → 94.5 ms/R` (−7.3%, lane −16.2%). On 13.3K prefill (`DS4_PP_PROF=1`), bit-exact `DS4_PP_AR_POST=1` saved ~100–120 ms; FP16-wire `DS4_PP_AR2=2` (same wire precision as production decode `DS4_AR2_DECODE=2`, off by default) cut ~1,135 ms deterministically (`1,551 → 1,762 tok/s`, peak `1,774 tok/s`), matching the 24-task quality test (`23/24` correct, 0 truncated in both arms; 80.5 → 86.0 tok/s overall). Rejected and removed: `combine_peer`, `hc_msn=2` (`share_fn`), `iq1_ldg`, `iq1_rp4`, `DS4_W4_LANE_MEMBER=1`.
 
 **Dec 22, 05:49 UTC.** [Verify as far as the drafter is sure](data/2026-12-22-conf-verify/)
