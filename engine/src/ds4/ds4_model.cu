@@ -3021,8 +3021,8 @@ struct Model::Impl {
     bool router_fast3_ok = false;
     int sparse_v2_mode = 1;               // (Wave 4, TLLX_LIVE_sparse_v2=1|2|3: 1=128t, 2=256t FP32, 3=Volta WMMA split-K)
     bool index_v7 = false;                // (Wave 4, TLLX_LIVE_index_v7=1: Volta FP16-WMMA tensor-core indexer)
-    int q6r_v5 = 0;                       // (TLLX_LIVE_q6r_v5=1|2: 1 Q-B with its next step's weights in flight, 2 and two
-    int q6r_v5_ok = 0;                    //  rows a warp for the other GEMVs of 2 / 3 columns; checked up to this mode)
+    bool q6r_v5 = false;                  // (TLLX_LIVE_q6r_v5=1: two rows a warp for the plane GEMVs of two columns)
+    bool q6r_v5_ok = false;
     bool direct_ring = false;             // (TLLX_LIVE_direct_ring=1: sparse v2 reads the window out of its KV ring)
     int direct_ring_ok = 0;               // (the sparse v2 modes checked, a bit each)
     int ar2_one = 0;                      // (TLLX_LIVE_ar2_one=1..4: a small window's all-reduce exchanged by so many blocks)
@@ -3096,18 +3096,18 @@ struct Model::Impl {
     // (TLLX_LIVE_q6r_v5, TLLX_LIVE_direct_ring, TLLX_LIVE_ar2_one; between requests, no window runs) each one's kernels
     // against those they replace on every GPU the first time it is asked for - said and left off where the bits differ.
     // The decode graphs recapture by live_tune_gen
-    void live_kernels(int v5, bool ring, int one) {
+    void live_kernels(bool v5, bool ring, int one) {
         std::string e;
-        for (size_t di = 0; di < devs.size() && v5 > q6r_v5_ok; ++di)
-            if (!gg::iq::q6r_v5_check(devs[di].id, devs[di].st, v5, e)) {
-                std::fprintf(stderr, "ds4: TLLX_LIVE_q6r_v5=%d refused: %s\n", v5, e.c_str());
-                v5 = 0;
+        for (size_t di = 0; di < devs.size() && v5 && !q6r_v5_ok; ++di)
+            if (!gg::iq::q6r_v5_check(devs[di].id, devs[di].st, e)) {
+                std::fprintf(stderr, "ds4: TLLX_LIVE_q6r_v5=1 refused: %s\n", e.c_str());
+                v5 = false;
             }
-        if (v5 > q6r_v5_ok) {
-            q6r_v5_ok = v5;
-            std::fprintf(stderr, "ds4: TLLX_LIVE_q6r_v5=%d: the bits verified on every GPU\n", v5);
+        if (v5 && !q6r_v5_ok) {
+            q6r_v5_ok = true;
+            std::fprintf(stderr, "ds4: TLLX_LIVE_q6r_v5=1: q6r_kernel's bits verified on every GPU\n");
         }
-        if (q6r_v5 != v5) std::fprintf(stderr, "ds4: TLLX_LIVE_q6r_v5=%d\n", v5);
+        if (q6r_v5 != v5) std::fprintf(stderr, "ds4: TLLX_LIVE_q6r_v5=%d\n", (int) v5);
         q6r_v5 = v5;
         q6r::v5.store(v5, std::memory_order_relaxed);
 
@@ -3209,6 +3209,7 @@ struct Model::Impl {
         int reader_free_new = 0;                   // (w10lane: TLLX_LIVE_reader_free)
         int small_gu_new = 0, small_dn_new = 0, small_ne_new = 2;   // (w10lane: lane_small)
         bool tail_new = false;                                      // (TLLX_LIVE_lane_tail)
+        bool smt_new = false;                                       // (TLLX_LIVE_smt_sched)
         bool launch_new = false;                                    // (TLLX_LIVE_launch_free)
         int read_spin_new = 0;                                      // (TLLX_LIVE_read_spin)
         bool combine_vec_new = false;                               // (TLLX_LIVE_combine_vec)
@@ -3219,7 +3220,8 @@ struct Model::Impl {
         int hc_msn_new = 0;                                         // (TLLX_LIVE_hc_msn=0|1|2)
         int router_fast_new = 0;                                    // (TLLX_LIVE_router_fast=0|1|2|3)
         int q6r_stage_new = -1;                                     // (Wave 4: TLLX_LIVE_q6r_stage=0|1)
-        int q6r_v5_new = 0;                                         // (TLLX_LIVE_q6r_v5=0|1|2)
+        bool q6r_v5_new = false;                                    // (TLLX_LIVE_q6r_v5)
+        int q4x_gate_new = -1;                                      // (TLLX_LIVE_q4x_nt_gate=0|1; -1: MAYA_DS4_Q4X_NT_GATE, 1)
         bool direct_ring_new = false;                               // (TLLX_LIVE_direct_ring)
         int ar2_one_new = 0;                                        // (TLLX_LIVE_ar2_one=0..4)
         int pause_new = 1;                                                          // (w10lane: lane_pause)
@@ -3430,6 +3432,7 @@ struct Model::Impl {
                     small_gu_new = a, small_dn_new = b, small_ne_new = c;
             } else if (std::strcmp(k, "TLLX_LIVE_lane_tail") == 0)   // (a call's last expert in shrinking bands)
                 tail_new = v[0] == '1';
+            else if (std::strcmp(k, "TLLX_LIVE_smt_sched") == 0) smt_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_launch_free") == 0) launch_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_read_spin") == 0) read_spin_new = std::max(0, std::min(20000, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_combine_vec") == 0) combine_vec_new = v[0] == '1';
@@ -3440,7 +3443,8 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_hc_msn") == 0) hc_msn_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_router_fast") == 0) router_fast_new = std::max(0, std::min(3, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_q6r_stage") == 0) q6r_stage_new = std::atoi(v) != 0 ? 1 : 0;
-            else if (std::strcmp(k, "TLLX_LIVE_q6r_v5") == 0) q6r_v5_new = std::max(0, std::min(2, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_q6r_v5") == 0) q6r_v5_new = v[0] == '1';
+            else if (std::strcmp(k, "TLLX_LIVE_q4x_nt_gate") == 0) q4x_gate_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_direct_ring") == 0) direct_ring_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_ar2_one") == 0)
                 ar2_one_new = std::max(0, std::min(kAr2OneMaxBlocks, std::atoi(v)));
@@ -3592,6 +3596,14 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: TLLX_LIVE_launch_free=%d\n", (int) launch_new);
         if (lane_tail.exchange(tail_new) != tail_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_lane_tail=%d\n", (int) tail_new);
+        if (Pool::smt_sched().exchange(smt_new) != (int) smt_new) {
+            std::string said;
+            for (const auto& pl : pools)
+                said += (said.empty() ? "" : ", ") + std::to_string(pl->shared()) + " of " + std::to_string(pl->size() - 1);
+            std::fprintf(stderr, "ds4: TLLX_LIVE_smt_sched=%d: %s lane workers share a core%s\n", (int) smt_new,
+                         said.empty() ? "no" : said.c_str(),
+                         smt_new ? " - they leave a call's last bands to the others and sleep without a ticket" : "");
+        }
         if (combine_vec_new && !combine_vec_ok && !devs.empty()) {
             std::string ce;
             if (gg::combine_vec_check(devs[0].id, ce)) {
@@ -3765,6 +3777,7 @@ struct Model::Impl {
             sparse_v2_mode_set(sparse_v2_mode);
         }
         live_kernels(q6r_v5_new, direct_ring_new, ar2_one_new);   // (after sparse v2's mode: the check is that mode's)
+        if (const bool on = q4x_gate_new < 0 ? q4x_nt_gate_env() : q4x_gate_new == 1; q4x_nt_gate.exchange(on) != on) q4x_gate_said();
         if (wait_hw != wait_hw_new) std::fprintf(stderr, "ds4: TLLX_LIVE_wait_hw=%d\n", int(wait_hw_new));
         wait_hw = wait_hw_new;
         if (side_prio != side_prio_new) {   // (between requests: the streams are idle, and are made again below)
@@ -4144,8 +4157,19 @@ struct Model::Impl {
     // the recode cache's forms by kind (Q4xLayer::gu_kind / dn_kind): a row's bytes, a matrix's conversion, the lane's rows
     // Kind 5 replaces iq1x for gate/up only. Its layout stays fixed at load.
     // Switching it off reads raw IQ1_S from the original NUMA part.
-    static bool q4x_use_gu(const Q4xLayer* layer, int nt) {
-        return layer && layer->gu_kind && (layer->gu_kind != 5 || (nt <= 16 && gg::iq_cpu_iq1_lut_enabled()));
+    // (TLLX_LIVE_q4x_nt_gate, on by default: an entry of nt tokens takes a copy only where the plan's gain table has the
+    //  recoded form faster than the raw rows - ds4_recode_plan.hpp NtGate, MAYA_DS4_Q4X_GAIN=<this box's own times>)
+    recode_plan::NtGate q4x_pays;
+    std::atomic<bool> q4x_nt_gate{true};
+    bool q4x_worth(int role, int kind, int nt) const {
+        return !q4x_nt_gate.load(std::memory_order_relaxed) || q4x_pays(role, kind, nt);
+    }
+    bool q4x_use_gu(const Q4xLayer* layer, int nt) const {
+        return layer && layer->gu_kind && (layer->gu_kind != 5 || (nt <= 16 && gg::iq_cpu_iq1_lut_enabled())) &&
+               q4x_worth(recode_plan::kGu, layer->gu_kind, nt);
+    }
+    bool q4x_use_dn(const Q4xLayer* layer, int nt) const {
+        return layer && layer->dn_kind && q4x_worth(recode_plan::kDn, layer->dn_kind, nt);
     }
     static size_t q4x_kind_rb(int kind, int n) {
         return kind == 5 ? gg::iq_cpu_iq1_lut_row_bytes(n)
@@ -4273,6 +4297,15 @@ struct Model::Impl {
             ql.enq.assign((size_t) l.n_exp, 0);
         }
         if (n_gu_lut + n_gu_q4 + n_dn_q4 + n_gu_i1 + n_dn_i1 + n_gu_q16 + n_dn_q16 == 0) { q4x_L.clear(); return; }
+        recode_plan::GainTable table = recode_plan::GainTable::builtin();
+        const char* const gain_file = cs_env("Q4X_GAIN");
+        if (gain_file != nullptr) {
+            std::string perr;
+            if (!recode_plan::GainTable::load(gain_file, table, perr))
+                std::fprintf(stderr, "ds4: recode plan: %s (the built-in gain table stays)\n", perr.c_str());
+        }
+        q4x_pays = recode_plan::NtGate(table);
+        q4x_nt_gate.store(q4x_nt_gate_env());
         const uint64_t avail = ram_room();
         uint64_t budget = 0;
         if (std::strcmp(v, "auto") == 0) {
@@ -4322,6 +4355,8 @@ struct Model::Impl {
             struct PreItem { double score; int il, e; size_t off; bool gu = true, dn = true; };
             const size_t cap = (size_t) ((double) q4x_slab_b * (double) preload_pct / 100.0);
             std::vector<PreItem> cand;
+            const std::vector<char> in_room = q4x_room_marks();
+            size_t n_room = 0;
             for (const Layer& l : L) {
                 if (l.mtp || l.il < 0 || (size_t) l.il >= q4x_L.size() || l.ram.empty()) continue;
                 const Q4xLayer& ql = q4x_L[(size_t) l.il];
@@ -4330,20 +4365,21 @@ struct Model::Impl {
                 for (int e = 0; e < l.n_exp; ++e) {
                     if (l.ram[(size_t) e] < 0) continue;
                     const size_t pidx = (size_t) l.il * (size_t) g.n_exp + (size_t) e;
+                    if (pidx < in_room.size() && in_room[pidx]) {   // (the GPUs compute it between prompts)
+                        ++n_room;
+                        continue;
+                    }
                     const double cnt = pidx < prof.size() ? (double) prof[pidx] + 1.0 : 1.0;
                     cand.push_back({cnt * w, l.il, e, 0});
                 }
             }
+            if (n_room > 0)
+                std::fprintf(stderr, "ds4: recode cache: %zu experts the prompts' room will hold between prompts are left out of "
+                                     "the preload (MAYA_DS4_Q4X_SKIP_ROOM)\n", n_room);
             const char* plan_v = cs_env("Q4X_PLAN");
             if (plan_v != nullptr && std::strcmp(plan_v, "gain") == 0) {
                 // the candidates as (layer, expert, role) items: bytes a node's slab holds, blocks a node converts and reads, the
                 // expert's share of its layer's lane entries (profile hits + 1 over the layer's RAM experts; entries_per_layer_step in all)
-                recode_plan::GainTable table = recode_plan::GainTable::builtin();
-                if (const char* gain_file = cs_env("Q4X_GAIN")) {
-                    std::string perr;
-                    if (!recode_plan::GainTable::load(gain_file, table, perr))
-                        std::fprintf(stderr, "ds4: recode plan: %s (the built-in gain table stays)\n", perr.c_str());
-                }
                 const auto hits = [&](const PreItem& it) {
                     const size_t pidx = (size_t) it.il * (size_t) g.n_exp + (size_t) it.e;
                     return pidx < prof.size() ? (double) prof[pidx] + 1.0 : 1.0;
@@ -4362,7 +4398,7 @@ struct Model::Impl {
                                          (uint64_t) (g.dim / NH) * (uint64_t) (g.ff / 256), rate, -1});
                 }
                 recode_plan::Params plan_p;
-                plan_p.budget = cap - q4x_off, plan_p.nodes = NH;
+                plan_p.budget = cap - q4x_off, plan_p.nodes = NH, plan_p.gate = q4x_nt_gate.load();
                 const recode_plan::Result res = recode_plan::plan(table, items, {}, plan_p);
                 cand.clear();
                 double rank = (double) res.chosen.size();   // (the picks in the plan's order: the sort below keeps it)
@@ -4428,6 +4464,45 @@ struct Model::Impl {
                      "q4x16: %d GU / %d DN layers; iq1_lut: %d GU layers; promote >= %d hits)\n",
                      (double) q4x_slab_b * (double) NH / (1024.0 * 1024.0 * 1024.0), NH,
                      n_gu_i1, n_dn_i1, n_gu_q4, n_dn_q4, n_gu_q16, n_dn_q16, n_gu_lut, q4x_hits_thresh);
+        q4x_gate_said();
+    }
+    // the gate's start value: on, unless MAYA_DS4_Q4X_NT_GATE=0
+    static bool q4x_nt_gate_env() {
+        const char* v = cs_env("Q4X_NT_GATE");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }
+    void q4x_gate_said() const {
+        if (!q4x_on) return;
+        std::string from;
+        const char* const names[] = {"", "q4x", "iq1x", "q4x16 (IQ2_XS)", "q4x16 (IQ2_S)", "iq1_lut"};
+        bool used[recode_plan::kMaxKind + 1] = {};
+        for (const Q4xLayer& ql : q4x_L) used[ql.gu_kind] = used[ql.dn_kind] = true;
+        for (int k = 1; k <= recode_plan::kMaxKind; ++k)
+            if (used[k])
+                from += std::string(from.empty() ? "" : ", ") + names[k] + " " + std::to_string(q4x_pays.from(recode_plan::kGu, k)) +
+                        " / " + std::to_string(q4x_pays.from(recode_plan::kDn, k));
+        if (q4x_nt_gate.load())
+            std::fprintf(stderr, "ds4: TLLX_LIVE_q4x_nt_gate=1: a recoded copy is used from this many tokens an entry on (gate+up / "
+                                 "down, 0: never): %s - by %s\n", from.c_str(),
+                         cs_env("Q4X_GAIN") != nullptr ? "MAYA_DS4_Q4X_GAIN" : "the built-in times (MAYA_DS4_Q4X_GAIN=<this box's>)");
+        else std::fprintf(stderr, "ds4: TLLX_LIVE_q4x_nt_gate=0: a recoded copy is used at every token count\n");
+    }
+    // the experts the room cache is going to hold between prompts, [layer x n_exp + expert]: its own choice (room_wants,
+    // ds4_room::pack) made now, by the profile's heat.  They are the CPU lane's hottest - what the preload would take first,
+    // for copies no entry reaches while the GPUs compute them.  MAYA_DS4_Q4X_SKIP_ROOM=1 / 0: always / never; unset: when
+    // the room cache is to run (DS4_ROOM_CACHE, or TLLX_LIVE_room_cache=1 in the live file as it is now).  Empty: none
+    std::vector<char> q4x_room_marks() {
+        const char* v = cs_env("Q4X_SKIP_ROOM");
+        const bool set = v != nullptr && v[0] != '\0';
+        if (set ? std::atoi(v) == 0 : !room_cache_asked()) return {};
+        const char* why = nullptr;
+        if (!room_spans(why)) {
+            if (set) std::fprintf(stderr, "ds4: MAYA_DS4_Q4X_SKIP_ROOM: %s - nothing left out\n", why);
+            return {};
+        }
+        return ds4_room::marks(ds4_room::pack(room_wants(), room.bytes,
+                                              [&](int il, int m) { return room_part(L[(size_t) il], m); }),
+                               L.size(), (size_t) g.n_exp);
     }
 
     void q4x_note(const Layer& l, const std::vector<LaneEnt>& ents) {
@@ -4437,6 +4512,7 @@ struct Model::Impl {
         const int FFh = g.ff / NH, Eh = g.dim / NH;
         for (const LaneEnt& en : ents) {
             if (ql.enq[(size_t) en.e]) continue;
+            if (!q4x_use_gu(&ql, en.n) && !q4x_use_dn(&ql, en.n)) continue;   // (no copy would serve this call)
             if (ql.hits[(size_t) en.e] < 65535) ++ql.hits[(size_t) en.e];
             if (ql.hits[(size_t) en.e] < (uint16_t) q4x_hits_thresh) continue;
             std::unique_lock<std::mutex> lk(q4x_mu, std::try_to_lock);
@@ -11014,7 +11090,7 @@ struct Model::Impl {
                         hp[i] = hq + (size_t) (en.slot0 + i) * hs;
                         yp[i] = yd + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;
                     }
-                    const uint8_t* q4d = (q4l != nullptr && q4l->dn_kind)
+                    const uint8_t* q4d = q4x_use_dn(q4l, en.n)
                         ? q4l->dn_p[(size_t) en.e * kMaxNH + (size_t) X].load(std::memory_order_acquire) : nullptr;
                     if (q4d != nullptr)
                         q4x_kind_down(q4l->dn_kind, fm, q4d, hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
@@ -15020,6 +15096,23 @@ struct Model::Impl {
             int nw = (int) v.size();
             if (o.cpu_threads > 0) nw = std::max(X == 0 ? 0 : 1, std::min(nw, o.cpu_threads / NH - (X == 0 ? 1 : 0)));
             out.push_back(std::make_unique<Pool>(nw, v, lane_spin_us()));
+            {   // (TLLX_LIVE_smt_sched: which of its workers share a core with an earlier one, or with the service thread)
+                const auto core = [&](int cpu) -> std::pair<int, int> {
+                    for (size_t n = 0; n < core_threads.size(); ++n)
+                        for (size_t c = 0; c < core_threads[n].size(); ++c)
+                            for (int id : core_threads[n][c].cpus)
+                                if (id == cpu) return {(int) n, (int) c};
+                    return {-1, cpu};
+                };
+                std::vector<int> first((size_t) nw, -1);
+                for (int i = 0; i < nw && !v.empty(); ++i) {
+                    const auto at = core(v[(size_t) i % v.size()]);
+                    if (X == 0 && svc >= 0 && core(svc) == at) first[(size_t) i] = Pool::kCaller;
+                    for (int j = 0; j < i && first[(size_t) i] == -1; ++j)
+                        if (core(v[(size_t) j % v.size()]) == at) first[(size_t) i] = j;
+                }
+                out.back()->set_shared(first, X == 0);
+            }
             if (pinned != nullptr) {   // (w10lane: the CPUs its workers took - Pool pins worker i on v[i % size])
                 std::vector<int> u;
                 for (int i = 0; i < nw && !v.empty(); ++i) u.push_back(v[(size_t) i % v.size()]);
@@ -17148,7 +17241,7 @@ struct Model::Impl {
             for (const Ent& en : ents) {
                 rows += en.n;
                 if (q4x_use_gu(q4l, en.n) && q4l->gu_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rg += en.n;
-                if (q4l != nullptr && q4l->dn_kind && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rd += en.n;
+                if (q4x_use_dn(q4l, en.n) && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rd += en.n;
                 else if (gg::iq_cpu_iq2_fast_use(fm.td, en.n)) st.lane_fast_rows += en.n;
             }
             st.lane_rows += rows, st.lane_rc_gu += rg, st.lane_rc_dn += rd;
@@ -17158,7 +17251,7 @@ struct Model::Impl {
             census.call(l.il);
             for (const Ent& en : ents) {
                 const bool cg = q4x_use_gu(q4l, en.n) && q4l->gu_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed);
-                const bool cd = q4l != nullptr && q4l->dn_kind && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed);
+                const bool cd = q4x_use_dn(q4l, en.n) && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed);
                 census.ent(l.il, en.e, en.n, cg, cd);
             }
             if (census.due(now_ms())) census_write();
@@ -17284,7 +17377,7 @@ struct Model::Impl {
                 hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
                 yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
             }
-            const uint8_t* q4d = (q4l != nullptr && q4l->dn_kind)
+            const uint8_t* q4d = q4x_use_dn(q4l, en.n)
                 ? q4l->dn_p[(size_t) en.e * kMaxNH + (size_t) X].load(std::memory_order_acquire) : nullptr;
             if (q4d != nullptr)
                 q4x_kind_down(q4l->dn_kind, fm, q4d, hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
@@ -18690,24 +18783,16 @@ struct Model::Impl {
     bool room_takes(const Layer& l) const {
         return l.nm == (l.mtp ? 1 : 2) && l.lay.fmt == gg::kFmtMXFP4 && l.ram.size() >= (size_t) l.n_exp && l.vram_tab != nullptr;
     }
-    // false: not this model or placement, or no room for the threads' buffers (said once)
-    bool room_setup() {
-        if (room.broken.load()) return false;
-        if (!room.th.empty()) return true;
-        const auto no = [](const char* why) {
-            std::fprintf(stderr, "ds4: MAYA_DS4_ROOM_CACHE stays off: %s\n", why);
-            return false;
-        };
+    // where the experts go in each GPU's prompt room and how much of it (room.dev / base / bytes); false: why not
+    bool room_spans(const char*& why) {
+        const auto no = [&](const char* w) { return why = w, false; };
         if (!pk.gguf || !copy_mode || devs.size() != 2 || groups.size() != 1 || groups[0].mem.size() != 2 || chunk <= 0 ||
             chunks.size() != 2 || part_srv || part_link())
             return no("it takes a GGUF on two tensor-parallel GPUs with the CPU lane's experts copied into RAM");
         if (copy_swap) return no("DS4_COPY_SWAP moves the RAM copies it reads");
-        size_t widest = 0;
         for (int m = 0; m < 2; ++m) room.dev[m] = groups[0].mem[(size_t) m];
-        for (const Layer& l : L) {
+        for (const Layer& l : L)
             if (!l.mtp && !room_takes(l)) return no("a layer is not split over both GPUs");
-            for (int m = 0; m < 2 && room_takes(l); ++m) widest = std::max(widest, room_part(l, m));
-        }
         for (int m = 0; m < 2; ++m) {
             Chunk* c = chunks[(size_t) room.dev[m]].get();
             if (c == nullptr || c->own == nullptr || c->room != c->own || c->borrow || c->tp_lend)
@@ -18717,6 +18802,45 @@ struct Model::Impl {
             room.base[m] = c->own + fixed;
             room.bytes[m] = c->room_bytes - fixed;
         }
+        return true;
+    }
+    // whether the room cache is asked for before the first request: DS4_ROOM_CACHE, or the live file's line as it is now
+    bool room_cache_asked() const {
+        bool on = lane_flag("DS4_ROOM_CACHE");
+        const char* path = ds4_env("DS4_LIVE_TUNE");
+        std::ifstream in(path != nullptr ? path : "");
+        for (std::string line; std::getline(in, line);)
+            if (line.rfind("TLLX_LIVE_room_cache=", 0) == 0) on = line.compare(21, 1, "1") == 0;
+        return on;
+    }
+    // the experts the room could take now, by their heat: the CPU lane's, with a copy in RAM
+    std::vector<ds4_room::Want> room_wants() const {
+        std::vector<ds4_room::Want> want;
+        for (const Layer& l : L) {
+            if (!room_takes(l)) continue;
+            const bool hot = l.heat.size() >= (size_t) l.n_exp;   // (no expert cache: the profile's counts)
+            const uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
+            for (int e = 0; e < l.n_exp; ++e) {
+                const float h = hot ? l.heat[(size_t) e] : (float) pr[e];
+                if (h > 0.0f && l.slot[(size_t) e] < 0 && l.ram[(size_t) e] >= 0 && e != l.sw_in)
+                    want.push_back({l.mtp ? 2.0f * h : h, l.il, e});
+            }
+        }
+        return want;
+    }
+    // false: not this model or placement, or no room for the threads' buffers (said once)
+    bool room_setup() {
+        if (room.broken.load()) return false;
+        if (!room.th.empty()) return true;
+        const auto no = [](const char* why) {
+            std::fprintf(stderr, "ds4: MAYA_DS4_ROOM_CACHE stays off: %s\n", why);
+            return false;
+        };
+        const char* why = nullptr;
+        if (!room_spans(why)) return no(why);
+        size_t widest = 0;
+        for (const Layer& l : L)
+            for (int m = 0; m < 2 && room_takes(l); ++m) widest = std::max(widest, room_part(l, m));
         const char* v = ds4_env("DS4_ROOM_THREADS");
         const int n = std::max(1, std::min(8, v != nullptr ? std::atoi(v) : 3));
         int cur = 0;
@@ -18823,20 +18947,8 @@ struct Model::Impl {
         }
     }
     void room_open() {
-        std::vector<ds4_room::Want> want;
-        for (Layer& l : L) {
-            l.room_mark.clear();
-            if (!room_takes(l)) continue;
-            const bool hot = l.heat.size() >= (size_t) l.n_exp;   // (no expert cache: the profile's counts)
-            const uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
-            l.room_mark.assign((size_t) l.n_exp, 0);
-            for (int e = 0; e < l.n_exp; ++e) {
-                const float h = hot ? l.heat[(size_t) e] : (float) pr[e];
-                if (h > 0.0f && l.slot[(size_t) e] < 0 && l.ram[(size_t) e] >= 0 && e != l.sw_in)
-                    want.push_back({l.mtp ? 2.0f * h : h, l.il, e});
-            }
-        }
-        room.plan = ds4_room::pack(std::move(want), room.bytes, [&](int il, int m) { return room_part(L[(size_t) il], m); });
+        for (Layer& l : L) l.room_mark.assign(room_takes(l) ? (size_t) l.n_exp : 0, 0);
+        room.plan = ds4_room::pack(room_wants(), room.bytes, [&](int il, int m) { return room_part(L[(size_t) il], m); });
         room.live.clear();
         for (const ds4_room::Put& p : room.plan) L[(size_t) p.layer].room_mark[(size_t) p.expert] = 1;
         room.open = true;

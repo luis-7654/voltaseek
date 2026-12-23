@@ -3473,10 +3473,10 @@ void q6k_repack_tail_set(int value) {
     q6r_tail_override.store(value, std::memory_order_relaxed);
 #endif
 }
-bool q6r_v5_check(int dev, cudaStream_t s, int mode, std::string& err) {
+bool q6r_v5_check(int dev, cudaStream_t s, std::string& err) {
     err.clear();
 #if !defined(MAYA_USE_HIP)
-    return q6r_v5_twins(dev, s, mode, err);
+    return q6r_v5_twins(dev, s, err);
 #else
     return err = "CUDA only", false;
 #endif

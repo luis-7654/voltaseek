@@ -179,9 +179,9 @@ void q6k_repack_rows_set(int rows);
 /// (w3q6k) TLLX_LIVE_q6k_repack_tail: 1 the TAIL kernel for K with 8 / 16 sub-blocks past the last 32 (K = 1280), 0 the
 /// general kernel (q6k_repack_rows rows a warp, a part step), -1 the start value (DS4_Q6K_REPACK_TAIL, default 1)
 void q6k_repack_tail_set(int value);
-/// (TLLX_LIVE_q6r_v5 = mode, q6r::v5) the plane GEMVs that switch adds against those they replace on GPU `dev` (s: its
-/// idle stream), bit for bit; the switch itself is left as it was
-bool q6r_v5_check(int dev, cudaStream_t s, int mode, std::string& err);
+/// (TLLX_LIVE_q6r_v5, q6r::v5) the plane GEMV that switch adds against the one it replaces on GPU `dev` (s: its idle
+/// stream), bit for bit; the switch itself is left as it was
+bool q6r_v5_check(int dev, cudaStream_t s, std::string& err);
 /// DS4_LIVE_TUNE: DS4_IQ_TC_RM (the prompt sets' tile rows, 1 / 2 / 4) and MAYA_IQ_MV_ROWS (the Q6_K / Q8_0 GEMVs'
 /// rows a warp, 1 / 2 / 4) between requests - 0: the start's (the environment's, else the device's default)
 void tc_rm_set(int value);

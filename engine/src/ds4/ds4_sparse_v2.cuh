@@ -961,17 +961,17 @@ __global__ void __launch_bounds__(kV7SkThreads, 1) sparse_v7_splitk_kernel(
 // ---------------------------------------------------------------- TLLX_LIVE_direct_ring: the three kernels above with the
 // window's rows out of the rings (V2Ring), each query's compressed rows from its own conversation's cache (one or several)
 __global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_ring_kernel(
-    const float* __restrict__ q, const RingWin win, AttnCkv c, const int* __restrict__ sel, int sel_stride, AttnRows ar,
-    int heads, int S, float scale, float* __restrict__ part) {
+    const float* __restrict__ q, const RingWin win, const AttnCkv c, const int* __restrict__ sel, int sel_stride,
+    AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
     v2_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
 }
 __global__ void __launch_bounds__(kV2_256_Threads, 2) sparse_v2_256_ring_kernel(
-    const float* __restrict__ q, const RingWin win, AttnCkv c, const int* __restrict__ sel, int sel_stride, AttnRows ar,
-    int heads, int S, float scale, float* __restrict__ part) {
+    const float* __restrict__ q, const RingWin win, const AttnCkv c, const int* __restrict__ sel, int sel_stride,
+    AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
     v2_attention_256(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
 }
 __global__ void __launch_bounds__(kV7SkThreads, 1) sparse_v7_splitk_ring_kernel(
-    const float* __restrict__ q, const RingWin win, AttnCkv c, const int* __restrict__ sel, int sel_stride, AttnRows ar,
-    int heads, int S, float scale, float* __restrict__ part) {
+    const float* __restrict__ q, const RingWin win, const AttnCkv c, const int* __restrict__ sel, int sel_stride,
+    AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
     v7_splitk_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
 }

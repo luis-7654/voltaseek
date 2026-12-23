@@ -8,7 +8,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -197,6 +199,71 @@ void two_pools(int rounds) {
     }
 }
 
+// TLLX_LIVE_smt_sched: 4 workers and the caller with a core of their own, 3 workers that share one (with worker 0, worker
+// 1 and the caller).  Every job once all the same; a batch's last five jobs never on a sharing worker; those asleep while
+// there is nothing for them, awake again for the next large batch and when the switch goes off or the pool ends
+void shared_cores(int rounds) {
+    std::atomic<int>& on = maya::ds4::Pool::smt_sched();
+    const std::vector<int> first{-1, -1, -1, -1, 0, 1, maya::ds4::Pool::kCaller};
+    std::mutex mu;
+    std::set<std::thread::id> any, last;
+    const auto batches = [&](maya::ds4::Pool& pool, int count, int us) {
+        any.clear(), last.clear();
+        std::mt19937 rng(97);
+        std::vector<std::atomic<int>> hit(64);
+        for (int r = 0; r < count && !failures.load(); ++r) {
+            const int n = 1 + (int) (rng() % 64);
+            for (auto& h : hit) h.store(0);
+            pool.run(n, [&](int i) {
+                hit[(size_t) i].fetch_add(1);
+                if (us > 0) std::this_thread::sleep_for(std::chrono::microseconds(us));
+                std::lock_guard<std::mutex> lk(mu);
+                any.insert(std::this_thread::get_id());
+                if (i >= n - 5) last.insert(std::this_thread::get_id());
+            });
+            for (int i = 0; i < 64; ++i)
+                if (hit[(size_t) i].load() != (i < n ? 1 : 0)) fail("shared cores: a job ran not exactly once", i, hit[(size_t) i].load());
+        }
+    };
+    for (int spin : {0, 200}) {
+        maya::ds4::Pool pool(7, {}, spin);
+        pool.set_shared(first, true);
+#if defined(__linux__)
+        if (pool.shared() != 3) fail("shared cores: the workers that share one", pool.shared(), 3);
+        on.store(1);
+        batches(pool, 300, 40);   // (jobs that sleep: every worker awake gets some, however few CPUs there are)
+        if (last.size() > 5) fail("shared cores: a sharing worker took one of a batch's last tickets", (int) last.size(), 5);
+        if (any.size() < 6) fail("shared cores: the sharing workers never woke", (int) any.size(), 6);
+        on.store(0);
+        batches(pool, 300, 40);
+        if (last.size() < 6) fail("shared cores: the switch went off, the sharing workers still hold back", (int) last.size(), 6);
+#endif
+        std::atomic<bool> stop{false};
+        std::thread knob([&] {   // (the switch flipped, the pool cut to fewer workers and back, while batches run)
+            for (unsigned i = 0; !stop.load(); ++i) {
+                on.store((int) (i & 1));
+                pool.set_active(i % 7 == 3 ? 2 : i % 7 == 5 ? 5 : 0);
+                std::this_thread::sleep_for(std::chrono::microseconds(60 + i % 5 * 40));
+            }
+        });
+        std::atomic<bool> done{false};
+        std::thread t([&] { caller(pool, rounds, 31u + (unsigned) spin), done = true; });
+        for (int ms = 0; ms < 120000 && !done.load(); ms += 5) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (!done.load()) {
+            std::fprintf(stderr, "FAIL: shared cores: a batch never ended\n");
+            std::fflush(stderr);
+            std::_Exit(2);
+        }
+        t.join();
+        stop = true;
+        knob.join();
+        on.store(1);
+        pool.set_active(0);
+        batches(pool, 50, 0);   // (and the pool ends while they sleep)
+    }
+    on.store(0);
+}
+
 bool within(std::thread& t, std::atomic<bool>& done, int seconds) {
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     while (!done.load() && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -248,6 +315,9 @@ int main(int argc, char** argv) {
     two_pools(rounds);
     if (failures.load()) return 1;
     std::printf("ds4_pool_test: two pools ok\n");
+    shared_cores(rounds / 4);
+    if (failures.load()) return 1;
+    std::printf("ds4_pool_test: shared cores ok\n");
     {   // IoQueue: standard workers + prefetch + direct I/O (+ Windows IOCP with decoupled mem_loop)
         test_io_queue(false);
         test_io_queue(true);

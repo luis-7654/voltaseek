@@ -444,13 +444,13 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
 }
 // (DS4_MULTI_ATTN) vector v is row v / vpp's: that row's position, its dst row (finish_rows)
 template <int kMaxJ>
-__global__ void __launch_bounds__(kThreads) finish_rows_kernel(float* x, int len, long long stride, Finish f,
-                                                               FinishRows fr) {
+__global__ void __launch_bounds__(kThreads) finish_rows_kernel(float* x, int len, long long stride, const Finish f,
+                                                               const FinishRows fr) {   // (const: no copy on the stack)
     pdl_wait();
     pdl_trigger();
     const int v = (int) blockIdx.x, row = v / f.vpp;
     finish_vec<false, kMaxJ>(x + (long long) v * stride, len, f, fr.pos[row],
-                      f.dst != nullptr ? f.dst + ((long long) fr.dst[row] * f.vpp + v % f.vpp) * f.dst_stride : nullptr, v);
+                             f.dst != nullptr ? f.dst + ((long long) fr.dst[row] * f.vpp + v % f.vpp) * f.dst_stride : nullptr, v);
 }
 
 // cpu-test]
@@ -3279,19 +3279,20 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
 // [cpu-test: v2
 #include "ds4_sparse_v2.cuh"
 
-// Pass cache addresses by value. Each query keeps its own selection and window offset.
+// Pass cache addresses by value (const: read from the parameters, not from a copy on the stack). Each query keeps its own
+// selection and window offset.
 __global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_rows_kernel(
-    const float* __restrict__ q, const uint16_t* __restrict__ win, AttnCkv c, const int* __restrict__ sel,
+    const float* __restrict__ q, const uint16_t* __restrict__ win, const AttnCkv c, const int* __restrict__ sel,
     int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
     v2_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
 }
 __global__ void __launch_bounds__(kV2_256_Threads, 2) sparse_v2_256_rows_kernel(
-    const float* __restrict__ q, const uint16_t* __restrict__ win, AttnCkv c, const int* __restrict__ sel,
+    const float* __restrict__ q, const uint16_t* __restrict__ win, const AttnCkv c, const int* __restrict__ sel,
     int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
     v2_attention_256(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
 }
 __global__ void __launch_bounds__(kV7SkThreads, 1) sparse_v7_splitk_rows_kernel(
-    const float* __restrict__ q, const uint16_t* __restrict__ win, AttnCkv c, const int* __restrict__ sel,
+    const float* __restrict__ q, const uint16_t* __restrict__ win, const AttnCkv c, const int* __restrict__ sel,
     int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
     v7_splitk_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
 }

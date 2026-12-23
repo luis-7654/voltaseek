@@ -104,8 +104,7 @@ int q6_shape(const char* name, int k, std::vector<int> rows, int cols, std::mt19
     const Set sets[] = {{"plain", false, false, false, false, 0}, {"planes", true, false, false, false, 0},
                         {"qb8", true, true, false, false, 0},     {"triplet", true, true, true, false, 0},
                         {"stage", true, true, false, true, 0},    {"stage alone", true, false, false, true, 0},
-                        {"v5=1", true, true, false, false, 1},    {"v5=1 staged", true, true, false, true, 1},
-                        {"v5=2", true, true, false, false, 2},    {"v5=2 staged", true, true, false, true, 2}};
+                        {"v5", true, true, false, false, 1},      {"v5 staged", true, true, false, true, 1}};
     for (const Set& s : sets) {
         q6r::qb8.live.store(s.qb8);
         q6r::triplet.live.store(s.triplet);
@@ -116,17 +115,9 @@ int q6_shape(const char* name, int k, std::vector<int> rows, int cols, std::mt19
         expect(same(y0, y1), std::string(name) + " columns " + std::to_string(cols) + ": " + s.what + " differs");
         // (a switch that fell back would compare a kernel with itself)
         const void* const ran = cuda_cpu::st().last;
-        const void* want = ran;
-        const bool qb = q6r::can_qb8(nj, k, max_n, cols);
-#define K_(N) case N: want = !qb ? (const void*) q6r_kernel<N, 1, false, true> : s.v5 && s.stage && N > 1                \
-                          ? (const void*) q6r_qb8_kernel<N, (N > 1), true> : (const void*) q6r_qb8_kernel<N, false, true>; break;
-        if (s.v5 && qb && cols <= kQb8Ahead) switch (cols) { K_(1) K_(2) K_(3) K_(4) K_(5) K_(6) default: break; }
-#undef K_
-        if (s.v5 > 1 && !qb && k % 1024 == 0 && cols == 2)
-            want = s.stage ? (const void*) q6r_pair_kernel<2, true> : (const void*) q6r_pair_kernel<2, false>;
-        if (s.v5 > 1 && !qb && k % 1024 == 0 && cols == 3)
-            want = s.stage ? (const void*) q6r_pair_kernel<3, true> : (const void*) q6r_pair_kernel<3, false>;
-        expect(ran == want, std::string(name) + " columns " + std::to_string(cols) + ": " + s.what + " ran another kernel");
+        const bool pair = ran == (const void*) q6r_pair_kernel<2, true> || ran == (const void*) q6r_pair_kernel<2, false>;
+        expect(pair == (s.v5 && k % 1024 == 0 && cols == 2),
+               std::string(name) + " columns " + std::to_string(cols) + ": " + s.what + " ran another kernel");
         ++runs;
     }
     if (cols <= 2) {   // the FP16 rows (whole groups)
@@ -160,11 +151,9 @@ void test_q6() {
         runs += q6_shape("engram", 6144, {11}, cols, rng);
         runs += q6_shape("k768", 768, {24}, cols, rng);
     }
-    for (int mode : {1, 2}) {   // (the engine's own check before it takes the switch)
-        std::string err;
-        expect(q6r_v5_twins(0, nullptr, mode, err), "q6r_v5_twins " + std::to_string(mode));
-        expect(err.empty(), err);
-    }
+    std::string err;   // (the engine's own check before it takes the switch)
+    expect(q6r_v5_twins(0, nullptr, err), "q6r_v5_twins");
+    expect(err.empty(), err);
     std::printf("q6: %d launches\n", runs);
 }
 

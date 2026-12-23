@@ -4,6 +4,7 @@
 // of the current one; idle workers spin for a while, then sleep on a condition variable.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -20,6 +22,11 @@
 #include "ds4_os.hpp"
 #if defined(_MSC_VER)
 #include <intrin.h>
+#endif
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 namespace maya::ds4 {
@@ -66,6 +73,48 @@ public:
         static std::atomic<int> n{1};
         return n;
     }
+    // smt_sched (TLLX_LIVE_smt_sched=1): lane workers that share a core.  Two lane threads on one Broadwell core run at
+    //   about half speed each, so a call ends on whichever of them drew one of its last bands; and one that only waits,
+    //   PAUSE or not, still holds half of the core's load buffer (its partner's block 19.9 -> 32.5 ns).  So a worker whose
+    //   core has a lane thread already (set_shared) leaves a batch's last tickets, one for every thread with a core of its
+    //   own, to those, and sleeps in the kernel as soon as it has no ticket.  The first worker of its core wakes it at the
+    //   next batch, if that has more than two tickets for each of them - never the caller, whose start() is on the
+    //   decode's path.  Tickets are single bands as ever: a faster thread simply takes more of them.
+    static std::atomic<int>& smt_sched() {
+        static std::atomic<int> on{0};
+        return on;
+    }
+    // first[i]: the worker whose core worker i shares (the first one there), kCaller for the caller's core, -1 for a core
+    // of its own; caller: a caller helps this pool's batches from a core of its own.  Once, by the pool's owner
+    static constexpr int kCaller = -2;
+    void set_shared(const std::vector<int>& first, bool caller) {
+#if defined(__linux__)
+        auto s = std::make_unique<Smt>();
+        s->weak.assign(th_.size(), 0);
+        s->wakes.resize(th_.size());
+        s->word = std::make_unique<Smt::Word[]>(th_.size());
+        int lead = -1;
+        for (size_t i = 0; i < th_.size() && i < first.size(); ++i) s->weak[i] = first[i] != -1;
+        for (size_t i = th_.size(); i-- > 0;)
+            if (!s->weak[i]) ++s->strong, lead = (int) i;
+        if (lead < 0) return;   // (nobody to wake the others)
+        for (size_t i = 0; i < th_.size(); ++i)
+            if (s->weak[i]) {
+                const int f = first[i];
+                s->wakes[(size_t) (f >= 0 && f < (int) th_.size() && !s->weak[(size_t) f] ? f : lead)].push_back((int) i);
+            }
+        s->strong += caller ? 1 : 0;
+        smt_own_ = std::move(s);
+        smt_.store(smt_own_.get(), std::memory_order_release);
+#else
+        (void) first, (void) caller;
+#endif
+    }
+    // the workers that share a core (set_shared)
+    int shared() const {
+        const Smt* s = smt_.load(std::memory_order_acquire);
+        return s != nullptr ? (int) std::count(s->weak.begin(), s->weak.end(), 1) : 0;
+    }
     void set_siblings(const std::vector<Pool*>& sib) {
         nsib_ = 0;
         for (Pool* p : sib)
@@ -88,6 +137,8 @@ public:
     uint64_t stolen() const { return stolen_.load(std::memory_order_relaxed); }
     ~Pool() {
         quit_.store(true);
+        if (Smt* s = smt_.load(std::memory_order_acquire))
+            for (size_t i = 0; i < th_.size(); ++i) s->ring(i);
         {
             std::lock_guard<std::mutex> lk(mu_);
         }
@@ -141,6 +192,48 @@ public:
     }
 
 private:
+    // (smt_sched) what set_shared made of the workers' cores, and each one's bell
+    struct Smt {
+        struct alignas(64) Word {
+            std::atomic<uint32_t> bell{0}, asleep{0};
+        };
+        std::vector<char> weak;                // worker i shares its core
+        std::vector<std::vector<int>> wakes;   // the ones worker i wakes
+        std::unique_ptr<Word[]> word;
+        int strong = 0;                        // threads with a core of their own, the caller's too
+        void ring(size_t i) {
+#if defined(__linux__)
+            word[i].bell.fetch_add(1, std::memory_order_seq_cst);
+            syscall(SYS_futex, reinterpret_cast<uint32_t*>(&word[i].bell), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+#else
+            (void) i;
+#endif
+        }
+        void wait(size_t i, uint32_t old) {
+#if defined(__linux__)
+            syscall(SYS_futex, reinterpret_cast<uint32_t*>(&word[i].bell), FUTEX_WAIT_PRIVATE, old, nullptr, nullptr, 0);
+#else
+            (void) i, (void) old;
+#endif
+        }
+    };
+    // a sharing worker with nothing to do: asleep until its core's first worker rings.  (asleep, then gen_, against
+    // gen_, then asleep there: one of the two sees the other.  A bell missed all the same would cost this worker one
+    // batch: it holds no ticket, the others run them all)
+    void nap(Smt& s, size_t i, uint64_t seen) {
+        Smt::Word& w = s.word[i];
+        const uint32_t bell = w.bell.load(std::memory_order_seq_cst);
+        w.asleep.store(1, std::memory_order_seq_cst);
+        if (gen_.load(std::memory_order_seq_cst) == seen && !quit_.load(std::memory_order_seq_cst)) s.wait(i, bell);
+        w.asleep.store(0, std::memory_order_relaxed);
+    }
+    // the first worker of a core at a new batch: the ones it wakes, where the batch needs them or the switch went off
+    void wake_shared(Smt& s, size_t i) {
+        if (s.wakes[i].empty()) return;
+        if (smt_sched().load(std::memory_order_relaxed) && total_.load(std::memory_order_acquire) <= 2 * s.strong) return;
+        for (int w : s.wakes[i])
+            if (s.word[(size_t) w].asleep.load(std::memory_order_seq_cst)) s.ring((size_t) w);
+    }
     void work_fetch(uint64_t g, uint32_t n) {
         // A late worker still needs the generation-checked CAS. On failure retry with the value CAS returned.
         uint64_t t = ticket_.load(std::memory_order_acquire);
@@ -159,10 +252,11 @@ private:
         } while (i < n);
         done_.fetch_add(local_done, std::memory_order_acq_rel);
     }
-    void work(uint64_t g) {
+    // hold > 0 (smt_sched, a worker that shares its core): the batch's last `hold` tickets are left to the others
+    void work(uint64_t g, int hold = 0) {
         int local_done = 0;
         const int n = total_.load(std::memory_order_acquire);
-        if (fetch_) return work_fetch(g, (uint32_t) n);
+        if (fetch_ && hold == 0) return work_fetch(g, (uint32_t) n);
         const int nthr = (int) th_.size() + 1;
         // One job a ticket, as before #1717: contiguous blocks of n / (2 x threads) jobs measured 13.6% slower decode
         // on 3 V100s with DeepSeek-V4.1-Flash-1214 Maya-XS (CPU lane: ~4,200 experts a token, 20 threads; 49.8 vs
@@ -174,14 +268,14 @@ private:
             uint64_t t = ticket_.load(std::memory_order_acquire);
             if ((t >> 32) != g) break;
             const int i0 = (int) (t & 0xffffffffu);
-            if (i0 >= n) break;
+            if (i0 >= n - hold) break;
             const int take = std::min(chunk, n - i0);
             if (!ticket_.compare_exchange_weak(t, t + (uint64_t) take, std::memory_order_acq_rel)) continue;
             for (int i = i0; i < i0 + take; ++i) (*fn_)(i);
             local_done += take;
         }
         if (local_done > 0) done_.fetch_add(local_done, std::memory_order_acq_rel);
-        steal();
+        if (hold == 0) steal();
     }
     // (w10lane, lane_steal) the siblings' unclaimed tickets, each claimed by the same generation-checked CAS their own
     // workers use: a claim succeeds only while that batch is the sibling's current one and the ticket is below its size
@@ -221,6 +315,11 @@ private:
             for (;;) {           //  clock_gettime it made each iteration was a third of the lane's samples)
                 g = gen_.load(std::memory_order_acquire);
                 if (g != seen || quit_.load(std::memory_order_relaxed)) break;
+                if (Smt* const s = smt_.load(std::memory_order_acquire);
+                    s != nullptr && s->weak[(size_t) idx] && smt_sched().load(std::memory_order_relaxed)) {
+                    nap(*s, (size_t) idx, seen);
+                    continue;
+                }
                 cpu_relax();
                 for (int k = lane_pause().load(std::memory_order_relaxed); k > 1; --k) cpu_relax();   // (w10lane)
                 // (w10lane set_active: a parked worker sleeps at once - its core's sibling keeps the core's ports)
@@ -237,7 +336,10 @@ private:
             if (quit_.load()) return;
             seen = g;
             if (idx >= active_.load(std::memory_order_relaxed)) continue;   // (parked: this batch is the others')
-            work(g);
+            Smt* const s = smt_.load(std::memory_order_acquire);
+            if (s != nullptr) wake_shared(*s, (size_t) idx);
+            const bool leave = s != nullptr && s->weak[(size_t) idx] && smt_sched().load(std::memory_order_relaxed);
+            work(g, leave ? s->strong : 0);
         }
     }
 
@@ -255,6 +357,8 @@ private:
     Pool* sib_[4] = {nullptr, nullptr, nullptr, nullptr};   // (w10lane lane_steal: the other nodes' lane pools)
     int nsib_ = 0;
     std::atomic<int> active_{0x7fffffff};   // (w10lane set_active)
+    std::unique_ptr<Smt> smt_own_;          // (smt_sched: set_shared's, read through smt_ by the running workers)
+    std::atomic<Smt*> smt_{nullptr};
     std::atomic<uint64_t> stolen_{0};
     std::mutex mu_;
     std::condition_variable cv_;

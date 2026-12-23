@@ -217,6 +217,32 @@ struct GainTable {
     }
 };
 
+// Which entries a copy is used for (TLLX_LIVE_q4x_nt_gate, on by default): the token counts at which the table has the
+// recoded form faster than the raw rows - iq1x from 3 tokens an entry on, by the built-in table.  A copy that is slower
+// there stays unused and the raw rows compute the entry: the same bits either way.  A (role, kind) the table does not know
+// is used at every count, as without the gate.
+struct NtGate {
+    bool pays[kRoles][kMaxKind + 1][kMaxCsvNt + 1];
+    NtGate() { std::memset(pays, 1, sizeof pays); }
+    explicit NtGate(const GainTable& t) : NtGate() {
+        for (int r = 0; r < kRoles; ++r)
+            for (int k = 1; k <= kMaxKind; ++k)
+                for (int nt = 1; nt <= kMaxCsvNt; ++nt) {
+                    double g = 0.0;
+                    if (t.gain_ns(r, k, nt, g)) pays[r][k][nt] = g > 0.0;
+                }
+    }
+    bool operator()(int role, int kind, int nt) const {
+        return role < 0 || role >= kRoles || kind < 1 || kind > kMaxKind || nt < 1 || pays[role][kind][std::min(nt, kMaxCsvNt)];
+    }
+    // the fewest tokens an entry a copy of this kind is used at (0: at none)
+    int from(int role, int kind) const {
+        for (int nt = 1; nt <= kMaxCsvNt; ++nt)
+            if ((*this)(role, kind, nt)) return nt;
+        return 0;
+    }
+};
+
 // ---- the plan ----
 struct Item {
     int layer = 0, expert = 0, role = kGu, kind = 0;
@@ -227,7 +253,8 @@ struct Item {
 };
 struct Params {
     uint64_t budget = 0;
-    int nodes = 2;   // parts converted a copy (every node's half)
+    int nodes = 2;       // parts converted a copy (every node's half)
+    bool gate = false;   // the copies are used where they are faster only (NtGate): elsewhere they save nothing, and lose nothing
 };
 struct Score {
     double save_step_us = 0.0;   // us saved a decode step while the copy is used
@@ -251,7 +278,7 @@ inline Score score_item(const GainTable& t, const Item& it, const NtHist& h, con
     for (int nt = 1; nt <= kMaxNt; ++nt) {
         double g = 0.0;
         if (h.w[nt - 1] > 0.0 && !t.gain_ns(it.role, it.kind, nt, g)) return s;
-        ns += h.w[nt - 1] / ws * (h.w[nt - 1] > 0.0 ? g : 0.0);
+        ns += h.w[nt - 1] / ws * (h.w[nt - 1] > 0.0 && !(p.gate && g < 0.0) ? g : 0.0);
     }
     s.save_step_us = it.rate * ns * (double) it.blocks * 1e-3;
     s.save_us = s.save_step_us * t.horizon_steps;
