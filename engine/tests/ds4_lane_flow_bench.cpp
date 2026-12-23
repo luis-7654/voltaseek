@@ -6,7 +6,8 @@
 //                       [--spin-us 20000]
 //
 // The first CPU of --cpus0 is the caller's.  Arms: `wave` MAYA_DS4_LANE_WAVE=1's bands (production), `small`
-// TLLX_LIVE_lane_small=24,64, `tail` TLLX_LIVE_lane_tail; `+q` with TLLX_LIVE_q8k_fast.  After each call the answer's
+// TLLX_LIVE_lane_small=24,64, `tail` TLLX_LIVE_lane_tail; `+q` with TLLX_LIVE_q8k_fast,
+// `+one` with TLLX_LIVE_rows_one.  After each call the answer's
 // weighted sum as the service thread does it, one row a token, once by the caller and once over the pools: `sum`.  Set the kernels' switches
 // (MAYA_DS4_IQ1_PF, MAYA_DS4_IQ2_FAST, ...) as the engine has them.  No model, no GPU.
 #include "../src/ds4/ds4_gguf_cpu.hpp"
@@ -117,9 +118,9 @@ int main(int argc, char** argv) {
     }
     struct Arm {
         const char* name;
-        int bands, q8k;
+        int bands, q8k, one;
     };
-    const Arm arms[] = {{"wave", 0, 0}, {"wave+q", 0, 1}, {"small", 1, 0}, {"tail", 2, 0}, {"tail+q", 2, 1}};
+    const Arm arms[] = {{"wave", 0, 0, 0}, {"small", 1, 0, 0}, {"tail+q", 2, 1, 0}, {"wave+one", 0, 0, 1}, {"tail+q+one", 2, 1, 1}};
     constexpr int kArms = sizeof arms / sizeof arms[0];
     std::mt19937 rng(7);
     std::normal_distribution<float> nd;
@@ -211,6 +212,7 @@ int main(int argc, char** argv) {
             for (int k = 0; k < kArms; ++k) {
                 const Arm& a = arms[order[k]];
                 gg::iq_cpu_live_set("q8k_fast", a.q8k);
+                gg::iq_cpu_live_set("rows_one", a.one);
                 // (another arm's experts first, so none finds its own in the caches)
                 int other[kMaxNe];
                 for (int e = 0; e < nes[n]; ++e) other[e] = (base[e] + n_exp / 2) % n_exp;

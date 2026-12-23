@@ -2398,7 +2398,7 @@ if(MAYA_NATIVE_EXPERTS)
                                              src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx512.cpp
                                              src/kernels/cpu/iq_avx512_one.cpp src/kernels/cpu/iq2v_rows.cpp
                                              src/kernels/cpu/iq3v_rows.cpp src/kernels/cpu/iq1v_rows.cpp
-                                             src/kernels/cpu/iq_avx1.cpp)
+                                             src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/iq_one.cpp)
   else()
     target_sources(maya_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
   endif()
@@ -2410,6 +2410,7 @@ if(MAYA_NATIVE_EXPERTS)
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:strict")
     set_source_files_properties(src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX;/fp:strict")
     set_source_files_properties(src/kernels/cpu/iq_avx512_one.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    set_source_files_properties(src/kernels/cpu/iq_one.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:strict")
     # (the second-generation IQ2 rows: VEX encodings throughout - without /arch the compiler's own SSE code beside
     #  them cost a third of their speed on Golden Cove.  Their AVX-512 forms are compiled on their own under
     #  /arch:AVX512 (the *_z.cpp files, MAYA_IQV_SPLIT): under /arch:AVX2 they ran at about half their speed, so the
@@ -2427,6 +2428,7 @@ if(MAYA_NATIVE_EXPERTS)
   elseif(MAYA_CPU_X86)
     # (the second-generation IQ2 rows: each function's instruction set its own, no contraction)
     set_source_files_properties(src/kernels/cpu/iq2v_rows.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    set_source_files_properties(src/kernels/cpu/iq_one.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     set_source_files_properties(src/kernels/cpu/iq3v_rows.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     if(MAYA_CPU_VNNI_ASM AND NOT MAYA_CPU_VNNI_EMULATE)
       set_source_files_properties(src/kernels/cpu/iq1v_rows.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
@@ -2497,6 +2499,12 @@ if(MAYA_NATIVE_EXPERTS)
       target_include_directories(ds4_q8k_test PRIVATE third_party/ggml)
       target_link_libraries(ds4_q8k_test PRIVATE maya_kernels_cpu)
       add_test(NAME ds4_q8k_test COMMAND ds4_q8k_test)
+      # TLLX_LIVE_rows_one: the one-token rows (src/kernels/cpu/iq_one.cpp) through the lane's own calls, bit for bit
+      # against ggml-cpu's dot; --bench: ns a block of both
+      add_executable(ds4_rows_one_test tests/ds4_rows_one_test.cpp src/ds4/ds4_iq_cpu.cpp)
+      target_include_directories(ds4_rows_one_test PRIVATE third_party/ggml)
+      target_link_libraries(ds4_rows_one_test PRIVATE maya_kernels_cpu)
+      add_test(NAME ds4_rows_one_test COMMAND ds4_rows_one_test)
       if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # whole CPU-lane calls, the row bands and the activations against each other (built by name; the test: same bits)
         add_executable(ds4_lane_flow_bench tests/ds4_lane_flow_bench.cpp src/ds4/ds4_iq_cpu.cpp)
