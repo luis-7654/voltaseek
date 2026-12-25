@@ -32,7 +32,7 @@ constexpr int kQ6_KR = 114;
 /// (MAYA_DS4_IQ_REPACK=1) an IQ2_XXS / IQ1_S expert matrix in planes (ds4_iq_repack.hpp): not ggml type ids - what VRAM
 /// holds, the same bytes a block.  The routed experts' kernels with the clamped SwiGLU in one pass (gate_up, down, the
 /// light and the set forms) and f16_rows take them, nothing else does
-constexpr int kIQ2_XXSR = 116, kIQ2_XSR = 117, kIQ1_SR = 119;
+constexpr int kIQ2_XXSR = 116, kIQ2_XSR = 117, kIQ1_SR = 119, kIQ2_SR = 122;
 
 /// The routed experts' activation between gate / up and down (Args::act, SetArgs::act):
 ///   kActSwiglu  DeepSeek's clamped SwiGLU: g = min(g, limit), u = clamp(u, -limit, limit), silu(g) u (limit 0: none)
@@ -189,6 +189,8 @@ bool planes_check(int dev, cudaStream_t s, std::string& err);
 /// (TLLX_LIVE_q6r_v5, q6r::v5) the plane GEMV that switch adds against the one it replaces on GPU `dev` (s: its idle
 /// stream), bit for bit; the switch itself is left as it was
 bool q6r_v5_check(int dev, cudaStream_t s, std::string& err);
+/// (Wave 9A, TLLX_LIVE_iq_gu_pass=0|1) gate_up_planes_kernel rows passes per CTA (1: default, 2: halves 40 KiB SMEM table reloads)
+void iq_gu_pass_set(int value);
 /// DS4_LIVE_TUNE: DS4_IQ_TC_RM (the prompt sets' tile rows, 1 / 2 / 4) and MAYA_IQ_MV_ROWS (the Q6_K / Q8_0 GEMVs'
 /// rows a warp, 1 / 2 / 4) between requests - 0: the start's (the environment's, else the device's default)
 void tc_rm_set(int value);

@@ -27,8 +27,8 @@ std::string planes_twins_t(cudaStream_t s) {
     const auto rnd8 = [&] { return (uint8_t) t.bits(); };
     const int xq = t.add<uint8_t>((size_t) W * E, false, rnd8), hq = t.add<uint8_t>((size_t) kEnt * FF, false, rnd8);
     const int xd = t.floats((size_t) W * E / 32, 0.01f), hd = t.floats((size_t) kEnt * FF / 32, 0.01f);
-    // three launches' outputs side by side: passes of 1, 2 and 4 entries
-    const int h = t.floats((size_t) 3 * kEnt * FF, 0.0f, true), part = t.floats((size_t) 3 * kEnt * E, 0.0f, true);
+    // six gate/up slots (passes of 1, 2, 4 entries x kPass=1 and kPass=2) and three down slots
+    const int h = t.floats((size_t) 6 * kEnt * FF, 0.0f, true), part = t.floats((size_t) 3 * kEnt * E, 0.0f, true);
     // (the ids below are no constants: cudafe++ 12.9 aborts where it copies a const int's initialiser with a lambda in it)
     int i = 0;
     int start = t.add<int>(kExp + 1, false, [&] { return std::array{0, 5, 7}[(size_t) i++]; });
@@ -54,14 +54,23 @@ std::string planes_twins_t(cudaStream_t s) {
         a.xq = t.at<int8_t>(xq, k), a.xd = t.at<float>(xd, k), a.hq = t.at<int8_t>(hq, k), a.hd = t.at<float>(hd, k);
         a.grp_ptr = t.at<unsigned long long>(ptr[k], k), a.grp_start = t.at<int>(start, k), a.grp_ent = t.at<int>(ent, k);
         a.n_groups = t.at<int>(count, k), a.tg = a.td = k ? R : T;
+        const int saved_gu_pass = g_iq_gu_pass.load(std::memory_order_relaxed);
         for (int j = 0; j < 3; ++j) {
             a.h = t.at<float>(h, k) + (size_t) j * kEnt * FF, a.part = t.at<float>(part, k) + (size_t) j * kEnt * E;
             if (k) {
-                if (!launch_planes<true>(a, kExp, 1 << j, s) || !launch_planes<false>(a, kExp, 1 << j, s)) return "a launch was refused";
+                g_iq_gu_pass.store(0, std::memory_order_relaxed);
+                const bool ok1 = launch_planes<true>(a, kExp, 1 << j, s) && launch_planes<false>(a, kExp, 1 << j, s);
+                a.h = t.at<float>(h, k) + (size_t) (j + 3) * kEnt * FF;
+                g_iq_gu_pass.store(1, std::memory_order_relaxed);
+                const bool ok2 = launch_planes<true>(a, kExp, 1 << j, s);
+                g_iq_gu_pass.store(saved_gu_pass, std::memory_order_relaxed);
+                if (!ok1 || !ok2) return "a launch was refused";
                 continue;
             }
             pdl_launch(gate_up_kernel<T, 4>, dim3(FF / 8, kExp), kThreads, 0, s, a, kExp);
             pdl_launch(down_kernel<T, 4>, dim3(E / 16, kExp), kThreads, 0, s, a, kExp);
+            a.h = t.at<float>(h, k) + (size_t) (j + 3) * kEnt * FF;
+            pdl_launch(gate_up_kernel<T, 4>, dim3(FF / 8, kExp), kThreads, 0, s, a, kExp);
         }
         SetArgs q;
         q.wbase = t.at<uint8_t>(w[k], k), q.stride = blob, q.tr[1] = gb, q.tr[2] = 2 * gb;
@@ -106,5 +115,7 @@ std::string planes_twins_t(cudaStream_t s) {
     if (!err.empty()) return err = "CUDA" + std::to_string(dev) + ", IQ2_XXS: " + err, false;
     err = planes_twins_t<kIQ2_XS, kIQ2_XSR>(s);
     if (!err.empty()) return err = "CUDA" + std::to_string(dev) + ", IQ2_XS: " + err, false;
+    err = planes_twins_t<kIQ2_S, kIQ2_SR>(s);
+    if (!err.empty()) return err = "CUDA" + std::to_string(dev) + ", IQ2_S: " + err, false;
     return true;
 }

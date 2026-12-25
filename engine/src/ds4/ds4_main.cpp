@@ -401,7 +401,7 @@ float dspark_cum_default() {
 //   the rounds --parallel turned it off for another request)
 struct LookupCfg {
     int per_slot = 0, extend = 0, ext_min = 0, ext_max = 8, stats = 0;
-    bool route = false, prefix = false, rates = false;
+    bool route = false, prefix = false, rates = false, think = false;
 };
 const LookupCfg& lookup_cfg();   // (below ds4_env)
 
@@ -535,6 +535,7 @@ const LookupCfg& lookup_cfg() {   // (Wave 5A's switches, above Lookup; read onc
         x.route = num("DS4_LOOKUP_ROUTE", 0) != 0;
         x.prefix = num("DS4_LOOKUP_PREFIX", 0) != 0;
         x.rates = num("DS4_LOOKUP_RATES", 0) != 0;
+        x.think = num("DS4_LOOKUP_THINK", 0) != 0;
         return x;
     }();
     return c;
@@ -4081,8 +4082,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         }
                     }
                 }
-                const bool allow_lookup = full ? (full_suffix || spare >= 0) && try_spec && !a.in_think && acts.size() == 1 &&
-                                                    room > m.draft_block() + 1
+                const bool allow_think_lk = m.live_knob("DS4_LOOKUP_THINK", lookup_cfg().think ? 1.0 : 0.0) != 0.0;
+                const bool allow_lookup = full ? ((full_suffix && (!a.in_think || allow_think_lk)) || (spare >= 0 && !a.in_think)) &&
+                                                     try_spec && acts.size() == 1 && room > m.draft_block() + 1
                                                : acts.size() == 1 || per_slot;
                 Lookup* L = a.r.lookup != 0 && allow_lookup ? lk : nullptr;
                 if (lk && a.r.lookup != 0 && L == nullptr) ++a.lk_blocked;   // (DS4_LOOKUP_STATS)

@@ -3034,9 +3034,13 @@ struct Model::Impl {
     bool mk_sample_ok = false;
     bool mk_dp4a = false;                 // (Wave 4, TLLX_LIVE_mk_dp4a=1: Q8_0 erow + Volta __dp4a Markov)
     bool draft_lazy_tp = false;           // (Wave 4, TLLX_LIVE_draft_lazy_tp=1: unlock draft_lazy on TP2 head group)
-    int live_hc_msn = 0;                  // (TLLX_LIVE_hc_msn=1|2: 1=hc_msn 1024t, 2=hc_msn_wide 256t 75/80-SM)
+    int live_hc_msn = 0;                  // (TLLX_LIVE_hc_msn=1|2|3: 1=hc_msn 1024t, 2=hc_msn_wide, 3=hc_msn_batch SMEM)
     bool live_hc_msn_ok = false;
     bool live_hc_msn_wide_ok = false;
+    bool live_hc_msn_batch_ok = false;
+    int iq_gu_pass_live = 0;              // (Wave 9A, TLLX_LIVE_iq_gu_pass=0|1: kGuPass=2 halves 40 KiB SMEM table reloads)
+    bool kv_pack_live = false;            // (Wave 9A, TLLX_LIVE_kv_pack=0|1: 8 Q-RoPE heads per CTA in kv_rows_kernel)
+    bool ar2_backoff_live = false;        // (Wave 9A, TLLX_LIVE_ar2_backoff=0|1: exponential PCIe-x8 nanosleep backoff)
     int router_fast = 0;                  // (TLLX_LIVE_router_fast=1|2|3: 1=ROWS=2, 2=+X_EARLY, 3=T-exact single-W-read)
     bool router_fast3_ok = false;
     int sparse_v2_mode = 1;               // (Wave 4/6, TLLX_LIVE_sparse_v2=1|2|3|4: 1=128t, 2=256t FP32, 3=WMMA hi+lo, 4=WMMA FP16 2blk/SM)
@@ -3265,6 +3269,9 @@ struct Model::Impl {
         int q4x_gate_new = -1;                                      // (TLLX_LIVE_q4x_nt_gate=0|1; -1: MAYA_DS4_Q4X_NT_GATE, 1)
         bool direct_ring_new = false;                               // (TLLX_LIVE_direct_ring)
         int ar2_one_new = 0;                                        // (TLLX_LIVE_ar2_one=0..4)
+        int iq_gu_pass_new = 0;                                     // (Wave 9A, TLLX_LIVE_iq_gu_pass=0|1)
+        bool kv_pack_new = false;                                   // (Wave 9A, TLLX_LIVE_kv_pack=0|1)
+        bool ar2_backoff_new = false;                               // (Wave 9A, TLLX_LIVE_ar2_backoff=0|1)
         int pause_new = 1;                                                          // (w10lane: lane_pause)
         int skip_auto_new = 0;
         bool skip_join_new = false, skip_size_new = false;
@@ -3485,7 +3492,10 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_mk_sample") == 0) mk_sample_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_mk_dp4a") == 0) mk_dp4a_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_draft_lazy_tp") == 0) draft_lazy_tp_new = std::atoi(v) != 0;
-            else if (std::strcmp(k, "TLLX_LIVE_hc_msn") == 0) hc_msn_new = std::max(0, std::min(2, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_hc_msn") == 0) hc_msn_new = std::max(0, std::min(3, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_iq_gu_pass") == 0) iq_gu_pass_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_kv_pack") == 0) kv_pack_new = std::atoi(v) != 0;
+            else if (std::strcmp(k, "TLLX_LIVE_ar2_backoff") == 0) ar2_backoff_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_router_fast") == 0) router_fast_new = std::max(0, std::min(3, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_q6r_stage") == 0) q6r_stage_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_q6r_v5") == 0) q6r_v5_new = std::max(0, std::min(2, std::atoi(v)));
@@ -3738,8 +3748,20 @@ struct Model::Impl {
             if (!shape_ok) {
                 std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=%d refused: shape or buffers ineligible\n", hc_msn_new);
                 hc_msn_new = 0;
+            } else if (hc_msn_new == 3 && !live_hc_msn_batch_ok) {
+                hc_msn_mode_set(3);
+                std::string he;
+                if (hc_msn_live_check(he)) {
+                    live_hc_msn_batch_ok = true;
+                    live_hc_msn_ok = true;
+                    std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=3: hc_msn_batch (T-shared fn + 1-pass SMEM norm) bits verified\n");
+                } else {
+                    std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=3 refused: %s\n", he.c_str());
+                    hc_msn_mode_set(live_hc_msn_wide_ok ? 2 : 0);
+                    hc_msn_new = live_hc_msn_wide_ok ? 2 : (live_hc_msn_ok ? 1 : 0);
+                }
             } else if (hc_msn_new == 2 && !live_hc_msn_wide_ok) {
-                hc_msn_wide_set(true);
+                hc_msn_mode_set(2);
                 std::string he;
                 if (hc_msn_live_check(he)) {
                     live_hc_msn_wide_ok = true;
@@ -3747,11 +3769,11 @@ struct Model::Impl {
                     std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=2: hc_msn_wide (256t) + q8_planes bits verified\n");
                 } else {
                     std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=2 refused: %s\n", he.c_str());
-                    hc_msn_wide_set(false);
+                    hc_msn_mode_set(0);
                     hc_msn_new = live_hc_msn_ok ? 1 : 0;
                 }
             } else if (hc_msn_new == 1 && !live_hc_msn_ok) {
-                hc_msn_wide_set(false);
+                hc_msn_mode_set(1);
                 std::string he;
                 if (hc_msn_live_check(he)) {
                     live_hc_msn_ok = true;
@@ -3765,7 +3787,19 @@ struct Model::Impl {
         if (live_hc_msn != hc_msn_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=%d\n", hc_msn_new);
         live_hc_msn = hc_msn_new;
-        hc_msn_wide_set(live_hc_msn == 2);
+        hc_msn_mode_set(live_hc_msn);
+        if (iq_gu_pass_live != iq_gu_pass_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_iq_gu_pass=%d\n", iq_gu_pass_new);
+        iq_gu_pass_live = iq_gu_pass_new;
+        gg::iq::iq_gu_pass_set(iq_gu_pass_live);
+        if (kv_pack_live != kv_pack_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_kv_pack=%d\n", (int) kv_pack_new);
+        kv_pack_live = kv_pack_new;
+        kv_pack_set(kv_pack_live);
+        if (ar2_backoff_live != ar2_backoff_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_ar2_backoff=%d\n", (int) ar2_backoff_new);
+        ar2_backoff_live = ar2_backoff_new;
+        ar2_backoff_set(ar2_backoff_live);
         if (router_fast_new == 3 && !router_fast3_ok && !devs.empty() && L.size() >= 2) {
             bool ok = true;
             for (size_t di = 0; di < devs.size() && ok; ++di) {
@@ -14153,7 +14187,8 @@ struct Model::Impl {
             const size_t part = cp_lay[(size_t) l.il][3], bytes = (size_t) ns * part;
             std::array<uint8_t*, kMaxNH> base{};
 #ifdef MAYA_DS4_TMPFS_CACHE
-            if (copy_index) {
+            // (Wave 9A) tmpfs copy_dir holds trunk layers only; offloaded DSpark draft layers (DS4_DRAFT_VRAM) use anonymous RAM
+            if (copy_index && !l.mtp) {
                 std::string id;
                 for (int r = 0; r < 3; ++r) {
                     if (!copy_cache::source(id, (int)pk.fds[(size_t)l.mx_file[r]]))
@@ -14170,7 +14205,7 @@ struct Model::Impl {
             for (int X = 0; X < NH && ok; ++X) {
                 size_t got = bytes;   // (on huge pages: rounded up to whole ones, what anon_free takes back)
 #ifdef MAYA_DS4_TMPFS_CACHE
-                if (copy_index) {
+                if (copy_index && !l.mtp) {
                     uint8_t* addr = copy_index[l.il].map(copy_dir, l.il, X, extra, err);
                     if (!addr) return false;
                     os::prefer_node(addr, bytes, X, NH, arena_thp);
@@ -14235,6 +14270,11 @@ struct Model::Impl {
             for (Layer& l : L) {
                 const int il = l.il;
                 if (want[il].empty()) continue;
+                if (l.mtp) {
+                    int slot = first[(size_t) il];
+                    for (int e : want[il]) jobs.push_back({il, e, slot++});
+                    continue;
+                }
                 std::vector<int> slots, misses;
                 if (!copy_index[il].plan(want[il], ram_part, slots, misses, copy_spare[il], err)) return false;
                 for (size_t i = 0; i < slots.size(); ++i) l.ram[want[il][i]] = slots[i];
@@ -14293,7 +14333,7 @@ struct Model::Impl {
                     if (!load_guard.acquire(l.blob)) { bad.store(true); break; }
                     if (bad.load()) break;
 #ifdef MAYA_DS4_TMPFS_CACHE
-                    if (copy_index) copy_index[l.il].invalidate(j.slot);
+                    if (copy_index && !l.mtp) copy_index[l.il].invalidate(j.slot);
 #endif
                     for (int r = 0; r < 3; ++r) {
                         const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
@@ -14310,7 +14350,7 @@ struct Model::Impl {
                         }
                     }
 #ifdef MAYA_DS4_TMPFS_CACHE
-                    if (copy_index && !bad.load())
+                    if (copy_index && !l.mtp && !bad.load())
                         copy_index[l.il].publish(j.slot, j.e, ram_part[j.slot].data());
 #endif
                     // All NUMA parts of all three matrices must be copied before releasing any source pages.
@@ -18969,11 +19009,11 @@ struct Model::Impl {
             }
             if (got) {
 #ifdef MAYA_DS4_TMPFS_CACHE
-                if (copy_index) copy_index[l.il].invalidate(sw.ram);
+                if (copy_index && !l.mtp) copy_index[l.il].invalidate(sw.ram);
 #endif
                 blob_to_ram(l, sw_b, sw.ram);
 #ifdef MAYA_DS4_TMPFS_CACHE
-                if (copy_index) copy_index[l.il].publish(sw.ram, sw.out, ram_part[sw.ram].data());
+                if (copy_index && !l.mtp) copy_index[l.il].publish(sw.ram, sw.out, ram_part[sw.ram].data());
 #endif
             } else sw.ram = -1;   // (back to the file's pages then)
         }

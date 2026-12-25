@@ -114,14 +114,15 @@ template <> struct Ty<kQ8_0> { static constexpr int B = 34, TAB = 0, MIN = 0; };
 constexpr int kMXFP4 = 39;
 template <> struct Ty<kMXFP4> { static constexpr int B = 17, TAB = 0, MIN = 0; };
 // the types that VRAM may hold in planes (MAYA_DS4_IQ_REPACK, ds4_iq_repack.hpp): the same bytes a block, the same codebook
-static_assert(kIQ2_XXSR == iqr::kXxsR && kIQ2_XSR == iqr::kXsR && kIQ1_SR == iqr::kIq1sR &&
-              kIQ2_XXS == iqr::kXxs && kIQ2_XS == iqr::kXs && kIQ1_S == iqr::kIq1s);
+static_assert(kIQ2_XXSR == iqr::kXxsR && kIQ2_XSR == iqr::kXsR && kIQ1_SR == iqr::kIq1sR && kIQ2_SR == iqr::kSR &&
+              kIQ2_XXS == iqr::kXxs && kIQ2_XS == iqr::kXs && kIQ1_S == iqr::kIq1s && kIQ2_S == iqr::kS);
 template <> struct Ty<kIQ2_XXSR> : Ty<kIQ2_XXS> {};
 template <> struct Ty<kIQ2_XSR> : Ty<kIQ2_XS> {};
 template <> struct Ty<kIQ1_SR> : Ty<kIQ1_S> {};
+template <> struct Ty<kIQ2_SR> : Ty<kIQ2_S> {};
 template <int T> constexpr bool kPlanes = iqr::packed(T);
 template <int T> constexpr int kValues =
-    T == kIQ2_XXSR ? kIQ2_XXS : T == kIQ2_XSR ? kIQ2_XS : T == kIQ1_SR ? kIQ1_S : T;   // whose codebook it reads
+    T == kIQ2_XXSR ? kIQ2_XXS : T == kIQ2_XSR ? kIQ2_XS : T == kIQ1_SR ? kIQ1_S : T == kIQ2_SR ? kIQ2_S : T;   // whose codebook it reads
 
 // Wave 7 (Volta sm_70): opt into the 96 KiB shared-memory carveout for kernels with >24 KiB SMEM
 // (IQ2_XXS_R / IQ2_XS_R planes = 40 KiB, set_tc_kernel = 43.5-45.5 KiB, q6r staged = 34.5-36.8 KiB) -> 2x occupancy!
@@ -283,7 +284,9 @@ __device__ __forceinline__ auto row_at(const uint8_t* m, int row, size_t rb, int
         const uint8_t* g = m + (size_t) (row - i) * rb;
         const int o = i * p.row;
         const uint8_t* const qp = g + (T == kIQ1_SR ? o : 2 * o);
-        const uint8_t* const hp = T == kIQ2_XSR ? g + iqr::sc_at(nb) + (o >> 2) : g + iqr::qh_at(nb) + (o >> 1);
+        const uint8_t* const hp = T == kIQ2_XSR ? g + iqr::sc_at(nb) + (o >> 2)
+                                : T == kIQ2_SR  ? g + iqr::sc_at(nb) + (o >> 1)
+                                                : g + iqr::qh_at(nb) + (o >> 1);
         return PRow{qp, hp, g + iqr::d_at(T, nb) + (o >> 4), p.block};
     } else {
         return m + (size_t) row * rb;
@@ -302,7 +305,9 @@ __device__ __forceinline__ void iq1_load(const PRow& w, int kb, Raw1& r) {
         const uint2 v = *(const uint2*) (w.q + 2 * o + 8 * ib);
         r.q4 = v.x;
         r.h = v.y;
-        r.s23 = T == kIQ2_XSR ? (uint32_t) w.h[(o >> 2) + ib] : 0u;
+        r.s23 = T == kIQ2_XSR ? (uint32_t) w.h[(o >> 2) + ib]
+              : T == kIQ2_SR  ? (uint32_t) *(const uint16_t*) (w.h + (o >> 1) + 2 * ib)
+                              : 0u;
     }
     r.s01 = *(const uint16_t*) (w.d + (o >> 4));
 }
@@ -343,13 +348,13 @@ __device__ __forceinline__ void iq1_decode(const Raw1& r, int kb, const uint32_t
     (void) ib;
 }
 template <int T>
-constexpr int sign_words = T == kIQ2_S ? 512 : 256;
+constexpr int sign_words = kValues<T> == kIQ2_S ? 512 : 256;
 
 template <int T>
 __device__ __forceinline__ void load_signs(uint32_t* tab) {
     const unsigned i = threadIdx.x;
     if (i < sign_words<T> / 2) {
-        const unsigned b = T == kIQ2_S ? i : ksigns8(i);
+        const unsigned b = kValues<T> == kIQ2_S ? i : ksigns8(i);
         ((uint2*) (tab + Ty<T>::TAB))[i] = make_uint2(n8::mask(b), n8::mask(b >> 4));
     }
 }
@@ -361,7 +366,7 @@ __device__ __forceinline__ void signed_grid(const uint32_t* tab, uint2 g, unsign
         q[0] = n8::apply(g.x, m.x);
         q[1] = n8::apply(g.y, m.y);
     } else {
-        const unsigned sg = T == kIQ2_S ? bits : ksigns8(bits);
+        const unsigned sg = kValues<T> == kIQ2_S ? bits : ksigns8(bits);
         q[0] = sgn4(g.x, sg);
         q[1] = sgn4(g.y, sg >> 4);
     }
@@ -590,6 +595,16 @@ __device__ __forceinline__ void decode(const PRow& w, int kb, const uint32_t* ta
         s.s0 = 2 * (int) (r.s23 & 15u) + 1;
         s.s1 = 2 * (int) ((r.s23 >> 4) & 15u) + 1;
         s.d = __half2float(__ushort_as_half((unsigned short) r.s01)) * 0.125f;
+    } else if constexpr (T == kIQ2_SR) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = ((r.q4 >> (8 * l)) & 255u) | ((r.s23 << (8 - 2 * l)) & 0x300u);
+            signed_grid<T, LUT>(tab, ((const uint2*) tab)[idx], (r.h >> (8 * l)) & 255u, &s.q[2 * l]);
+        }
+        const uint32_t sc = r.s23 >> 8;
+        s.s0 = 2 * (int) (sc & 15u) + 1;
+        s.s1 = 2 * (int) ((sc >> 4) & 15u) + 1;
+        s.d = __half2float(__ushort_as_half((unsigned short) r.s01)) * 0.125f;
     } else {
 #pragma unroll
         for (int l = 0; l < 4; ++l)
@@ -738,6 +753,16 @@ __device__ __forceinline__ void deq8(const PRow& row, int kb, int p, const uint3
         const uint32_t v = ((p < 2 ? r.q4 : r.h) >> (16 * (p & 1))) & 0xffffu, sc = r.s23;
         const uint2 g = ((const uint2*) tab)[v & 511u];
         const uint32_t sg = ksigns8(v >> 9);
+        const float dl = d * (float) (2 * (int) (p < 2 ? sc & 15u : (sc >> 4) & 15u) + 1) * 0.125f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float gv = (float) ((j < 4 ? g.x >> (8 * j) : g.y >> (8 * (j - 4))) & 255u);
+            w[j] = (sg >> j) & 1u ? -(dl * gv) : dl * gv;
+        }
+    } else if constexpr (T == kIQ2_SR) {   // (deq8<kIQ2_S>'s)
+        const uint32_t idx = ((r.q4 >> (8 * p)) & 255u) | ((r.s23 << (8 - 2 * p)) & 0x300u);
+        const uint32_t sg = (r.h >> (8 * p)) & 255u, sc = r.s23 >> 8;
+        const uint2 g = ((const uint2*) tab)[idx];
         const float dl = d * (float) (2 * (int) (p < 2 ? sc & 15u : (sc >> 4) & 15u) + 1) * 0.125f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -2228,6 +2253,7 @@ bool tc_ok() {
         case kIQ1_SR: F(kIQ1_SR); break;     \
         case kIQ2_XXSR: F(kIQ2_XXSR); break; \
         case kIQ2_XSR: F(kIQ2_XSR); break;   \
+        case kIQ2_SR: F(kIQ2_SR); break;     \
         default: DS4_IQ_SWITCH_EXP(t, F)     \
     }
 #endif
@@ -2988,6 +3014,7 @@ int block_bytes(int t) {
         case kIQ2_XXS: return Ty<kIQ2_XXS>::B;
         case kIQ2_XXSR: return Ty<kIQ2_XXSR>::B;   // (the same bytes, in planes)
         case kIQ2_XSR: return Ty<kIQ2_XSR>::B;
+        case kIQ2_SR: return Ty<kIQ2_SR>::B;
         case kIQ1_SR: return Ty<kIQ1_SR>::B;
         case kIQ2_XS: return Ty<kIQ2_XS>::B;
         case kQ5_K: return Ty<kQ5_K>::B;
@@ -3013,6 +3040,7 @@ const char* name(int t) {
         case kIQ2_XXS: return "IQ2_XXS";
         case kIQ2_XXSR: return "IQ2_XXS_R";
         case kIQ2_XSR: return "IQ2_XS_R";
+        case kIQ2_SR: return "IQ2_S_R";
         case kIQ1_SR: return "IQ1_S_R";
         case kIQ2_XS: return "IQ2_XS";
         case kQ5_K: return "Q5_K";
@@ -3664,6 +3692,13 @@ bool q6r_v5_check(int dev, cudaStream_t s, std::string& err) {
     return q6r_v5_twins(dev, s, err);
 #else
     return err = "CUDA only", false;
+#endif
+}
+void iq_gu_pass_set(int value) {
+#if DS4_IQ_PLANES
+    g_iq_gu_pass.store(value != 0 ? 1 : 0, std::memory_order_relaxed);
+#else
+    (void) value;
 #endif
 }
 void tc_rm_set(int value) { g_tc_rm_live.store(value >= 4 ? 4 : value >= 2 ? 2 : value >= 1 ? 1 : 0); }

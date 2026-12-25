@@ -1148,6 +1148,214 @@ __global__ void __launch_bounds__(kThreads, 4) hc_msn_wide_kernel(const HcMsn a,
     if (on) comb[lane] = c;
 }
 
+// (Wave 9A, TLLX_LIVE_hc_msn=3) T-batched mix + 1-pass SMEM norm (256t):
+// - Mix blocks (n_mix * chunks, chunks = ceil(T / kMaxT)): stream fn[m] ONCE across up to kMaxT tokens in registers
+//   (3x less HBM2 at Solo T=3, 6x at 2U T=6, 4.5x at 3U T=9), 1 atomicAdd per chunk, parallel multi-warp Sinkhorn.
+// - Norm blocks (T blocks): cache r[dim] in 20 KiB SMEM (dim <= 5120) so h (80 KiB) is read ONCE instead of twice.
+// 100% bit-identical to hc_msn_kernel / hc_msn_wide_kernel (verified byte-for-byte by hc_msn_live_check).
+template <typename Tfn, int kMaxT>
+__global__ void __launch_bounds__(kThreads, 3) hc_msn_batch_kernel(const HcMsn a, const Tfn* __restrict__ fn, int T) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ union {
+        struct {
+            float sr[5120];
+            float wsum[32];
+            float inv_s;
+        } norm;
+        struct {
+            float red[kMaxT][2][8];
+            float mx[kMaxT][32];
+            unsigned last;
+        } mix;
+    } sm;
+    const HcFuse& f = a.f;
+    const int dim = f.dim, hc = f.hc, hcdim = hc * dim;
+    const int lane = (int) (threadIdx.x & 31), wid = (int) (threadIdx.x >> 5);
+    const int chunks = (T + kMaxT - 1) / kMaxT;
+    const int n_mix_blks = a.n_mix * chunks;
+    const int bid = (int) blockIdx.x;
+    if (bid >= n_mix_blks) {
+        const size_t t = (size_t) (bid - n_mix_blks);
+        const float* mix = f.mix + 8 * t;
+        const float* h = f.h + t * (size_t) hcdim;
+        float* x = f.x + t * (size_t) dim;
+        int8_t* q = f.q != nullptr ? f.q + t * (size_t) dim : nullptr;
+        float* qd = f.qd != nullptr ? f.qd + t * (size_t) (dim / 32) : nullptr;
+        const bool four = hc == 4 && dim <= 8 * 1024;
+        const bool cache_r = dim <= 5120;
+        // Pass 1: exact 32-virtual-warp ss sum matching 1024-thread hc_msn_kernel; cache r[e] in SMEM
+        for (int vw = 0; vw < 4; ++vw) {
+            const int w_idx = vw * 8 + wid;
+            const int vt = w_idx * 32 + lane;
+            float ss = 0.0f;
+            if (four) {
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const int e = vt + u * 1024;
+                    if (e < dim) {
+                        float v = 0.0f;
+#pragma unroll
+                        for (int s = 0; s < 4; ++s) v += mix[s] * h[(size_t) s * dim + e];
+                        if (cache_r) sm.norm.sr[e] = v;
+                        ss += v * v;
+                    }
+                }
+            } else {
+                for (int e = vt; e < dim; e += 1024) {
+                    float v = 0.0f;
+                    for (int s = 0; s < hc; ++s) v += mix[s] * h[(size_t) s * dim + e];
+                    if (cache_r) sm.norm.sr[e] = v;
+                    ss += v * v;
+                }
+            }
+            ss = warp_sum(ss);
+            if (lane == 0) sm.norm.wsum[w_idx] = ss;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            const float tot = warp_sum(sm.norm.wsum[lane]);
+            if (lane == 0) sm.norm.inv_s = rsqrtf(tot / (float) dim + f.eps);
+        }
+        __syncthreads();
+        const float inv = sm.norm.inv_s;
+        // Pass 2: normalize and quantize from cached SMEM r[e] (zero re-read of 80 KiB h!)
+        for (int vw = 0; vw < 4; ++vw) {
+            const int vt = (vw * 8 + wid) * 32 + lane;
+            if (four) {
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const int e = vt + u * 1024;
+                    if (e >= dim) continue;
+                    float r = 0.0f;
+                    if (cache_r) {
+                        r = sm.norm.sr[e];
+                    } else {
+#pragma unroll
+                        for (int s = 0; s < 4; ++s) r += mix[s] * h[(size_t) s * dim + e];
+                    }
+                    const float v = f.w != nullptr ? r * inv * f.w[e] : r;
+                    x[e] = v;
+                    if (q == nullptr) continue;
+                    float am = fabsf(v);
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    const float sc = am / 127.0f;
+                    const int at = f.q8_planes ? q6r::x_index(dim, e / 32, e & 31) : e;
+                    q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+                    if (lane == 0) qd[e / 32] = sc;
+                }
+            } else {
+                for (int e = vt; e < dim; e += 1024) {
+                    float r = 0.0f;
+                    if (cache_r) {
+                        r = sm.norm.sr[e];
+                    } else {
+                        for (int s = 0; s < hc; ++s) r += mix[s] * h[(size_t) s * dim + e];
+                    }
+                    const float v = f.w != nullptr ? r * inv * f.w[e] : r;
+                    x[e] = v;
+                    if (q == nullptr) continue;
+                    float am = fabsf(v);
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    const float sc = am / 127.0f;
+                    const int at = f.q8_planes ? q6r::x_index(dim, e / 32, e & 31) : e;
+                    q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+                    if (lane == 0) qd[e / 32] = sc;
+                }
+            }
+        }
+        return;
+    }
+    const int chunk = bid / a.n_mix;
+    const int m = bid - chunk * a.n_mix;
+    const int t0 = chunk * kMaxT;
+    const int nt = min(kMaxT, T - t0);
+    const int st = (int) threadIdx.x;
+    const Tfn* w = fn + (size_t) m * hcdim;
+    float acc[kMaxT], sq[kMaxT];
+#pragma unroll
+    for (int i = 0; i < kMaxT; ++i) acc[i] = sq[i] = 0.0f;
+    for (int k = st * 4; k < hcdim; k += kThreads * 4) {
+        const float4 wv = fn_ld(w, k);
+#pragma unroll
+        for (int i = 0; i < kMaxT; ++i) {
+            if (i < nt) {
+                const float4 hv = *(const float4*) (f.h + (size_t) (t0 + i) * hcdim + k);
+                acc[i] += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
+                sq[i] += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < kMaxT; ++i) {
+        if (i < nt) {
+            const float wa = warp_sum(acc[i]);
+            const float ws = warp_sum(sq[i]);
+            if (lane == 0) {
+                sm.mix.red[i][0][wid] = wa;
+                sm.mix.red[i][1][wid] = ws;
+            }
+        }
+    }
+    __syncthreads();
+    float* mixes = (float*) f.mixes;
+    if (wid < nt) {
+        const float ua = warp_sum(lane < 8 ? sm.mix.red[wid][0][lane] : 0.0f);
+        const float us = warp_sum(lane < 8 ? sm.mix.red[wid][1][lane] : 0.0f);
+        if (lane == 0) mixes[(size_t) (t0 + wid) * 32 + m] = ua * rsqrtf(us / (float) hcdim + a.mix_eps);
+    }
+    __syncthreads();
+    if (st == 0) {
+        __threadfence();
+        sm.mix.last = atomicAdd(a.cnt + chunk, 1u) == (unsigned) a.n_mix - 1 ? 1u : 0u;
+    }
+    __syncthreads();
+    if (sm.mix.last == 0u || wid >= nt) return;
+    __threadfence();
+    const size_t t = (size_t) (t0 + wid);
+    sm.mix.mx[wid][lane] = lane < a.n_mix ? ld_fresh(mixes + t * 32 + lane) : 0.0f;
+    __syncwarp();
+    if (wid == 0 && lane == 0) a.cnt[chunk] = 0u;
+    float* pre = f.pre + 8 * t;
+    float* post = f.post + 8 * t;
+    float* comb = f.comb + 64 * t;
+    float* pre_copy = f.pre_copy != nullptr ? f.pre_copy + 8 * t : nullptr;
+    const float eps = f.hc_eps;
+    float pv = 0.0f;
+    if (lane < hc) {
+        pv = 1.0f / (1.0f + expf(-(sm.mix.mx[wid][lane] * f.scale[0] + f.base[lane]))) + eps;
+        pre[lane] = pv;
+        post[lane] = 2.0f / (1.0f + expf(-(sm.mix.mx[wid][hc + lane] * f.scale[1] + f.base[hc + lane])));
+    }
+    if (pre_copy != nullptr && lane < 8) {
+        if (lane < hc) pre_copy[lane] = pv;
+        else ((uint32_t*) pre_copy)[lane] = ((const uint32_t*) pre)[lane];
+    }
+    const bool on = lane < 16;
+    float c = on ? sm.mix.mx[wid][8 + lane] * f.scale[2] + f.base[8 + lane] : -FLT_MAX;
+    auto row_sum = [&](float u) {
+        u += __shfl_xor_sync(0xffffffffu, u, 1);
+        return u + __shfl_xor_sync(0xffffffffu, u, 2);
+    };
+    auto col_sum = [&](float u) {
+        u += __shfl_xor_sync(0xffffffffu, u, 4);
+        return u + __shfl_xor_sync(0xffffffffu, u, 8);
+    };
+    float mm = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 1));
+    mm = fmaxf(mm, __shfl_xor_sync(0xffffffffu, mm, 2));
+    c = on ? expf(c - mm) : 0.0f;
+    c = c / row_sum(c) + eps;
+    c = on ? c : 0.0f;
+    c = c / (col_sum(c) + eps);
+    for (int it = 1; it < f.iters; ++it) {
+        c = c / (row_sum(c) + eps);
+        c = c / (col_sum(c) + eps);
+    }
+    if (on) comb[lane] = c;
+}
+
 // ---------------------------------------------------------------- gemv over F16 weights, a warp a row
 __global__ void __launch_bounds__(kThreads) gemv_f16_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x,
                                                             int n, int k, float alpha, float* __restrict__ y) {
@@ -4008,7 +4216,7 @@ __global__ void __launch_bounds__(kThreads) ext_to_ring_kernel(const uint16_t* _
 // fewer
 // kDirect (TLLX_LIVE_direct_ring: the attention reads the ring itself): the window's old rows are not unpacked into ext -
 // T blocks for the new rows (through their ext rows, as ever), then q's
-template <int kMaxJ, bool kDirect>
+template <int kMaxJ, bool kDirect, bool kQPack = false>
 __global__ void __launch_bounds__(kThreads) kv_rows_kernel(uint8_t* ring, uint16_t* __restrict__ ext, long long p0, int n,
                                                            int d, float* x, int len, long long stride, Finish f, int T,
                                                            uint8_t* __restrict__ backup, float* qx, long long qstride,
@@ -4017,6 +4225,20 @@ __global__ void __launch_bounds__(kThreads) kv_rows_kernel(uint8_t* ring, uint16
     pdl_trigger();
     const int r = blockIdx.x, nw = kDirect ? T : n;
     if (r >= nw) {   // (DS4_FIN_FOLD) a block past the window's: q's vector r - nw, finish_kernel<false>'s code
+        if constexpr (kQPack) {
+            // (Wave 9A, TLLX_LIVE_kv_pack=1) 8 Q-RoPE heads per 256-thread CTA (all 8 warps active vs 1/8; nq % 8 == 0, fq.rd == 64)
+            const long long v = (long long) (r - nw) * 8 + (threadIdx.x >> 5);
+            const int pos = fq.pos + (int) (v / fq.vpp) * fq.pos_step;
+            const int i = (int) (threadIdx.x & 31);
+            float* vp = qx + v * qstride + (len - fq.rd);
+            const float a = vp[2 * i], b = vp[2 * i + 1];
+            const float ang = (float) pos * fq.freqs[i];
+            const float c = cosf(ang);
+            const float sn = fq.inverse ? -sinf(ang) : sinf(ang);
+            vp[2 * i] = a * c - b * sn;
+            vp[2 * i + 1] = a * sn + b * c;
+            return;
+        }
         const long long v = r - nw;
         const int pos = fq.rd > 0 ? fq.pos + (int) (v / fq.vpp) * fq.pos_step : 0;
         // (Wave 8) RoPE-only fast path for Q: touches only the last fq.rd (64) floats instead of all 512 (8x less HBM2, bit-exact)
@@ -5330,11 +5552,18 @@ __device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq
 // one: a window launches only as many blocks as its rows need, so the words past them stand still, and after some three
 // minutes of small windows - one conversation decoding - the first larger one went on at once and summed rows the other
 // member had not written yet.)
+template <bool kBackoff = false>
 __device__ __forceinline__ void wait_piece(const unsigned* flag, unsigned want) {
     const unsigned left = 4096u - (want & 4095u);   // (the pieces from this one to the all-reduce's last possible)
+    unsigned ns = 100u;
     while (*(volatile const unsigned*) flag - want >= left) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-        __nanosleep(100);
+        __nanosleep(ns);
+        if constexpr (kBackoff) {
+            if (ns < 800u) ns <<= 1;
+        }
+#else
+        (void) ns;
 #endif
     }
 }
@@ -5718,7 +5947,7 @@ __device__ __forceinline__ void hc_post4(const float4 v, int t, int e0, const Hc
             oo[(size_t) kk * hp.dim + u] = acc;
         }
 }
-template <bool F16, bool kPost = false>
+template <bool F16, bool kPost = false, bool kBackoff = false>
 __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* rows, size_t stride, unsigned* pflags,
                                                       int mi, int slot, int slots, unsigned seq,
                                                       HcPost hp = HcPost()) {
@@ -5742,7 +5971,7 @@ __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* 
             if (threadIdx.x == 0) *(volatile unsigned*) flag(mi) = base + (unsigned) k + 1u;
         }
         if (k > 0) {   // sum piece k - 1, once the other member flagged it
-            if (threadIdx.x == 0) wait_piece(flag(1 - mi), base + (unsigned) k);
+            if (threadIdx.x == 0) wait_piece<kBackoff>(flag(1 - mi), base + (unsigned) k);
             __syncthreads();
             const int q1 = min(hi, lo + k * kAr2Piece);
             for (int q = lo + (k - 1) * kAr2Piece + (int) threadIdx.x; q < q1; q += blockDim.x) {
@@ -5772,7 +6001,7 @@ __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* 
 // multiprocessors - one block's could not move the residual streams in the time the exchange saves.  They wait in the
 // device's memory for the nx words sig[b] = seq, set once block b's sums are written.  Blocks go out in order, so the
 // exchanging ones are never behind waiting ones.
-template <bool kPost>
+template <bool kPost, bool kBackoff = false>
 __global__ void __launch_bounds__(kAr2OneThreads) ar2_one_kernel(float* x, int n4, float* rows, size_t stride,
                                                                  unsigned* pflags, int mi, int slot, int slots,
                                                                  unsigned seq, int nx, unsigned* sig, HcPost hp) {
@@ -5819,7 +6048,7 @@ __global__ void __launch_bounds__(kAr2OneThreads) ar2_one_kernel(float* x, int n
     __syncthreads();
     if (tid == 0) {
         *(volatile unsigned*) flag(mi) = want;
-        wait_piece(flag(1 - mi), want);
+        wait_piece<kBackoff>(flag(1 - mi), want);
     }
     __syncthreads();
 #pragma unroll
@@ -6350,11 +6579,25 @@ void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float*
 void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T) {
     raw_launch(hc_split_pre_norm_kernel, dim3(2, (unsigned) std::max(1, T)), 1024, 0, s, a);
 }
-static std::atomic<bool> g_hc_msn_wide{false};
-void hc_msn_wide_set(bool on) { g_hc_msn_wide.store(on, std::memory_order_relaxed); }
+static std::atomic<int> g_hc_msn_mode{0};
+void hc_msn_mode_set(int mode) { g_hc_msn_mode.store(mode, std::memory_order_relaxed); }
+void hc_msn_wide_set(bool on) { g_hc_msn_mode.store(on ? 2 : 0, std::memory_order_relaxed); }
 void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
     if (T <= 0) return;
-    const bool wide = g_hc_msn_wide.load(std::memory_order_relaxed);
+    const int mode = g_hc_msn_mode.load(std::memory_order_relaxed);
+    if (mode == 3 && T <= kWin) {
+        if (T <= 4) {
+            const unsigned blocks = (unsigned) (a.n_mix + T);
+            if (a.fn_h != nullptr) pdl_launch(hc_msn_batch_kernel<uint16_t, 4>, blocks, kThreads, 0, s, a, a.fn_h, T);
+            else pdl_launch(hc_msn_batch_kernel<float, 4>, blocks, kThreads, 0, s, a, a.fn, T);
+        } else {
+            const unsigned blocks = (unsigned) (a.n_mix * ((T + 7) / 8) + T);
+            if (a.fn_h != nullptr) pdl_launch(hc_msn_batch_kernel<uint16_t, 8>, blocks, kThreads, 0, s, a, a.fn_h, T);
+            else pdl_launch(hc_msn_batch_kernel<float, 8>, blocks, kThreads, 0, s, a, a.fn, T);
+        }
+        return;
+    }
+    const bool wide = mode >= 2;
     if (a.fn_h != nullptr) {
         if (wide) {
             pdl_launch(hc_msn_wide_kernel<uint16_t>, dim3((unsigned) T, (unsigned) (a.n_mix + 1)), kThreads, 0, s, a, a.fn_h);
@@ -7713,6 +7956,8 @@ void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cuda
     if (tmax > 0) pdl_launch(ext_to_ring_runs_kernel, dim3(tmax, r.runs), kThreads, 0, s, r, ext, n, d);
 }
 // [cpu-test: kv-host
+static std::atomic<bool> g_kv_pack{false};
+void kv_pack_set(bool on) { g_kv_pack.store(on, std::memory_order_relaxed); }
 bool kv_rows(uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, float* x, int T, int len, long long stride,
              const Finish& f, uint8_t* backup, cudaStream_t s, float* qx, int nq, long long qstride, const Finish* fq,
              bool direct) {
@@ -7722,13 +7967,24 @@ bool kv_rows(uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, float* x, i
     if (qx != nullptr && (fq == nullptr || nq < 1 || fq->pdst != nullptr || fq->q8 != nullptr || fq->vpp < 1)) return false;
     const bool two = tier_of(len) == 2;
     if (direct && (!two || (T > 1 && backup == nullptr))) return false;   // (the rows it replaces: read from their backups)
-    const auto go = [&](auto kern) {
-        pdl_launch(kern, (direct ? T : n) + (qx != nullptr ? nq : 0), kThreads, 0, s, ring, ext, (long long) p0, n, d, x, len,
+    const bool pack = g_kv_pack.load(std::memory_order_relaxed) && qx != nullptr && (nq & 7) == 0 &&
+                      fq->w == nullptr && fq->quant == 0 && fq->dst == nullptr && fq->q8 == nullptr &&
+                      fq->rd == 64 && ((len - fq->rd) & 1) == 0;
+    const auto go = [&](auto kern, int q_blks) {
+        pdl_launch(kern, (direct ? T : n) + q_blks, kThreads, 0, s, ring, ext, (long long) p0, n, d, x, len,
                    stride, f, T, backup, qx, qstride, qx != nullptr ? *fq : Finish());
     };
-    if (direct) go(kv_rows_kernel<2, true>);
-    else if (two) go(kv_rows_kernel<2, false>);
-    else go(kv_rows_kernel<kFinMax, false>);
+    const int qb = qx != nullptr ? (pack ? nq / 8 : nq) : 0;
+    if (direct) {
+        if (pack) go(kv_rows_kernel<2, true, true>, qb);
+        else go(kv_rows_kernel<2, true, false>, qb);
+    } else if (two) {
+        if (pack) go(kv_rows_kernel<2, false, true>, qb);
+        else go(kv_rows_kernel<2, false, false>, qb);
+    } else {
+        if (pack) go(kv_rows_kernel<kFinMax, false, true>, qb);
+        else go(kv_rows_kernel<kFinMax, false, false>, qb);
+    }
     return true;
 }
 // cpu-test]
@@ -7892,7 +8148,9 @@ void tab_set(const unsigned long long* pairs, int n, cudaStream_t s) {
 }
 // [cpu-test: ar2-host
 static std::atomic<int> g_ar2_one{0};
+static std::atomic<bool> g_ar2_backoff{false};
 void ar2_one_set(int blocks) { g_ar2_one.store(std::max(0, std::min(kAr2OneMaxBlocks, blocks)), std::memory_order_relaxed); }
+void ar2_backoff_set(bool on) { g_ar2_backoff.store(on, std::memory_order_relaxed); }
 // the blocks ar2_one_kernel exchanges n4 float4s with (0: ar2_kernel's) - the same answer on both members
 static int ar2_one_blocks(const ArGroup& a, int n4) {
     const int nx = g_ar2_one.load(std::memory_order_relaxed);
@@ -7911,19 +8169,24 @@ static void ar2_launch(float* x, int n4, const ArGroup& a, int mi, unsigned seq,
                        int max_blocks, const HcPost& hp) {
     const int slot = (int) (seq % (unsigned) a.slots);
     const int nx = max_blocks > 0 ? 0 : ar2_one_blocks(a, n4);
+    const bool bo = g_ar2_backoff.load(std::memory_order_relaxed);
     if (unsigned* const sig = nx > 0 ? ar2_one_sig(a, cnt, slot) : nullptr; nx > 0 && (sig != nullptr || !kPost)) {
-        raw_launch(ar2_one_kernel<kPost>, nx + (kPost ? cdiv(n4, kAr2OneThreads) : 0), kAr2OneThreads, 0, s, x, n4, a.data,
-                   a.stride, a.pflags, mi, slot, a.slots, seq, nx, sig, hp);
+        const int gr = nx + (kPost ? cdiv(n4, kAr2OneThreads) : 0);
+        if (bo) raw_launch(ar2_one_kernel<kPost, true>, gr, kAr2OneThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, nx, sig, hp);
+        else raw_launch(ar2_one_kernel<kPost, false>, gr, kAr2OneThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, nx, sig, hp);
         return;
     }
     const int cap = max_blocks > 0 ? std::min(kAr2Blocks, max_blocks) : kAr2Blocks;
     const int blocks = std::max(1, std::min(cap, cdiv(n4, kThreads)));
     // (the kernel's defaulted tail, spelled out: a function pointer carries no defaults, and the hook needs the count
     //  the kernel itself takes)
-    if (a.ar2 == 2)
-        raw_launch(ar2_kernel<true, kPost>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
-    else
-        raw_launch(ar2_kernel<false, kPost>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
+    if (a.ar2 == 2) {
+        if (bo) raw_launch(ar2_kernel<true, kPost, true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
+        else raw_launch(ar2_kernel<true, kPost, false>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
+    } else {
+        if (bo) raw_launch(ar2_kernel<false, kPost, true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
+        else raw_launch(ar2_kernel<false, kPost, false>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
+    }
 }
 // cpu-test]
 

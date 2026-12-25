@@ -213,6 +213,23 @@ int attn_case(std::vector<Conv> cs, int lo, int mode, bool backups) {
         pdl_launch(kv_rows_kernel<2, true>, T + nq, kThreads, 0, nullptr, rd.ring[0], exd.p(), e.p0, kN, kD, xd.p(), kD, (long long) kD, fd,
                    T, rd.bak[0], qd.p(), (long long) kD, fq);
         expect(same(q, qd), "kv_rows: q's rotation differs without the unpacked rows");
+        // (Wave 9A) verify 8-head/CTA packed Q-RoPE fast path bit-for-bit against legacy 1-head/CTA
+        {
+            Finish fq_rope = fq;
+            fq_rope.quant = 0;
+            Buf<float> qp0 = q, qp1 = q, xp0 = x, xp1 = x;
+            Buf<uint8_t> r0 = c.ring, r1 = c.ring, b0 = c.bak, b1 = c.bak;
+            Buf<uint16_t> e0_b = ext, e1_b = ext;
+            Finish f0 = f, f1 = f;
+            f0.dst = e0_b.p() + (size_t) kN * kD;
+            f1.dst = e1_b.p() + (size_t) kN * kD;
+            kv_pack_set(false);
+            expect(kv_rows(r0.p(), e0_b.p(), c.p0, kN, kD, xp0.p(), T, kD, (long long) kD, f0, b0.p(), nullptr, qp0.p(), nq, (long long) kD, &fq_rope, true), "kv_rows unpack");
+            kv_pack_set(true);
+            expect(kv_rows(r1.p(), e1_b.p(), c.p0, kN, kD, xp1.p(), T, kD, (long long) kD, f1, b1.p(), nullptr, qp1.p(), nq, (long long) kD, &fq_rope, true), "kv_rows pack");
+            kv_pack_set(false);
+            expect(same(qp0, qp1) && same(r0, r1) && same(b0, b1), "kv_rows: 8-head packed Q-RoPE differs");
+        }
     } else {
         int most = 0;
         for (const Conv& c : cs) most = std::max(most, c.T);

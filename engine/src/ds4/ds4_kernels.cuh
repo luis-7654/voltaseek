@@ -138,8 +138,9 @@ struct HcMsn {
     HcFuse f;
 };
 void hc_msn(const HcMsn& a, cudaStream_t s, int T);
-/// (Wave 4, TLLX_LIVE_hc_msn=2) 256-thread wide grid dim3(T, n_mix + 1): 75 blocks on 80 SMs at T=3, L2-shared fn, bit-exact.
+/// (Wave 4/9A, TLLX_LIVE_hc_msn=1|2|3) 1=hc_msn 1024t, 2=hc_msn_wide (T,n_mix+1), 3=hc_msn_batch (fn shared across T + 1-pass SMEM norm), bit-exact.
 void hc_msn_wide_set(bool on);
+void hc_msn_mode_set(int mode);
 /// Abliteration: y[t] -= scale * r (r . y[t]) for each of the T rows (r unit length, [dim]).
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s);
 /// A chunk's hc_mix: the dots of each row with the n_mix weights already in mixes (a GEMM's, rows 32 apart), times
@@ -417,6 +418,8 @@ struct RingRuns {
 };
 void ring_to_ext_runs(const RingRuns& r, uint16_t* ext, int n, int d, cudaStream_t s);
 void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cudaStream_t s);
+/// (Wave 9A, TLLX_LIVE_kv_pack=1) Pack 8 Q-RoPE heads per 256-thread CTA in kv_rows_kernel (100% active warps vs 1/8).
+void kv_pack_set(bool on);
 /// Fuse the three KV launches for disjoint, consecutive trunk runs. No launch
 /// on an unsupported layout. The drafter uses a different ring origin.
 /// (direct: as kv_rows')
@@ -708,6 +711,8 @@ constexpr int kAr2OneMax = 8192, kAr2OneThreads = 512, kAr2OneMaxBlocks = 4;
 /// each group's slots their own (ArGroup::sig: a chunk's and a window's all-reduce may be under way on two streams)
 constexpr int kArCntWords = 64, kAr2OneWord = 8;
 void ar2_one_set(int blocks);
+/// (Wave 9A, TLLX_LIVE_ar2_backoff=1) Exponential PCIe-x8 nanosleep backoff (100..800 ns) inside ar2 wait_piece.
+void ar2_backoff_set(bool on);
 /// ar2_one's sums against ar2_kernel's over the group's two GPUs (devs, their idle streams), plain and with hc_post
 bool ar2_one_check(const int devs[2], const cudaStream_t s[2], int blocks, std::string& err);
 /// *pairs[2i] = pairs[2i + 1] for i < n (pairs: host-mapped or device memory): table entries set in one launch

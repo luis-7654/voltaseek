@@ -207,8 +207,18 @@ Mat expert_matrix(int type, int k, int n, std::mt19937& rng) {
         for (int b = 0; b < nb; ++b) {
             const uint8_t *x = m.raw.p() + ((size_t) r * nb + b) * B, *g = m.planes.p() + (size_t) (r & ~7) * nb * B;
             const int o = nb < 8 ? (r & 7) * 32 + b * 256 : (r & 7) * nb * 32 + b * 32;
-            bool ok = !std::memcmp(g + (type == kIQ1_S ? 384 : 512) * nb + o / 16, x, 2);
-            if (type != kIQ1_S) ok = ok && !std::memcmp(g + 2 * o, x + 2, 64);
+            bool ok = !std::memcmp(g + iqr::d_at(R, nb) + o / 16, x, 2);
+            if (type == kIQ2_XXS || type == kIQ2_XS) {
+                ok = ok && !std::memcmp(g + 2 * o, x + 2, 64);
+                if (type == kIQ2_XS) ok = ok && !std::memcmp(g + iqr::sc_at(nb) + o / 4, x + 66, 8);
+            } else if (type == kIQ2_S) {
+                for (int i = 0; i < 8; ++i) {
+                    ok = ok && !std::memcmp(g + 2 * o + 8 * i, x + 2 + 4 * i, 4);
+                    ok = ok && !std::memcmp(g + 2 * o + 8 * i + 4, x + 34 + 4 * i, 4);
+                    ok = ok && g[iqr::sc_at(nb) + o / 2 + 2 * i] == x[66 + i];
+                    ok = ok && g[iqr::sc_at(nb) + o / 2 + 2 * i + 1] == x[74 + i];
+                }
+            }
             for (int i = 0; i < 8 && type == kIQ1_S; ++i) {   // (the four indices, the scale, the delta's sign)
                 uint32_t q, qs;
                 uint16_t h, qh;
@@ -269,18 +279,23 @@ int window_case(int E, int FF, int groups, int most, bool plan, std::mt19937& rn
     a.tg = a.td = T, b.tg = b.td = R;
     pdl_launch(gate_up_kernel<T, 8>, dim3((unsigned) (FF / 8), (unsigned) groups), kThreads, 0, nullptr, a, groups);
     pdl_launch(down_kernel<T, 8>, dim3((unsigned) (E / 16), (unsigned) groups), kThreads, 0, nullptr, a, groups);
-    const std::string what = std::string(T == kIQ1_S ? "IQ1_S" : "IQ2_XXS") + ", " + std::to_string(FF) + " wide, up to " + std::to_string(most) +
+    const std::string what = std::string(T == kIQ1_S ? "IQ1_S" : T == kIQ2_XXS ? "IQ2_XXS" : T == kIQ2_XS ? "IQ2_XS" : "IQ2_S") + ", " +
+                             std::to_string(FF) + " wide, up to " + std::to_string(most) +
                              (plan ? " (a token's plan)" : " entries");
     int runs = 0, real = 0;
     for (float v : h0) real += std::isfinite(v) && v != 7.0f && std::fabs(v) > 1e-6f;
     expect(real > (int) ent.size() * FF / 4, what + ": the reference is hardly a computation (" + std::to_string(real) + " values)");
-    for (int ne : {1, 2, 4, 10}) {
-        std::fill(h1.begin(), h1.end(), 7.0f), std::fill(y1.begin(), y1.end(), 7.0f);
-        expect(launch_planes<true>(b, groups, ne, nullptr) && launch_planes<false>(b, groups, ne, nullptr), what + ": refused");
-        expect(same(h0, h1), what + ": gate / up in planes, passes of " + std::to_string(std::min(ne, 4)));
-        expect(same(y0, y1), what + ": down in planes, passes of " + std::to_string(std::min(ne, 4)));
-        runs += 2;
+    for (int gp : {0, 1}) {
+        g_iq_gu_pass.store(gp, std::memory_order_relaxed);
+        for (int ne : {1, 2, 4, 10}) {
+            std::fill(h1.begin(), h1.end(), 7.0f), std::fill(y1.begin(), y1.end(), 7.0f);
+            expect(launch_planes<true>(b, groups, ne, nullptr) && launch_planes<false>(b, groups, ne, nullptr), what + ": refused");
+            expect(same(h0, h1), what + ": gate / up in planes (gp=" + std::to_string(gp) + "), passes of " + std::to_string(std::min(ne, 4)));
+            expect(same(y0, y1), what + ": down in planes, passes of " + std::to_string(std::min(ne, 4)));
+            runs += 2;
+        }
     }
+    g_iq_gu_pass.store(0, std::memory_order_relaxed);
     return runs;
 }
 // a prompt's sets: experts of 3, 9 and 70 rows through the light kernels, the FP32 and the tensor-core tiles
@@ -378,10 +393,16 @@ int main(int argc, char** argv) {
         if (only.empty() || only == "q6") test_q6();
         if (only.empty() || only == "iq1") test_iq<kIQ1_S, kIQ1_SR>("iq1");
         if (only.empty() || only == "iq2") test_iq<kIQ2_XXS, kIQ2_XXSR>("iq2");
+        if (only.empty() || only == "iq2xs") test_iq<kIQ2_XS, kIQ2_XSR>("iq2xs");
+        if (only.empty() || only == "iq2s") test_iq<kIQ2_S, kIQ2_SR>("iq2s");
         if (only.empty() || only == "set1") test_sets<kIQ1_S, kIQ1_SR>("set1");
         if (only.empty() || only == "set2") test_sets<kIQ2_XXS, kIQ2_XXSR>("set2");
+        if (only.empty() || only == "set2xs") test_sets<kIQ2_XS, kIQ2_XSR>("set2xs");
+        if (only.empty() || only == "set2s") test_sets<kIQ2_S, kIQ2_SR>("set2s");
         if (seed == 1 && (only.empty() || only == "check1")) test_check<kIQ1_S, kIQ1_SR>("check1");
         if (seed == 1 && (only.empty() || only == "check2")) test_check<kIQ2_XXS, kIQ2_XXSR>("check2");
+        if (seed == 1 && (only.empty() || only == "check2xs")) test_check<kIQ2_XS, kIQ2_XSR>("check2xs");
+        if (seed == 1 && (only.empty() || only == "check2s")) test_check<kIQ2_S, kIQ2_SR>("check2s");
     }
     if (g_fail) return std::printf("%d failures\n", g_fail), 1;
     std::printf("bit for bit\n");

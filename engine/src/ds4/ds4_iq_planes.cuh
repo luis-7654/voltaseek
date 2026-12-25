@@ -29,7 +29,9 @@ struct Lane {
     __device__ __forceinline__ Lane(int row, int lane, int nb) {
         const int o = (row & (iqr::kRows - 1)) * (S == 4 ? 32 * nb : 32), ib = lane & 7;
         q = o + (4 - S) * ib;
-        h = T == kIQ2_XSR ? iqr::sc_at(nb) + o / 4 + (1 - S / 4) * ib : iqr::qh_at(nb) + o / 2 + (2 - S / 2) * ib;
+        h = T == kIQ2_XSR ? iqr::sc_at(nb) + o / 4 + (1 - S / 4) * ib
+          : T == kIQ2_SR  ? iqr::sc_at(nb) + o / 2 + (2 - S / 2) * ib
+                          : iqr::qh_at(nb) + o / 2 + (2 - S / 2) * ib;
         d = iqr::d_at(T, nb) + o / 16;
     }
     // sub-block kb of the matrix whose group of rows begins at m (the sums are never negative; unsigned, they need no sign
@@ -43,6 +45,7 @@ struct Lane {
             r.q4 = v.x;
             r.h = v.y;
             if constexpr (T == kIQ2_XSR) r.s23 = __ldg(m + (uint32_t) (h + (S / 4) * kb));
+            else if constexpr (T == kIQ2_SR) r.s23 = __ldg((const uint16_t*) (m + (uint32_t) (h + (S / 2) * kb)));
         }
         r.s01 = __ldg((const uint16_t*) (m + (uint32_t) (d + S / 2 * (kb >> 3))));
     }
@@ -194,6 +197,59 @@ struct Book<kIQ2_XSR> {
         return fmul_no_fma(c.ds, (float) (c.s0 * lo + c.s1 * hi));
     }
 };
+// Wave 9A: IQ2_S_R in planes — 4 copies of 1024-entry grid (32 KiB) + 4 copies of 256-entry signs (8 KiB) = 40 KiB SMEM
+// (2 blocks/SM = 50% occupancy on V100 with MaxShared 96 KiB carveout; covers L20-29 down -> 40/40 layers in planes!)
+template <>
+struct Book<kIQ2_SR> {
+    static constexpr int kGrids = 4, kSigns = 4, kBlock = 512, kWords = 2 * (1024 * kGrids + 256 * kSigns);
+    static constexpr bool kSums = false;
+    __device__ __forceinline__ static void load(uint32_t* tab) {
+        uint2* const t = reinterpret_cast<uint2*>(tab);
+        const int tid = (int) threadIdx.x;
+        const uint2 g0 = reinterpret_cast<const uint2*>(iq2s_grid)[tid];
+        const uint2 g1 = reinterpret_cast<const uint2*>(iq2s_grid)[tid + 512];
+#pragma unroll
+        for (int c = 0; c < kGrids; ++c) {
+            t[tid * kGrids + c] = g0;
+            t[(tid + 512) * kGrids + c] = g1;
+        }
+        const unsigned v = (unsigned) (tid & 255);
+        const uint2 m = make_uint2(n8::mask(v), n8::mask(v >> 4));
+#pragma unroll
+        for (int c = 0; c < kSigns; c += kBlock / 256)
+            t[1024 * kGrids + v * kSigns + c + (unsigned) (tid >> 8)] = m;
+    }
+    __device__ __forceinline__ static void get(const Raw1& r, const uint32_t* tab, int lane, Code& c) {
+        const char* const grid = (const char*) tab;
+        const char* const sign = (const char*) (tab + 2 * 1024 * kGrids);
+        const uint32_t lg = 8u * (uint32_t) (lane & (kGrids - 1)), ls = 8u * (uint32_t) (lane & (kSigns - 1));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = ((r.q4 >> (8 * l)) & 255u) | ((r.s23 << (8 - 2 * l)) & 0x300u);
+            const uint32_t sg = (r.h >> (8 * l)) & 255u;
+            const uint2 g = *(const uint2*) (grid + ((idx << 5) | lg));
+            const uint2 m = *(const uint2*) (sign + ((sg << 5) | ls));
+            c.q[2 * l] = n8::apply(g.x, m.x);
+            c.q[2 * l + 1] = n8::apply(g.y, m.y);
+        }
+        c.neg = 0;
+        const uint32_t sc = r.s23 >> 8;
+        c.s0 = 2 * (int) (sc & 15u) + 1;
+        c.s1 = 2 * (int) ((sc >> 4) & 15u) + 1;
+        c.ds = fmul_no_fma(__half2float(__ushort_as_half((unsigned short) r.s01)), 0.125f);
+    }
+    __device__ __forceinline__ static float dot(const Code& c, const int4& xa, const int4& xb, int) {
+        int lo = __dp4a(c.q[0], xa.x, 0);
+        lo = __dp4a(c.q[1], xa.y, lo);
+        lo = __dp4a(c.q[2], xa.z, lo);
+        lo = __dp4a(c.q[3], xa.w, lo);
+        int hi = __dp4a(c.q[4], xb.x, 0);
+        hi = __dp4a(c.q[5], xb.y, hi);
+        hi = __dp4a(c.q[6], xb.z, hi);
+        hi = __dp4a(c.q[7], xb.w, hi);
+        return fmul_no_fma(c.ds, (float) (c.s0 * lo + c.s1 * hi));
+    }
+};
 // sums (IQ1_S): entry i's sub-block kb has -14 and -18 times the sum of its activations at i SUBS + kb
 __device__ __forceinline__ int2 sums_of(const int4* x) {
     constexpr int one = 0x01010101;
@@ -222,8 +278,8 @@ template <int T> constexpr int kDnRows = Book<T>::kBlock / 32 * 4 * kDnPass;
 // passes of 1-2 entries load the next sub-block's weights before they decode this one's (Wave 7: also NE=2!)
 template <int NE> constexpr bool kPreload = NE <= 2;
 
-// grid (n_ff / kGuRows, groups)
-template <int T, int NE>
+// grid (n_ff / (kGuRows * kPass), groups)
+template <int T, int NE, int kPass = 1>
 __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book<T>::kBlock) gate_up_planes_kernel(const Args a) {
     pdl_wait();
     pdl_trigger();
@@ -234,9 +290,6 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
     if (!group(a, (int) blockIdx.y, blob, m0, m1)) return;
     constexpr int RW = kRowsWarp<NE>, LPR = 32 / RW;   // (LPR lanes a row, RW chains of its 32 each)
     const int tid = (int) threadIdx.x, lane32 = tid & 31, lane = lane32 & (LPR - 1), nsb = a.n_embd >> 5;
-    const int row = (int) blockIdx.x * kGuRows<T, NE> + (tid >> 5) * RW + lane32 / LPR;
-    const Lane<T, 4> at(row, lane, nsb >> 3);
-    const uint8_t *const g = rows_at<T>(blob + a.tr[0], row, a.n_embd), *const u = rows_at<T>(blob + a.tr[1], row, a.n_embd);
     const auto entry = [&](int m) { return a.grp_ptr != nullptr ? a.grp_ent[m] : m; };
     Book<T>::load(tab);
     for (int mm = m0; mm < m1; mm += NE) {
@@ -250,44 +303,49 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
                 sums[i * kGuSubs + tid] = sums_of(reinterpret_cast<const int4*>(a.xq) + 2 * (x0[i] + tid));
         }
         __syncthreads();
-        if (row >= a.n_ff) continue;   // (a whole warp: n_ff even)
-        float ag[RW][NE], au[RW][NE];
+        for (int p = 0; p < kPass; ++p) {
+            const int row = (int) blockIdx.x * (kGuRows<T, NE> * kPass) + p * kGuRows<T, NE> + (tid >> 5) * RW + lane32 / LPR;
+            if (row >= a.n_ff) break;   // (a whole warp: n_ff even)
+            const Lane<T, 4> at(row, lane, nsb >> 3);
+            const uint8_t *const g = rows_at<T>(blob + a.tr[0], row, a.n_embd), *const u = rows_at<T>(blob + a.tr[1], row, a.n_embd);
+            float ag[RW][NE], au[RW][NE];
 #pragma unroll
-        for (int i = 0; i < RW * NE; ++i) ag[i / NE][i % NE] = au[i / NE][i % NE] = 0.0f;
-        Raw1 pg, pu;
-        if constexpr (kPreload<NE>) at.load(g, lane, pg), at.load(u, lane, pu);
-        for (int k0 = lane; k0 < nsb; k0 += 32) {   // (nsb: whole steps)
+            for (int i = 0; i < RW * NE; ++i) ag[i / NE][i % NE] = au[i / NE][i % NE] = 0.0f;
+            Raw1 pg, pu;
+            if constexpr (kPreload<NE>) at.load(g, lane, pg), at.load(u, lane, pu);
+            for (int k0 = lane; k0 < nsb; k0 += 32) {   // (nsb: whole steps)
 #pragma unroll
-            for (int h = 0; h < RW; ++h) {   // (chain h: a row a warp's lanes `lane` and `lane + 16`)
-                const int kb = k0 + LPR * h;
-                Raw1 ng, nu;
-                if constexpr (kPreload<NE>) {
-                    if (h + 1 < RW || kb + LPR < nsb) at.load(g, kb + LPR, ng), at.load(u, kb + LPR, nu);
-                } else {
-                    at.load(g, kb, pg), at.load(u, kb, pu);
-                }
-                Code cg, cu;
-                Book<T>::get(pg, tab, lane32, cg);
-                Book<T>::get(pu, tab, lane32, cu);
-                if constexpr (kPreload<NE>) pg = ng, pu = nu;
-#pragma unroll
-                for (int i = 0; i < NE; ++i)
-                    if (i == 0 || i < ne) {
-                        const int4* xp = reinterpret_cast<const int4*>(a.xq) + 2 * (x0[i] + kb);
-                        const int4 xa = __ldg(xp), xb = __ldg(xp + 1);
-                        const float dx = __ldg(a.xd + (x0[i] + kb));
-                        ag[h][i] = fma_no_contract(dx, Book<T>::dot(cg, xa, xb, sum_at<T, kGuSubs>(sums, i, kb, cg)), ag[h][i]);
-                        au[h][i] = fma_no_contract(dx, Book<T>::dot(cu, xa, xb, sum_at<T, kGuSubs>(sums, i, kb, cu)), au[h][i]);
+                for (int h = 0; h < RW; ++h) {   // (chain h: a row a warp's lanes `lane` and `lane + 16`)
+                    const int kb = k0 + LPR * h;
+                    Raw1 ng, nu;
+                    if constexpr (kPreload<NE>) {
+                        if (h + 1 < RW || kb + LPR < nsb) at.load(g, kb + LPR, ng), at.load(u, kb + LPR, nu);
+                    } else {
+                        at.load(g, kb, pg), at.load(u, kb, pu);
                     }
-            }
-        }
+                    Code cg, cu;
+                    Book<T>::get(pg, tab, lane32, cg);
+                    Book<T>::get(pu, tab, lane32, cu);
+                    if constexpr (kPreload<NE>) pg = ng, pu = nu;
 #pragma unroll
-        for (int i = 0; i < NE; ++i)
-            if (i == 0 || i < ne) {
-                const float gv = lanes_sum<RW>(RW == 1 ? ag[0][i] : fadd_no_fma(ag[0][i], ag[RW - 1][i]));
-                const float uv = lanes_sum<RW>(RW == 1 ? au[0][i] : fadd_no_fma(au[0][i], au[RW - 1][i]));
-                if (lane == 0) a.h[(size_t) entry(mm + i) * a.n_ff + row] = act_out<0>(gv, uv, a.limit, a.pexp);
+                    for (int i = 0; i < NE; ++i)
+                        if (i == 0 || i < ne) {
+                            const int4* xp = reinterpret_cast<const int4*>(a.xq) + 2 * (x0[i] + kb);
+                            const int4 xa = __ldg(xp), xb = __ldg(xp + 1);
+                            const float dx = __ldg(a.xd + (x0[i] + kb));
+                            ag[h][i] = fma_no_contract(dx, Book<T>::dot(cg, xa, xb, sum_at<T, kGuSubs>(sums, i, kb, cg)), ag[h][i]);
+                            au[h][i] = fma_no_contract(dx, Book<T>::dot(cu, xa, xb, sum_at<T, kGuSubs>(sums, i, kb, cu)), au[h][i]);
+                        }
+                }
             }
+#pragma unroll
+            for (int i = 0; i < NE; ++i)
+                if (i == 0 || i < ne) {
+                    const float gv = lanes_sum<RW>(RW == 1 ? ag[0][i] : fadd_no_fma(ag[0][i], ag[RW - 1][i]));
+                    const float uv = lanes_sum<RW>(RW == 1 ? au[0][i] : fadd_no_fma(au[0][i], au[RW - 1][i]));
+                    if (lane == 0) a.h[(size_t) entry(mm + i) * a.n_ff + row] = act_out<0>(gv, uv, a.limit, a.pexp);
+                }
+        }
     }
 }
 
@@ -359,14 +417,16 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
     }
 }
 
+static std::atomic<int> g_iq_gu_pass{0};   // (Wave 9A, TLLX_LIVE_iq_gu_pass=0|1)
+
 // the launch for a gate / up (GU) or down of a.tg / a.td; ne_max: a group's most entries.  false: a shape not covered
-template <bool GU, int T, int NE>
+template <bool GU, int T, int NE, int kPass = 1>
 void launch_planes_ne(const Args& a, int groups, cudaStream_t s) {
-    constexpr int R = GU ? kGuRows<T, NE> : kDnRows<T>, TH = Book<T>::kBlock;
+    constexpr int R = GU ? kGuRows<T, NE> * kPass : kDnRows<T>, TH = Book<T>::kBlock;
     const dim3 grid((unsigned) (((GU ? a.n_ff : a.n_embd) + R - 1) / R), (unsigned) groups);
     if constexpr (GU) {
-        if constexpr (Book<T>::kWords * 4 > 24 * 1024) iq_max_shared<gate_up_planes_kernel<T, NE>>(s);
-        pdl_launch(gate_up_planes_kernel<T, NE>, grid, TH, 0, s, a);
+        if constexpr (Book<T>::kWords * 4 > 24 * 1024) iq_max_shared<gate_up_planes_kernel<T, NE, kPass>>(s);
+        pdl_launch(gate_up_planes_kernel<T, NE, kPass>, grid, TH, 0, s, a);
     } else {
         if constexpr (Book<T>::kWords * 4 > 24 * 1024) iq_max_shared<down_planes_kernel<T, NE>>(s);
         pdl_launch(down_planes_kernel<T, NE>, grid, TH, 0, s, a);
@@ -375,9 +435,17 @@ void launch_planes_ne(const Args& a, int groups, cudaStream_t s) {
 template <bool GU, int T>
 bool launch_planes_t(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (!(GU ? iqr::takes(true, a.n_ff, a.n_embd) : iqr::takes(false, a.n_embd, a.n_ff))) return false;
-    if (ne_max <= 1) launch_planes_ne<GU, T, 1>(a, groups, s);
-    else if (ne_max <= 2) launch_planes_ne<GU, T, 2>(a, groups, s);
-    else launch_planes_ne<GU, T, 4>(a, groups, s);
+    const bool two = GU && g_iq_gu_pass.load(std::memory_order_relaxed) != 0;
+    if (ne_max <= 1) {
+        if (two) launch_planes_ne<GU, T, 1, 2>(a, groups, s);
+        else launch_planes_ne<GU, T, 1, 1>(a, groups, s);
+    } else if (ne_max <= 2) {
+        if (two) launch_planes_ne<GU, T, 2, 2>(a, groups, s);
+        else launch_planes_ne<GU, T, 2, 1>(a, groups, s);
+    } else {
+        if (two) launch_planes_ne<GU, T, 4, 2>(a, groups, s);
+        else launch_planes_ne<GU, T, 4, 1>(a, groups, s);
+    }
     return true;
 }
 template <bool GU>
@@ -385,5 +453,6 @@ bool launch_planes(const Args& a, int groups, int ne_max, cudaStream_t s) {
     const int t = GU ? a.tg : a.td;
     return t == kIQ1_SR ? launch_planes_t<GU, kIQ1_SR>(a, groups, ne_max, s)
          : t == kIQ2_XXSR ? launch_planes_t<GU, kIQ2_XXSR>(a, groups, ne_max, s)
-         : t == kIQ2_XSR ? launch_planes_t<GU, kIQ2_XSR>(a, groups, ne_max, s) : false;
+         : t == kIQ2_XSR ? launch_planes_t<GU, kIQ2_XSR>(a, groups, ne_max, s)
+         : t == kIQ2_SR ? launch_planes_t<GU, kIQ2_SR>(a, groups, ne_max, s) : false;
 }
