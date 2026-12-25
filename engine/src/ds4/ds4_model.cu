@@ -1463,6 +1463,14 @@ struct VsPack512 {
 __global__ void write_vs512_kernel(int* __restrict__ dst, VsPack512 p, int n) {
     for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) dst[i] = p.v[i];
 }
+__global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, size_t n) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        dst[i] = __uint_as_float((uint32_t) src[i] << 16);
+}
+__global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, size_t n) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        dst[i] = __half_as_ushort(__float2half_rn(__uint_as_float((uint32_t) src[i] << 16)));
+}
 }  // namespace
 
 struct Model::Impl {
@@ -2910,7 +2918,7 @@ struct Model::Impl {
     std::atomic<bool> chain_said{false};   // (DS4_DSPARK_CHAIN's first chained round)
     std::atomic<bool> chain2_said{false};  // (DS4_DSPARK_CHAIN=2's)
     ds4_trace::Trace gpu_trace;
-    bool moe_skinny = false;
+    int moe_skinny = 0;
     bool index_tile128 = false;
     bool sparse_v2 = lane_flag("DS4_SPARSE_V2");  // also available in --multi-check before the first live reload
     // TLLX_LIVE_shared_side=0|1|2 (off by default): a decode layer's shared expert on its own stream (Dev::sx) beside
@@ -3041,7 +3049,8 @@ struct Model::Impl {
     int* h_fly_ok = nullptr;              // pinned 1-int host result for fly_gpu
     bool local_tap = false;               // (Wave 6, TLLX_LIVE_local_tap=1: local GPU taps for DSpark seeding)
     bool ahead_off = false;               // (Wave 7, TLLX_LIVE_ahead_off=1: skip dead SSD lookahead GEMV on RAM-resident experts)
-    bool pp_router_blas = false;          // (Wave 7, TLLX_LIVE_pp_router_blas=1: cublasSgemm for prefill router instead of gemv_f32)
+    int pp_router_blas = 0;               // (Wave 7/8+, TLLX_LIVE_pp_router_blas=1: F32 cublasSgemm incl. BF16 router; =2: FP16 Tensor Core)
+    std::atomic<bool> iq_act_copy{false}; // (Wave 8+, TLLX_LIVE_iq_act_copy=1: stack-copy hq per down job in cpu_experts_iq)
     bool pp_sparse_fp16 = false;          // (Wave 7, TLLX_LIVE_pp_sparse_fp16=1: single-pass FP16 WMMA prefill sparse attn)
     std::atomic<bool> taps_local_valid{false};
     bool direct_ring = false;             // (TLLX_LIVE_direct_ring=1: sparse v2 reads the window out of its KV ring)
@@ -3203,7 +3212,7 @@ struct Model::Impl {
         std::unordered_map<std::string, std::string> extra;
         int yoco_min_new = -1;
         unsigned trace_every = 0;
-        bool skinny_new = false;
+        int skinny_new = 0;
         bool tile_new = false;
         int index_v7_new = 0;
         int sv2_mode_new = lane_flag("DS4_SPARSE_V2") ? 1 : 0;   // (w7sparse + Wave 4/6: TLLX_LIVE_sparse_v2=0..4)
@@ -3250,7 +3259,8 @@ struct Model::Impl {
         bool fly_gpu_new = false;                                   // (Wave 6: TLLX_LIVE_fly_gpu=0|1)
         bool local_tap_new = false;                                 // (Wave 6: TLLX_LIVE_local_tap=0|1)
         bool ahead_off_new = false;                                 // (Wave 7: TLLX_LIVE_ahead_off=0|1)
-        bool pp_router_blas_new = false;                            // (Wave 7: TLLX_LIVE_pp_router_blas=0|1)
+        int pp_router_blas_new = 0;                                 // (Wave 7/8+: TLLX_LIVE_pp_router_blas=0|1|2)
+        bool iq_act_copy_new = false;                               // (Wave 8+: TLLX_LIVE_iq_act_copy=0|1)
         bool pp_sparse_fp16_new = false;                            // (Wave 7: TLLX_LIVE_pp_sparse_fp16=0|1)
         int q4x_gate_new = -1;                                      // (TLLX_LIVE_q4x_nt_gate=0|1; -1: MAYA_DS4_Q4X_NT_GATE, 1)
         bool direct_ring_new = false;                               // (TLLX_LIVE_direct_ring)
@@ -3413,7 +3423,7 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_wait_hw") == 0) wait_hw_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_side_prio") == 0) side_prio_new = enabled_n8(v);
             else if (std::strcmp(k, "TLLX_LIVE_moe_skinny") == 0)
-                skinny_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
+                skinny_new = std::max(0, std::min(3, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_index_tile128") == 0)
                 tile_new = v[0] == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
             else if (std::strcmp(k, "TLLX_LIVE_index_v7") == 0)
@@ -3483,7 +3493,10 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_fly_gpu") == 0) fly_gpu_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_local_tap") == 0) local_tap_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_ahead_off") == 0) ahead_off_new = std::atoi(v) != 0;
-            else if (std::strcmp(k, "TLLX_LIVE_pp_router_blas") == 0) pp_router_blas_new = std::atoi(v) != 0;
+            else if (std::strcmp(k, "TLLX_LIVE_pp_router_blas") == 0)
+                pp_router_blas_new = std::max(0, std::min(2, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_iq_act_copy") == 0)
+                iq_act_copy_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_pp_sparse_fp16") == 0) pp_sparse_fp16_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_q4x_nt_gate") == 0) q4x_gate_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_direct_ring") == 0) direct_ring_new = v[0] == '1';
@@ -3711,8 +3724,10 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: TLLX_LIVE_ahead_off=%d\n", (int) ahead_off_new);
         ahead_off = ahead_off_new;
         if (pp_router_blas != pp_router_blas_new)
-            std::fprintf(stderr, "ds4: TLLX_LIVE_pp_router_blas=%d\n", (int) pp_router_blas_new);
+            std::fprintf(stderr, "ds4: TLLX_LIVE_pp_router_blas=%d\n", pp_router_blas_new);
         pp_router_blas = pp_router_blas_new;
+        if (iq_act_copy.exchange(iq_act_copy_new, std::memory_order_relaxed) != iq_act_copy_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_iq_act_copy=%d\n", (int) iq_act_copy_new);
         if (pp_sparse_fp16 != pp_sparse_fp16_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_pp_sparse_fp16=%d\n", (int) pp_sparse_fp16_new);
         pp_sparse_fp16 = pp_sparse_fp16_new;
@@ -17643,8 +17658,15 @@ struct Model::Impl {
             const int r0 = X * Eh + b.r0, r1 = X * Eh + b.r1;
             const void* hp[gg::kMxCpuMaxN];
             float* yp[gg::kMxCpuMaxN];
+            const bool act_copy = iq_act_copy.load(std::memory_order_relaxed);
+            constexpr size_t kAct = 3072;
+            alignas(64) uint8_t abuf[gg::kMxCpuMaxN * kAct];
             for (int i = 0; i < en.n; ++i) {
                 hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
+                if (act_copy && fm.h_bytes <= kAct) {
+                    std::memcpy(abuf + (size_t) i * kAct, hp[i], fm.h_bytes);
+                    hp[i] = abuf + (size_t) i * kAct;
+                }
                 yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
             }
             const uint8_t* q4d = q4x_use_dn(q4l, en.n)
@@ -27553,12 +27575,38 @@ struct Model::Impl {
         hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s);
         hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
-        if (pp_router_blas && c.blas != nullptr && l.gate_w.f != nullptr && T >= 64) {
+        if (pp_router_blas >= 1 && c.blas != nullptr && T >= 64) {
             const float one = 1.0f, zero = 0.0f;
-            if (cublasSetStream(c.blas, s) != CUBLAS_STATUS_SUCCESS ||
-                cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one, l.gate_w.f, D, c.x, D, &zero, c.glog,
-                            1024) != CUBLAS_STATUS_SUCCESS)
-                gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);
+            const size_t nw = (size_t) l.n_exp * (size_t) D;
+            bool ok = false;
+            if (cublasSetStream(c.blas, s) == CUBLAS_STATUS_SUCCESS) {
+                if (pp_router_blas >= 2 && c.x16 != nullptr && c.w16 != nullptr && nw <= c.w16_elems) {
+                    if (l.gate_w.h != nullptr) {
+                        const unsigned nb = (unsigned) std::min<size_t>(1024, (nw + 255) / 256);
+                        bf16_to_f16_kernel<<<nb, 256, 0, s>>>(l.gate_w.h, c.w16, nw);
+                        ok = cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one, c.w16, CUDA_R_16F, D,
+                                          c.x16, CUDA_R_16F, D, &zero, c.glog, CUDA_R_32F, 1024, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+                    } else if (l.gate_w.f != nullptr) {
+                        x3::rows_f16(l.gate_w.f, D, nullptr, l.n_exp, D, c.w16, s);
+                        ok = cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one, c.w16, CUDA_R_16F, D,
+                                          c.x16, CUDA_R_16F, D, &zero, c.glog, CUDA_R_32F, 1024, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+                    }
+                }
+                if (!ok) {
+                    const float* gw = l.gate_w.f;
+                    if (gw == nullptr && l.gate_w.h != nullptr && c.w16 != nullptr && nw * 2 <= c.w16_elems) {
+                        const unsigned nb = (unsigned) std::min<size_t>(1024, (nw + 255) / 256);
+                        bf16_to_f32_kernel<<<nb, 256, 0, s>>>(l.gate_w.h, (float*) c.w16, nw);
+                        gw = (const float*) c.w16;
+                    }
+                    if (gw != nullptr)
+                        ok = cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one, gw, D, c.x, D, &zero,
+                                         c.glog, 1024) == CUBLAS_STATUS_SUCCESS;
+                }
+            }
+            if (!ok) gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);
         } else {
             gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
         }
@@ -35021,7 +35069,8 @@ struct Model::Impl {
                     *pending = wa;
                 } else if (!shared_join())   // (TLLX_LIVE_shared_side: win_experts' combine adds sh_out)
                     return false;
-                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, pending && moe_skinny)
+                const int sk = moe_skinny >= 2 ? moe_skinny : (pending && moe_skinny == 1 ? 1 : 0);
+                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, sk)
                                                : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;

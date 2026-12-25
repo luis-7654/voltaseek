@@ -360,7 +360,7 @@ __global__ void __launch_bounds__(128) q6r_qb8_kernel(const Jobs J) {
 // turn's raw one are all a lane holds of the weights.  Each acc[r][c] still takes sub-blocks lane, lane + 32, .. in
 // order, one fmaf each, and the 2 NC sums go down q6r_kernel's tree: the same bits.
 template <int NC, bool STAGE>
-__global__ void __launch_bounds__(kThreads, 4) q6r_pair_kernel(const Jobs J) {
+__global__ void __launch_bounds__(kThreads, (STAGE && NC >= 3) ? 2 : 4) q6r_pair_kernel(const Jobs J) {
     static_assert(NC >= 1 && (STAGE ? NC <= 6 : NC <= 2));
     pdl_wait();
     pdl_trigger();

@@ -943,7 +943,7 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
         __syncwarp();
     }
     if (tid < 16) {
-        po[kV2Heads * 512 + tid] = M_s[tid];
+        po[kV2Heads * 512 + tid] = M_s[tid] * 0.6931471805599453f;
         po[kV2Heads * 512 + kV2Heads + tid] = L_s[tid];
     }
 #else
@@ -1178,12 +1178,12 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
             for (int off = 8; off > 0; off >>= 1) tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, off));
             const float m_old = M_s[hh];
             const float m_new = fmaxf(m_old, tm);
-            const float p = rl < nr ? expf(sv - m_new) : 0.0f;
+            const float p = rl < nr ? exp2f(sv - m_new) : 0.0f;
             float psum = p;
             for (int off = 8; off > 0; off >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, off);
             Ph[tid] = __float2half_rn(p * kV7SkPScale);
             if (rl == 0) {
-                const float c = m_new > m_old ? expf(m_old - m_new) : 1.0f;
+                const float c = m_new > m_old ? exp2f(m_old - m_new) : 1.0f;
                 resc_s[hh] = c;
                 L_s[hh] = L_s[hh] * c + psum;
                 M_s[hh] = m_new;
@@ -1236,7 +1236,7 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
         __syncwarp();
     }
     if (tid < 16) {
-        po[kV2Heads * 512 + tid] = M_s[tid];
+        po[kV2Heads * 512 + tid] = M_s[tid] * 0.6931471805599453f;
         po[kV2Heads * 512 + kV2Heads + tid] = L_s[tid];
     }
 #else
@@ -1259,15 +1259,22 @@ __global__ void __launch_bounds__(kV7Fp16Threads, 2) sparse_v7_fp16_ring_kernel(
 // (Wave 8, TLLX_LIVE_sparse_v2=5) Software-pipelined Volta FP16-WMMA sparse attention (2 blocks/SM, 43 KB SMEM):
 // Overlaps global HBM2 loads of the next 16 KV rows in registers with the current tile's 8 FP16 WMMAs + FP32 softmax,
 // and converts FP8 ring codes directly to __half2 via bit-shift + __hmul2 (eliminating 32x FP8->FP32->FP16 roundtrips).
+template <bool kRing>
 struct V8Raw {
     uint4 c0, c1, c2, c3;
     uint32_t sc;
     int kind;   // 0 pad, 1 BF16 window, 2 FP4 compressed, 3 FP8 ring
 };
+template <>
+struct V8Raw<true> {
+    uint4 c0, c1;
+    uint32_t sc;
+    int kind;   // 0 pad, 2 FP4 compressed, 3 FP8 ring (c2/c3 never used on ring -> frees 16 regs!)
+};
 
 template <class WBase>
-__device__ __forceinline__ void v8_fetch(V8Raw& r, int j, int re, int n_win, const WBase& wbase,
-                                         const uint8_t* __restrict__ ckv, const int* __restrict__ sl,
+__device__ __forceinline__ void v8_fetch(V8Raw<std::is_same_v<WBase, V2Ring>>& r, int j, int re, int n_win,
+                                         const WBase& wbase, const uint8_t* __restrict__ ckv, const int* __restrict__ sl,
                                          size_t crow, int rp) {
     if (j >= re) {
         r.kind = 0;
@@ -1323,15 +1330,15 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
     __half* Ph = (__half*) (sk_smem + kV7Fp16OffPh);
 
     __shared__ float qf[16], M_s[16], L_s[16], resc_s[16];
-    __shared__ __half e2m1_h[16];
+    __shared__ __half2 e2m1_pair[256];
     __shared__ int any_resc_s;
 
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int hb = g * kV2Heads;
-    if (tid < 16) {
+    {
         static constexpr float e2m1_f[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
                                              -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
-        e2m1_h[tid] = __float2half_rn(e2m1_f[tid]);
+        e2m1_pair[tid] = __floats2half2_rn(e2m1_f[tid & 15], e2m1_f[(tid >> 4) & 15]);
     }
     S_mat[tid] = (float) (tid >> 4);
 
@@ -1346,7 +1353,7 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
         const float up = ldexpf(1.0f, 12 - e);
         for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(qr[c] * up);
         if (lane == 0) {
-            qf[hh] = scale / (up * kV7SkRowScale);
+            qf[hh] = (scale / (up * kV7SkRowScale)) * 1.4426950408889634f;
             M_s[hh] = -1e30f;
             L_s[hh] = 0.0f;
         }
@@ -1381,7 +1388,8 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
 #endif
 
     // Prime software pipeline: fetch tile 0 raw KV bytes into registers
-    V8Raw cur;
+    constexpr bool kRing = std::is_same_v<std::decay_t<decltype(wbase)>, V2Ring>;
+    V8Raw<kRing> cur;
     v8_fetch(cur, rb + rr, re, n_win, wbase, ckv, sl, crow, rp);
 
     for (int r0 = rb; r0 < re; r0 += kV7Fp16Br) {
@@ -1438,17 +1446,19 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
                         }
                     }
                 }
-            } else if (cur.kind == 1) {
-                const uint4 cs[4] = {cur.c0, cur.c1, cur.c2, cur.c3};
+            } else if (!kRing && cur.kind == 1) {
+                if constexpr (!kRing) {
+                    const uint4 cs[4] = {cur.c0, cur.c1, cur.c2, cur.c3};
 #pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    const uint16_t* bv = (const uint16_t*) &cs[u];
-                    H8 out8;
+                    for (int u = 0; u < 4; ++u) {
+                        const uint16_t* bv = (const uint16_t*) &cs[u];
+                        H8 out8;
 #pragma unroll
-                    for (int i = 0; i < 4; ++i)
-                        out8.h[i] = __floats2half2_rn(bf16f(bv[2 * i]) * kV7SkRowScale,
-                                                      bf16f(bv[2 * i + 1]) * kV7SkRowScale);
-                    *(uint4*) (dst + 8 * u) = out8.v;
+                        for (int i = 0; i < 4; ++i)
+                            out8.h[i] = __floats2half2_rn(bf16f(bv[2 * i]) * kV7SkRowScale,
+                                                          bf16f(bv[2 * i + 1]) * kV7SkRowScale);
+                        *(uint4*) (dst + 8 * u) = out8.v;
+                    }
                 }
             } else {   // cur.kind == 2: FP4 compressed row
                 const uint32_t wv[4] = {cur.c0.x, cur.c0.y, cur.c0.z, cur.c0.w};
@@ -1466,9 +1476,9 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
                         H8 out8;
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
-                            const uint32_t b = word >> (8 * i);
+                            const uint32_t b = (word >> (8 * i)) & 255u;
 #if !defined(DS4_CUDA_CPU)
-                            out8.h[i] = __hmul2(__halves2half2(e2m1_h[b & 15u], e2m1_h[(b >> 4) & 15u]), ksh);
+                            out8.h[i] = __hmul2(e2m1_pair[b], ksh);
 #else
                             out8.h[i] = __floats2half2_rn(e2m1_val14(b) * ks, e2m1_val14(b >> 4) * ks);
 #endif
@@ -1481,7 +1491,7 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
         __syncthreads();
 
         // Issue next tile's global HBM2 loads now so their latency overlaps Q*K^T WMMA + Softmax + P*V WMMA!
-        V8Raw nxt;
+        V8Raw<kRing> nxt;
         if (r0 + kV7Fp16Br < re) v8_fetch(nxt, r0 + kV7Fp16Br + rr, re, n_win, wbase, ckv, sl, crow, rp);
 
         // 2. Phase 1: S = Q * K^T (4 WMMAs/warp)
@@ -1512,12 +1522,12 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
             for (int off = 8; off > 0; off >>= 1) tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, off));
             const float m_old = M_s[hh];
             const float m_new = fmaxf(m_old, tm);
-            const float p = rl < nr ? expf(sv - m_new) : 0.0f;
+            const float p = rl < nr ? exp2f(sv - m_new) : 0.0f;
             float psum = p;
             for (int off = 8; off > 0; off >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, off);
             Ph[tid] = __float2half_rn(p * kV7SkPScale);
             if (rl == 0) {
-                const float c = m_new > m_old ? expf(m_old - m_new) : 1.0f;
+                const float c = m_new > m_old ? exp2f(m_old - m_new) : 1.0f;
                 resc_s[hh] = c;
                 L_s[hh] = L_s[hh] * c + psum;
                 M_s[hh] = m_new;
@@ -1571,7 +1581,7 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
         __syncwarp();
     }
     if (tid < 16) {
-        po[kV2Heads * 512 + tid] = M_s[tid];
+        po[kV2Heads * 512 + tid] = M_s[tid] * 0.6931471805599453f;
         po[kV2Heads * 512 + kV2Heads + tid] = L_s[tid];
     }
 #else

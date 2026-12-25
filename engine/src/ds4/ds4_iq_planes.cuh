@@ -224,7 +224,7 @@ template <int NE> constexpr bool kPreload = NE <= 2;
 
 // grid (n_ff / kGuRows, groups)
 template <int T, int NE>
-__global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) gate_up_planes_kernel(const Args a) {
+__global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book<T>::kBlock) gate_up_planes_kernel(const Args a) {
     pdl_wait();
     pdl_trigger();
     __shared__ __align__(16) uint32_t tab[Book<T>::kWords];

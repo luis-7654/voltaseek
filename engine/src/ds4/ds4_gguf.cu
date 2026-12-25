@@ -2424,7 +2424,7 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     check("moe_down");
 }
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skinny) {
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the wait / the answer's ring slot, both inside a)
     if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {
@@ -2469,8 +2469,10 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skinny) {
     (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
     // NE begrenzt nur die Einträge je Durchlauf. Beide IQ-Kernel iterieren
     // bis grp_start[g+1], auch wenn mehrere Zeilen denselben Experten wählen.
-    const bool compact = moe_skinny::use(skinny, a.T, a.k, a.n_embd, a.n_ff) && !mx_gu && !mx_d && iq_q8k();
-    const int entries = compact ? 1 : a.T;
+    const bool compact = moe_skinny::use(skinny >= 1, a.T, a.k, a.n_embd, a.n_ff) && !mx_gu && !mx_d && iq_q8k();
+    const int entries = skinny == 3 ? std::min(a.T, 2)
+                      : skinny == 2 ? (compact ? 1 : std::min(a.T, 2))
+                      : (compact ? 1 : a.T);
     if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
     else iq::gate_up(ia, groups, entries, s);
     // (rows of picks not on the device: unused)
