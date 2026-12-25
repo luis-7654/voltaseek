@@ -440,6 +440,14 @@ static void test_edges() {
     expect(place::recent_fit_of("1") == 1 && place::recent_fit_of("2") == 2, "switch: 1, 2");
     expect(place::recent_fit_of("3") == 2 && place::recent_fit_of("-1") == 0 && place::recent_fit_of("x") == 0,
            "switch: past 2 = 2, below 0 or not a number = off");
+    // DS4_PLACE_COST_W: cost-weighted queue prioritizes higher CPU-miss cost layer at equal unit and share
+    {
+        std::vector<place::QLayer> qc = {{0, 8, 1000.0, place::shares(prof.data(), 8), 1.0},
+                                         {1, 8, 1000.0, place::shares(prof.data() + 8, 8), 2.0}};
+        std::vector<int> sc;
+        expect(place::queue(qc, 8000.0, 0, 0, sc) && sc == std::vector<int>({0, 8}),
+               "cost: higher CPU-cost layer takes slots first at equal share/unit");
+    }
 }
 
 int main(int argc, char** argv) {

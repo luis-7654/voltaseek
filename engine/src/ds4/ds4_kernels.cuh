@@ -82,12 +82,16 @@ bool tiers_check(int dev, cudaStream_t s, std::string& err);
 /// pre / post / comb as hc_split_sinkhorn (comb[t][j * hc + k], j the source stream, k the destination).  Strides: mixes
 /// 32, pre / post 8, comb 64 floats a row.
 void hc_mix(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s);
+void hc_mix(const float* h, const uint16_t* fn, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s);
 void hc_split(const float* mixes, const float* scale, const float* base, int hc, int iters, float hc_eps, int T,
               float* pre, float* post, float* comb, cudaStream_t s);
 /// (DS4_HC_MIX_SPLIT) hc_mix then hc_split in one launch, the same values: the block that ends a token's mixes runs its
 /// split.  cnt: T unsigned counters on the device, 0 before and left 0 (one set per stream: launches on two streams
 /// at once may not share them); n_mix <= 32, hc <= 8.
 void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes, unsigned* cnt,
+                  const float* scale, const float* base, int hc, int iters, float hc_eps, float* pre, float* post,
+                  float* comb, cudaStream_t s);
+void hc_mix_split(const float* h, const uint16_t* fn, int hcdim, int n_mix, int T, float eps, float* mixes, unsigned* cnt,
                   const float* scale, const float* base, int hc, int iters, float hc_eps, float* pre, float* post,
                   float* comb, cudaStream_t s);
 /// x[t][e] = sum_s mix[t][s] h[t][s][e], then x = rmsnorm(x) * w (w null: no norm).
@@ -127,6 +131,7 @@ void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T = 1);
 /// block as it is - the same bits.  f.mixes the mixes' rows (32 apart), f.h = h; hc 4, n_mix <= 32, dim <= 8192.
 struct HcMsn {
     const float* fn = nullptr;
+    const uint16_t* fn_h = nullptr;   // (DS4_HC_FP16=1) FP16 weights: half HBM2 traffic and VRAM
     int n_mix = 0;
     float mix_eps = 0.0f;
     unsigned* cnt = nullptr;
@@ -165,7 +170,8 @@ struct GateW {
 /// inference computes them (linear(x.float(), weight.float())) - a warp a row, the same summing order for any T, so
 /// the token, window and chunk paths get the same bits.
 void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s);
-void gemv_f32(GateW W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s);
+void gemv_f32(GateW W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s,
+              float* xdst = nullptr, size_t xpitch = 0, bool* x_copied = nullptr);
 /// (DS4_ROUTE_FUSE) gemv_f32 for one token (T 1) of two matrices on the same x in one launch: y0 = x W0 (n0 rows), y1 =
 /// x W1 (n1 rows), each row gemv_f32's bits.  k a multiple of 4, else false and nothing launched; false too when the
 /// launch did not go in.  (=2) T up to kWin tokens: x's rows k apart, y0's and y1's ldy apart (ldy >= n0, n1).
@@ -327,7 +333,7 @@ void set_v7_wsync(bool on);
 /// (Wave 7, TLLX_LIVE_pp_sparse_fp16=1) single-pass FP16 WMMA prefill sparse attention (halves WMMAs & regs on V100).
 void set_pp_sparse_fp16(bool on);
 /// (Wave 4, TLLX_LIVE_sparse_v2=1|2|3) 1=orig 128t FP32, 2=zero-spill 256t FP32, 3=Volta FP16-WMMA split-K tensor cores
-/// (w7sparse + Wave 4/6, TLLX_LIVE_sparse_v2=1|2|3|4): 1=128t FP32, 2=256t zero-spill FP32, 3=WMMA hi+lo, 4=WMMA FP16 2blk/SM
+/// (w7sparse + Wave 4/6/8, TLLX_LIVE_sparse_v2=1..5): 1=128t FP32, 2=256t zero-spill FP32, 3=WMMA hi+lo, 4=WMMA FP16 2blk/SM, 5=WMMA FP16 prefetched+FP8shift
 void sparse_v2_mode_set(int mode);
 /// (Wave 6, TLLX_LIVE_v2_splits=N): live override for DS4_SPARSE_V2_SPLITS (0 = env default, 1..64 = override).
 void sparse_v2_splits_set(int splits);

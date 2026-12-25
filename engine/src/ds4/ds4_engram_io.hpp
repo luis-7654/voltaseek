@@ -41,31 +41,41 @@ inline int64_t now_ns() {
 }
 
 /// Rows already fetched: key -> `bytes` of payload, at most `cap` rows (grown on demand in blocks), clock eviction.
-/// Not thread-safe (the caller locks).
+/// Flat power-of-two open-addressed index table (4 B/slot, zero per-entry heap nodes). Not thread-safe (the caller locks).
 class EgRowCache {
 public:
     void init(size_t cap, size_t bytes) {
         cap_ = cap;
         bytes_ = bytes;
-        map_.reserve(std::min<size_t>(cap, 1u << 20));
+        hand_ = 0;
+        keys_.clear();
+        ref_.clear();
+        blocks_.clear();
+        tab_.clear();
+        if (cap_ == 0 || bytes_ == 0) return;
+        size_t want = 1024;
+        const size_t initial_cap = std::min<size_t>(cap_, 1u << 20);
+        while (want * 7 < initial_cap * 10 && want < (size_t{1} << 29)) want <<= 1;
+        tab_.assign(want, 0u);
     }
     size_t capacity() const { return cap_; }
     size_t size() const { return keys_.size(); }
     size_t row_bytes() const { return bytes_; }
     /// The row's payload, or nullptr (a hit marks it recently used).
     const uint8_t* find(uint64_t key) {
-        const auto it = map_.find(key);
-        if (it == map_.end()) return nullptr;
-        ref_[it->second] = 1;
-        return at(it->second);
+        const uint32_t s = find_slot(key);
+        if (s == kNone) return nullptr;
+        ref_[s] = 1;
+        return at(s);
     }
     /// Room for key's payload (the caller fills it): a new slot while below capacity, else the clock's victim.
     uint8_t* put(uint64_t key) {
         if (cap_ == 0 || bytes_ == 0) return nullptr;
-        const auto it = map_.find(key);
-        if (it != map_.end()) return at(it->second);
+        const uint32_t existing = find_slot(key);
+        if (existing != kNone) return at(existing);
         uint32_t s;
         if (keys_.size() < cap_) {
+            if ((keys_.size() + 1) * 10 > tab_.size() * 7) grow();
             s = (uint32_t) keys_.size();
             if (s % kBlock == 0) blocks_.emplace_back(new uint8_t[(size_t) kBlock * bytes_]);
             keys_.push_back(key);
@@ -77,20 +87,66 @@ public:
             }
             s = hand_;
             hand_ = (hand_ + 1) % (uint32_t) cap_;
-            map_.erase(keys_[s]);
+            tab_erase(keys_[s]);
             keys_[s] = key;
             ref_[s] = 0;
         }
-        map_.emplace(key, s);
+        tab_insert(key, s);
         return at(s);
     }
 
 private:
     static constexpr uint32_t kBlock = 4096;
+    static constexpr uint32_t kNone = ~uint32_t{0};
+    static uint64_t hash_key(uint64_t x) {
+        x += 0x9e3779b97f4a7c15ull;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+        return x ^ (x >> 31);
+    }
+    uint32_t find_slot(uint64_t key) const {
+        if (tab_.empty()) return kNone;
+        const size_t mask = tab_.size() - 1;
+        size_t p = (size_t) hash_key(key) & mask;
+        for (;;) {
+            const uint32_t v = tab_[p];
+            if (v == 0) return kNone;
+            const uint32_t s = v - 1;
+            if (keys_[s] == key) return s;
+            p = (p + 1) & mask;
+        }
+    }
+    void tab_insert(uint64_t key, uint32_t s) {
+        const size_t mask = tab_.size() - 1;
+        size_t p = (size_t) hash_key(key) & mask;
+        while (tab_[p] != 0) p = (p + 1) & mask;
+        tab_[p] = s + 1;
+    }
+    void tab_erase(uint64_t key) {
+        const size_t mask = tab_.size() - 1;
+        size_t hole = (size_t) hash_key(key) & mask;
+        while (tab_[hole] != 0 && keys_[tab_[hole] - 1] != key) hole = (hole + 1) & mask;
+        if (tab_[hole] == 0) return;
+        for (size_t cur = (hole + 1) & mask; tab_[cur] != 0; cur = (cur + 1) & mask) {
+            const uint32_t s = tab_[cur] - 1;
+            const size_t home = (size_t) hash_key(keys_[s]) & mask;
+            if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+                tab_[hole] = tab_[cur];
+                hole = cur;
+            }
+        }
+        tab_[hole] = 0;
+    }
+    void grow() {
+        size_t next = tab_.empty() ? 1024 : tab_.size() * 2;
+        while ((keys_.size() + 1) * 10 > next * 7) next *= 2;
+        tab_.assign(next, 0u);
+        for (uint32_t s = 0; s < (uint32_t) keys_.size(); ++s) tab_insert(keys_[s], s);
+    }
     uint8_t* at(uint32_t s) { return blocks_[s / kBlock].get() + (size_t) (s % kBlock) * bytes_; }
     size_t cap_ = 0, bytes_ = 0;
     uint32_t hand_ = 0;
-    std::unordered_map<uint64_t, uint32_t> map_;
+    std::vector<uint32_t> tab_;
     std::vector<uint64_t> keys_;
     std::vector<uint8_t> ref_;
     std::vector<std::unique_ptr<uint8_t[]>> blocks_;

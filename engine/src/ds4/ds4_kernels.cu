@@ -493,14 +493,22 @@ __global__ void __launch_bounds__(kThreads) finish_rows_kernel(float* x, int len
 // ---------------------------------------------------------------- hyper-connections
 // mix m of token t (a block of kThreads; every thread gets it): h_t . fn[m] times rsqrt(mean(h_t^2) + eps) -
 // hc_mix_kernel's and hc_mix_split_kernel's code
-__device__ __forceinline__ float hc_mix_value(const float* __restrict__ h, const float* __restrict__ fn, int hcdim,
+__device__ __forceinline__ float4 fn_ld(const float* __restrict__ w, int k) { return *(const float4*) (w + k); }
+__device__ __forceinline__ float4 fn_ld(const uint16_t* __restrict__ w, int k) {
+    const uint2 q = *(const uint2*) (w + k);
+    const __half2* hp = (const __half2*) &q;
+    const float2 a = __half22float2(hp[0]), b = __half22float2(hp[1]);
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+template <typename Tfn>
+__device__ __forceinline__ float hc_mix_value(const float* __restrict__ h, const Tfn* __restrict__ fn, int hcdim,
                                               float eps, int m, int t) {
-    const float* w = fn + (size_t) m * hcdim;
+    const Tfn* w = fn + (size_t) m * hcdim;
     const float* x = h + (size_t) t * hcdim;
     float acc = 0.0f, ss = 0.0f;
     for (int k = threadIdx.x * 4; k < hcdim; k += kThreads * 4) {
         const float4 hv = *(const float4*) (x + k);
-        const float4 wv = *(const float4*) (w + k);
+        const float4 wv = fn_ld(w, k);
         acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
         ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
     }
@@ -508,7 +516,8 @@ __device__ __forceinline__ float hc_mix_value(const float* __restrict__ h, const
     ss = block_sum(ss);
     return acc * rsqrtf(ss / (float) hcdim + eps);
 }
-__global__ void __launch_bounds__(kThreads) hc_mix_kernel(const float* __restrict__ h, const float* __restrict__ fn,
+template <typename Tfn>
+__global__ void __launch_bounds__(kThreads) hc_mix_kernel(const float* __restrict__ h, const Tfn* __restrict__ fn,
                                                           int hcdim, float eps, float* __restrict__ mixes) {
     pdl_wait();
     pdl_trigger();
@@ -599,8 +608,9 @@ __global__ void hc_split_kernel(const float* __restrict__ mixes, const float* __
 // t, the same code); the token's block that finishes last (a count per token, set back to 0 by that block) then runs
 // hc_split_kernel's warp on the token's mixes as the blocks stored them - read past the L1 after a fence - so the same
 // values as the two launches, without the second launch and its gap
+template <typename Tfn>
 __global__ void __launch_bounds__(kThreads) hc_mix_split_kernel(const float* __restrict__ h,
-                                                                const float* __restrict__ fn, int hcdim, float eps,
+                                                                const Tfn* __restrict__ fn, int hcdim, float eps,
                                                                 float* mixes, unsigned* cnt,
                                                                 const float* __restrict__ scale,
                                                                 const float* __restrict__ base, int hc, int iters,
@@ -758,7 +768,8 @@ __global__ void __launch_bounds__(1024) hc_split_pre_norm_kernel(const HcFuse a)
 
 // (DS4_HC_MSN) hc_mix + hc_split_pre_norm in one launch (ds4_kernels.cuh); grid (nmb + 1, T) of 1024 threads, nmb =
 // ceil(n_mix / 4); hc_msn_check (ds4_model.cu) compares it with the two launches byte for byte at load
-__global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
+template <typename Tfn>
+__global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a, const Tfn* __restrict__ fn) {
     pdl_wait();
     pdl_trigger();
     const size_t t = blockIdx.y;
@@ -850,7 +861,7 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
     const int m = 4 * (int) blockIdx.x + gq;
     float acc = 0.0f, sq = 0.0f;
     if (m < a.n_mix) {
-        const float* w = a.fn + (size_t) m * hcdim;
+        const Tfn* w = fn + (size_t) m * hcdim;
         const float* xh = f.h + t * (size_t) hcdim;
         // (2 Dec) kB steps' loads out together, then their sums in the loop's order: hcdim 20480 takes a thread 2
         // round trips to memory, not 20 (the loop alone waited for each step's two loads before its sums)
@@ -861,7 +872,7 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
 #pragma unroll
             for (int b = 0; b < kB; ++b) {
                 hv[b] = *(const float4*) (xh + k + b * kStep);
-                wv[b] = *(const float4*) (w + k + b * kStep);
+                wv[b] = fn_ld(w, k + b * kStep);
             }
 #pragma unroll
             for (int b = 0; b < kB; ++b) {
@@ -871,7 +882,7 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
         }
         for (; k < hcdim; k += kStep) {
             const float4 hv = *(const float4*) (xh + k);
-            const float4 wv = *(const float4*) (w + k);
+            const float4 wv = fn_ld(w, k);
             acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
             sq += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
         }
@@ -950,7 +961,8 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
 // scheduled side-by-side to share fn[m] in V100 L2 cache.  Each mix block runs the exact 256-thread loop and 8-warp
 // reduction of hc_msn_kernel; the norm block (blockIdx.y == n_mix) emulates the exact 32-virtual-warp reduction order
 // of 1024-thread block_sum(ss) so every output (mixes, pre, post, comb, pre_copy, x, q, qd) is 100% bit-identical.
-__global__ void __launch_bounds__(kThreads, 4) hc_msn_wide_kernel(const HcMsn a) {
+template <typename Tfn>
+__global__ void __launch_bounds__(kThreads, 4) hc_msn_wide_kernel(const HcMsn a, const Tfn* __restrict__ fn) {
     pdl_wait();
     pdl_trigger();
     const size_t t = blockIdx.x;
@@ -1046,7 +1058,7 @@ __global__ void __launch_bounds__(kThreads, 4) hc_msn_wide_kernel(const HcMsn a)
     __shared__ unsigned last_s;
     __shared__ float mx[32];
     const int st = (int) threadIdx.x;
-    const float* w = a.fn + (size_t) m * hcdim;
+    const Tfn* w = fn + (size_t) m * hcdim;
     const float* xh = f.h + t * (size_t) hcdim;
     float acc = 0.0f, sq = 0.0f;
     constexpr int kB = 10, kStep = kThreads * 4;
@@ -1056,7 +1068,7 @@ __global__ void __launch_bounds__(kThreads, 4) hc_msn_wide_kernel(const HcMsn a)
 #pragma unroll
         for (int b = 0; b < kB; ++b) {
             hv[b] = *(const float4*) (xh + k + b * kStep);
-            wv[b] = *(const float4*) (w + k + b * kStep);
+            wv[b] = fn_ld(w, k + b * kStep);
         }
 #pragma unroll
         for (int b = 0; b < kB; ++b) {
@@ -1066,7 +1078,7 @@ __global__ void __launch_bounds__(kThreads, 4) hc_msn_wide_kernel(const HcMsn a)
     }
     for (; k < hcdim; k += kStep) {
         const float4 hv = *(const float4*) (xh + k);
-        const float4 wv = *(const float4*) (w + k);
+        const float4 wv = fn_ld(w, k);
         acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
         sq += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
     }
@@ -1250,11 +1262,22 @@ __device__ __forceinline__ float gate_row(const TW* __restrict__ w, const float4
     }
     return warp_sum(acc);
 }
+__device__ __forceinline__ void x_copy_block(const float* __restrict__ x, int k, int t, float* xdst, size_t xpitch,
+                                             int chunk) {
+    const int i = chunk * kThreads + (int) threadIdx.x;
+    if (i < k / 4) ((float4*) (xdst + (size_t) t * xpitch))[i] = ((const float4*) (x + (size_t) t * k))[i];
+}
 template <typename TW>
 __global__ void __launch_bounds__(kThreads) gemv_f32_kernel(const TW* __restrict__ W, const float* __restrict__ x,
-                                                            int n, int k, float* __restrict__ y, int ldy) {
+                                                            int n, int k, float* __restrict__ y, int ldy,
+                                                            float* xdst = nullptr, size_t xpitch = 0) {
     pdl_wait();
     pdl_trigger();
+    const int b0 = (n + kThreads / 32 - 1) / (kThreads / 32);
+    if (xdst != nullptr && (int) blockIdx.x >= b0) {
+        x_copy_block(x, k, (int) blockIdx.y, xdst, xpitch, (int) blockIdx.x - b0);
+        return;
+    }
     const int row = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31, t = blockIdx.y;
     if (row >= n) return;
@@ -1267,11 +1290,6 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_kernel(const TW* __restrict
 // (ds4_model.cu) compares the two
 // (DS4_X_EARLY) a block past the dots' copies kThreads float4s of x's row t into the request (host memory): the copy
 // beside the router's dots in the same launch, so route_pair no longer stores x after its routing (the same bytes)
-__device__ __forceinline__ void x_copy_block(const float* __restrict__ x, int k, int t, float* xdst, size_t xpitch,
-                                             int chunk) {
-    const int i = chunk * kThreads + (int) threadIdx.x;
-    if (i < k / 4) ((float4*) (xdst + (size_t) t * xpitch))[i] = ((const float4*) (x + (size_t) t * k))[i];
-}
 template <typename TW>
 __global__ void __launch_bounds__(kThreads) gemv_f32_pair_kernel(const TW* __restrict__ W0, int n0,
                                                                  float* __restrict__ y0, const TW* __restrict__ W1,
@@ -1323,12 +1341,20 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_pair_tok_kernel(const TW* _
 // + 32 j fmaf order and warp_sum as gate_row -> 100% bit-identical.
 template <typename TW, int NT>
 __global__ void __launch_bounds__(kThreads) gemv_f32_nt_kernel(const TW* __restrict__ W, const float* __restrict__ x,
-                                                               int n, int k, int T, float* __restrict__ y, int ldy) {
+                                                               int n, int k, int T, float* __restrict__ y, int ldy,
+                                                               float* xdst = nullptr, size_t xpitch = 0) {
     pdl_wait();
     pdl_trigger();
+    const int b0 = (n + kThreads / 32 - 1) / (kThreads / 32);
+    const int t0 = (int) blockIdx.y * NT, nt = min(NT, T - t0);
+    if (xdst != nullptr && (int) blockIdx.x >= b0) {
+        const int bi = (int) blockIdx.x - b0;
+        for (int t = 0; t < nt; ++t) x_copy_block(x, k, t0 + t, xdst, xpitch, bi);
+        return;
+    }
     const int row = (int) blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
     if (row >= n) return;
-    const int lane = threadIdx.x & 31, t0 = (int) blockIdx.y * NT, nt = min(NT, T - t0), k4 = k / 4;
+    const int lane = threadIdx.x & 31, k4 = k / 4;
     const TW* w = W + (size_t) row * k;
     const float4* x4 = (const float4*) (x + (size_t) t0 * k);
     float acc[NT];
@@ -3455,6 +3481,11 @@ __global__ void __launch_bounds__(kV7Fp16Threads, 2) sparse_v7_fp16_rows_kernel(
     int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
     v7_fp16_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
 }
+__global__ void __launch_bounds__(kV7Fp16Threads, 2) sparse_v8_fp16_rows_kernel(
+    const float* __restrict__ q, const uint16_t* __restrict__ win, AttnCkv c, const int* __restrict__ sel,
+    int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
+    v8_fp16_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
+}
 // cpu-test]
 #endif
 
@@ -3987,7 +4018,24 @@ __global__ void __launch_bounds__(kThreads) kv_rows_kernel(uint8_t* ring, uint16
     const int r = blockIdx.x, nw = kDirect ? T : n;
     if (r >= nw) {   // (DS4_FIN_FOLD) a block past the window's: q's vector r - nw, finish_kernel<false>'s code
         const long long v = r - nw;
-        finish_vec<false, kMaxJ>(qx + v * qstride, len, fq, fq.rd > 0 ? fq.pos + (int) (v / fq.vpp) * fq.pos_step : 0,
+        const int pos = fq.rd > 0 ? fq.pos + (int) (v / fq.vpp) * fq.pos_step : 0;
+        // (Wave 8) RoPE-only fast path for Q: touches only the last fq.rd (64) floats instead of all 512 (8x less HBM2, bit-exact)
+        if (fq.w == nullptr && fq.quant == 0 && fq.dst == nullptr && fq.q8 == nullptr && fq.rd > 0 &&
+            ((len - fq.rd) & 1) == 0) {
+            const int pairs = fq.rd >> 1;
+            if ((int) threadIdx.x < pairs) {
+                float* vp = qx + v * qstride + (len - fq.rd);
+                const int i = (int) threadIdx.x;
+                const float a = vp[2 * i], b = vp[2 * i + 1];
+                const float ang = (float) pos * fq.freqs[i];
+                const float c = cosf(ang);
+                const float sn = fq.inverse ? -sinf(ang) : sinf(ang);
+                vp[2 * i] = a * c - b * sn;
+                vp[2 * i + 1] = a * sn + b * c;
+            }
+            return;
+        }
+        finish_vec<false, kMaxJ>(qx + v * qstride, len, fq, pos,
                                  fq.dst != nullptr ? fq.dst + v * fq.dst_stride : nullptr, v);
         return;
     }
@@ -4930,7 +4978,7 @@ __device__ __forceinline__ void route_pair_arrive(const RoutePair& a) {
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x != 0) return;
-    const unsigned total = 2u * gridDim.y;
+    const unsigned total = gridDim.x * gridDim.y;
     if (atomicAdd(a.pub_cnt, 1u) != total - 1u) return;
     __threadfence_system();
     a.req->na[0] = a.na0;
@@ -6086,8 +6134,10 @@ void route_ahead(const float* logits, const float* bias, int n, int m, int T, Re
 }
 bool route_pair(const RoutePair& a, cudaStream_t s) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the mailbox's ring slot and the request's sequence, both inside)
-    if (a.req == nullptr || a.n < 1 || a.n > 1024 || a.k < 1 || a.k > kPicks || a.a_n < 1 || a.a_n > 1024 || a.m < 1 ||
-        a.off < 0 || a.off + a.m > kAhead || a.dim < 1 || a.dim > kMaxDim || a.T < 1 || a.T > kWin)
+    const bool single = a.a_logits == nullptr;
+    if (a.req == nullptr || a.n < 1 || a.n > 1024 || a.k < 1 || a.k > kPicks ||
+        (!single && (a.a_n < 1 || a.a_n > 1024 || a.m < 1 || a.off < 0 || a.off + a.m > kAhead)) ||
+        a.dim < 1 || a.dim > kMaxDim || a.T < 1 || a.T > kWin)
         return false;
     RoutePair b = a;
     const ResidentSkip rs = resident_skip();
@@ -6103,7 +6153,7 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
     }();
     if (!pub_env) b.pub_cnt = nullptr;
-    raw_launch(route_pair_kernel, dim3(2, (unsigned) b.T), 512, 0, s, b);
+    raw_launch(route_pair_kernel, dim3(single ? 1u : 2u, (unsigned) b.T), 512, 0, s, b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
     if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
     raw_launch(publish_kernel, 1, 1, 0, s, a.req, a.T, a.seq, a.na0, a.na1, (Resp*) nullptr, (int*) nullptr,
@@ -6257,7 +6307,10 @@ bool finish_rows(float* x, int n_vec, int len, long long stride, const Finish& f
 // cpu-test]
 
 void hc_mix(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s) {
-    pdl_launch(hc_mix_kernel, dim3(n_mix, T), kThreads, 0, s, h, fn, hcdim, eps, mixes);
+    pdl_launch(hc_mix_kernel<float>, dim3(n_mix, T), kThreads, 0, s, h, fn, hcdim, eps, mixes);
+}
+void hc_mix(const float* h, const uint16_t* fn, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s) {
+    pdl_launch(hc_mix_kernel<uint16_t>, dim3(n_mix, T), kThreads, 0, s, h, fn, hcdim, eps, mixes);
 }
 void hc_split(const float* mixes, const float* scale, const float* base, int hc, int iters, float hc_eps, int T,
               float* pre, float* post, float* comb, cudaStream_t s) {
@@ -6266,7 +6319,13 @@ void hc_split(const float* mixes, const float* scale, const float* base, int hc,
 void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes, unsigned* cnt,
                   const float* scale, const float* base, int hc, int iters, float hc_eps, float* pre, float* post,
                   float* comb, cudaStream_t s) {
-    pdl_launch(hc_mix_split_kernel, dim3(n_mix, T), kThreads, 0, s, h, fn, hcdim, eps, mixes, cnt, scale, base, hc,
+    pdl_launch(hc_mix_split_kernel<float>, dim3(n_mix, T), kThreads, 0, s, h, fn, hcdim, eps, mixes, cnt, scale, base, hc,
+               iters, hc_eps, pre, post, comb);
+}
+void hc_mix_split(const float* h, const uint16_t* fn, int hcdim, int n_mix, int T, float eps, float* mixes, unsigned* cnt,
+                  const float* scale, const float* base, int hc, int iters, float hc_eps, float* pre, float* post,
+                  float* comb, cudaStream_t s) {
+    pdl_launch(hc_mix_split_kernel<uint16_t>, dim3(n_mix, T), kThreads, 0, s, h, fn, hcdim, eps, mixes, cnt, scale, base, hc,
                iters, hc_eps, pre, post, comb);
 }
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
@@ -6295,12 +6354,22 @@ static std::atomic<bool> g_hc_msn_wide{false};
 void hc_msn_wide_set(bool on) { g_hc_msn_wide.store(on, std::memory_order_relaxed); }
 void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
     if (T <= 0) return;
-    if (g_hc_msn_wide.load(std::memory_order_relaxed)) {
-        pdl_launch(hc_msn_wide_kernel, dim3((unsigned) T, (unsigned) (a.n_mix + 1)), kThreads, 0, s, a);
+    const bool wide = g_hc_msn_wide.load(std::memory_order_relaxed);
+    if (a.fn_h != nullptr) {
+        if (wide) {
+            pdl_launch(hc_msn_wide_kernel<uint16_t>, dim3((unsigned) T, (unsigned) (a.n_mix + 1)), kThreads, 0, s, a, a.fn_h);
+            return;
+        }
+        const int nmb = (a.n_mix + 3) / 4;
+        pdl_launch(hc_msn_kernel<uint16_t>, dim3(nmb + 1, T), 1024, 0, s, a, a.fn_h);
+        return;
+    }
+    if (wide) {
+        pdl_launch(hc_msn_wide_kernel<float>, dim3((unsigned) T, (unsigned) (a.n_mix + 1)), kThreads, 0, s, a, a.fn);
         return;
     }
     const int nmb = (a.n_mix + 3) / 4;
-    pdl_launch(hc_msn_kernel, dim3(nmb + 1, T), 1024, 0, s, a);
+    pdl_launch(hc_msn_kernel<float>, dim3(nmb + 1, T), 1024, 0, s, a, a.fn);
 }
 void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd, float* out, cudaStream_t s, int fmt) {
     if (T > 0) pdl_launch(engram_dequant_tok_kernel, T * cols, kThreads, 0, s, src, per, cols, hd, out, fmt);
@@ -6456,26 +6525,33 @@ static bool gemv_f32_pair_t(const TW* W0, int n0, float* y0, const TW* W1, int n
     return cudaGetLastError() == cudaSuccess;
 }
 template <typename TW>
-static void gemv_f32_t(const TW* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
+static void gemv_f32_t(const TW* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s,
+                       float* xdst = nullptr, size_t xpitch = 0, bool* x_copied = nullptr) {
+    if (x_copied != nullptr) *x_copied = false;
     // DS4_ROUTER_ROWS=2: a decode window's rows (T <= kWin) take the one-token kernel on a grid of T rows of blocks.
     // DS4_ROUTER_ROWS=3 (Wave 4): T-specialized single-W-read register kernel for 2 <= T <= kWin.
     const int rows_env = router_rows_env();
+    const bool xc = xdst != nullptr && k >= 4 && k % 4 == 0 && ((uintptr_t) xdst & 15u) == 0 && xpitch % 4 == 0 &&
+                    ((uintptr_t) x & 15u) == 0 && (T == 1 || (T <= kWin && (rows_env == 0 || rows_env == 2 || rows_env == 3)));
+    const int bx = xc ? (int) cdiv(k / 4, kThreads) : 0;
+    if (x_copied != nullptr) *x_copied = xc;
+    float* xd = xc ? xdst : nullptr;
     if (T >= 2 && T <= kWin && rows_env == 3) {
         const int nt = T <= 8 ? T : 8;
-        const dim3 grid(cdiv(n, kThreads / 32), cdiv(T, nt));
+        const dim3 grid(cdiv(n, kThreads / 32) + bx, cdiv(T, nt));
         switch (nt) {
-        case 2: pdl_launch(gemv_f32_nt_kernel<TW, 2>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy); break;
-        case 3: pdl_launch(gemv_f32_nt_kernel<TW, 3>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy); break;
-        case 4: pdl_launch(gemv_f32_nt_kernel<TW, 4>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy); break;
-        case 5: pdl_launch(gemv_f32_nt_kernel<TW, 5>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy); break;
-        case 6: pdl_launch(gemv_f32_nt_kernel<TW, 6>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy); break;
-        case 7: pdl_launch(gemv_f32_nt_kernel<TW, 7>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy); break;
-        default: pdl_launch(gemv_f32_nt_kernel<TW, 8>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy); break;
+        case 2: pdl_launch(gemv_f32_nt_kernel<TW, 2>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
+        case 3: pdl_launch(gemv_f32_nt_kernel<TW, 3>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
+        case 4: pdl_launch(gemv_f32_nt_kernel<TW, 4>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
+        case 5: pdl_launch(gemv_f32_nt_kernel<TW, 5>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
+        case 6: pdl_launch(gemv_f32_nt_kernel<TW, 6>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
+        case 7: pdl_launch(gemv_f32_nt_kernel<TW, 7>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
+        default: pdl_launch(gemv_f32_nt_kernel<TW, 8>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
         }
         return;
     }
     if (T == 1 || (T > 0 && (rows_env == 0 || (rows_env == 2 && T <= kWin))))
-        pdl_launch(gemv_f32_kernel<TW>, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
+        pdl_launch(gemv_f32_kernel<TW>, dim3(cdiv(n, kThreads / 32) + bx, T), kThreads, 0, s, W, x, n, k, y, ldy, xd, xpitch);
     else if (T > 1)
         pdl_launch(gemv_f32_rows_kernel<TW>, dim3(cdiv(n, kThreads / 32), cdiv(T, kGemvT)), kThreads, 0, s, W, x, n, k,
                    T, y, ldy);
@@ -6487,9 +6563,10 @@ bool gemv_f32_pair(const float* W0, int n0, float* y0, const float* W1, int n1, 
 void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
     gemv_f32_t(W, x, n, k, T, y, ldy, s);
 }
-void gemv_f32(GateW W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
-    if (W.h != nullptr) gemv_f32_t(W.h, x, n, k, T, y, ldy, s);
-    else gemv_f32_t(W.f, x, n, k, T, y, ldy, s);
+void gemv_f32(GateW W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s,
+              float* xdst, size_t xpitch, bool* x_copied) {
+    if (W.h != nullptr) gemv_f32_t(W.h, x, n, k, T, y, ldy, s, xdst, xpitch, x_copied);
+    else gemv_f32_t(W.f, x, n, k, T, y, ldy, s, xdst, xpitch, x_copied);
 }
 bool gemv_f32_pair(GateW W0, int n0, float* y0, GateW W1, int n1, float* y1, const float* x, int k, cudaStream_t s,
                    int T, int ldy, float* xdst, size_t xpitch, bool* x_copied) {
@@ -7251,7 +7328,7 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
 
 // [cpu-test: v2-host
 static std::atomic<int> g_sparse_v2_mode{1};
-void sparse_v2_mode_set(int mode) { g_sparse_v2_mode.store(mode < 1 ? 1 : mode > 4 ? 4 : mode, std::memory_order_relaxed); }
+void sparse_v2_mode_set(int mode) { g_sparse_v2_mode.store(mode < 1 ? 1 : mode > 5 ? 5 : mode, std::memory_order_relaxed); }
 
 static std::atomic<int> g_v2_splits_live{0};
 void sparse_v2_splits_set(int splits) {
@@ -7287,7 +7364,7 @@ static int v2_blocks() {
 template <int Form = 0>
 static void v2_prep(cudaStream_t s, int mode = 1) {
     static std::atomic<int> done[64];
-    const int bit = 1 << (mode + 5 * Form);
+    const int bit = 1 << (mode + 6 * Form);
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || (done[dev].load(std::memory_order_relaxed) & bit))
         return;
@@ -7298,30 +7375,34 @@ static void v2_prep(cudaStream_t s, int mode = 1) {
     }
     const auto most = [&](auto* kern) {
         if (mode == 3) (void) cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV7SkSmem);
-        else if (mode == 4) (void) cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV7Fp16Smem);
+        else if (mode == 4 || mode == 5)
+            (void) cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV7Fp16Smem);
         (void) cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
     };
     if constexpr (Form == 2) {
-        if (mode == 4) most(sparse_v7_fp16_ring_kernel);
+        if (mode == 5) most(sparse_v8_fp16_ring_kernel);
+        else if (mode == 4) most(sparse_v7_fp16_ring_kernel);
         else if (mode == 3) most(sparse_v7_splitk_ring_kernel);
         else if (mode == 2) most(sparse_v2_256_ring_kernel);
         else most(sparse_v2_ring_kernel);
     } else if constexpr (Form == 1) {
-        if (mode == 4) most(sparse_v7_fp16_rows_kernel);
+        if (mode == 5) most(sparse_v8_fp16_rows_kernel);
+        else if (mode == 4) most(sparse_v7_fp16_rows_kernel);
         else if (mode == 3) most(sparse_v7_splitk_rows_kernel);
         else if (mode == 2) most(sparse_v2_256_rows_kernel);
         else most(sparse_v2_rows_kernel);
     } else {
-        if (mode == 4) most(sparse_v7_fp16_kernel);
+        if (mode == 5) most(sparse_v8_fp16_kernel);
+        else if (mode == 4) most(sparse_v7_fp16_kernel);
         else if (mode == 3) most(sparse_v7_splitk_kernel);
         else if (mode == 2) most(sparse_v2_256_kernel);
         else most(sparse_v2_kernel);
     }
     cudaGetLastError();
     std::fprintf(stderr, "ds4: CUDA%d sparse attention v2 mode=%d (%s, %d blocks%s)\n", dev, mode,
-                 mode == 4 ? "Volta FP16-WMMA 2blk/SM" : mode == 3 ? "Volta FP16-WMMA split-K"
-                 : mode == 2 ? "256t zero-spill FP32" : "128t FP32", v2_blocks(),
-                 Form == 2 ? ", the window's rows from the rings" : "");
+                 mode == 5 ? "Volta FP16-WMMA 2blk/SM prefetched" : mode == 4 ? "Volta FP16-WMMA 2blk/SM"
+                 : mode == 3 ? "Volta FP16-WMMA split-K" : mode == 2 ? "256t zero-spill FP32" : "128t FP32",
+                 v2_blocks(), Form == 2 ? ", the window's rows from the rings" : "");
     done[dev].fetch_or(bit, std::memory_order_relaxed);
 }
 #endif
@@ -7342,7 +7423,10 @@ static void v2_ring_launch(const float* q, const RingWin& rw, const AttnCkv& c, 
     const int mode = g_sparse_v2_mode.load(std::memory_order_relaxed);
     v2_prep<2>(s, mode);
     const dim3 grid(S, heads / kV2Heads, T);
-    if (mode == 4)
+    if (mode == 5)
+        pdl_launch(sparse_v8_fp16_ring_kernel, grid, kV7Fp16Threads, kV7Fp16Smem, s, q, rw, c, sel, sel_stride, a, heads, S,
+                   scale, part);
+    else if (mode == 4)
         pdl_launch(sparse_v7_fp16_ring_kernel, grid, kV7Fp16Threads, kV7Fp16Smem, s, q, rw, c, sel, sel_stride, a, heads, S,
                    scale, part);
     else if (mode == 3)
@@ -7402,7 +7486,10 @@ static bool v2_launch(const float* q, const uint16_t* win, const void* ckv, cons
     } else {
         v2_prep<0>(s, mode);
         const uint8_t* rows = (const uint8_t*) ckv;
-        if (mode == 4)
+        if (mode == 5)
+            pdl_launch(sparse_v8_fp16_kernel, grid, kV7Fp16Threads, kV7Fp16Smem, s, q, win, rows, sel, sel_stride, a, heads, S,
+                       scale, part);
+        else if (mode == 4)
             pdl_launch(sparse_v7_fp16_kernel, grid, kV7Fp16Threads, kV7Fp16Smem, s, q, win, rows, sel, sel_stride, a, heads, S,
                        scale, part);
         else if (mode == 3)
@@ -7544,6 +7631,9 @@ bool sparse_attn_v2_rows(const float* q, const uint16_t* win, const AttnCkv& c, 
     const int mode = g_sparse_v2_mode.load(std::memory_order_relaxed);
     if (rw == nullptr) v2_prep<1>(s, mode);
     if (rw != nullptr) v2_ring_launch(q, *rw, c, sel, sel_stride, a, heads, T, S, scale, scr.v2, s);
+    else if (mode == 5)
+        pdl_launch(sparse_v8_fp16_rows_kernel, dim3(S, heads / kV2Heads, T), kV7Fp16Threads, kV7Fp16Smem, s, q, win, c,
+                   sel, sel_stride, a, heads, S, scale, scr.v2);
     else if (mode == 4)
         pdl_launch(sparse_v7_fp16_rows_kernel, dim3(S, heads / kV2Heads, T), kV7Fp16Threads, kV7Fp16Smem, s, q, win, c,
                    sel, sel_stride, a, heads, S, scale, scr.v2);

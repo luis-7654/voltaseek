@@ -3410,7 +3410,8 @@ static bool fast_iq2xxs_use(int nt) {
 // MAYA_DS4_ROWS_FEW=1 (DS4_ROWS_FEW; live TLLX_LIVE_rows_few), off by default: kernels/cpu/iq_few.cpp's rows for a call
 // of a few tokens, once a type's have given ggml-cpu's bits here
 static bool rows_few_ok(int type) {
-    if (!isa().avx2 || !isa().f16c || !kc::iq_few::has(type) || !own(type)) return false;   // (own: IQ1_S's float steps)
+    if (!isa().avx2 || !isa().f16c || !kc::iq_few::has(type) || (type == GGML_TYPE_IQ1_S && !own(type)))
+        return false;   // (own: only needed to initialize g_iq1_fma for IQ1_S; do not block IQ2_XXS on Broadwell!)
     const auto check = [type] {
         bool ok = true;
         for (int k = 1; k <= kc::iq_few::kMaxNt; ++k)

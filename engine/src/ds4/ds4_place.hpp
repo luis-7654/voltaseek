@@ -52,6 +52,7 @@ struct QLayer {
     int n_exp = 0;
     double unit = 0;             // bytes a slot (a member's mean part, a group's)
     std::vector<double> share;   // shares(), largest first
+    double cost = 1.0;           // optional CPU-miss cost weight (DS4_PLACE_COST_W=1; 1.0 = unweighted share/byte)
 };
 
 // the slots the recent set's floor takes in a layer (fit 2): the set, a static and the spare, at most every expert
@@ -79,7 +80,7 @@ inline bool queue(const std::vector<QLayer>& q, double budget, int recent_n, int
     // adds, k - 1 - recent_n (a layer at its floor or above holds at least one)
     auto price = [&](size_t i, int k) {
         const int j = fit >= 2 ? std::clamp(k - 1 - std::max(0, recent_n), 0, q[i].n_exp - 1) : k;
-        return q[i].share[(size_t) j] / q[i].unit;
+        return q[i].share[(size_t) j] * q[i].cost / q[i].unit;
     };
     using Top = std::pair<double, int>;   // (the next slot's share a byte, layer)
     std::priority_queue<Top> pq;

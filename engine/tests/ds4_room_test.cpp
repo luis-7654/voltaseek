@@ -47,6 +47,14 @@ static void packing() {
     EXPECT(q.size() == p.size());
     for (size_t i = 0; i < p.size() && i < q.size(); ++i)
         EXPECT(p[i].layer == q[i].layer && p[i].expert == q[i].expert && p[i].at[0] == q[i].at[0] && p[i].at[1] == q[i].at[1]);
+    // DS4_PLACE_COST_W: cost weight prefers higher-cost layer at equal heat and size
+    {
+        std::vector<Want> cw = {{10.0f, 0, 0, 1.0f}, {10.0f, 1, 0, 1.5f}};
+        const auto sz = [](int, int) -> size_t { return 256; };
+        const size_t one_slot[2] = {256, 256};
+        const auto pc = pack(cw, one_slot, sz);
+        EXPECT(pc.size() == 1 && pc[0].layer == 1 && pc[0].expert == 0);
+    }
 }
 
 static void filling() {

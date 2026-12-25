@@ -33,7 +33,7 @@
 using namespace maya::ds4;
 namespace gg = maya::ds4::gguf;
 
-static constexpr int E = 5120, FF = 2304, kMaxNe = 12;
+static constexpr int E = 5120, FF = 2304, kMaxNe = 12, kMaxNt = 4;
 
 static double now_us() {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -52,17 +52,24 @@ static std::vector<int> ints(const char* s) {
 int main(int argc, char** argv) {
     std::vector<int> cpus[2], nes = {1, 2, 3, 4, 6};
     double seconds = 20, gap = 300;
-    int n_exp = 24, spin = 20000;
-    for (int i = 1; i + 1 < argc; i += 2) {
+    int n_exp = 24, spin = 20000, nt = 1, pause_n = 1;
+    bool wave8 = false;
+    for (int i = 1; i < argc;) {
         const std::string a = argv[i];
+        if (a == "--wave8") { wave8 = true; ++i; continue; }
+        if (i + 1 >= argc) break;
         if (a == "--cpus0") cpus[0] = ints(argv[i + 1]);
         else if (a == "--cpus1") cpus[1] = ints(argv[i + 1]);
         else if (a == "--ne") nes = ints(argv[i + 1]);
+        else if (a == "--nt") nt = std::clamp(std::atoi(argv[i + 1]), 1, kMaxNt);
+        else if (a == "--pause") pause_n = std::clamp(std::atoi(argv[i + 1]), 1, 256);
         else if (a == "--seconds") seconds = std::atof(argv[i + 1]);
         else if (a == "--experts") n_exp = std::max(kMaxNe, std::atoi(argv[i + 1]));
         else if (a == "--gap-us") gap = std::atof(argv[i + 1]);
         else if (a == "--spin-us") spin = std::atoi(argv[i + 1]);
+        i += 2;
     }
+    Pool::lane_pause().store(pause_n, std::memory_order_relaxed);
     const int NH = cpus[1].empty() ? 1 : 2;
     if (cpus[0].size() < 2) return std::fprintf(stderr, "--cpus0 a,b,.. [--cpus1 ..]\n"), 2;
     for (int n : nes)
@@ -118,15 +125,29 @@ int main(int argc, char** argv) {
     }
     struct Arm {
         const char* name;
-        int bands, q8k, one;
+        int bands, q8k, one, f2;
     };
-    const Arm arms[] = {{"wave", 0, 0, 0}, {"small", 1, 0, 0}, {"tail+q", 2, 1, 0}, {"wave+one", 0, 0, 1}, {"tail+q+one", 2, 1, 1}};
-    constexpr int kArms = sizeof arms / sizeof arms[0];
+    std::vector<Arm> arms;
+    if (wave8) {
+        arms = {{"wave", 0, 0, 0, 0},
+                {"tail+q", 2, 1, 0, 0},
+                {"tail+q+one", 2, 1, 1, 0},
+                {"tail+q+f2", 2, 1, 0, 1},
+                {"tail+q+one+f2", 2, 1, 1, 1}};
+    } else {
+        arms = {{"wave", 0, 0, 0, 0},
+                {"small", 1, 0, 0, 0},
+                {"tail+q", 2, 1, 0, 0},
+                {"wave+one", 0, 0, 1, 0},
+                {"tail+q+one", 2, 1, 1, 0}};
+    }
+    const int kArms = (int) arms.size();
     std::mt19937 rng(7);
     std::normal_distribution<float> nd;
-    std::vector<float> x((size_t) kMaxNe * E), h((size_t) kMaxNe * FF), y((size_t) kMaxNe * E), want;
+    const size_t max_rows = (size_t) kMaxNe * (size_t) nt;
+    std::vector<float> x(max_rows * E), h(max_rows * FF), y(max_rows * E), want;
     for (float& v : x) v = nd(rng);
-    std::vector<uint8_t> xq((size_t) kMaxNe * E * 4), hq((size_t) kMaxNe * E * 4);
+    std::vector<uint8_t> xq(max_rows * E * 4), hq(max_rows * E * 4);
     struct alignas(64) Cnt {
         std::atomic<int> gu, q;
     } fc[kMaxNe];
@@ -148,9 +169,12 @@ int main(int argc, char** argv) {
         std::function<void(int)> f[2];
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
-                if (j < ne) {   // (one token an expert, each its own row)
+                if (j < ne) {   // (nt tokens an expert, each its own row)
                     if (X != 0) return;
-                    gg::iq_cpu_quant(p.f.gu_act, x.data() + (size_t) j * E, E, xq.data() + (size_t) j * E * 4);
+                    for (int t = 0; t < nt; ++t) {
+                        const size_t idx = (size_t) j * nt + (size_t) t;
+                        gg::iq_cpu_quant(p.f.gu_act, x.data() + idx * E, E, xq.data() + idx * E * 4);
+                    }
                     xf[j].store(1, std::memory_order_release);
                     return;
                 }
@@ -158,10 +182,15 @@ int main(int argc, char** argv) {
                 if (j < J0) {
                     const auto b = G.job(j);
                     while (xf[b.pos].load(std::memory_order_acquire) == 0) cpu_relax();
-                    const void* ap[1] = {xq.data() + (size_t) b.pos * E * 4};
-                    float* hp[1] = {h.data() + (size_t) b.pos * FF + (size_t) X * FFh};
+                    const void* ap[kMaxNt];
+                    float* hp[kMaxNt];
+                    for (int t = 0; t < nt; ++t) {
+                        const size_t idx = (size_t) b.pos * nt + (size_t) t;
+                        ap[t] = xq.data() + idx * E * 4;
+                        hp[t] = h.data() + idx * FF + (size_t) X * FFh;
+                    }
                     const uint8_t* m = p.part[X][(size_t) ex[b.pos]];
-                    gg::iq_cpu_gate_up(p.f, m, m + p.f.gu_row * FFh, ap, 1, hp, b.r0, b.r1, 10.f);
+                    gg::iq_cpu_gate_up(p.f, m, m + p.f.gu_row * FFh, ap, nt, hp, b.r0, b.r1, 10.f);
                     fc[b.pos].gu.fetch_add(1, std::memory_order_release);
                     return;
                 }
@@ -169,15 +198,23 @@ int main(int argc, char** argv) {
                 if (j < ne) {
                     if (X != 0) return;
                     while (fc[j].gu.load(std::memory_order_acquire) < NH * G.bands(j)) cpu_relax();
-                    gg::iq_cpu_quant(p.f.d_act, h.data() + (size_t) j * FF, FF, hq.data() + (size_t) j * E * 4);
+                    for (int t = 0; t < nt; ++t) {
+                        const size_t idx = (size_t) j * nt + (size_t) t;
+                        gg::iq_cpu_quant(p.f.d_act, h.data() + idx * FF, FF, hq.data() + idx * E * 4);
+                    }
                     fc[j].q.store(1, std::memory_order_release);
                     return;
                 }
                 const auto b = D.job(j - ne);
                 while (fc[b.pos].q.load(std::memory_order_acquire) == 0) cpu_relax();
-                const void* hp[1] = {hq.data() + (size_t) b.pos * E * 4};
-                float* yp[1] = {y.data() + (size_t) b.pos * E + (size_t) X * Eh};
-                gg::iq_cpu_down(p.f, p.part[X][(size_t) ex[b.pos]] + 2 * p.f.gu_row * FFh, hp, 1, yp, b.r0, b.r1);
+                const void* hp[kMaxNt];
+                float* yp[kMaxNt];
+                for (int t = 0; t < nt; ++t) {
+                    const size_t idx = (size_t) b.pos * nt + (size_t) t;
+                    hp[t] = hq.data() + idx * E * 4;
+                    yp[t] = y.data() + idx * E + (size_t) X * Eh;
+                }
+                gg::iq_cpu_down(p.f, p.part[X][(size_t) ex[b.pos]] + 2 * p.f.gu_row * FFh, hp, nt, yp, b.r0, b.r1);
             };
         for (int X = 0; X < NH; ++X) pools[X]->start(ne + J0 + ne + J2, f[X]);
         pools[0]->help();
@@ -189,7 +226,7 @@ int main(int argc, char** argv) {
     const auto add = [&](float* o, int ne, bool one, int r0, int r1) {
         for (int e = 0; e < ne; ++e) {
             float* t = o + (size_t) (one ? 0 : e) * E;
-            const float* v = y.data() + (size_t) e * E;
+            const float* v = y.data() + (size_t) e * nt * E;
             const float w = .1f + .05f * (float) e;
             if (e == 0 || !one)
                 for (int r = r0; r < r1; ++r) t[r] = 0.f;
@@ -197,29 +234,31 @@ int main(int argc, char** argv) {
         }
     };
     std::vector<std::vector<double>> sums(nes.size() * 2);
-    std::vector<std::vector<double>> us(nes.size() * kArms);
-    int order[kArms], next = 0;
+    std::vector<std::vector<double>> us(nes.size() * (size_t) kArms);
+    std::vector<int> order((size_t) kArms);
+    int next = 0;
     long long calls = 0;
-    for (int i = 0; i < kArms; ++i) order[i] = i;
+    for (int i = 0; i < kArms; ++i) order[(size_t) i] = i;
     const double end = now_us() + seconds * 1e6;
     for (int round = 0; now_us() < end; ++round)
         for (size_t n = 0; n < nes.size() && now_us() < end; ++n) {
             const Pair& p = pairs[(size_t) round % pairs.size()];
-            std::shuffle(order, order + kArms, rng);
+            std::shuffle(order.begin(), order.end(), rng);
             want.clear();
             int base[kMaxNe];
             for (int e = 0; e < nes[n]; ++e) base[e] = next++ % n_exp;
             for (int k = 0; k < kArms; ++k) {
-                const Arm& a = arms[order[k]];
+                const Arm& a = arms[(size_t) order[(size_t) k]];
                 gg::iq_cpu_live_set("q8k_fast", a.q8k);
                 gg::iq_cpu_live_set("rows_few", a.one);
+                gg::iq_cpu_live_set("iq2_fast2", a.f2);
                 // (another arm's experts first, so none finds its own in the caches)
                 int other[kMaxNe];
                 for (int e = 0; e < nes[n]; ++e) other[e] = (base[e] + n_exp / 2) % n_exp;
                 call(pairs[(size_t) (round + 1) % pairs.size()], nes[n], other, a);
                 for (const double t = now_us() + gap; now_us() < t;) cpu_relax();
                 const double t = call(p, nes[n], base, a);
-                if (round >= 4) us[n * kArms + (size_t) order[k]].push_back(t);
+                if (round >= 4) us[n * (size_t) kArms + (size_t) order[(size_t) k]].push_back(t);
                 {   // (the outputs still lie in the workers' caches: serial or over the pools, taking turns)
                     const bool one = round & 1, par = (round / 2 + k) & 1;
                     const double s0 = now_us();
@@ -241,21 +280,22 @@ int main(int argc, char** argv) {
                     }
                 }
                 ++calls;
-                if (want.empty()) want.assign(y.begin(), y.begin() + (size_t) nes[n] * E);
+                const size_t y_len = (size_t) nes[n] * (size_t) nt * E;
+                if (want.empty()) want.assign(y.begin(), y.begin() + (ptrdiff_t) y_len);
                 else if (std::memcmp(want.data(), y.data(), want.size() * 4) != 0)
-                    return std::fprintf(stderr, "FAIL: %s differs (%d experts)\n", a.name, nes[n]), 3;
+                    return std::fprintf(stderr, "FAIL: %s differs (%d experts, nt=%d)\n", a.name, nes[n], nt), 3;
                 for (const double t1 = now_us() + gap; now_us() < t1;) cpu_relax();
             }
         }
-    std::printf("%d + %d threads, %lld calls, every arm the same bits; us a call: median (mean)\nexperts", T,
-                NH > 1 ? pools[1]->size() - 1 : 0, calls);
+    std::printf("%d + %d threads (nt=%d, pause=%d), %lld calls, every arm the same bits; us a call: median (mean)\nexperts",
+                T, NH > 1 ? pools[1]->size() - 1 : 0, nt, pause_n, calls);
     for (const Arm& a : arms) std::printf(" %16s", a.name);
     std::printf("\n");
     for (size_t n = 0; n < nes.size(); ++n) {
         std::printf("%7d", nes[n]);
         double m0 = 0;
         for (int k = 0; k < kArms; ++k) {
-            auto& v = us[n * kArms + (size_t) k];
+            auto& v = us[n * (size_t) kArms + (size_t) k];
             if (v.empty()) continue;
             std::sort(v.begin(), v.end());
             double s = 0;

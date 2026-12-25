@@ -19,6 +19,7 @@ namespace ds4_room {
 struct Want {
     float heat;   // how much the expert was used lately
     int layer, expert;
+    float cost = 1.0f;   // optional CPU-miss cost weight (DS4_PLACE_COST_W=1; 1.0 = unweighted heat/size)
 };
 struct Put {
     int layer, expert;
@@ -31,7 +32,9 @@ struct Put {
 template<class Size>
 std::vector<Put> pack(std::vector<Want> want, const size_t (&room)[2], Size size) {
     std::vector<Put> out;
-    const auto worth = [&](const Want& w) { return (double) w.heat / (double) (size(w.layer, 0) + size(w.layer, 1)); };
+    const auto worth = [&](const Want& w) {
+        return (double) w.heat * (double) w.cost / (double) (size(w.layer, 0) + size(w.layer, 1));
+    };
     std::sort(want.begin(), want.end(), [&](const Want& a, const Want& b) {
         const double x = worth(a), y = worth(b);
         return x != y ? x > y : a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert;
