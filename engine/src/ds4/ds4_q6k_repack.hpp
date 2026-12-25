@@ -63,10 +63,25 @@ inline Switch triplet{"MAYA_DS4_Q6K_TRIPLET", "DS4_Q6K_TRIPLET"};
 inline Switch stage_all{"MAYA_DS4_Q6K_STAGE", "DS4_Q6K_STAGE"};
 // (TLLX_LIVE_q6r_v5) 1: two rows a warp for NC=2; 2: two rows a warp for NC=2..6 staged
 inline std::atomic<int> v5{0};
+// (Wave 9B, TLLX_LIVE_q6r_wide=0|1) widen Q6_K_R staging to NC=4..6 K=6144 (eg_wkv on 6+0), NC=7..12 K=5120, and QB8 NC=9..16
+inline std::atomic<int> wide_stage{0};
+// (Wave 9C, #13, TLLX_LIVE_q6r_wmma=0|1|2|3) Volta FP16 Tensor Core WMMA for Q6_K_R (1: NC>=4, 2: NC>=3, 3: NC>=6)
+inline std::atomic<int> wmma_mode{0};
+
+template <typename Job>
+inline bool can_wmma(int mode, const Job* jobs, int count, int repacked_type) {
+    if (mode <= 0 || count < 1 || count > 8) return false;
+    const int min_c = mode == 2 ? 3 : mode == 3 ? 6 : 4;
+    for (int j = 0; j < count; ++j)
+        if (jobs[j].type != repacked_type || jobs[j].ncol < min_c || jobs[j].ncol > 16 ||
+            jobs[j].k < 256 || jobs[j].k % 256 != 0 || jobs[j].n < 16 || jobs[j].xf == nullptr)
+            return false;
+    return true;
+}
 
 constexpr int kTripletMaxK = 6144;
 Q6R_HD constexpr int stage_entries(int nc) {
-    return nc <= 3 ? 3 * (kTripletMaxK / 32) : nc <= 6 ? nc * 160 : nc * 128;
+    return nc <= 3 ? 3 * (kTripletMaxK / 32) : nc <= 6 ? nc * (kTripletMaxK / 32) : nc <= 12 ? nc * 160 : nc * 128;
 }
 template <typename Job>
 inline bool can_triplet(const Job* jobs, int count) {
@@ -76,9 +91,9 @@ inline bool can_triplet(const Job* jobs, int count) {
     return true;
 }
 template <typename Job>
-inline bool can_stage(const Job* jobs, int count, int nc) {
-    if (count < 1 || count > 8 || nc < 2 || nc > 8) return false;
-    const int cap = stage_entries(nc);
+inline bool can_stage(const Job* jobs, int count, int nc, bool wide = false) {
+    if (count < 1 || count > 8 || nc < 2 || nc > (wide ? 12 : 8)) return false;
+    const int cap = (!wide && nc >= 7) ? nc * 128 : stage_entries(nc);
     for (int j = 0; j < count; ++j)
         if (jobs[j].ncol != nc || jobs[j].k <= 0 || jobs[j].k % 256 || nc * (jobs[j].k / 32) > cap) return false;
     return true;

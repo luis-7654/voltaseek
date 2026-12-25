@@ -473,6 +473,18 @@ void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd,
 /// h[t][k] += gate[t][k] * value[t] with the gate from the normalized dot of h[t][k] * w[k] * key[t][k]
 /// (kv[t] = [key hc x dim | value dim]).
 void engram_gate(float* h, const float* kv, const float* w, int hc, int dim, int T, float eps, cudaStream_t s);
+/// (Wave 9B, DS4_EG_TP2=1) 100% bit-exact TP=2 sharded Engram gate (hc == 4, dim % 8 == 0):
+/// each rank owns 2 keys (mi*2, mi*2+1) and half of V (dim/2), exchanges (2 gates + half V) via host-mapped slots.
+struct EngramTp2 {
+    float* buf[2] = {nullptr, nullptr};      // host-mapped [slots][max_T][stride] per rank
+    unsigned* flag[2] = {nullptr, nullptr};  // host-mapped [slots][32] published seq per rank
+    unsigned* ack[2] = {nullptr, nullptr};   // host-mapped [slots][32] consumed seq per rank
+    size_t stride = 0;                       // floats per token (dim / 2 + 4)
+    size_t slot_stride = 0;                  // floats per slot (max_T * stride)
+    int slots = 0;
+};
+void engram_gate_tp2(float* h, const float* my_k, const float* my_v, const float* w, int hc, int dim, int T, float eps,
+                     const EngramTp2& eg, int mi, unsigned seq, unsigned* cnt, cudaStream_t s);
 
 /// out[r] = x[src[r]] for r < n (rows of cols floats).
 struct Gather {
@@ -643,7 +655,9 @@ void markov_share_q8_multi(const MkMultiArgs& a, const uint8_t* Hq, int vn, int 
 struct MkTopkSlot;
 struct MarkSampleParams;
 /// (TLLX_LIVE_mk_sample) shard top-k selection (exact composite key matching sampler.cu), host-mapped slot + seq.
-void topk_share(const float* row, int vn, int v0, int k, MkTopkSlot* slot, unsigned seq, cudaStream_t s);
+/// (Wave 9C, #22, TLLX_LIVE_topk_fast=1) optional 16*64-entry uint64_t device scratch enables 16-SM 2-stage top-k.
+void topk_share(const float* row, int vn, int v0, int k, MkTopkSlot* slot, unsigned seq, cudaStream_t s,
+                uint64_t* scratch = nullptr);
 /// (TLLX_LIVE_mk_sample) merge nm shards' top-k slots on the lead GPU, run exact sample_draft epilogue into ql,
 /// write *tok, broadcast pick via bcast_slot (4 unsigneds, seq at +2), and load E[pick] into erow.
 void markov_sample_pick(const MkTopkSlot* slots, int nm, unsigned seq, const MarkSampleParams& p,
@@ -677,6 +691,11 @@ void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaSt
 // `s` submitted now (cudaStreamQuery, which does not wait).  Elsewhere nothing.  DS4_WIN_SUBMIT=0: off (A/B tests)
 void win_submit(cudaStream_t s);
 void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s);
+/// (Wave 9B, TLLX_LIVE_dhand_f16=1) FP16 wire hand-off for DSpark h / x (+ optional F32 pre): halves PCIe-x8 traffic.
+void dhand_put_f16(const float* src, uint16_t* dst_h16, int n_f32, const float* pre_src, float* pre_dst, int n_pre,
+                   unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s);
+void dhand_get_f16(const uint16_t* src_h16, float* dst, int n_f32, const float* pre_src, float* pre_dst, int n_pre,
+                   const unsigned* flag, unsigned seq, cudaStream_t s);
 /// Waits (one thread) until flags[i * stride] >= seq for i < n (a pipelined chunk's readers have taken a buffer);
 /// set_flag: *flag = v after a system fence (a reader's acknowledgement).
 void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s);

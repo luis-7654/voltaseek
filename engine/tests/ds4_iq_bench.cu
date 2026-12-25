@@ -145,9 +145,29 @@ static void iq_max_shared(cudaStream_t s) {
     (void) cudaGetLastError();
     done.fetch_or(bit, std::memory_order_relaxed);
 }
+template <auto K>
+static void iq_dyn_shared(size_t bytes, cudaStream_t s) {
+    static std::atomic<uint64_t> done{0};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+    const uint64_t bit = 1ull << dev;
+    if (done.load(std::memory_order_relaxed) & bit) return;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &st) != cudaSuccess || st != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return;
+    }
+    (void) cudaFuncSetAttribute(K, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                (int) cudaSharedmemCarveoutMaxShared);
+    (void) cudaFuncSetAttribute(K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+    (void) cudaGetLastError();
+    done.fetch_or(bit, std::memory_order_relaxed);
+}
 #else
 template <auto K>
 static void iq_max_shared(cudaStream_t) {}
+template <auto K>
+static void iq_dyn_shared(size_t, cudaStream_t) {}
 #endif
 template <int T> constexpr int kQK = T == kMXFP4 || T == kQ8_0 || T == kIQ4_NL ? 32 : 256;   // values a block
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_s) == 82 && sizeof(block_iq3_xxs) == 98 &&
@@ -3676,6 +3696,13 @@ void iq_gu_pass_set(int value) {
     (void) value;
 #endif
 }
+void iq_ne2_cap_set(int value) {
+#if DS4_IQ_PLANES
+    g_iq_ne2_cap.store(value != 0 ? 1 : 0, std::memory_order_relaxed);
+#else
+    (void) value;
+#endif
+}
 void tc_rm_set(int value) { g_tc_rm_live.store(value >= 4 ? 4 : value >= 2 ? 2 : value >= 1 ? 1 : 0); }
 void mv_rpw_set(int value) { g_rpw_live.store(value == 1 || value == 2 || value == 4 ? value : 0); }
 
@@ -3689,6 +3716,22 @@ bool mv_q6r_planes(const MvJob* jobs, int n, cudaStream_t s) {
         rows = std::max(rows, jobs[i].n);
     }
     return q6r_mv(J, n, rows, jobs[0].ncol, s, true);
+#else
+    return false;
+#endif
+}
+
+bool mv_q6r_wmma(const MvJob* jobs, int n, cudaStream_t s) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (n < 1 || n > kMaxJobs) return false;
+    Jobs J{};
+    int rows = 0;
+    for (int i = 0; i < n; ++i) {
+        if (jobs[i].type != kQ6_KR || jobs[i].xf == nullptr) return false;
+        J.j[i] = jobs[i];
+        rows = std::max(rows, jobs[i].n);
+    }
+    return q6r_mv_wmma(J, n, rows, s);
 #else
     return false;
 #endif

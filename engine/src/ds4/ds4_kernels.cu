@@ -2691,6 +2691,127 @@ __global__ void __launch_bounds__(128, 4) index_score_dp4a_v7_kernel(
     }
     out[(long long) t * out_stride + gi] = s;
 }
+
+// (Wave 9B, #59, TLLX_LIVE_index_v7=3) Register-only PRMT E2M1 decode (0 SMEM pair_lut bank conflicts) +
+// single-pass key decode across all 32 heads (2x fewer key decodes vs v7=2) + IEEE exponent shift. Bit-identical to v7=2!
+// [cpu-test: index-v7-3
+__device__ __forceinline__ int32_t e2m1_prmt_x4(uint32_t hw) {
+#if defined(__CUDA_ARCH__)
+    const uint32_t sel = hw & 0x7777u;
+    const uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, sel);
+    const uint32_t neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
+    const uint32_t msk = __byte_perm(hw, hw << 4, 0x9d8cu);
+    return (int32_t) ((pos & ~msk) | (neg & msk));
+#else
+    static constexpr int8_t e2m1_i8[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    return (int32_t) (((uint32_t) (uint8_t) e2m1_i8[hw & 15u]) |
+                      (((uint32_t) (uint8_t) e2m1_i8[(hw >> 4) & 15u]) << 8) |
+                      (((uint32_t) (uint8_t) e2m1_i8[(hw >> 8) & 15u]) << 16) |
+                      (((uint32_t) (uint8_t) e2m1_i8[(hw >> 12) & 15u]) << 24));
+#endif
+}
+// cpu-test]
+__global__ void __launch_bounds__(128, 4) index_score_dp4a_v7_3_kernel(
+    const float* __restrict__ q, const float* __restrict__ w, const uint8_t* __restrict__ kc, int n,
+    const int* __restrict__ cand, int cand_stride, int blk, Rows lim, float* __restrict__ out, long long out_stride) {
+    pdl_wait();
+    pdl_trigger();
+    constexpr int kKTile = 128, HD = 128, heads = 32, NB = 4;
+    constexpr size_t stride = kv_row_bytes(kKvFp4p, HD);
+    __shared__ int s_row_idx[kKTile];
+    __shared__ uint32_t keys_raw[kKTile][17];
+    __shared__ int32_t qs_i32[heads * NB * 8];
+    __shared__ float q_sc[heads * NB];
+    __shared__ float ws[heads];
+
+    const int tid = (int) threadIdx.x, t = (int) blockIdx.y;
+    int ln, lk;
+    rows_at(lim, t, ln, lk);
+    {
+        const int gi = (int) blockIdx.x * kKTile + tid;
+        int p = gi;
+        if (gi >= n || (cand && gi >= lk * blk)) p = -1;
+        else if (cand) p = cand[(size_t) t * cand_stride + gi / blk] * blk + gi % blk;
+        s_row_idx[tid] = p < ln ? p : -1;
+    }
+    if (tid < heads) ws[tid] = w[(size_t) t * 64 + tid];
+
+    const int g8 = tid >> 3, lane8 = tid & 7;
+    for (int blk_id = g8; blk_id < heads * NB; blk_id += 16) {
+        const int h = blk_id >> 2, b = blk_id & 3;
+        const float4 v = *(const float4*) (q + ((size_t) t * heads + h) * HD + b * 32 + lane8 * 4);
+        float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        for (int o = 4; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+        const bool nz = a >= 1.17549435e-38f;
+        const int e = nz ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+        const int es_up = max(-126, min(127, 5 - e));
+        const int es_dn = max(-126, min(127, e - 5));
+        const float sc = nz ? __uint_as_float((uint32_t) (es_up + 127) << 23) : 0.0f;
+        const uint32_t b0 = (uint8_t) (int8_t) __float2int_rn(v.x * sc);
+        const uint32_t b1 = (uint8_t) (int8_t) __float2int_rn(v.y * sc);
+        const uint32_t b2 = (uint8_t) (int8_t) __float2int_rn(v.z * sc);
+        const uint32_t b3 = (uint8_t) (int8_t) __float2int_rn(v.w * sc);
+        qs_i32[blk_id * 8 + lane8] = (int32_t) (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        if (lane8 == 0) q_sc[blk_id] = nz ? __uint_as_float((uint32_t) (es_dn + 127) << 23) : 0.0f;
+    }
+    __syncthreads();
+
+    const int col = tid & 15, row_off = tid >> 4;
+#pragma unroll 4
+    for (int u = 0; u < 16; ++u) {
+        const int row = u * 8 + row_off;
+        const int ridx = s_row_idx[row];
+        if (ridx >= 0) {
+            const uint32_t* src = (const uint32_t*) (kc + (size_t) ridx * stride);
+            keys_raw[row][col] = src[col];
+            if (col == 0) keys_raw[row][16] = src[16];
+        } else {
+            keys_raw[row][col] = 0u;
+            if (col == 0) keys_raw[row][16] = 0u;
+        }
+    }
+    __syncthreads();
+
+    const int gi = (int) blockIdx.x * kKTile + tid;
+    if (gi >= n) return;
+    const int my_ridx = s_row_idx[tid];
+    if (my_ridx < 0) {
+        out[(long long) t * out_stride + gi] = -INFINITY;
+        return;
+    }
+    const uint32_t my_scales = keys_raw[tid][16];
+    float acc[32];
+#pragma unroll
+    for (int h = 0; h < 32; ++h) acc[h] = 0.0f;
+#pragma unroll 1
+    for (int b = 0; b < NB; ++b) {
+        int32_t k_i32[8];
+#pragma unroll
+        for (int w_idx = 0; w_idx < 4; ++w_idx) {
+            const uint32_t cw = keys_raw[tid][b * 4 + w_idx];
+            k_i32[w_idx * 2 + 0] = e2m1_prmt_x4(cw & 0xffffu);
+            k_i32[w_idx * 2 + 1] = e2m1_prmt_x4(cw >> 16);
+        }
+        const float ks = ue8m0_val((my_scales >> (8 * b)) & 0xffu) * 0.5f;
+#pragma unroll
+        for (int h = 0; h < 32; ++h) {
+            const int32_t* qp = qs_i32 + (h * NB + b) * 8;
+            int32_t dot = __dp4a(qp[0], k_i32[0], 0);
+            dot = __dp4a(qp[1], k_i32[1], dot);
+            dot = __dp4a(qp[2], k_i32[2], dot);
+            dot = __dp4a(qp[3], k_i32[3], dot);
+            dot = __dp4a(qp[4], k_i32[4], dot);
+            dot = __dp4a(qp[5], k_i32[5], dot);
+            dot = __dp4a(qp[6], k_i32[6], dot);
+            dot = __dp4a(qp[7], k_i32[7], dot);
+            acc[h] = fmaf((float) dot, q_sc[h * NB + b] * ks, acc[h]);
+        }
+    }
+    float s = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 32; ++h) s += fmaxf(acc[h], 0.0f) * ws[h];
+    out[(long long) t * out_stride + gi] = s;
+}
 #endif
 
 template <int HD, int KF>
@@ -4758,6 +4879,178 @@ __global__ void __launch_bounds__(1024) topk_share_kernel(const float* __restric
         *(volatile unsigned*) &slot->seq = seq;
     }
 }
+
+// (Wave 9C, #22, TLLX_LIVE_topk_fast=1) 16-SM 2-stage bit-exact topk_share:
+// Stage 1 runs 16 blocks x 256 threads (~4,040 logits/block instead of 64,640 on 1 SM), writing each chunk's exact
+// local top-k into 8 KB device scratch. Stage 2 merges the <= 1,024 candidates into slot, bit-identical to topk_share_kernel.
+constexpr int kTopkFastBlocks = 16;
+__global__ void __launch_bounds__(256) topk_share_p1_kernel(const float* __restrict__ row, int vn, int k,
+                                                            uint64_t* __restrict__ out) {
+    pdl_wait();
+    pdl_trigger();
+    const int nblk = (int) gridDim.x, bid = (int) blockIdx.x, tid = (int) threadIdx.x;
+    const int lo = (int) (((long long) bid * vn) / nblk), hi = (int) (((long long) (bid + 1) * vn) / nblk);
+    constexpr int kBins = 512, kCap = 512;
+    __shared__ unsigned int coarse[kBins], scan[256], ccand_u[kCap], hist[256], cand_u[kMkTopkMax];
+    __shared__ int ccand_i[kCap], cand_i[kMkTopkMax];
+    __shared__ unsigned int sh_prefix, sh_remaining, sh_ncand, sh_tie_base, sh_ncoarse;
+    __shared__ int sh_bin;
+
+    for (int b = tid; b < kBins; b += 256) coarse[b] = 0u;
+    if (tid == 0) { sh_ncoarse = 0u; sh_bin = 0; sh_tie_base = 0u; }
+    __syncthreads();
+    for (int v = lo + tid; v < hi; v += 256) atomicAdd(&coarse[mk_ordered(row[v]) >> 23], 1u);
+    __syncthreads();
+    {
+        const int b_hi = kBins - 1 - tid * 2;
+        unsigned int mine = coarse[b_hi] + coarse[b_hi - 1];
+        scan[tid] = mine;
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {
+            const unsigned int add = tid >= off ? scan[tid - off] : 0u;
+            __syncthreads();
+            scan[tid] += add;
+            __syncthreads();
+        }
+        unsigned int above = scan[tid] - mine;
+        if (above < (unsigned int) k && above + mine >= (unsigned int) k) {
+            if (above + coarse[b_hi] >= (unsigned int) k) {
+                sh_bin = b_hi;
+                sh_tie_base = above + coarse[b_hi];
+            } else {
+                sh_bin = b_hi - 1;
+                sh_tie_base = above + mine;
+            }
+        }
+        __syncthreads();
+    }
+    const int bin = sh_bin;
+    uint64_t* const dst = out + (size_t) bid * k;
+    if (sh_tie_base <= (unsigned int) kCap) {
+        for (int v = lo + tid; v < hi; v += 256) {
+            const unsigned int u = mk_ordered(row[v]);
+            if ((int) (u >> 23) >= bin) {
+                const unsigned int at = atomicAdd(&sh_ncoarse, 1u);
+                if (at < (unsigned int) kCap) { ccand_u[at] = u; ccand_i[at] = v; }
+            }
+        }
+        __syncthreads();
+        const int nc = (int) min(sh_ncoarse, (unsigned int) kCap);
+        for (int i = tid; i < nc; i += 256) {
+            const unsigned int ui = ccand_u[i];
+            const int ii = ccand_i[i];
+            int r = 0;
+            for (int j = 0; j < nc && r < k; ++j) {
+                const unsigned int uj = ccand_u[j];
+                r += uj > ui || (uj == ui && ccand_i[j] < ii);
+            }
+            if (r < k) dst[r] = ((uint64_t) ui << 32) | (uint32_t) ii;
+        }
+    } else {
+        if (tid == 0) { sh_prefix = 0u; sh_remaining = (unsigned int) k; sh_ncand = 0u; }
+        unsigned int mask = 0u;
+        for (int pass = 0; pass < 4; ++pass) {
+            const int shift = 24 - 8 * pass;
+            hist[tid] = 0u;
+            __syncthreads();
+            const unsigned int prefix = sh_prefix;
+            for (int v = lo + tid; v < hi; v += 256) {
+                const unsigned int u = mk_ordered(row[v]);
+                if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255u], 1u);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                unsigned int cum = 0u, rem = sh_remaining;
+                int d = 255;
+                for (; d > 0; --d) {
+                    if (cum + hist[d] >= rem) break;
+                    cum += hist[d];
+                }
+                sh_remaining = rem - cum;
+                sh_prefix = prefix | ((unsigned int) d << shift);
+            }
+            mask |= 255u << shift;
+            __syncthreads();
+        }
+        const unsigned int T = sh_prefix;
+        const unsigned int need = sh_remaining;
+        for (int v = lo + tid; v < hi; v += 256) {
+            const unsigned int u = mk_ordered(row[v]);
+            if (u > T) {
+                const unsigned int at = atomicAdd(&sh_ncand, 1u);
+                if (at < (unsigned int) kMkTopkMax) { cand_u[at] = u; cand_i[at] = v; }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) sh_tie_base = sh_ncand;
+        {
+            const int sub = (hi - lo + 255) / 256;
+            const int slo = lo + tid * sub, shi = min(hi, slo + sub);
+            unsigned int mine = 0u;
+            for (int v = slo; v < shi; ++v) mine += mk_ordered(row[v]) == T;
+            scan[tid] = mine;
+            __syncthreads();
+            for (int off = 1; off < 256; off <<= 1) {
+                const unsigned int add = tid >= off ? scan[tid - off] : 0u;
+                __syncthreads();
+                scan[tid] += add;
+                __syncthreads();
+            }
+            unsigned int rank = scan[tid] - mine;
+            for (int v = slo; v < shi && rank < need; ++v)
+                if (mk_ordered(row[v]) == T) {
+                    const unsigned int at = sh_tie_base + rank;
+                    if (at < (unsigned int) kMkTopkMax) { cand_u[at] = T; cand_i[at] = v; }
+                    ++rank;
+                }
+        }
+        __syncthreads();
+        if (tid < k) {
+            const unsigned int ui = cand_u[tid];
+            const int ii = cand_i[tid];
+            int r = 0;
+            for (int j = 0; j < k; ++j) {
+                const unsigned int uj = cand_u[j];
+                r += uj > ui || (uj == ui && cand_i[j] < ii);
+            }
+            dst[r] = ((uint64_t) ui << 32) | (uint32_t) ii;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) topk_share_p2_kernel(const uint64_t* __restrict__ in, const float* __restrict__ row,
+                                                            int n_tot, int v0, int k, MkTopkSlot* slot, unsigned seq) {
+    pdl_wait();
+    pdl_trigger();
+    const int tid = (int) threadIdx.x;
+    __shared__ unsigned int su[kTopkFastBlocks * kMkTopkMax];
+    __shared__ int si[kTopkFastBlocks * kMkTopkMax];
+    for (int i = tid; i < n_tot; i += 256) {
+        const uint64_t e = in[i];
+        su[i] = (unsigned int) (e >> 32);
+        si[i] = (int) (uint32_t) (e & 0xffffffffu);
+    }
+    __syncthreads();
+    for (int i = tid; i < n_tot; i += 256) {
+        const unsigned int ui = su[i];
+        const int ii = si[i];
+        int r = 0;
+        for (int j = 0; j < n_tot && r < k; ++j) {
+            const unsigned int uj = su[j];
+            r += uj > ui || (uj == ui && si[j] < ii);
+        }
+        if (r < k) {
+            slot->val[r] = row[ii];
+            slot->id[r] = v0 + ii;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        slot->count = k;
+        __threadfence_system();
+        *(volatile unsigned*) &slot->seq = seq;
+    }
+}
 // (TLLX_LIVE_mk_sample) merge nm <= 4 shards' top-k lists, run exact sample_draft epilogue, broadcast pick, load E[pick]
 __global__ void __launch_bounds__(256) markov_sample_pick_kernel(const MkTopkSlot* slots, int nm, unsigned seq,
                                                                  const MarkSampleParams p,
@@ -5598,6 +5891,91 @@ __global__ void set_flag_kernel(unsigned* flag, unsigned v) {
     *(volatile unsigned*) flag = v;
 }
 
+// (Wave 9B, #8, DS4_EG_TP2=1) 100% bit-exact TP=2 Engram gate exchange:
+// pack computes this rank's 2 scalar gates (identical reduction to engram_gate_kernel) and writes (2 gates + half V) to
+// host-mapped eg.buf[mi][slot]; apply waits for peer's flag, loads all 4 gates + full V (reading peer's half once per
+// token across all 4 streams), and applies hk[e] = hk[e] + gate * val[e], then signals eg.ack[mi][slot].
+__global__ void __launch_bounds__(1024) engram_gate_tp2_pack_kernel(
+    const float* __restrict__ h, const float* __restrict__ my_k, const float* __restrict__ my_v,
+    const float* __restrict__ w, int hc, int dim, float eps, EngramTp2 eg, int mi, unsigned seq, unsigned* cnt) {
+    pdl_wait();
+    const int b = (int) blockIdx.x, t = (int) blockIdx.y, half_d = dim >> 1;
+    const int slot = (int) (seq % (unsigned) eg.slots);
+    if (seq > (unsigned) eg.slots && threadIdx.x == 0)
+        wait_at_least(eg.ack[1 - mi] + (size_t) slot * 32, seq - (unsigned) eg.slots);
+    __syncthreads();
+    float* dst = eg.buf[mi] + (size_t) slot * eg.slot_stride + (size_t) t * eg.stride;
+    if (b < 2) {
+        const int k = mi * 2 + b;
+        const float* hk = h + ((size_t) t * hc + k) * dim;
+        const float* key = my_k + ((size_t) t * 2 + b) * dim;
+        const float* wk = w + (size_t) k * dim;
+        float sh = 0.0f, sk = 0.0f, sd = 0.0f;
+        for (int e = (int) threadIdx.x; e < dim; e += (int) blockDim.x) {
+            const float hv = hk[e], kv_ = key[e];
+            sh += hv * hv;
+            sk += kv_ * kv_;
+            sd += hv * wk[e] * kv_;
+        }
+        sh = block_sum(sh);
+        sk = block_sum(sk);
+        sd = block_sum(sd);
+        if (threadIdx.x == 0) {
+            const float rstd = rsqrtf(sh / (float) dim + eps) * rsqrtf(sk / (float) dim + eps);
+            const float dot = sd * rstd * rsqrtf((float) dim);
+            const float sq = copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot);
+            dst[b] = 1.0f / (1.0f + expf(-sq));
+        }
+    } else {
+        const float4* src4 = reinterpret_cast<const float4*>(my_v + (size_t) t * half_d);
+        float4* dst4 = reinterpret_cast<float4*>(dst + 4);
+        const int n4 = half_d >> 2;
+        for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) dst4[i] = src4[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x * gridDim.y - 1) {
+        *cnt = 0u;
+        __threadfence_system();
+        *(volatile unsigned*) (eg.flag[mi] + (size_t) slot * 32) = seq;
+    }
+}
+
+__global__ void __launch_bounds__(1024) engram_gate_tp2_apply_kernel(
+    float* __restrict__ h, const float* __restrict__ my_v, int hc, int dim, EngramTp2 eg, int mi, unsigned seq,
+    unsigned* ack_cnt) {
+    pdl_wait();
+    const int t = (int) blockIdx.x, half_d = dim >> 1;
+    const int slot = (int) (seq % (unsigned) eg.slots);
+    if (threadIdx.x == 0) wait_at_least(eg.flag[1 - mi] + (size_t) slot * 32, seq);
+    __syncthreads();
+    const float* my_src = eg.buf[mi] + (size_t) slot * eg.slot_stride + (size_t) t * eg.stride;
+    const float* peer_src = eg.buf[1 - mi] + (size_t) slot * eg.slot_stride + (size_t) t * eg.stride;
+    const float mg0 = ld_fresh(my_src + 0), mg1 = ld_fresh(my_src + 1);
+    const float pg0 = ld_fresh(peer_src + 0), pg1 = ld_fresh(peer_src + 1);
+    const float g0 = mi == 0 ? mg0 : pg0;
+    const float g1 = mi == 0 ? mg1 : pg1;
+    const float g2 = mi == 0 ? pg0 : mg0;
+    const float g3 = mi == 0 ? pg1 : mg1;
+    float* ht = h + (size_t) t * hc * dim;
+    const float* v_own = my_v + (size_t) t * half_d;
+    const float* v_peer = peer_src + 4;
+    for (int e = (int) threadIdx.x; e < dim; e += (int) blockDim.x) {
+        const bool mine = mi == 0 ? (e < half_d) : (e >= half_d);
+        const float val = mine ? v_own[e - mi * half_d] : ld_fresh(v_peer + (e - (1 - mi) * half_d));
+        ht[0 * dim + e] = ht[0 * dim + e] + g0 * val;
+        ht[1 * dim + e] = ht[1 * dim + e] + g1 * val;
+        ht[2 * dim + e] = ht[2 * dim + e] + g2 * val;
+        ht[3 * dim + e] = ht[3 * dim + e] + g3 * val;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(ack_cnt, 1u) == gridDim.x - 1) {
+        *ack_cnt = 0u;
+        __threadfence_system();
+        *(volatile unsigned*) (eg.ack[mi] + (size_t) slot * 32) = seq;
+    }
+}
+
 // three members or more: a reduce-scatter and an all-gather in one launch, a block a contiguous range of the row cut
 // in nm chunks.  The block puts its range of this member's partial out and flags it; once every member's flag of the
 // range is up it sums chunk mi of the range in member order (ar_sum_kernel's sums, bit for bit), puts that out and
@@ -5667,6 +6045,43 @@ __device__ __forceinline__ float4 sat4(float4 v) {   // (FP16's range: a partial
     return make_float4(fminf(fmaxf(v.x, -m), m), fminf(fmaxf(v.y, -m), m), fminf(fmaxf(v.z, -m), m), fminf(fmaxf(v.w, -m), m));
 }
 // cpu-test]
+// (Wave 9B, #12, TLLX_LIVE_dhand_f16=1) DSpark FP16 hand-off kernels (halves PCIe-x8 traffic for h and x; pre stays F32)
+__global__ void __launch_bounds__(kThreads) dhand_put_f16_kernel(
+    const float* __restrict__ src, uint16_t* __restrict__ dst_h16, int n4,
+    const float* __restrict__ pre_src, float* __restrict__ pre_dst, int n_pre,
+    unsigned* flag, unsigned seq, unsigned* cnt) {
+    pdl_wait();
+    pdl_trigger();
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    uint2* d2 = reinterpret_cast<uint2*>(dst_h16);
+    for (int q = (int) blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += (int) gridDim.x * blockDim.x)
+        d2[q] = to_h4(sat4(s4[q]));
+    if (pre_src != nullptr && pre_dst != nullptr && blockIdx.x == 0)
+        for (int i = (int) threadIdx.x; i < n_pre; i += (int) blockDim.x) pre_dst[i] = pre_src[i];
+    if (flag == nullptr) return;
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1) {
+        *cnt = 0u;
+        __threadfence_system();
+        *(volatile unsigned*) flag = seq;
+    }
+}
+__global__ void __launch_bounds__(kThreads) dhand_get_f16_kernel(
+    const uint16_t* __restrict__ src_h16, float* __restrict__ dst, int n4,
+    const float* __restrict__ pre_src, float* __restrict__ pre_dst, int n_pre,
+    const unsigned* flag, unsigned seq) {
+    pdl_wait();
+    if (threadIdx.x == 0) wait_at_least(flag, seq);
+    __syncthreads();
+    pdl_trigger();
+    const uint2* s2 = reinterpret_cast<const uint2*>(src_h16);
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    for (int q = (int) blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += (int) gridDim.x * blockDim.x)
+        d4[q] = from_h4(ld_fresh_v(s2 + q));
+    if (pre_src != nullptr && pre_dst != nullptr && blockIdx.x == 0)
+        for (int i = (int) threadIdx.x; i < n_pre; i += (int) blockDim.x) pre_dst[i] = ld_fresh(pre_src + i);
+}
 __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, float* rows, float* sums, size_t stride,
                                                           unsigned* bflags, int nm, int mi, int slot, int slots,
                                                           unsigned seq) {
@@ -6895,7 +7310,7 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
 // cpu-test]
 
 static std::atomic<int> g_index_v7{0};
-void index_v7_set(int mode) { g_index_v7.store(mode < 0 ? 0 : mode > 2 ? 2 : mode, std::memory_order_relaxed); }
+void index_v7_set(int mode) { g_index_v7.store(mode < 0 ? 0 : mode > 3 ? 3 : mode, std::memory_order_relaxed); }
 
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
@@ -6990,6 +7405,11 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #if !defined(MAYA_USE_HIP)
     const int iv7 = g_index_v7.load(std::memory_order_relaxed);
     if (iv7 > 0 && kfmt == kKvFp4p && heads == 32 && hd == 128 && T <= kWin) {
+        if (iv7 == 3) {
+            pdl_launch(index_score_dp4a_v7_3_kernel, dim3(cdiv(n, 128), T), 128, 0, s, q, w, (const uint8_t*) k, n,
+                       cand, cand_stride, blk, lim, out, out_stride);
+            return;
+        }
         if (iv7 == 2) {
             pdl_launch(index_score_dp4a_v7_kernel, dim3(cdiv(n, 128), T), 128, 0, s, q, w, (const uint8_t*) k, n,
                        cand, cand_stride, blk, lim, out, out_stride);
@@ -8051,7 +8471,14 @@ void markov_share_q8_multi(const MkMultiArgs& a, const uint8_t* Hq, int vn, int 
     pdl_launch(markov_share_q8_multi_kernel, cdiv(vn, kThreads / 32), kThreads, (size_t) a.na * R * sizeof(float), s, a,
                Hq, vn, R);
 }
-void topk_share(const float* row, int vn, int v0, int k, MkTopkSlot* slot, unsigned seq, cudaStream_t s) {
+void topk_share(const float* row, int vn, int v0, int k, MkTopkSlot* slot, unsigned seq, cudaStream_t s,
+                uint64_t* scratch) {
+    const int ke = std::min(std::min(k, kMkTopkMax), vn);
+    if (scratch != nullptr && ke > 0 && vn >= kTopkFastBlocks * ke) {
+        pdl_launch(topk_share_p1_kernel, kTopkFastBlocks, 256, 0, s, row, vn, ke, scratch);
+        pdl_launch(topk_share_p2_kernel, 1, 256, 0, s, scratch, row, kTopkFastBlocks * ke, v0, ke, slot, seq);
+        return;
+    }
     pdl_launch(topk_share_kernel, 1, 1024, 0, s, row, vn, v0, k, slot, seq);
 }
 void markov_sample_pick(const MkTopkSlot* slots, int nm, unsigned seq, const MarkSampleParams& p,
@@ -8089,6 +8516,18 @@ void engram_dequant(const uint8_t* rows, const uint8_t* scales, int n, int hd, f
 
 void engram_gate(float* h, const float* kv, const float* w, int hc, int dim, int T, float eps, cudaStream_t s) {
     pdl_launch(engram_gate_kernel, dim3(hc, T), 1024, 0, s, h, kv, w, hc, dim, eps);
+}
+void engram_gate_tp2(float* h, const float* my_k, const float* my_v, const float* w, int hc, int dim, int T, float eps,
+                     const EngramTp2& eg, int mi, unsigned seq, unsigned* cnt, cudaStream_t s) {
+    if (T <= 0) return;
+    graphs::Dyn dyn;
+    const int slot = (int) (seq % (unsigned) eg.slots);
+    pdl_launch(engram_gate_tp2_pack_kernel, dim3(3, T), 1024, 0, s, h, my_k, my_v, w, hc, dim, eps, eg, mi, seq,
+               cnt + slot);
+    win_submit(s);
+    pdl_launch(engram_gate_tp2_apply_kernel, dim3(T), 1024, 0, s, h, my_v, hc, dim, eg, mi, seq,
+               cnt + eg.slots + slot);
+    win_submit(s);
 }
 
 void gather_rows(const float* x, const Gather& g, int n, int cols, float* out, cudaStream_t s) {
@@ -8133,6 +8572,21 @@ void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s)
     const size_t total = xfer_units(x);
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
     pdl_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq);
+}
+void dhand_put_f16(const float* src, uint16_t* dst_h16, int n_f32, const float* pre_src, float* pre_dst, int n_pre,
+                   unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s) {
+    graphs::Dyn dyn;
+    const int n4 = n_f32 >> 2;
+    const int blocks = std::max(1, std::min(64, cdiv(n4, kThreads)));
+    pdl_launch(dhand_put_f16_kernel, blocks, kThreads, 0, s, src, dst_h16, n4, pre_src, pre_dst, n_pre, flag, seq, cnt);
+    win_submit(s);
+}
+void dhand_get_f16(const uint16_t* src_h16, float* dst, int n_f32, const float* pre_src, float* pre_dst, int n_pre,
+                   const unsigned* flag, unsigned seq, cudaStream_t s) {
+    graphs::Dyn dyn;
+    const int n4 = n_f32 >> 2;
+    const int blocks = std::max(1, std::min(64, cdiv(n4, kThreads)));
+    pdl_launch(dhand_get_f16_kernel, blocks, kThreads, 0, s, src_h16, dst, n4, pre_src, pre_dst, n_pre, flag, seq);
 }
 void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flags' sequences)

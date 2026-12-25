@@ -1021,17 +1021,17 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
     __half* Ph = (__half*) (sk_smem + kV7Fp16OffPh);
 
     __shared__ float qf[16], M_s[16], L_s[16], resc_s[16];
-    __shared__ __half e2m1_h[16];
+    __shared__ __half2 e2m1_pair[256];
     __shared__ int any_resc_s;
 
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int hb = g * kV2Heads;
-    // Wave 7: FP16 E2M1 LUT (16 values -> __hmul2 instead of FP32 unpack) + probe exact WMMA accumulator row mapping
-    // once in registers so O-rescaling executes in 32 register FMULs with ZERO SMEM round-trips and ZERO __syncwarp().
-    if (tid < 16) {
+    // Wave 9B (#58): 256-entry __half2 E2M1 pair LUT (1 KiB, 32 banks, 1 load/byte, 0 __halves2half2, bit-identical)
+    // + probe exact WMMA accumulator row mapping once in registers so O-rescaling executes in 32 register FMULs.
+    {
         static constexpr float e2m1_f[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
                                              -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
-        e2m1_h[tid] = __float2half_rn(e2m1_f[tid]);
+        e2m1_pair[tid] = __floats2half2_rn(e2m1_f[tid & 15], e2m1_f[tid >> 4]);
     }
     S_mat[tid] = (float) (tid >> 4);
 
@@ -1043,7 +1043,8 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
         for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
         for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
         const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
-        const float up = ldexpf(1.0f, 12 - e);
+        const int ex = max(-126, min(127, 12 - e));
+        const float up = __uint_as_float((uint32_t) (ex + 127) << 23);
         for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(qr[c] * up);
         if (lane == 0) {
             qf[hh] = scale / (up * kV7SkRowScale);
@@ -1138,7 +1139,7 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
                         for (int i = 0; i < 4; ++i) {
                             const uint32_t b = word >> (8 * i);
 #if !defined(DS4_CUDA_CPU)
-                            out8.h[i] = __hmul2(__halves2half2(e2m1_h[b & 15u], e2m1_h[(b >> 4) & 15u]), ksh);
+                            out8.h[i] = __hmul2(e2m1_pair[b & 0xffu], ksh);
 #else
                             out8.h[i] = __floats2half2_rn(e2m1_val14(b) * ks, e2m1_val14(b >> 4) * ks);
 #endif

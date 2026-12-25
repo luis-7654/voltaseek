@@ -418,6 +418,7 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
 }
 
 static std::atomic<int> g_iq_gu_pass{0};   // (Wave 9A, TLLX_LIVE_iq_gu_pass=0|1)
+static std::atomic<int> g_iq_ne2_cap{0};   // (Wave 9B, TLLX_LIVE_iq_ne2_cap=0|1: cap NE<=2 to keep kPreload & kRowsWarp=2)
 
 // the launch for a gate / up (GU) or down of a.tg / a.td; ne_max: a group's most entries.  false: a shape not covered
 template <bool GU, int T, int NE, int kPass = 1>
@@ -436,10 +437,11 @@ template <bool GU, int T>
 bool launch_planes_t(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (!(GU ? iqr::takes(true, a.n_ff, a.n_embd) : iqr::takes(false, a.n_embd, a.n_ff))) return false;
     const bool two = GU && g_iq_gu_pass.load(std::memory_order_relaxed) != 0;
+    const bool cap2 = g_iq_ne2_cap.load(std::memory_order_relaxed) != 0;
     if (ne_max <= 1) {
         if (two) launch_planes_ne<GU, T, 1, 2>(a, groups, s);
         else launch_planes_ne<GU, T, 1, 1>(a, groups, s);
-    } else if (ne_max <= 2) {
+    } else if (ne_max <= 2 || cap2) {
         if (two) launch_planes_ne<GU, T, 2, 2>(a, groups, s);
         else launch_planes_ne<GU, T, 2, 1>(a, groups, s);
     } else {

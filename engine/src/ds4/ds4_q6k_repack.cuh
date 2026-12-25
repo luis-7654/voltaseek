@@ -144,9 +144,9 @@ __device__ __forceinline__ void q6r_x(const MvJob& b, int c, int kb, int nsb, in
 __host__ __device__ constexpr int q6r_pow2(int n) { return n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : n <= 8 ? 8 : 16; }
 
 template <int NC, int R, bool TAIL, bool PLANES = false, bool STAGE = false, int STEP = 2>
-__global__ void __launch_bounds__(kThreads, (PLANES && NC <= 4) ? 4 : 2) q6r_kernel(const Jobs J) {
+__global__ void __launch_bounds__(kThreads, (STAGE && NC >= 9) ? 1 : (PLANES && NC <= 4) ? 4 : 2) q6r_kernel(const Jobs J) {
     static_assert(!PLANES || (R == 1 && !TAIL));
-    static_assert(!STAGE || (PLANES && NC >= 2 && NC <= 8));
+    static_assert(!STAGE || (PLANES && NC >= 2 && NC <= 12));
     pdl_wait();
     pdl_trigger();
     const MvJob& b = J.j[blockIdx.y];
@@ -158,9 +158,18 @@ __global__ void __launch_bounds__(kThreads, (PLANES && NC <= 4) ? 4 : 2) q6r_ker
     // Share all NC columns between the eight warps, including the
     // partial CTA at the end of a shorter job. Keep only one weight
     // chain per warp. A second chain cost 99 registers on sm_70.
+    // Static SMEM on sm_70 is capped at 48 KiB; NC=9..12 use dynamic SMEM (up to 67.5 KiB in 96 KiB MaxShared).
     constexpr int entries = STAGE ? q6r::stage_entries(NC) : 1;
-    __shared__ int4 xq[2 * entries];
-    __shared__ float scale[entries];
+    constexpr bool kDynSmem = STAGE && (entries * 36 > 48 * 1024);
+    __shared__ int4 xq_static[kDynSmem ? 1 : 2 * entries];
+    __shared__ float scale_static[kDynSmem ? 1 : entries];
+#if defined(DS4_CUDA_CPU)
+    unsigned char* const dyn_buf = kDynSmem ? cuda_cpu::smem() : nullptr;
+#else
+    extern __shared__ __align__(16) unsigned char dyn_buf[];
+#endif
+    int4* const xq = kDynSmem ? reinterpret_cast<int4*>(dyn_buf) : xq_static;
+    float* const scale = kDynSmem ? reinterpret_cast<float*>(dyn_buf + (size_t) 2 * entries * sizeof(int4)) : scale_static;
     if constexpr (STAGE) {
         const int n = NC * (b.k / 32);
         for (int i = threadIdx.x; i < 2 * n; i += kThreads) xq[i] = __ldg(reinterpret_cast<const int4*>(b.xq) + i);
@@ -279,9 +288,9 @@ __global__ void __launch_bounds__(128) q6r_qb8_kernel(const Jobs J) {
     const MvJob& b = J.j[0];
     const int row = blockIdx.x * 16 + (threadIdx.x >> 3), lane = threadIdx.x & 7;
     constexpr int K = 1280, G = 8;
-    // Stage all NC columns (NC * 40 entries) once per CTA into shared memory,
+    // Stage all NC columns (NC * 40 entries, <= 22.5 KiB at NC=16) once per CTA into shared memory,
     // then broadcast each operand to the 16 rows.
-    static_assert(!STAGE || (NC >= 2 && NC <= 8));
+    static_assert(!STAGE || (NC >= 2 && NC <= 16));
     constexpr int entries = STAGE ? NC * (K / 32) : 1;
     __shared__ int4 low[entries], high[entries];
     __shared__ float scale[entries];
@@ -559,14 +568,16 @@ template <int STEP>
 static bool q6r_mv_at(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool planes) {
     const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
     if (planes) {
+        const bool wide = q6r::wide_stage.load(std::memory_order_relaxed) != 0;
         const bool triplet = max_c == 3 && q6r::triplet.on() && q6r::can_triplet(J.j, nj);
-        const bool staged = (q6r::stage_all.on() && q6r::can_stage(J.j, nj, max_c)) || triplet;
+        const bool staged = (q6r::stage_all.on() && q6r::can_stage(J.j, nj, max_c, wide)) || triplet;
         if (STEP == 16 && q6r::qb8.on() && q6r::can_qb8(nj, J.j[0].k, max_n, max_c)) {
             const dim3 grid((unsigned) ((max_n + 15) / 16));
-            if (staged && max_c >= 2 && max_c <= 8) {
+            if ((staged || (wide && q6r::stage_all.on())) && max_c >= 2 && max_c <= (wide ? 16 : 8)) {
 #define QB8S_(N) case N: pdl_launch(q6r_qb8_kernel<N, true>, grid, 128, 0, s, J); break
                 switch (max_c) {
                     QB8S_(2); QB8S_(3); QB8S_(4); QB8S_(5); QB8S_(6); QB8S_(7); QB8S_(8);
+                    QB8S_(9); QB8S_(10); QB8S_(11); QB8S_(12); QB8S_(13); QB8S_(14); QB8S_(15); QB8S_(16);
                     default: break;
                 }
 #undef QB8S_
@@ -601,10 +612,18 @@ static bool q6r_mv_at(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t 
                 return true;
             }
         }
-        if (staged && max_c >= 2 && max_c <= 8) {
-#define Q6PS_(N) case N: iq_max_shared<q6r_kernel<N, 1, false, true, true, STEP>>(s); pdl_launch(q6r_kernel<N, 1, false, true, true, STEP>, g1, kThreads, 0, s, J); break
+        if (staged && max_c >= 2 && max_c <= (wide ? 12 : 8)) {
+#define Q6PS_(N)                                                                                                  \
+    case N: {                                                                                                     \
+        constexpr size_t kDyn = (size_t) q6r::stage_entries(N) * 36 > 48 * 1024 ? (size_t) q6r::stage_entries(N) * 36 : 0; \
+        if constexpr (kDyn > 0) iq_dyn_shared<q6r_kernel<N, 1, false, true, true, STEP>>(kDyn, s);                \
+        else iq_max_shared<q6r_kernel<N, 1, false, true, true, STEP>>(s);                                         \
+        pdl_launch(q6r_kernel<N, 1, false, true, true, STEP>, g1, kThreads, kDyn, s, J);                          \
+        break;                                                                                                    \
+    }
             switch (max_c) {
                 Q6PS_(2); Q6PS_(3); Q6PS_(4); Q6PS_(5); Q6PS_(6); Q6PS_(7); Q6PS_(8);
+                Q6PS_(9); Q6PS_(10); Q6PS_(11); Q6PS_(12);
                 default: break;
             }
 #undef Q6PS_
@@ -655,6 +674,137 @@ static bool q6r_mv_at(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t 
 #undef Q6R_
     return true;
 }
+// (Wave 9C, #13, TLLX_LIVE_q6r_wmma) Volta sm_70 FP16 Tensor Core WMMA m16n16k16 for Q6_K_R directly from F32 xf.
+// 128 threads (4 warps) = 64 output rows/CTA, 41.25 KiB SMEM (2 blocks/SM in 96 KiB MaxShared, 0 B spills).
+// Each warp's 32 lanes map to 4 rows x 8 sub-blocks (100% coalesced 128 B QA / 64 B QB HBM2 loads for all K),
+// unpacking Q6_K_R weights directly to FP16 SMEM and firing 16 back-to-back wmma::mma_sync per 256-value superblock.
+template <int STEP>
+__global__ void __launch_bounds__(128, 2) q6r_wmma_kernel(const Jobs J) {
+#if !defined(MAYA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    pdl_wait();
+    pdl_trigger();
+    const MvJob& b = J.j[blockIdx.y];
+    const int row0_blk = (int) blockIdx.x * 64;
+    if (row0_blk >= b.n) return;
+    constexpr int kLd = 264;
+    __shared__ __align__(16) __half sX[16 * kLd];
+    __shared__ __align__(16) __half sW[4 * 16 * kLd];
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int row0 = row0_blk + warp * 16;
+    const int nc = b.ncol, nb = b.k / 256, G = q6r::group_rows(b.k);
+    const size_t ld = b.ld;
+    for (int c = nc; c < 16; ++c)
+        for (int j = tid; j < 256; j += 128) sX[c * kLd + j] = __float2half_rn(0.0f);
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc;
+    nvcuda::wmma::fill_fragment(acc, 0.0f);
+    const int r_in_4 = lane >> 3, kb_loc = lane & 7;
+#pragma unroll 1
+    for (int bi = 0; bi < nb; ++bi) {
+        const int k0 = bi * 256;
+        for (int idx = tid; idx < nc * 256; idx += 128) {
+            const int c = idx >> 8, j = idx & 255;
+            const float xv = __ldg(b.xf + (size_t) c * b.xf_cs + (size_t) (k0 + j));
+            sX[c * kLd + j] = __float2half_rn(fminf(fmaxf(xv, -65504.0f), 65504.0f));
+        }
+        __syncthreads();
+        if (row0 < b.n) {
+            __half* const myW = sW + warp * 16 * kLd;
+            const int kb = bi * 8 + kb_loc;
+#pragma unroll
+            for (int rg = 0; rg < 4; ++rg) {
+                const int r_loc = rg * 4 + r_in_4;
+                const int r = min(row0 + r_loc, b.n - 1);
+                const int gi = r & (G - 1);
+                const auto o = q6r::row_off(b.k, G, gi, STEP);
+                const uint8_t* const base = b.w + (size_t) (r - gi) * ld;
+                const uint4 qa = q6r_ldcs4(reinterpret_cast<const uint4*>(base + o.qa) + kb);
+                const uint2 qb = q6r_ldcs2(reinterpret_cast<const uint2*>(base + o.qb) + kb);
+                const uint32_t sc = __ldg(reinterpret_cast<const unsigned short*>(base + o.sc + q6r::sc_lane(kb_loc, STEP)) +
+                                          kb * (STEP / 2));
+                const uint32_t db = __ldg(reinterpret_cast<const unsigned short*>(base + o.d) + bi * (STEP / 2));
+                uint32_t qw[8];
+                q6r::q6r_words(qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qw);
+                const float d4 = __fmul_rn(__half2float(__ushort_as_half((unsigned short) db)), 0.25f);
+                const float dl0 = __fmul_rn(d4, (float) (int) (int8_t) (sc & 0xffu));
+                const float dl1 = __fmul_rn(d4, (float) (int) (int8_t) (sc >> 8));
+                __half* const dst = myW + r_loc * kLd + kb_loc * 32;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const float dl = p < 2 ? dl0 : dl1;
+                    const uint32_t wlo = qw[2 * p], whi = qw[2 * p + 1];
+                    union {
+                        uint4 v;
+                        __half2 h[4];
+                    } out8;
+                    out8.h[0] = __floats2half2_rn(dl * (float) (int) (int8_t) (wlo & 0xffu),
+                                                  dl * (float) (int) (int8_t) ((wlo >> 8) & 0xffu));
+                    out8.h[1] = __floats2half2_rn(dl * (float) (int) (int8_t) ((wlo >> 16) & 0xffu),
+                                                  dl * (float) (int) (int8_t) (wlo >> 24));
+                    out8.h[2] = __floats2half2_rn(dl * (float) (int) (int8_t) (whi & 0xffu),
+                                                  dl * (float) (int) (int8_t) ((whi >> 8) & 0xffu));
+                    out8.h[3] = __floats2half2_rn(dl * (float) (int) (int8_t) ((whi >> 16) & 0xffu),
+                                                  dl * (float) (int) (int8_t) (whi >> 24));
+                    *reinterpret_cast<uint4*>(dst + p * 8) = out8.v;
+                }
+            }
+            __syncwarp();
+#pragma unroll 4
+            for (int kk = 0; kk < 256; kk += 16) {
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> fa;
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> fb;
+                nvcuda::wmma::load_matrix_sync(fa, myW + kk, kLd);
+                nvcuda::wmma::load_matrix_sync(fb, sX + kk, kLd);
+                nvcuda::wmma::mma_sync(acc, fa, fb, acc);
+            }
+        }
+        __syncthreads();
+    }
+    if (row0 < b.n) {
+        float* const out_s = reinterpret_cast<float*>(sW) + warp * 256;
+        nvcuda::wmma::store_matrix_sync(out_s, acc, 16, nvcuda::wmma::mem_row_major);
+        __syncwarp();
+        const int nr = min(16, b.n - row0);
+        for (int idx = lane; idx < nr * 16; idx += 32) {
+            const int r = idx >> 4, c = idx & 15;
+            if (c < nc)
+                b.y[c * b.ycs + row0 + r] = b.alpha * out_s[idx] + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+        }
+    }
+#else
+    (void) J;
+#endif
+}
+
+template <int STEP>
+static bool q6r_mv_wmma_at(const Jobs& J, int nj, int max_n, cudaStream_t s) {
+    const dim3 grid((unsigned) ((max_n + 63) / 64), (unsigned) nj);
+    iq_max_shared<q6r_wmma_kernel<STEP>>(s);
+    pdl_launch(q6r_wmma_kernel<STEP>, grid, 128, 0, s, J);
+    return true;
+}
+
+static bool q6r_mv_wmma(const Jobs& J, int nj, int max_n, cudaStream_t s) {
+    const auto by_block = [&](int i) { return q6r::d_apart(q6r::group_rows(J.j[i].k)) == 16; };
+    int blocks = 0;
+    for (int i = 0; i < nj; ++i) {
+        const auto& b = J.j[i];
+        if (((uintptr_t) b.w & 15) || b.k % 256 != 0 || b.ld != q6r::row_bytes(b.k) || b.ncol < 1 || b.ncol > 16 ||
+            b.xf == nullptr)
+            return false;
+        blocks += by_block(i);
+    }
+    if (blocks == 0) return q6r_mv_wmma_at<2>(J, nj, max_n, s);
+    if (blocks == nj) return q6r_mv_wmma_at<16>(J, nj, max_n, s);
+    Jobs of[2];
+    int n[2] = {0, 0}, mn[2] = {0, 0};
+    for (int i = 0; i < nj; ++i) {
+        const int g = by_block(i);
+        of[g].j[n[g]++] = J.j[i];
+        mn[g] = std::max(mn[g], J.j[i].n);
+    }
+    return q6r_mv_wmma_at<2>(of[0], n[0], mn[0], s) && q6r_mv_wmma_at<16>(of[1], n[1], mn[1], s);
+}
+
 // the repacked jobs (every job's w 16-byte aligned, rows whole groups from w: the loader's views)
 static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool planes = false) {
     const auto by_block = [&](int i) { return q6r::d_apart(q6r::group_rows(J.j[i].k)) == 16; };

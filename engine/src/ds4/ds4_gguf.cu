@@ -505,7 +505,8 @@ __device__ __forceinline__ int q8k_nearest(float fval) {   // ggml's nearest_int
 }
 template <bool Compact, int ActiveK = 8>
 __global__ void __launch_bounds__(256) q8k_quant_kernel(const float* __restrict__ x, size_t ldx, int k,
-                                                        int8_t* __restrict__ q, float* __restrict__ d) {
+                                                        int8_t* __restrict__ q, float* __restrict__ d,
+                                                        const unsigned long long* __restrict__ plan_ptr = nullptr) {
     pdl_wait();
     pdl_trigger();
     if constexpr (!Compact && ActiveK < 8) {
@@ -514,6 +515,7 @@ __global__ void __launch_bounds__(256) q8k_quant_kernel(const float* __restrict_
     __shared__ float s_am[8];
     __shared__ int s_at[8];
     const int r = Compact ? moe_skinny::slot(blockIdx.y) : (int) blockIdx.y;
+    if (plan_ptr != nullptr && plan_ptr[r] == 0ull) return;   // (Wave 9C, #41: skip CPU-lane misses, bit-exact)
     const int j = (int) threadIdx.x, lane = j & 31, w = j >> 5;
     const size_t at = (size_t) blockIdx.x * 256 + (size_t) j;
     const float v = x[(size_t) r * ldx + at];
@@ -548,7 +550,8 @@ __global__ void __launch_bounds__(256) q8k_quant_kernel(const float* __restrict_
     if (lane == 0) d[(size_t) r * (k / 32) + at / 32] = s_dv;
 }
 void q8k_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
-    pdl_launch(q8k_quant_kernel<false>, dim3((unsigned) (k / 256), (unsigned) rows), 256, 0, s, x, ldx, k, q, d);
+    pdl_launch(q8k_quant_kernel<false>, dim3((unsigned) (k / 256), (unsigned) rows), 256, 0, s, x, ldx, k, q, d,
+               (const unsigned long long*) nullptr);
 }
 // the low-bit experts' activations: Q8_K's rounding (the CPU lane's; DS4_IQ_Q8K=0: q8_1's, per 32)
 bool iq_q8k() {
@@ -2213,6 +2216,8 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
             b.ycs = q.y_cs;
             b.bias = q.bias;
             b.alpha = q.alpha;
+            b.xf = q.xf;
+            b.xf_cs = q.ncol > 1 ? q.xf_cs : (size_t) m.k;
             continue;
         }
         const int f = m.fmt == kFmtMXFP4 ? 1 : m.fmt == kFmtQ8_0 ? 2 : m.fmt == kFmtQ8_0R ? 3 : 0;
@@ -2258,29 +2263,37 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
             vec[f] = vec[f] && xa && (f != 0 || (m.k % 8 == 0 && b.ld % 8 == 0 && ((uintptr_t) b.w & 15u) == 0));
         }
     }
+    // (Wave 9C, #13, TLLX_LIVE_q6r_wmma) Volta FP16 Tensor Core WMMA directly from F32 activations: skips q8_quant completely!
+    bool use_wmma = false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    use_wmma = (nj[2] + nj[3] == 0) &&
+               q6r::can_wmma(q6r::wmma_mode.load(std::memory_order_relaxed), IJ, nij, iq::kQ6_KR);
+#endif
     // Decide once for both the producer and every consumer. A Q8_0 / Q8_0R job may
     // share an input with Q6_K_R, so it disqualifies the whole batch.
     bool planes = false;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-    planes = q6r::x_planes.on() && q6r::can_plane(QR.batch, nj[2] + nj[3], IJ, nij, iq::kQ6_KR);
+    planes = !use_wmma && q6r::x_planes.on() && q6r::can_plane(QR.batch, nj[2] + nj[3], IJ, nij, iq::kQ6_KR);
 #endif
     // At this point both the Q6_K_R layout and the solitary reader are
     // known. A disabled batch, different stride or other consumer keeps
-    // its original rounding. In particular HC's ordinary Q8 never aliases.
-    if (planes && QR.n == 1 && nij > 0 && pre && pre->qb_planes && pre->q && pre->d &&
-        QR.J.j[0].x == pre->x && QR.J.j[0].k == pre->k && QR.J.j[0].rows == pre->rows &&
-        (pre->rows == 1 || QR.J.j[0].ldx == (size_t) pre->k)) {
-        for (int k = 0; k < nij; ++k) {
-            if (IJ[k].xq == QR.J.j[0].q) {
-                IJ[k].xq = pre->q;
-                IJ[k].xd = pre->d;
+    // its original rounding. (Wave 9C, #39: also reuse non-planar PreQ8 for Q5_K shared experts!)
+    if (!use_wmma) {
+        if (QR.n == 1 && nij > 0 && pre && (planes == pre->qb_planes) && pre->q && pre->d &&
+            QR.J.j[0].x == pre->x && QR.J.j[0].k == pre->k && QR.J.j[0].rows == pre->rows &&
+            (pre->rows == 1 || QR.J.j[0].ldx == (size_t) pre->k)) {
+            for (int k = 0; k < nij; ++k) {
+                if (IJ[k].xq == QR.J.j[0].q) {
+                    IJ[k].xq = pre->q;
+                    IJ[k].xd = pre->d;
+                }
             }
+        } else {
+            QR.flush(s, planes);
         }
-    } else {
-        QR.flush(s, planes);
     }
     for (int f = 0; f < 4; ++f) mv_set(f, J[f], nj[f], max_n[f], max_c[f], vec[f], s);
-    if (nij > 0 && !(planes ? iq::mv_q6r_planes(IJ, nij, s) : iq::mv(IJ, nij, s))) {
+    if (nij > 0 && !(use_wmma ? iq::mv_q6r_wmma(IJ, nij, s) : planes ? iq::mv_q6r_planes(IJ, nij, s) : iq::mv(IJ, nij, s))) {
         fail("mv: a low-bit job not covered");
         return false;
     }
@@ -2478,10 +2491,10 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
     // (rows of picks not on the device: unused)
     if (compact)
         pdl_launch(q8k_quant_kernel<true>, dim3((unsigned) (a.n_ff / 256), (unsigned) (a.T * 6)), 256, 0, s,
-                   a.h, (size_t) a.n_ff, a.n_ff, sc->hq, sc->hd);
+                   a.h, (size_t) a.n_ff, a.n_ff, sc->hq, sc->hd, a.plan_ptr);
     else if (!mx_d && iq_q8k() && a.k == 6)
         pdl_launch(q8k_quant_kernel<false, 6>, dim3((unsigned) (a.n_ff / 256), (unsigned) (a.T * 8)), 256, 0, s,
-                   a.h, (size_t) a.n_ff, a.n_ff, sc->hq, sc->hd);
+                   a.h, (size_t) a.n_ff, a.n_ff, sc->hq, sc->hd, a.plan_ptr);
     else
         (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
     if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);

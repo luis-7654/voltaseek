@@ -191,6 +191,8 @@ bool planes_check(int dev, cudaStream_t s, std::string& err);
 bool q6r_v5_check(int dev, cudaStream_t s, std::string& err);
 /// (Wave 9A, TLLX_LIVE_iq_gu_pass=0|1) gate_up_planes_kernel rows passes per CTA (1: default, 2: halves 40 KiB SMEM table reloads)
 void iq_gu_pass_set(int value);
+/// (Wave 9B, TLLX_LIVE_iq_ne2_cap=0|1) cap ds4_iq_planes at NE<=2 so 2U/3U keep kPreload=true & kRowsWarp=2
+void iq_ne2_cap_set(int value);
 /// DS4_LIVE_TUNE: DS4_IQ_TC_RM (the prompt sets' tile rows, 1 / 2 / 4) and MAYA_IQ_MV_ROWS (the Q6_K / Q8_0 GEMVs'
 /// rows a warp, 1 / 2 / 4) between requests - 0: the start's (the environment's, else the device's default)
 void tc_rm_set(int value);
@@ -209,12 +211,16 @@ struct MvJob {
     const float* bias = nullptr;
     float alpha = 1.0f;
     int pad_ = 0;   // zero-initialized trailing padding (same MAYA_DS4_GRAPHS byte-for-byte audit contract as Args)
+    const float* xf = nullptr;   // (Wave 9C, #13) raw F32 activations for Q6_K_R FP16-WMMA (skips q8_quant)
+    size_t xf_cs = 0;
 };
-static_assert(sizeof(MvJob) == 80, "MvJob must have no implicit trailing padding bytes");
+static_assert(sizeof(MvJob) == 96, "MvJob must have no implicit trailing padding bytes");
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
 /// Same sums, Q6_K_R only. xq is [ncol][2][k/32][16] as written by the
 /// batched quantizer. Never pass these inputs to the regular mv fallback.
 bool mv_q6r_planes(const MvJob* jobs, int n, cudaStream_t s);
+/// (Wave 9C, #13, TLLX_LIVE_q6r_wmma) Volta FP16 Tensor Core WMMA GEMV for Q6_K_R directly from F32 activations xf.
+bool mv_q6r_wmma(const MvJob* jobs, int n, cudaStream_t s);
 /// H jobs alike but for their offsets, in one launch (a 3D matrix's heads): job h = b with w + h w_stride (bytes),
 /// xq + h xq_stride, xd + h xd_stride, y + h y_stride; each row's sums as mv's.  false: a type or size mv refuses.
 bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t xd_stride, size_t y_stride,

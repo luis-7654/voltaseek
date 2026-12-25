@@ -118,12 +118,13 @@ int q6_shape(const char* name, std::vector<Q6Job> jobs, int cols, std::mt19937& 
         default: q6_ref<16>(J, nj, max_n);
     }
     int runs = 0;
-    struct Set { const char* what; bool planes, qb8, triplet, stage; int v5; };
-    const Set sets[] = {{"plain", false, false, false, false, 0}, {"planes", true, false, false, false, 0},
-                        {"qb8", true, true, false, false, 0},     {"triplet", true, true, true, false, 0},
-                        {"stage", true, true, false, true, 0},    {"stage alone", true, false, false, true, 0},
-                        {"v5", true, true, false, false, 1},      {"v5 staged", true, true, false, true, 1},
-                        {"v5 wide", true, true, false, true, 2}};
+    struct Set { const char* what; bool planes, qb8, triplet, stage, wide; int v5; };
+    const Set sets[] = {{"plain", false, false, false, false, false, 0}, {"planes", true, false, false, false, false, 0},
+                        {"qb8", true, true, false, false, false, 0},     {"triplet", true, true, true, false, false, 0},
+                        {"stage", true, true, false, true, false, 0},    {"stage alone", true, false, false, true, false, 0},
+                        {"stage wide", true, true, false, true, true, 0},
+                        {"v5", true, true, false, false, false, 1},      {"v5 staged", true, true, false, true, false, 1},
+                        {"v5 wide", true, true, false, true, false, 2}};
     bool pairs_wide = cols >= 2 && cols <= 6;
     for (const Q6Job& q : jobs)
         pairs_wide = pairs_wide && q.k >= 1024 && q.k <= q6r::kTripletMaxK && q.k % 1024 == 0 &&
@@ -132,6 +133,7 @@ int q6_shape(const char* name, std::vector<Q6Job> jobs, int cols, std::mt19937& 
         q6r::qb8.live.store(s.qb8);
         q6r::triplet.live.store(s.triplet);
         q6r::stage_all.live.store(s.stage);
+        q6r::wide_stage.store(s.wide ? 1 : 0);
         q6r::v5.store(s.v5);
         fill(y1, true, s.planes);
         expect(q6r_mv(J, nj, max_n, cols, nullptr, s.planes), std::string(name) + ": refused, " + s.what);
@@ -146,6 +148,7 @@ int q6_shape(const char* name, std::vector<Q6Job> jobs, int cols, std::mt19937& 
                std::string(name) + " columns " + std::to_string(cols) + ": " + s.what + " ran another kernel");
         ++runs;
     }
+    q6r::wide_stage.store(0);
     if (cols <= 2) {   // the FP16 rows (whole groups)
         const int k = jobs[0].k, n = jobs[0].n, nsb = k / 32, threads = k % 1280 == 0 ? 160 : 128;
         const bool by_block = q6r::group_rows(k) == 8;
@@ -172,13 +175,69 @@ int q6_shape(const char* name, std::vector<Q6Job> jobs, int cols, std::mt19937& 
 void test_q6() {
     std::mt19937 rng(20261223);
     int runs = 0;
-    for (int cols = 1; cols <= 8; ++cols) {
+    for (int cols = 1; cols <= 12; ++cols) {
         runs += q6_shape("qa_kv", {{5120, 24}, {5120, 10}}, cols, rng);
         runs += q6_shape("qb", {{1280, 40}}, cols, rng);
-        runs += q6_shape("oa", {{4096, 9}, {4096, 8}, {4096, 8}, {4096, 8}}, cols, rng);
-        runs += q6_shape("engram", {{6144, 11}}, cols, rng);
-        runs += q6_shape("k768", {{768, 24}}, cols, rng);
-        runs += q6_shape("both kinds of rows", {{5120, 8}, {1280, 16}, {768, 8}}, cols, rng);
+        if (cols <= 8) {
+            runs += q6_shape("oa", {{4096, 9}, {4096, 8}, {4096, 8}, {4096, 8}}, cols, rng);
+            runs += q6_shape("engram", {{6144, 11}}, cols, rng);
+            runs += q6_shape("k768", {{768, 24}}, cols, rng);
+            runs += q6_shape("both kinds of rows", {{5120, 8}, {1280, 16}, {768, 8}}, cols, rng);
+        }
+    }
+    runs += q6_shape("qb_16", {{1280, 40}}, 16, rng);
+    // (Wave 9C, #13) Verify q6r_mv_wmma accuracy against Q6_K_R reference on K=1280, 4096, 5120, 6144 and NC=4, 6, 12
+    for (int nc : {4, 6, 12}) {
+        for (int k : {1280, 4096, 5120, 6144}) {
+            const int n = k == 1280 ? 32 : 24;
+            const size_t ld = q6r::row_bytes(k);
+            Bytes raw((size_t) n * ld), rep((size_t) n * ld);
+            for (size_t i = 0; i < (size_t) n * ld; ++i) raw.p()[i] = (uint8_t) rng();
+            for (size_t b = 208; b < (size_t) n * ld; b += 210) {
+                const uint16_t d = (uint16_t) ((rng() & 0x83ff) | 0x1c00 | (rng() & 3) << 10);
+                std::memcpy(raw.p() + b, &d, 2);
+            }
+            std::memcpy(rep.p(), raw.p(), (size_t) n * ld);
+            expect(q6r::repack_matrix(rep.p(), n, k), "wmma repack");
+            std::vector<float> xf((size_t) nc * k), y_wmma((size_t) nc * n, 0.0f), y_ref((size_t) nc * n, 0.0f), bias((size_t) n);
+            std::normal_distribution<float> Nd(0.0f, 0.5f);
+            for (float& v : xf) v = Nd(rng);
+            for (float& v : bias) v = Nd(rng);
+            // Reference: FP16 weight (same as q6r_f16_rows_kernel) * FP16 activation accumulated in FP32
+            std::vector<uint16_t> wf16((size_t) n * k);
+            pdl_launch(q6r::group_rows(k) == 8 ? q6r_f16_rows_kernel<16> : q6r_f16_rows_kernel<2>,
+                       dim3((unsigned) ((n * (k / 8) + 255) / 256)), kThreads, 0, nullptr, rep.p(), k, n, wf16.data(), k);
+            double max_rel = 0.0;
+            for (int c = 0; c < nc; ++c)
+                for (int r = 0; r < n; ++r) {
+                    double acc = 0.0, l1 = 0.0;
+                    for (int j = 0; j < k; ++j) {
+                        const float wv = __half2float(__ushort_as_half(wf16[(size_t) r * k + j]));
+                        const float xv = __half2float(__float2half_rn(xf[(size_t) c * k + j]));
+                        const double p = (double) wv * (double) xv;
+                        acc += p;
+                        l1 += std::fabs(p);
+                    }
+                    y_ref[(size_t) c * n + r] = 0.70710677f * (float) acc + bias[(size_t) r];
+                    (void) l1;
+                }
+            Jobs J{};
+            J.j[0].w = rep.p(); J.j[0].ld = ld; J.j[0].type = kQ6_KR; J.j[0].k = k; J.j[0].n = n; J.j[0].ncol = nc;
+            J.j[0].xf = xf.data(); J.j[0].xf_cs = (size_t) k; J.j[0].y = y_wmma.data(); J.j[0].ycs = (size_t) n;
+            J.j[0].bias = bias.data(); J.j[0].alpha = 0.70710677f;
+            expect(q6r_mv_wmma(J, 1, n, nullptr), "q6r_mv_wmma refused");
+            for (int c = 0; c < nc; ++c)
+                for (int r = 0; r < n; ++r) {
+                    double l1 = 1.0;
+                    for (int j = 0; j < k; ++j)
+                        l1 += std::fabs((double) __half2float(__ushort_as_half(wf16[(size_t) r * k + j])) *
+                                        (double) __half2float(__float2half_rn(xf[(size_t) c * k + j])));
+                    const size_t idx = (size_t) c * n + r;
+                    max_rel = std::max(max_rel, std::fabs((double) y_wmma[idx] - (double) y_ref[idx]) / l1);
+                }
+            expect(max_rel < 1e-6, "q6r_mv_wmma K=" + std::to_string(k) + " NC=" + std::to_string(nc) + " rel=" + std::to_string(max_rel));
+            ++runs;
+        }
     }
     std::string err;   // (the engine's own check before it takes the switch)
     expect(q6r_v5_twins(0, nullptr, err), "q6r_v5_twins");
@@ -285,16 +344,20 @@ int window_case(int E, int FF, int groups, int most, bool plan, std::mt19937& rn
     int runs = 0, real = 0;
     for (float v : h0) real += std::isfinite(v) && v != 7.0f && std::fabs(v) > 1e-6f;
     expect(real > (int) ent.size() * FF / 4, what + ": the reference is hardly a computation (" + std::to_string(real) + " values)");
-    for (int gp : {0, 1}) {
-        g_iq_gu_pass.store(gp, std::memory_order_relaxed);
-        for (int ne : {1, 2, 4, 10}) {
-            std::fill(h1.begin(), h1.end(), 7.0f), std::fill(y1.begin(), y1.end(), 7.0f);
-            expect(launch_planes<true>(b, groups, ne, nullptr) && launch_planes<false>(b, groups, ne, nullptr), what + ": refused");
-            expect(same(h0, h1), what + ": gate / up in planes (gp=" + std::to_string(gp) + "), passes of " + std::to_string(std::min(ne, 4)));
-            expect(same(y0, y1), what + ": down in planes, passes of " + std::to_string(std::min(ne, 4)));
-            runs += 2;
+    for (int cap2 : {0, 1}) {
+        g_iq_ne2_cap.store(cap2, std::memory_order_relaxed);
+        for (int gp : {0, 1}) {
+            g_iq_gu_pass.store(gp, std::memory_order_relaxed);
+            for (int ne : {1, 2, 4, 10}) {
+                std::fill(h1.begin(), h1.end(), 7.0f), std::fill(y1.begin(), y1.end(), 7.0f);
+                expect(launch_planes<true>(b, groups, ne, nullptr) && launch_planes<false>(b, groups, ne, nullptr), what + ": refused");
+                expect(same(h0, h1), what + ": gate / up in planes (gp=" + std::to_string(gp) + ", cap2=" + std::to_string(cap2) + "), passes of " + std::to_string(std::min(ne, 4)));
+                expect(same(y0, y1), what + ": down in planes (cap2=" + std::to_string(cap2) + "), passes of " + std::to_string(std::min(ne, 4)));
+                runs += 2;
+            }
         }
     }
+    g_iq_ne2_cap.store(0, std::memory_order_relaxed);
     g_iq_gu_pass.store(0, std::memory_order_relaxed);
     return runs;
 }
