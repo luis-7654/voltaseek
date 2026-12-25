@@ -2065,6 +2065,7 @@ struct Model::Impl {
     std::atomic<int64_t> eg_pf_rows_n{0}, eg_pf_hits_n{0}, eg_pf_reads_n{0}, eg_pf_wait_ns{0}, eg_pf_io_ns{0};
     uint16_t* h_emb = nullptr;        // the window's embedding rows
     std::vector<float> c_xh, c_xsb, c_acc, c_xhd, c_xsd, c_accd, c_yd;
+    static constexpr int kMaxNH = 4;               // (DS4_COPY_NUMA: up to a part per node of a 4-socket host)
     // (Wave 9B, #63, TLLX_LIVE_cpu_numa_fast=1) per-socket NUMA-local x_act & intermediate h scratch (<1.7 MB total)
     std::array<uint8_t*, kMaxNH> c_aq_n{};
     size_t c_aq_nb = 0;
@@ -4261,7 +4262,6 @@ struct Model::Impl {
     std::unique_ptr<copy_cache::Layer[]> copy_index;
     size_t refill_limit = 0;
 #endif
-    static constexpr int kMaxNH = 4;               // (DS4_COPY_NUMA: up to a part per node of a 4-socket host)
     std::vector<std::array<uint8_t*, kMaxNH>> ram_part;   // slot -> its parts
     std::vector<std::array<size_t, 4>> cp_lay;       // layer -> part offsets of gate, up, down rows; a part's bytes
     std::vector<int> copy_spare;                      // layer -> its spare slot (-1: none)
