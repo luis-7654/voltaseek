@@ -15,14 +15,15 @@ namespace ds4_lane_pipe {
 // Bit 2: KvSide (GPU 0 KV chain on st2).
 // Bit 4: PeerConsume (GPU 1 consumes CPU-lane answers in win_combine, off GPU 0's slower PCIe link).
 // Bit 8: AltConsume (even layers consume on GPU 0, odd layers on GPU 1).
-enum BalanceBits { PeerPublish = 1, KvSide = 2, PeerConsume = 4, AltConsume = 8 };
+// Bit 16: UnsplitPeer (Wave 10: also apply PeerPublish/PeerConsume/AltConsume on unsplit windows such as solo 6+0).
+enum BalanceBits { PeerPublish = 1, KvSide = 2, PeerConsume = 4, AltConsume = 8, UnsplitPeer = 16 };
 
 inline int balance_mode(const char* v) {
     if (!v || *v < '0' || *v > '9') return 0;
     int mode = 0;
     while (*v >= '0' && *v <= '9') {
         mode = mode * 10 + (*v++ - '0');
-        if (mode > 15) return 0;
+        if (mode > 31) return 0;
     }
     for (; *v; ++v)
         if (*v != ' ' && *v != '\t' && *v != '\r' && *v != '\n') return 0;
@@ -31,14 +32,16 @@ inline int balance_mode(const char* v) {
 
 // Both workers choose from the same layer metadata. Only the producer moves.
 inline bool publishes(int mode, bool split, int rank, unsigned seq, bool same_prior) {
-    return seq != 0 && rank == (split && (mode & PeerPublish) && same_prior ? 1 : 0);
+    const bool active = split || (mode & UnsplitPeer);
+    return seq != 0 && rank == (active && (mode & PeerPublish) && same_prior ? 1 : 0);
 }
 
 // Which TP2 rank waits for and adds the CPU-lane answer before the MoE all-reduce.
 inline bool consumes(int mode, bool split, int rank, int layer, unsigned seq) {
     if (seq == 0) return false;
-    if (split && (mode & AltConsume)) return rank == (layer & 1);
-    if (split && (mode & PeerConsume)) return rank == 1;
+    const bool active = split || (mode & UnsplitPeer);
+    if (active && (mode & AltConsume)) return rank == (layer & 1);
+    if (active && (mode & PeerConsume)) return rank == 1;
     return rank == 0;
 }
 

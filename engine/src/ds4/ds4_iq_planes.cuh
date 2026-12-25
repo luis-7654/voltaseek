@@ -273,8 +273,7 @@ __device__ __forceinline__ int sum_at(const int2* sums, int i, int kb, const Cod
 // registers left (down's 8 fit).  Rows a block: these; a down's four a warp in kDnPass passes, short beside the tables
 template <int NE> constexpr int kRowsWarp = NE <= 2 ? 2 : 1;
 template <int T, int NE> constexpr int kGuRows = Book<T>::kBlock / 32 * kRowsWarp<NE>;
-constexpr int kDnPass = 2;
-template <int T> constexpr int kDnRows = Book<T>::kBlock / 32 * 4 * kDnPass;
+template <int T, int kDnP = 2> constexpr int kDnRows = Book<T>::kBlock / 32 * 4 * kDnP;
 // passes of 1-2 entries load the next sub-block's weights before they decode this one's (Wave 7: also NE=2!)
 template <int NE> constexpr bool kPreload = NE <= 2;
 
@@ -350,7 +349,7 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
 }
 
 // grid (n_embd / kDnRows, groups)
-template <int T, int NE>
+template <int T, int NE, int kDnP = 2>
 __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_planes_kernel(const Args a) {
     pdl_wait();
     pdl_trigger();
@@ -373,8 +372,8 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
                 sums[i * kDnSubs + tid] = sums_of(reinterpret_cast<const int4*>(a.hq) + 2 * (x0[i] + tid));
         }
         __syncthreads();
-        for (int p = 0; p < kDnPass; ++p) {
-            const int row = (int) blockIdx.x * kDnRows<T> + p * (Book<T>::kBlock / 8) + (tid >> 5) * 4 + (lane32 >> 3);
+        for (int p = 0; p < kDnP; ++p) {
+            const int row = (int) blockIdx.x * kDnRows<T, kDnP> + p * (Book<T>::kBlock / 8) + (tid >> 5) * 4 + (lane32 >> 3);
             if (row >= a.n_embd) break;   // (a whole warp: n_embd a multiple of 16)
             const Lane<T, 32> at(row, lane, nsb >> 3);
             const uint8_t* const d = rows_at<T>(blob + a.tr[2], row, a.n_ff);
@@ -417,36 +416,54 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
     }
 }
 
-static std::atomic<int> g_iq_gu_pass{0};   // (Wave 9A, TLLX_LIVE_iq_gu_pass=0|1)
+static std::atomic<int> g_iq_gu_pass{0};   // (Wave 9A/10, TLLX_LIVE_iq_gu_pass=0|1|2 -> kPass 1|2|4)
+static std::atomic<int> g_iq_dn_pass{0};   // (Wave 10, TLLX_LIVE_iq_dn_pass=0|1 -> kDnP 2|4)
 static std::atomic<int> g_iq_ne2_cap{0};   // (Wave 9B, TLLX_LIVE_iq_ne2_cap=0|1: cap NE<=2 to keep kPreload & kRowsWarp=2)
 
 // the launch for a gate / up (GU) or down of a.tg / a.td; ne_max: a group's most entries.  false: a shape not covered
 template <bool GU, int T, int NE, int kPass = 1>
 void launch_planes_ne(const Args& a, int groups, cudaStream_t s) {
-    constexpr int R = GU ? kGuRows<T, NE> * kPass : kDnRows<T>, TH = Book<T>::kBlock;
+    constexpr int R = GU ? kGuRows<T, NE> * kPass : kDnRows<T, kPass>, TH = Book<T>::kBlock;
     const dim3 grid((unsigned) (((GU ? a.n_ff : a.n_embd) + R - 1) / R), (unsigned) groups);
     if constexpr (GU) {
         if constexpr (Book<T>::kWords * 4 > 24 * 1024) iq_max_shared<gate_up_planes_kernel<T, NE, kPass>>(s);
         pdl_launch(gate_up_planes_kernel<T, NE, kPass>, grid, TH, 0, s, a);
     } else {
-        if constexpr (Book<T>::kWords * 4 > 24 * 1024) iq_max_shared<down_planes_kernel<T, NE>>(s);
-        pdl_launch(down_planes_kernel<T, NE>, grid, TH, 0, s, a);
+        if constexpr (Book<T>::kWords * 4 > 24 * 1024) iq_max_shared<down_planes_kernel<T, NE, kPass>>(s);
+        pdl_launch(down_planes_kernel<T, NE, kPass>, grid, TH, 0, s, a);
     }
 }
 template <bool GU, int T>
 bool launch_planes_t(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (!(GU ? iqr::takes(true, a.n_ff, a.n_embd) : iqr::takes(false, a.n_embd, a.n_ff))) return false;
-    const bool two = GU && g_iq_gu_pass.load(std::memory_order_relaxed) != 0;
     const bool cap2 = g_iq_ne2_cap.load(std::memory_order_relaxed) != 0;
-    if (ne_max <= 1) {
-        if (two) launch_planes_ne<GU, T, 1, 2>(a, groups, s);
-        else launch_planes_ne<GU, T, 1, 1>(a, groups, s);
-    } else if (ne_max <= 2 || cap2) {
-        if (two) launch_planes_ne<GU, T, 2, 2>(a, groups, s);
-        else launch_planes_ne<GU, T, 2, 1>(a, groups, s);
+    if constexpr (GU) {
+        const int gp = g_iq_gu_pass.load(std::memory_order_relaxed);
+        if (ne_max <= 1) {
+            if (gp >= 2) launch_planes_ne<true, T, 1, 4>(a, groups, s);
+            else if (gp == 1) launch_planes_ne<true, T, 1, 2>(a, groups, s);
+            else launch_planes_ne<true, T, 1, 1>(a, groups, s);
+        } else if (ne_max <= 2 || cap2) {
+            if (gp >= 2) launch_planes_ne<true, T, 2, 4>(a, groups, s);
+            else if (gp == 1) launch_planes_ne<true, T, 2, 2>(a, groups, s);
+            else launch_planes_ne<true, T, 2, 1>(a, groups, s);
+        } else {
+            if (gp >= 2) launch_planes_ne<true, T, 4, 4>(a, groups, s);
+            else if (gp == 1) launch_planes_ne<true, T, 4, 2>(a, groups, s);
+            else launch_planes_ne<true, T, 4, 1>(a, groups, s);
+        }
     } else {
-        if (two) launch_planes_ne<GU, T, 4, 2>(a, groups, s);
-        else launch_planes_ne<GU, T, 4, 1>(a, groups, s);
+        const bool dn4 = g_iq_dn_pass.load(std::memory_order_relaxed) != 0;
+        if (ne_max <= 1) {
+            if (dn4) launch_planes_ne<false, T, 1, 4>(a, groups, s);
+            else launch_planes_ne<false, T, 1, 2>(a, groups, s);
+        } else if (ne_max <= 2 || cap2) {
+            if (dn4) launch_planes_ne<false, T, 2, 4>(a, groups, s);
+            else launch_planes_ne<false, T, 2, 2>(a, groups, s);
+        } else {
+            if (dn4) launch_planes_ne<false, T, 4, 4>(a, groups, s);
+            else launch_planes_ne<false, T, 4, 2>(a, groups, s);
+        }
     }
     return true;
 }

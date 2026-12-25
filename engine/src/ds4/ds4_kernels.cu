@@ -1470,20 +1470,33 @@ __device__ __forceinline__ float gate_row(const TW* __restrict__ w, const float4
     }
     return warp_sum(acc);
 }
+__device__ __forceinline__ uint2 x_to_h4(float4 v) {
+    constexpr float m = 65504.0f;
+    const __half2 lo = __floats2half2_rn(fminf(fmaxf(v.x, -m), m), fminf(fmaxf(v.y, -m), m));
+    const __half2 hi = __floats2half2_rn(fminf(fmaxf(v.z, -m), m), fminf(fmaxf(v.w, -m), m));
+    uint2 u;
+    u.x = *reinterpret_cast<const unsigned*>(&lo);
+    u.y = *reinterpret_cast<const unsigned*>(&hi);
+    return u;
+}
 __device__ __forceinline__ void x_copy_block(const float* __restrict__ x, int k, int t, float* xdst, size_t xpitch,
-                                             int chunk) {
+                                             int chunk, int x_fp16 = 0) {
     const int i = chunk * kThreads + (int) threadIdx.x;
-    if (i < k / 4) ((float4*) (xdst + (size_t) t * xpitch))[i] = ((const float4*) (x + (size_t) t * k))[i];
+    if (i < k / 4) {
+        const float4 v = ((const float4*) (x + (size_t) t * k))[i];
+        if (x_fp16) ((uint2*) (xdst + (size_t) t * xpitch))[i] = x_to_h4(v);
+        else ((float4*) (xdst + (size_t) t * xpitch))[i] = v;
+    }
 }
 template <typename TW>
 __global__ void __launch_bounds__(kThreads) gemv_f32_kernel(const TW* __restrict__ W, const float* __restrict__ x,
                                                             int n, int k, float* __restrict__ y, int ldy,
-                                                            float* xdst = nullptr, size_t xpitch = 0) {
+                                                            float* xdst = nullptr, size_t xpitch = 0, int x_fp16 = 0) {
     pdl_wait();
     pdl_trigger();
     const int b0 = (n + kThreads / 32 - 1) / (kThreads / 32);
     if (xdst != nullptr && (int) blockIdx.x >= b0) {
-        x_copy_block(x, k, (int) blockIdx.y, xdst, xpitch, (int) blockIdx.x - b0);
+        x_copy_block(x, k, (int) blockIdx.y, xdst, xpitch, (int) blockIdx.x - b0, x_fp16);
         return;
     }
     const int row = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
@@ -1503,10 +1516,10 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_pair_kernel(const TW* __res
                                                                  float* __restrict__ y0, const TW* __restrict__ W1,
                                                                  int n1, float* __restrict__ y1,
                                                                  const float* __restrict__ x, int k,
-                                                                 float* xdst = nullptr, size_t xpitch = 0) {
+                                                                 float* xdst = nullptr, size_t xpitch = 0, int x_fp16 = 0) {
     const int b0 = (n0 + kThreads / 32 - 1) / (kThreads / 32);
     if (xdst != nullptr && (int) blockIdx.x >= b0 + (n1 + kThreads / 32 - 1) / (kThreads / 32)) {
-        x_copy_block(x, k, 0, xdst, xpitch, (int) blockIdx.x - b0 - (n1 + kThreads / 32 - 1) / (kThreads / 32));
+        x_copy_block(x, k, 0, xdst, xpitch, (int) blockIdx.x - b0 - (n1 + kThreads / 32 - 1) / (kThreads / 32), x_fp16);
         return;
     }
     const bool second = (int) blockIdx.x >= b0;
@@ -1527,10 +1540,10 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_pair_tok_kernel(const TW* _
                                                                      float* __restrict__ y0, const TW* __restrict__ W1,
                                                                      int n1, float* __restrict__ y1,
                                                                      const float* __restrict__ x, int k, int ldy,
-                                                                     float* xdst = nullptr, size_t xpitch = 0) {
+                                                                     float* xdst = nullptr, size_t xpitch = 0, int x_fp16 = 0) {
     const int b0 = (n0 + kThreads / 32 - 1) / (kThreads / 32);
     if (xdst != nullptr && (int) blockIdx.x >= b0 + (n1 + kThreads / 32 - 1) / (kThreads / 32)) {
-        x_copy_block(x, k, (int) blockIdx.y, xdst, xpitch, (int) blockIdx.x - b0 - (n1 + kThreads / 32 - 1) / (kThreads / 32));
+        x_copy_block(x, k, (int) blockIdx.y, xdst, xpitch, (int) blockIdx.x - b0 - (n1 + kThreads / 32 - 1) / (kThreads / 32), x_fp16);
         return;
     }
     const bool second = (int) blockIdx.x >= b0;
@@ -1550,14 +1563,14 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_pair_tok_kernel(const TW* _
 template <typename TW, int NT>
 __global__ void __launch_bounds__(kThreads) gemv_f32_nt_kernel(const TW* __restrict__ W, const float* __restrict__ x,
                                                                int n, int k, int T, float* __restrict__ y, int ldy,
-                                                               float* xdst = nullptr, size_t xpitch = 0) {
+                                                               float* xdst = nullptr, size_t xpitch = 0, int x_fp16 = 0) {
     pdl_wait();
     pdl_trigger();
     const int b0 = (n + kThreads / 32 - 1) / (kThreads / 32);
     const int t0 = (int) blockIdx.y * NT, nt = min(NT, T - t0);
     if (xdst != nullptr && (int) blockIdx.x >= b0) {
         const int bi = (int) blockIdx.x - b0;
-        for (int t = 0; t < nt; ++t) x_copy_block(x, k, t0 + t, xdst, xpitch, bi);
+        for (int t = 0; t < nt; ++t) x_copy_block(x, k, t0 + t, xdst, xpitch, bi, x_fp16);
         return;
     }
     const int row = (int) blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
@@ -1605,13 +1618,13 @@ template <typename TW, int NT>
 __global__ void __launch_bounds__(kThreads) gemv_f32_pair_nt_kernel(
     const TW* __restrict__ W0, int n0, float* __restrict__ y0, const TW* __restrict__ W1, int n1,
     float* __restrict__ y1, const float* __restrict__ x, int k, int T, int ldy, float* xdst = nullptr,
-    size_t xpitch = 0) {
+    size_t xpitch = 0, int x_fp16 = 0) {
     const int b0 = (n0 + kThreads / 32 - 1) / (kThreads / 32);
     const int b1 = (n1 + kThreads / 32 - 1) / (kThreads / 32);
     const int t0 = (int) blockIdx.y * NT, nt = min(NT, T - t0);
     if (xdst != nullptr && (int) blockIdx.x >= b0 + b1) {
         const int bi = (int) blockIdx.x - b0 - b1;
-        for (int t = 0; t < nt; ++t) x_copy_block(x, k, t0 + t, xdst, xpitch, bi);
+        for (int t = 0; t < nt; ++t) x_copy_block(x, k, t0 + t, xdst, xpitch, bi, x_fp16);
         return;
     }
     const bool second = (int) blockIdx.x >= b0;
@@ -5357,7 +5370,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                                                             unsigned long long* plan_ptr, Req* req,
                                                             const float* __restrict__ bias_vl, unsigned vl,
                                                             int* cpu_any, float rs_w, int rs_k,
-                                                            unsigned* count, float prior, int x_vec) {
+                                                            unsigned* count, float prior, int x_vec, int x_fp16 = 0) {
     pdl_wait();
     pdl_trigger();
     __shared__ float sc[1024], bs[1024];
@@ -5427,7 +5440,12 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     // 20 KB over PCIe, where most windows have none
     __syncthreads();
     if (req != nullptr && on_cpu) {
-        if (x_vec && (dim & 3) == 0 && ((uintptr_t) req->x[t] & 15u) == 0 && ((uintptr_t) x & 15u) == 0) {
+        if (x_fp16 && (dim & 3) == 0 && ((uintptr_t) req->x[t] & 15u) == 0 && ((uintptr_t) x & 15u) == 0) {
+            const int d4 = dim >> 2;
+            const float4* xs = (const float4*) (x + (size_t) t * dim);
+            uint2* xd = (uint2*) req->x[t];
+            for (int i = threadIdx.x; i < d4; i += blockDim.x) xd[i] = x_to_h4(xs[i]);
+        } else if (x_vec && (dim & 3) == 0 && ((uintptr_t) req->x[t] & 15u) == 0 && ((uintptr_t) x & 15u) == 0) {
             const int d4 = dim >> 2;
             const float4* xs = (const float4*) (x + (size_t) t * dim);
             float4* xd = (float4*) req->x[t];
@@ -5498,6 +5516,7 @@ __device__ __forceinline__ void route_pair_arrive(const RoutePair& a) {
     __threadfence_system();
     a.req->na[0] = a.na0;
     a.req->na[1] = a.na1;
+    a.req->x_fmt = a.x_fp16;
     a.req->T = a.T;
     __threadfence_system();
     *(volatile unsigned*) &a.req->seq = a.seq;
@@ -5591,7 +5610,12 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
         }
         __syncthreads();
         if (a.req != nullptr && on_cpu && a.x_sent == 0) {
-            if (a.x_vec && (a.dim & 3) == 0 && ((uintptr_t) a.req->x[t] & 15u) == 0 && ((uintptr_t) a.x & 15u) == 0) {
+            if (a.x_fp16 && (a.dim & 3) == 0 && ((uintptr_t) a.req->x[t] & 15u) == 0 && ((uintptr_t) a.x & 15u) == 0) {
+                const int d4 = a.dim >> 2;
+                const float4* xs = (const float4*) (a.x + (size_t) t * a.dim);
+                uint2* xd = (uint2*) a.req->x[t];
+                for (int i = threadIdx.x; i < d4; i += blockDim.x) xd[i] = x_to_h4(xs[i]);
+            } else if (a.x_vec && (a.dim & 3) == 0 && ((uintptr_t) a.req->x[t] & 15u) == 0 && ((uintptr_t) a.x & 15u) == 0) {
                 const int d4 = a.dim >> 2;
                 const float4* xs = (const float4*) (a.x + (size_t) t * a.dim);
                 float4* xd = (float4*) a.req->x[t];
@@ -5664,12 +5688,13 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
 }
 
 __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, Resp* resp, int* cpu_any,
-                               const unsigned* host_done) {
+                               const unsigned* host_done, int x_fmt = 0) {
     pdl_wait();
     pdl_trigger();
     __threadfence_system();
     req->na[0] = na0;
     req->na[1] = na1;
+    req->x_fmt = x_fmt;
     req->T = T;
     __threadfence_system();
     *(volatile unsigned*) &req->seq = seq;
@@ -6753,9 +6778,11 @@ void set_resident_skip(float w, int k) {
 
 namespace {
 std::atomic<bool> g_route_vec{false};
+std::atomic<bool> g_route_pub_fp16{false};
 }  // namespace
 
 void route_vec_set(bool on) { g_route_vec.store(on, std::memory_order_relaxed); }
+void route_pub_fp16_set(bool on) { g_route_pub_fp16.store(on, std::memory_order_relaxed); }
 
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
@@ -6767,9 +6794,10 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
     if (resp == nullptr) cpu_any = nullptr;
     const ResidentSkip rs = resident_skip();
     const int x_vec = g_route_vec.load(std::memory_order_relaxed) ? 1 : 0;
+    const int x_fp16 = g_route_pub_fp16.load(std::memory_order_relaxed) && (dim & 3) == 0 ? 1 : 0;
     pdl_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
-               vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, prior > 0.0f ? prior : 0.0f, x_vec);
-    if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done);
+               vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, prior > 0.0f ? prior : 0.0f, x_vec, x_fp16);
+    if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done, x_fp16);
 }
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: req - the mailbox's ring slot)
@@ -6792,6 +6820,7 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
     }();
     b.warp_topk = warp_env;
     b.x_vec = g_route_vec.load(std::memory_order_relaxed) ? 1 : 0;
+    b.x_fp16 = g_route_pub_fp16.load(std::memory_order_relaxed) && (b.dim & 3) == 0 ? 1 : 0;
     static const int pub_env = [] {   // DS4_PUB_FOLD=1 (opt-in): route_pair's last block publishes, no publish launch
         const char* e = std::getenv("DS4_PUB_FOLD");
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
@@ -6801,7 +6830,7 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
     if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
     raw_launch(publish_kernel, 1, 1, 0, s, a.req, a.T, a.seq, a.na0, a.na1, (Resp*) nullptr, (int*) nullptr,
-               (const unsigned*) nullptr);
+               (const unsigned*) nullptr, b.x_fp16);
     return cudaGetLastError() == cudaSuccess;
 }
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s) {
@@ -6827,9 +6856,10 @@ __global__ void add_part_rows_kernel(float* out, int n4, const float* part, size
     __syncthreads();
     if (on == 0) return;
     float4* o = reinterpret_cast<float4*>(out) + (size_t) t * n4;
-    const float4* p = reinterpret_cast<const float4*>(part + (size_t) t * stride);
+    const float* pr = part + (size_t) t * stride;
     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
-        const float4 a = o[q], b = p[q];
+        const float4 a = o[q];
+        const float4 b = on == 2 ? from_h4(reinterpret_cast<const uint2*>(pr)[q]) : reinterpret_cast<const float4*>(pr)[q];
         o[q] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
     }
 }
@@ -6845,11 +6875,11 @@ __global__ void late_post_kernel(float* out, int n4, const float* part, size_t s
     if (threadIdx.x == 0) on = flag[t];
     __syncthreads();
     float4* o = reinterpret_cast<float4*>(out) + (size_t) t * n4;
-    const float4* p = reinterpret_cast<const float4*>(part + (size_t) t * stride);
+    const float* pr = part + (size_t) t * stride;
     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
         float4 v = o[q];
         if (on != 0) {
-            const float4 b = p[q];
+            const float4 b = on == 2 ? from_h4(reinterpret_cast<const uint2*>(pr)[q]) : reinterpret_cast<const float4*>(pr)[q];
             v = make_float4(__fadd_rn(v.x, b.x), __fadd_rn(v.y, b.y), __fadd_rn(v.z, b.z), __fadd_rn(v.w, b.w));
             o[q] = v;
         }
@@ -7157,26 +7187,27 @@ static bool gemv_f32_pair_t(const TW* W0, int n0, float* y0, const TW* W1, int n
     const bool xc = xdst != nullptr && ((uintptr_t) xdst & 15u) == 0 && xpitch % 4 == 0 && ((uintptr_t) x & 15u) == 0 &&
                     (T == 1 || rows_env == 0 || rows_env == 2 || rows_env == 3);
     const int bx = xc ? (int) cdiv(k / 4, kThreads) : 0;
+    const int xfp = xc && g_route_pub_fp16.load(std::memory_order_relaxed) ? 1 : 0;
     if (x_copied != nullptr) *x_copied = xc;
     if (T == 1)
         raw_launch(gemv_f32_pair_kernel<TW>, b0 + b1 + bx, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k,
-                   xc ? xdst : nullptr, xpitch);
+                   xc ? xdst : nullptr, xpitch, xfp);
     else if (rows_env == 3) {
         const int nt = T <= 8 ? T : 8;
         const dim3 grid(b0 + b1 + bx, cdiv(T, nt));
         float* xd = xc ? xdst : nullptr;
         switch (nt) {
-        case 2: raw_launch(gemv_f32_pair_nt_kernel<TW, 2>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch); break;
-        case 3: raw_launch(gemv_f32_pair_nt_kernel<TW, 3>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch); break;
-        case 4: raw_launch(gemv_f32_pair_nt_kernel<TW, 4>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch); break;
-        case 5: raw_launch(gemv_f32_pair_nt_kernel<TW, 5>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch); break;
-        case 6: raw_launch(gemv_f32_pair_nt_kernel<TW, 6>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch); break;
-        case 7: raw_launch(gemv_f32_pair_nt_kernel<TW, 7>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch); break;
-        default: raw_launch(gemv_f32_pair_nt_kernel<TW, 8>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch); break;
+        case 2: raw_launch(gemv_f32_pair_nt_kernel<TW, 2>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch, xfp); break;
+        case 3: raw_launch(gemv_f32_pair_nt_kernel<TW, 3>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch, xfp); break;
+        case 4: raw_launch(gemv_f32_pair_nt_kernel<TW, 4>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch, xfp); break;
+        case 5: raw_launch(gemv_f32_pair_nt_kernel<TW, 5>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch, xfp); break;
+        case 6: raw_launch(gemv_f32_pair_nt_kernel<TW, 6>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch, xfp); break;
+        case 7: raw_launch(gemv_f32_pair_nt_kernel<TW, 7>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch, xfp); break;
+        default: raw_launch(gemv_f32_pair_nt_kernel<TW, 8>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch, xfp); break;
         }
     } else if (rows_env == 0 || rows_env == 2)   // (DS4_ROUTER_ROWS 2 / 0: T <= kWin here)
         raw_launch(gemv_f32_pair_tok_kernel<TW>, dim3(b0 + b1 + bx, T), kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k,
-                   ldy, xc ? xdst : nullptr, xpitch);
+                   ldy, xc ? xdst : nullptr, xpitch, xfp);
     else   // (=1, a window's rows)
         raw_launch(gemv_f32_pair_rows_kernel<TW>, dim3(b0 + b1, cdiv(T, kGemvT)), kThreads, 0, s, W0, n0, y0, W1, n1,
                    y1, x, k, T, ldy);
@@ -7192,24 +7223,25 @@ static void gemv_f32_t(const TW* W, const float* x, int n, int k, int T, float* 
     const bool xc = xdst != nullptr && k >= 4 && k % 4 == 0 && ((uintptr_t) xdst & 15u) == 0 && xpitch % 4 == 0 &&
                     ((uintptr_t) x & 15u) == 0 && (T == 1 || (T <= kWin && (rows_env == 0 || rows_env == 2 || rows_env == 3)));
     const int bx = xc ? (int) cdiv(k / 4, kThreads) : 0;
+    const int xfp = xc && g_route_pub_fp16.load(std::memory_order_relaxed) ? 1 : 0;
     if (x_copied != nullptr) *x_copied = xc;
     float* xd = xc ? xdst : nullptr;
     if (T >= 2 && T <= kWin && rows_env == 3) {
         const int nt = T <= 8 ? T : 8;
         const dim3 grid(cdiv(n, kThreads / 32) + bx, cdiv(T, nt));
         switch (nt) {
-        case 2: pdl_launch(gemv_f32_nt_kernel<TW, 2>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
-        case 3: pdl_launch(gemv_f32_nt_kernel<TW, 3>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
-        case 4: pdl_launch(gemv_f32_nt_kernel<TW, 4>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
-        case 5: pdl_launch(gemv_f32_nt_kernel<TW, 5>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
-        case 6: pdl_launch(gemv_f32_nt_kernel<TW, 6>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
-        case 7: pdl_launch(gemv_f32_nt_kernel<TW, 7>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
-        default: pdl_launch(gemv_f32_nt_kernel<TW, 8>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch); break;
+        case 2: pdl_launch(gemv_f32_nt_kernel<TW, 2>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
+        case 3: pdl_launch(gemv_f32_nt_kernel<TW, 3>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
+        case 4: pdl_launch(gemv_f32_nt_kernel<TW, 4>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
+        case 5: pdl_launch(gemv_f32_nt_kernel<TW, 5>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
+        case 6: pdl_launch(gemv_f32_nt_kernel<TW, 6>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
+        case 7: pdl_launch(gemv_f32_nt_kernel<TW, 7>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
+        default: pdl_launch(gemv_f32_nt_kernel<TW, 8>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
         }
         return;
     }
     if (T == 1 || (T > 0 && (rows_env == 0 || (rows_env == 2 && T <= kWin))))
-        pdl_launch(gemv_f32_kernel<TW>, dim3(cdiv(n, kThreads / 32) + bx, T), kThreads, 0, s, W, x, n, k, y, ldy, xd, xpitch);
+        pdl_launch(gemv_f32_kernel<TW>, dim3(cdiv(n, kThreads / 32) + bx, T), kThreads, 0, s, W, x, n, k, y, ldy, xd, xpitch, xfp);
     else if (T > 1)
         pdl_launch(gemv_f32_rows_kernel<TW>, dim3(cdiv(n, kThreads / 32), cdiv(T, kGemvT)), kThreads, 0, s, W, x, n, k,
                    T, y, ldy);
@@ -7674,20 +7706,28 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
     const uint16_t* wbase = win + (size_t) w0 * d;
     const int* sl = sel + (size_t) t * sel_stride;
     const size_t crow = kv_row_bytes(kKvFp4, d);
-    {   // head `warp`'s query: to a largest value of ~2^12, as FP16 high + low
-        const float* qr = q + ((size_t) t * heads + hb + warp) * d;
-        float a = 0.0f;
-        for (int c = lane; c < d; c += 32) a = fmaxf(a, fabsf(qr[c]));
-        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-        const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
-        const float up = ldexpf(1.0f, 12 - e);
-        for (int c = lane; c < d; c += 32) {
-            const float v = qr[c] * up;
-            const __half hi = __float2half_rn(v);
-            Qh[warp * kV7LdQ + c] = hi;
-            if constexpr (!kSinglePass) Ql[warp * kV7LdQ + c] = __float2half_rn(v - __half2float(hi));
+    {   // head `warp`'s query: to a largest value of ~2^12, as FP16 high + low (guarded for heads % 8 == 0, e.g. 40:24)
+        if (hb + warp < heads) {
+            const float* qr = q + ((size_t) t * heads + hb + warp) * d;
+            float a = 0.0f;
+            for (int c = lane; c < d; c += 32) a = fmaxf(a, fabsf(qr[c]));
+            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+            const float up = ldexpf(1.0f, 12 - e);
+            for (int c = lane; c < d; c += 32) {
+                const float v = qr[c] * up;
+                const __half hi = __float2half_rn(v);
+                Qh[warp * kV7LdQ + c] = hi;
+                if constexpr (!kSinglePass) Ql[warp * kV7LdQ + c] = __float2half_rn(v - __half2float(hi));
+            }
+            if (lane == 0) qf[warp] = scale / (up * kV7RowScale);   // (S as computed -> the scaled score)
+        } else {
+            for (int c = lane; c < d; c += 32) {
+                Qh[warp * kV7LdQ + c] = __float2half_rn(0.0f);
+                if constexpr (!kSinglePass) Ql[warp * kV7LdQ + c] = __float2half_rn(0.0f);
+            }
+            if (lane == 0) qf[warp] = 0.0f;
         }
-        if (lane == 0) qf[warp] = scale / (up * kV7RowScale);   // (S as computed -> the scaled score)
     }
     // row j's values [v0, v0 + N): fetched into registers (in flight while the tensor cores work), then as FP16 times
     // 2^-4 into shared memory; zeros past the rows.  N 16 (phase 1) or 32 (phase 3)
@@ -7815,7 +7855,7 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
             s += pv[i];
         }
         for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-        if (lane == 0) den_s[warp] = s + expf(sink[hb + warp] - m);
+        if (lane == 0) den_s[warp] = hb + warp < heads ? s + expf(sink[hb + warp] - m) : 1.0f;
     }
     __syncthreads();
 #pragma unroll
@@ -7873,7 +7913,7 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
     __syncthreads();
     for (int i = tid; i < 16 * d; i += kV7Threads) {
         const int h = i / d, c = i % d;
-        out[((size_t) t * heads + hb + h) * d + c] = Os[i] / (kV7RowScale * kV7PScale) / den_s[h];
+        if (hb + h < heads) out[((size_t) t * heads + hb + h) * d + c] = Os[i] / (kV7RowScale * kV7PScale) / den_s[h];
     }
 #else
     __trap();
@@ -8074,7 +8114,7 @@ static void v2_prep(cudaStream_t s, int mode = 1) {
 // the splits sparse_attn's v2 path takes for these queries (0: it does not take them) and where their partials go
 static int v2_plan(int T, int heads, const AttnScratch* scr, bool& own) {
     own = false;
-    if (heads < 1 || heads % kV2Heads != 0 || T < 1 || T > kWin || scr == nullptr || scr->rows == nullptr) return 0;
+    if (heads < 1 || heads % 8 != 0 || T < 1 || T > kWin || scr == nullptr || scr->rows == nullptr) return 0;
     const size_t floats = (size_t) scr->max_t * (size_t) scr->cap * 512 / 2;   // (its BF16 rows' bytes as floats)
     own = v2_fixed_splits() > 0 && scr->v2 != nullptr;   // (its own partials: room for the fixed count at kWin)
     return v2_splits(T, heads, own ? scr->v2_floats : floats, v2_blocks(), v2_fixed_splits());
@@ -8085,7 +8125,7 @@ static void v2_ring_launch(const float* q, const RingWin& rw, const AttnCkv& c, 
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: rw - the ring's row the window starts at)
     const int mode = g_sparse_v2_mode.load(std::memory_order_relaxed);
     v2_prep<2>(s, mode);
-    const dim3 grid(S, heads / kV2Heads, T);
+    const dim3 grid(S, (heads + kV2Heads - 1) / kV2Heads, T);
     if (mode == 5)
         pdl_launch(sparse_v8_fp16_ring_kernel, grid, kV7Fp16Threads, kV7Fp16Smem, s, q, rw, c, sel, sel_stride, a, heads, S,
                    scale, part);
@@ -8112,7 +8152,7 @@ bool sparse_v2_takes(int T, int heads, const AttnScratch* scr) {
 bool sparse_v2_rows_takes(int T, int heads, const AttnScratch& scr) {
 #if !defined(MAYA_USE_HIP)
     const int S = v2_fixed_splits();
-    return heads >= 1 && heads % kV2Heads == 0 && T >= 1 && T <= kWin && scr.v2 != nullptr && S > 0 &&
+    return heads >= 1 && heads % 8 == 0 && T >= 1 && T <= kWin && scr.v2 != nullptr && S > 0 &&
            v2_splits(T, heads, scr.v2_floats, v2_blocks(), S) == S;
 #else
     return false;
@@ -8127,7 +8167,7 @@ bool sparse_v2_rows_takes(int T, int heads, const AttnScratch& scr) {
 static bool v2_launch(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
                       cudaStream_t s, const AttnScratch* scr, const Finish* fin, bool* fin_done, const RingWin* rw) {
-    if (a.gen != 0 || heads < 1 || heads % kV2Heads != 0 || T < 1 || T > kWin || scr == nullptr || scr->rows == nullptr)
+    if (a.gen != 0 || heads < 1 || heads % 8 != 0 || T < 1 || T > kWin || scr == nullptr || scr->rows == nullptr)
         return false;
     const int fixed = v2_fixed_splits();
     bool own = false;
@@ -8141,7 +8181,7 @@ static bool v2_launch(const float* q, const uint16_t* win, const void* ckv, cons
     if (S < 1) return false;
     const int mode = g_sparse_v2_mode.load(std::memory_order_relaxed);
     float* part = own ? scr->v2 : (float*) scr->rows;
-    const dim3 grid(S, heads / kV2Heads, T);
+    const dim3 grid(S, (heads + kV2Heads - 1) / kV2Heads, T);
     if (rw != nullptr) {
         AttnCkv c;
         for (int t = 0; t < T; ++t) c.ckv[t] = ckv;
@@ -8216,15 +8256,16 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
             return;
         }
 #if !defined(MAYA_USE_HIP)
-        if (a.gen && a.kcap + a.win <= kV7Max && heads % 16 == 0 && attn_v7_now()) {
+        if (a.gen && a.kcap + a.win <= kV7Max && heads % 8 == 0 && attn_v7_now()) {
+            const dim3 v7grid((heads + 15) / 16, T);
             if (g_pp_sparse_fp16.load(std::memory_order_relaxed))
-                pdl_launch(sparse_attn_v7_kernel<true, true>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
+                pdl_launch(sparse_attn_v7_kernel<true, true>, v7grid, kV7Threads, kV7Smem, s, q, win,
                            (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
             else if (g_v7_wsync.load(std::memory_order_relaxed))
-                pdl_launch(sparse_attn_v7_kernel<true, false>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
+                pdl_launch(sparse_attn_v7_kernel<true, false>, v7grid, kV7Threads, kV7Smem, s, q, win,
                            (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
             else
-                pdl_launch(sparse_attn_v7_kernel<false, false>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
+                pdl_launch(sparse_attn_v7_kernel<false, false>, v7grid, kV7Threads, kV7Smem, s, q, win,
                            (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
             return;
         }
@@ -8293,21 +8334,22 @@ bool sparse_attn_v2_rows(const float* q, const uint16_t* win, const AttnCkv& c, 
     const int S = v2_fixed_splits();
     const int mode = g_sparse_v2_mode.load(std::memory_order_relaxed);
     if (rw == nullptr) v2_prep<1>(s, mode);
+    const int gN = (heads + kV2Heads - 1) / kV2Heads;
     if (rw != nullptr) v2_ring_launch(q, *rw, c, sel, sel_stride, a, heads, T, S, scale, scr.v2, s);
     else if (mode == 5)
-        pdl_launch(sparse_v8_fp16_rows_kernel, dim3(S, heads / kV2Heads, T), kV7Fp16Threads, kV7Fp16Smem, s, q, win, c,
+        pdl_launch(sparse_v8_fp16_rows_kernel, dim3(S, gN, T), kV7Fp16Threads, kV7Fp16Smem, s, q, win, c,
                    sel, sel_stride, a, heads, S, scale, scr.v2);
     else if (mode == 4)
-        pdl_launch(sparse_v7_fp16_rows_kernel, dim3(S, heads / kV2Heads, T), kV7Fp16Threads, kV7Fp16Smem, s, q, win, c,
+        pdl_launch(sparse_v7_fp16_rows_kernel, dim3(S, gN, T), kV7Fp16Threads, kV7Fp16Smem, s, q, win, c,
                    sel, sel_stride, a, heads, S, scale, scr.v2);
     else if (mode == 3)
-        pdl_launch(sparse_v7_splitk_rows_kernel, dim3(S, heads / kV2Heads, T), kV7SkThreads, kV7SkSmem, s, q, win, c,
+        pdl_launch(sparse_v7_splitk_rows_kernel, dim3(S, gN, T), kV7SkThreads, kV7SkSmem, s, q, win, c,
                    sel, sel_stride, a, heads, S, scale, scr.v2);
     else if (mode == 2)
-        pdl_launch(sparse_v2_256_rows_kernel, dim3(S, heads / kV2Heads, T), kV2_256_Threads, 0, s, q, win, c, sel,
+        pdl_launch(sparse_v2_256_rows_kernel, dim3(S, gN, T), kV2_256_Threads, 0, s, q, win, c, sel,
                    sel_stride, a, heads, S, scale, scr.v2);
     else
-        pdl_launch(sparse_v2_rows_kernel, dim3(S, heads / kV2Heads, T), kV2Threads, 0, s, q, win, c, sel, sel_stride,
+        pdl_launch(sparse_v2_rows_kernel, dim3(S, gN, T), kV2Threads, 0, s, q, win, c, sel, sel_stride,
                    a, heads, S, scale, scr.v2);
     pdl_launch(sparse_v2_combine_kernel<false>, dim3(heads, T), kThreads, 0, s, (const float*) scr.v2, a, sink,
                heads, S, out, Finish());

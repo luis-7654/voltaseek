@@ -1243,9 +1243,16 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
                : (pm >> i) & 1  ? a.cpu_picks[(size_t) e * a.cpu_pick_stride + r]
                                 : 0.0f;
     }
+    float cp_val = 0.0f;
+    const float* cp_ptr = nullptr;
+    if (s_cf == 2) {
+        cp_val = __half2float(reinterpret_cast<const __half*>(a.cpu_part + (size_t) t * a.cpu_stride)[r]);
+        cp_ptr = &cp_val;
+    } else if (s_cf) {
+        cp_ptr = a.cpu_part + (size_t) t * a.cpu_stride + r;
+    }
     a.out[(size_t) t * a.out_stride + r] =
-        combine(a.plan_w + t * 8, p, a.k,
-                s_cf ? a.cpu_part + (size_t) t * a.cpu_stride + r : nullptr,
+        combine(a.plan_w + t * 8, p, a.k, cp_ptr,
                 a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f);
 }
 
@@ -1281,7 +1288,16 @@ __global__ void __launch_bounds__(128) mx_combine_vec_kernel(const CombArgs a) {
         m2 = __fmaf_rn(wi, pv.z, m2);
         m3 = __fmaf_rn(wi, pv.w, m3);
     }
-    if (s_cf) {
+    if (s_cf == 2) {
+        // (Wave 10, TLLX_LIVE_combine_fp16=1) half-precision CPU->GPU1 wire: 8-byte uint2 instead of 16-byte float4
+        const uint2 hv = ((const uint2*) (a.cpu_part + (size_t) t * a.cpu_stride))[q];
+        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
+        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
+        m0 = __fadd_rn(m0, lo.x);
+        m1 = __fadd_rn(m1, lo.y);
+        m2 = __fadd_rn(m2, hi.x);
+        m3 = __fadd_rn(m3, hi.y);
+    } else if (s_cf) {
         const float4 cv = ((const float4*) (a.cpu_part + (size_t) t * a.cpu_stride))[q];
         m0 = __fadd_rn(m0, cv.x);
         m1 = __fadd_rn(m1, cv.y);

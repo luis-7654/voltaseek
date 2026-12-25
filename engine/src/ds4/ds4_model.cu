@@ -2005,6 +2005,39 @@ struct Model::Impl {
         const std::vector<int>& w = pats[(size_t) il % pats.size()];
         return (int) w.size() == nm ? &w : nullptr;
     }
+    // (Wave 10) DS4_HEAD_SHARES=w0,w1[:w0,w1...][/...]: asymmetric attention head & o_groups shares on TP groups
+    // (e.g. 5,3 = 40:24 heads = 5:3 o_groups, or 3,1 = 48:16 heads = 6:2 o_groups; 100% bit-exact linear head split)
+    static const std::vector<std::vector<std::vector<int>>>& head_shares() {
+        static const std::vector<std::vector<std::vector<int>>> s = [] {
+            std::vector<std::vector<std::vector<int>>> r;
+            const char* e = ds4_env("DS4_HEAD_SHARES");
+            if (e == nullptr || *e == 0 || std::strcmp(e, "off") == 0) return r;
+            std::stringstream gs(e);
+            std::string grp;
+            while (std::getline(gs, grp, '/')) {
+                std::vector<std::vector<int>> pats;
+                std::stringstream ps(grp);
+                std::string pat;
+                while (std::getline(ps, pat, ':')) {
+                    std::vector<int> w;
+                    std::stringstream ws(pat);
+                    std::string v;
+                    while (std::getline(ws, v, ',')) w.push_back(std::atoi(v.c_str()));
+                    pats.push_back(std::move(w));
+                }
+                r.push_back(std::move(pats));
+            }
+            return r;
+        }();
+        return s;
+    }
+    static const std::vector<int>* head_share(int grp, int nm, int il) {
+        const auto& s = head_shares();
+        if (grp < 0 || (size_t) grp >= s.size() || s[(size_t) grp].empty()) return nullptr;
+        const auto& pats = s[(size_t) grp];
+        const std::vector<int>& w = pats[(size_t) il % pats.size()];
+        return (int) w.size() == nm ? &w : nullptr;
+    }
     // RAM left to the rest (the system, the page cache's churn): 8 GiB, or DS4_RAM_MARGIN_GB=<GiB> (0 to 4096; read once,
     // logged once; an unreadable value keeps the 8)
     static uint64_t ram_margin() {
@@ -3050,8 +3083,11 @@ struct Model::Impl {
     bool live_hc_msn_ok = false;
     bool live_hc_msn_wide_ok = false;
     bool live_hc_msn_batch_ok = false;
-    int iq_gu_pass_live = 0;              // (Wave 9A, TLLX_LIVE_iq_gu_pass=0|1: kGuPass=2 halves 40 KiB SMEM table reloads)
+    int iq_gu_pass_live = 0;              // (Wave 9A/10, TLLX_LIVE_iq_gu_pass=0|1|2: kGuPass=1|2|4)
+    int iq_dn_pass_live = 0;              // (Wave 10, TLLX_LIVE_iq_dn_pass=0|1: kDnPass=2|4 halves 40 KiB SMEM reloads)
     int iq_ne2_cap_live = 0;              // (Wave 9B, #56, TLLX_LIVE_iq_ne2_cap=0|1: cap planes NE<=2 for 2U/3U kPreload+2rows/warp)
+    std::atomic<bool> combine_fp16{false};// (Wave 10, TLLX_LIVE_combine_fp16=0|1: FP16 wire on CPU->GPU1 rp.part)
+    bool pub_fp16_live = false;           // (Wave 10, TLLX_LIVE_pub_fp16=0|1: FP16 wire on GPU1->CPU req->x)
     int q6r_wide_live = 0;                // (Wave 9B, #65, TLLX_LIVE_q6r_wide=0|1: Q6_K_R staging for NC=4..6 K=6144, NC=7..12 K=5120, QB8 NC=9..16)
     int q6r_wmma_live = 0;                // (Wave 9C, #13, TLLX_LIVE_q6r_wmma=0|1|2|3: Volta FP16 Tensor Core WMMA for Q6_K_R)
     bool verify_nosync_live = false;      // (Wave 9C, #49, TLLX_LIVE_verify_nosync=0|1: eliminate double sync between head_share and verify)
@@ -3289,8 +3325,11 @@ struct Model::Impl {
         int q4x_gate_new = -1;                                      // (TLLX_LIVE_q4x_nt_gate=0|1; -1: MAYA_DS4_Q4X_NT_GATE, 1)
         bool direct_ring_new = false;                               // (TLLX_LIVE_direct_ring)
         int ar2_one_new = 0;                                        // (TLLX_LIVE_ar2_one=0..4)
-        int iq_gu_pass_new = 0;                                     // (Wave 9A, TLLX_LIVE_iq_gu_pass=0|1)
+        int iq_gu_pass_new = 0;                                     // (Wave 9A/10, TLLX_LIVE_iq_gu_pass=0|1|2)
+        int iq_dn_pass_new = 0;                                     // (Wave 10, TLLX_LIVE_iq_dn_pass=0|1)
         int iq_ne2_cap_new = 0;                                     // (Wave 9B, TLLX_LIVE_iq_ne2_cap=0|1)
+        bool combine_fp16_new = false;                              // (Wave 10, TLLX_LIVE_combine_fp16=0|1)
+        bool pub_fp16_new = false;                                  // (Wave 10, TLLX_LIVE_pub_fp16=0|1)
         int q6r_wide_new = 0;                                       // (Wave 9B, TLLX_LIVE_q6r_wide=0|1)
         int q6r_wmma_new = 0;                                       // (Wave 9C, TLLX_LIVE_q6r_wmma=0|1|2|3)
         bool verify_nosync_new = false;                             // (Wave 9C, TLLX_LIVE_verify_nosync=0|1)
@@ -3514,20 +3553,23 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_launch_free") == 0) launch_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_read_spin") == 0) read_spin_new = std::max(0, std::min(20000, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_combine_vec") == 0) combine_vec_new = v[0] == '1';
-            else if (std::strcmp(k, "TLLX_LIVE_eg_early") == 0) eg_early_new = std::max(0, std::min(2, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_eg_early") == 0) eg_early_new = std::max(0, std::min(3, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_resp_inline_dma") == 0) resp_inline_dma_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_route_solo_fuse") == 0) route_solo_fuse_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_mk_sample") == 0) mk_sample_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_mk_dp4a") == 0) mk_dp4a_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_draft_lazy_tp") == 0) draft_lazy_tp_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_hc_msn") == 0) hc_msn_new = std::max(0, std::min(3, std::atoi(v)));
-            else if (std::strcmp(k, "TLLX_LIVE_iq_gu_pass") == 0) iq_gu_pass_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_iq_gu_pass") == 0) iq_gu_pass_new = std::max(0, std::min(2, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_iq_dn_pass") == 0) iq_dn_pass_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_iq_ne2_cap") == 0) iq_ne2_cap_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_combine_fp16") == 0) combine_fp16_new = std::atoi(v) != 0;
+            else if (std::strcmp(k, "TLLX_LIVE_pub_fp16") == 0) pub_fp16_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_q6r_wide") == 0) q6r_wide_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_q6r_wmma") == 0) q6r_wmma_new = std::max(0, std::min(3, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_verify_nosync") == 0) verify_nosync_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_topk_fast") == 0) topk_fast_new = std::atoi(v) != 0;
-            else if (std::strcmp(k, "TLLX_LIVE_pipe_min_t") == 0) pipe_min_t_new = std::max(-1, std::min(17, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_pipe_min_t") == 0) pipe_min_t_new = std::max(-2, std::min(17, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_cpu_numa_fast") == 0) cpu_numa_fast_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_dhand_f16") == 0) dhand_f16_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_kv_pack") == 0) kv_pack_new = std::atoi(v) != 0;
@@ -3828,10 +3870,21 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: TLLX_LIVE_iq_gu_pass=%d\n", iq_gu_pass_new);
         iq_gu_pass_live = iq_gu_pass_new;
         gg::iq::iq_gu_pass_set(iq_gu_pass_live);
+        if (iq_dn_pass_live != iq_dn_pass_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_iq_dn_pass=%d\n", iq_dn_pass_new);
+        iq_dn_pass_live = iq_dn_pass_new;
+        gg::iq::iq_dn_pass_set(iq_dn_pass_live);
         if (iq_ne2_cap_live != iq_ne2_cap_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_iq_ne2_cap=%d\n", iq_ne2_cap_new);
         iq_ne2_cap_live = iq_ne2_cap_new;
         gg::iq::iq_ne2_cap_set(iq_ne2_cap_live);
+        if (combine_fp16.load(std::memory_order_relaxed) != combine_fp16_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_combine_fp16=%d\n", (int) combine_fp16_new);
+        combine_fp16.store(combine_fp16_new, std::memory_order_relaxed);
+        if (pub_fp16_live != pub_fp16_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_pub_fp16=%d\n", (int) pub_fp16_new);
+        pub_fp16_live = pub_fp16_new;
+        route_pub_fp16_set(pub_fp16_live);
         if (q6r_wide_live != q6r_wide_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_q6r_wide=%d\n", q6r_wide_new);
         q6r_wide_live = q6r_wide_new;
@@ -7560,11 +7613,37 @@ struct Model::Impl {
             const bool gguf_x = l.lay.fmt == gg::kFmtMXFP4;
             for (int m = 0; m < l.nm; ++m) {
                 Layer& x = member(l, m);
-                const int ha = m - (l.nm - na);   // (its place among the members with heads)
-                x.ahn = ha < 0 ? 0 : g.heads / na;
-                x.ah0 = ha < 0 ? 0 : ha * x.ahn;
-                x.ogn = ha < 0 ? 0 : g.o_groups / na;
-                x.og0 = ha < 0 ? 0 : ha * x.ogn;
+                if (const std::vector<int>* hw = head_share(l.grp, l.nm, l.il)) {
+                    int sum = 0, before = 0;
+                    bool okw = true;
+                    for (int j = 0; j < l.nm; ++j) {
+                        okw = okw && (*hw)[(size_t) j] >= 0;
+                        sum += (*hw)[(size_t) j];
+                        if (j < m) before += (*hw)[(size_t) j];
+                    }
+                    if (!okw || sum <= 0 || g.heads % sum != 0 || g.o_groups % sum != 0) {
+                        err = "DS4_HEAD_SHARES: heads (" + std::to_string(g.heads) + ") / o_groups (" +
+                              std::to_string(g.o_groups) + ") do not split in these shares";
+                        return false;
+                    }
+                    x.ahn = g.heads / sum * (*hw)[(size_t) m];
+                    x.ah0 = g.heads / sum * before;
+                    x.ogn = g.o_groups / sum * (*hw)[(size_t) m];
+                    x.og0 = g.o_groups / sum * before;
+                    if (l.il == 0 && m == l.nm - 1) {
+                        std::string hs;
+                        for (int j = 0; j < l.nm; ++j)
+                            hs += (j ? ":" : "") + std::to_string(member(l, j).ahn) + "h/" +
+                                  std::to_string(member(l, j).ogn) + "g";
+                        std::fprintf(stderr, "ds4: DS4_HEAD_SHARES active (layer 0: %s)\n", hs.c_str());
+                    }
+                } else {
+                    const int ha = m - (l.nm - na);   // (its place among the members with heads)
+                    x.ahn = ha < 0 ? 0 : g.heads / na;
+                    x.ah0 = ha < 0 ? 0 : ha * x.ahn;
+                    x.ogn = ha < 0 ? 0 : g.o_groups / na;
+                    x.og0 = ha < 0 ? 0 : ha * x.ogn;
+                }
                 if (gguf_x && tp_uneven) {   // (DS4_TP_GGUF_UNEVEN: whole blocks, the odd ones round the members)
                     if (const std::vector<int>* b = tp_auto_parts(l)) {   // (#766: the parts from the members' rooms)
                         int sum = 0, before = 0;
@@ -8456,8 +8535,16 @@ struct Model::Impl {
             void* m = nullptr;
             // (MAYA_DS4_GPU_NEAR=2: the member that waits for the answers reads them on its own node. Only the memory:
             //  the threads started below take this thread's CPUs as they are)
+            // (Wave 10, DS4_REQS_NUMA=1: place reqs on member 1's NUMA node when GPU 1 publishes requests)
+            const char* qnuma = ds4_env("DS4_REQS_NUMA");
+            const int qmi = (qnuma != nullptr && !groups.empty() && groups[0].mem.size() > 1)
+                                ? std::clamp(std::atoi(qnuma), 0, (int) groups[0].mem.size() - 1)
+                                : 0;
             auto near_lead = std::make_unique<ds4_near::Scope>(
-                groups.empty() ? -1 : near_node(ds4_near::Mailbox, devs[(size_t) groups[0].mem[0]].id));
+                groups.empty() ? -1 : near_node(ds4_near::Mailbox, devs[(size_t) groups[0].mem[(size_t) qmi]].id));
+            if (qmi > 0)
+                std::fprintf(stderr, "ds4: DS4_REQS_NUMA=%d: reqs placed on member %d (CUDA%d) NUMA node\n", qmi, qmi,
+                             devs[(size_t) groups[0].mem[(size_t) qmi]].id);
             if (rh_lead) {
                 if (!rh_reqs(err)) return false;
             } else {
@@ -8937,7 +9024,18 @@ struct Model::Impl {
     // member's: member 0 takes split128's odd blocks), the attention's and the indexer's slabs (the indexer's scores
     // rows are the context wide - about 64 MB of them)
     void chunk_dims(Chunk& c, int nm, size_t mem = 0) const {
-        const int NHL = g.heads / head_members(nm), HQ = NHL * g.hd, OG = g.o_groups / head_members(nm);
+        int NHL = g.heads / head_members(nm), OG = g.o_groups / head_members(nm);
+        for (const auto& pats : head_shares())   // (Wave 10, DS4_HEAD_SHARES: widest head/o_group share)
+            for (const auto& w : pats) {
+                if ((int) w.size() != nm) continue;
+                int sum = 0, most = 0;
+                for (int v : w) sum += v, most = std::max(most, v);
+                if (sum > 0 && g.heads % sum == 0 && g.o_groups % sum == 0) {
+                    NHL = std::max(NHL, g.heads / sum * most);
+                    OG = std::max(OG, g.o_groups / sum * most);
+                }
+            }
+        const int HQ = NHL * g.hd;
         int FF = 0, ff0_ = 0;
         if (tp_uneven) splitb(g.ff, tp_blk, nm, 0, ff0_, FF);   // (rot 0: member 0 takes the odd block - the widest)
         else split128(g.ff, nm, 0, ff0_, FF);
@@ -12061,6 +12159,10 @@ struct Model::Impl {
             // (a group's member: its share of the heads (wq_b columns, the sinks), of wo_a's groups and wo_b's rows,
             // of the shared expert's FFN; the rest whole)
             const int nm = l0.nm, na = g.heads / std::max(1, l.ahn), ha = l.ah0 / std::max(1, l.ahn);
+            const bool h_custom = nm > 1 && head_share(l0.grp, nm, l0.il) != nullptr;
+            const int h_part = h_custom ? mi : ha, h_np = h_custom ? nm : na;
+            const int wqb_r0 = h_custom ? l.ah0 * g.hd : -1, wqb_rn = l.ahn * g.hd;
+            const int wob_r0 = h_custom ? l.og0 * g.o_lora : -1, wob_rn = l.ogn * g.o_lora;
             const std::string& P = l.name;
             // (DS4_TP_GGUF_UNEVEN: the shared expert split at the member's own FFN range, as the routed experts -
             //  which needs it as wide as theirs)
@@ -12082,9 +12184,9 @@ struct Model::Impl {
                 return v != nullptr && std::atoi(v) != 0;
             }();
             bool ok = mat(d, A + "wq_a", l.wq_a, err, acct) &&
-                      (l.ahn == 0 || mat(d, A + "wq_b", l.wq_b, err, &sp, ha, na, true)) &&
+                      (l.ahn == 0 || mat(d, A + "wq_b", l.wq_b, err, &sp, h_part, h_np, true, 0, wqb_r0, wqb_rn)) &&
                       mat(d, A + "wkv", l.wkv, err, acct) &&
-                      (l.ahn == 0 || mat(d, A + "wo_b", l.wo_b, err, &sp, ha, na, false)) &&
+                      (l.ahn == 0 || mat(d, A + "wo_b", l.wo_b, err, &sp, h_part, h_np, false, 0, wob_r0, wob_rn)) &&
                       f32(d, A + "q_norm.weight", l.q_norm, err, acct, (size_t) g.q_lora) &&
                       f32(d, A + "kv_norm.weight", l.kv_norm, err, acct, (size_t) g.hd) &&
                       f32(d, A + "attn_sink", l.sink, err, acct, (size_t) g.heads) &&
@@ -17126,6 +17228,87 @@ struct Model::Impl {
                             const uint64_t key = (uint64_t) id * 8 + (uint64_t) li;
                             if (eg_cache.find(key) != nullptr) continue;
                             if (first.find(key) != first.end()) continue;
+                            first.emplace(key, (int) b.reads.size());
+                            EgRead r;
+                            r.file = tw->file;
+                            r.dst = rd0 + (size_t) col * hd;
+                            r.scales = scales + (size_t) col * (hd / 32);
+                            r.key = key;
+                            if (mx8) {
+                                r.mx8 = true;
+                                r.n = (uint32_t) (hd / 32 * 33);
+                                r.off = tw->off + (uint64_t) id * r.n;
+                            } else if (bfmt != 0) {
+                                r.n = eg_block_row_bytes(bfmt, hd);
+                                r.off = tw->off + (uint64_t) id * r.n;
+                            } else {
+                                r.n = (uint32_t) hd;
+                                r.off = tw->off + (uint64_t) id * hd;
+                                r.file2 = ts->file;
+                                r.n2 = (uint32_t) (hd / 32);
+                                r.off2 = ts->off + (uint64_t) id * (hd / 32);
+                            }
+                            b.reads.push_back(r);
+                        }
+                    }
+                }
+            }
+            if (!b.reads.empty()) eg_io.submit(b, false);
+        }
+    }
+    // (Wave 10, TLLX_LIVE_eg_early=3) prefetch Engram rows for newly drafted tokens [1..n_draft] right after draft_()
+    void eg_early_start_draft(const int* toks_seq, int n_draft) {
+        if (eg_early < 3 || n_draft < 1 || n_draft >= kWin || pk.eg_layers <= 0 || eg_cache.capacity() == 0 ||
+            !imgs.empty() || part_srv || part_link())
+            return;
+        eg_early_end();   // (reap token 0 batch submitted before draft_() so its rows land in eg_cache first)
+        const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
+        const size_t per = (size_t) cols * (hd + hd / 32);
+        if (!per || (int) eg_early_b.size() < pk.eg_layers) return;
+        const int64_t p0 = pos;
+        if (p0 < 0 || p0 > (int64_t) ctoks.size()) return;
+        int32_t dc[kWin + 1];
+        for (int t = 0; t <= n_draft; ++t) {
+            const int tk = toks_seq[t];
+            dc[t] = (tk >= 0 && tk < pk.eg_vocab) ? pk.eg_map[(size_t) tk] : 0;
+        }
+        for (int li = 0; li < pk.eg_layers; ++li) {
+            if (li < (int) g.eg_layers.size() && away(g.eg_layers[(size_t) li])) continue;
+            EgBatch& b = *eg_early_b[(size_t) li];
+            b.clear();
+            const std::string P = "layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.";
+            const Tensor* tw = pk.get(P + "weight");
+            const Tensor* ts = pk.get(P + "scale");
+            if (!tw) continue;
+            const bool mx8 = tw->dtype == "MXFP8";
+            const int bfmt = eg_q6k[(size_t) li];
+            std::unordered_map<uint64_t, int> first;
+            first.reserve((size_t) n_draft * cols);
+            {
+                std::lock_guard<std::mutex> lk(eg_cache_mu);
+                for (int t = 1; t <= n_draft; ++t) {
+                    if (dc[t] < 0) continue;
+                    const int64_t p = p0 + t;
+                    int64_t prod[8];
+                    bool blocked = false;
+                    for (int s = 0; s < pk.eg_ngram; ++s) {
+                        const int64_t idx = p - s;
+                        const int32_t cv = idx >= p0 ? dc[idx - p0] : (idx >= 0 ? ctoks[(size_t) idx] : -1);
+                        blocked = blocked || idx < 0 || cv < 0;
+                        const int64_t tk = blocked ? pk.eg_pad : cv;
+                        prod[s] = tk * pk.eg_mult[(size_t) li * pk.eg_ngram + s];
+                    }
+                    uint8_t* rd0 = eg_early_buf.data() + ((size_t) li * kWin + (size_t) (t - 1)) * per;
+                    uint8_t* scales = rd0 + (size_t) cols * hd;
+                    int64_t rolling = prod[0];
+                    for (int ng = 1; ng < pk.eg_ngram; ++ng) {
+                        rolling ^= prod[ng];
+                        for (int h = 0; h < pk.eg_heads; ++h) {
+                            const int col = (ng - 1) * pk.eg_heads + h;
+                            const int64_t id = rolling % pk.eg_primes[(size_t) li * cols + col] +
+                                               pk.eg_off[(size_t) li * cols + col];
+                            const uint64_t key = (uint64_t) id * 8 + (uint64_t) li;
+                            if (eg_cache.find(key) != nullptr || first.find(key) != first.end()) continue;
                             first.emplace(key, (int) b.reads.size());
                             EgRead r;
                             r.file = tw->file;
@@ -23719,8 +23902,31 @@ struct Model::Impl {
                     auto* sample = ds4_iq_stats::selected(iq_every.load(std::memory_order_relaxed)) ? &trace : nullptr;
                     if (sample) sample->nodes = 0;
                     const double tc = now_ms();
-                    if (store && store->covers(l.il)) cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
-                    else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po, sample);
+                    const float* rx = &r.x[0][0];
+                    static thread_local std::vector<float> x_unpack;
+                    if (r.x_fmt == 1) {
+                        if (x_unpack.size() < (size_t) kWin * kMaxDim) x_unpack.resize((size_t) kWin * kMaxDim);
+                        bool done_u[kWin] = {};
+                        const int Du = g.dim;
+                        for (const Ent& en : ents)
+                            for (int i = 0; i < en.n; ++i) {
+                                const int t = en.tok[i];
+                                if (t >= 0 && t < kWin && !done_u[t]) {
+                                    done_u[t] = true;
+                                    const uint16_t* src16 = reinterpret_cast<const uint16_t*>(r.x[t]);
+                                    float* dst32 = x_unpack.data() + (size_t) t * kMaxDim;
+                                    int j = 0;
+#if defined(__AVX2__) && defined(__F16C__)
+                                    for (; j + 8 <= Du; j += 8)
+                                        _mm256_storeu_ps(dst32 + j, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (src16 + j))));
+#endif
+                                    for (; j < Du; ++j) dst32[j] = f16_to_f32(src16[j]);
+                                }
+                            }
+                        rx = x_unpack.data();
+                    }
+                    if (store && store->covers(l.il)) cpu_experts_store(l, rx, ents, (size_t) kMaxDim, po);
+                    else cpu_experts(l, rx, ents, (size_t) kMaxDim, po, sample);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
                     more_ms += 0.02 * (std::max(0.05, std::min(0.6, (lt.c_ms - kCallMs) / (double) ents.size())) - more_ms);
@@ -23748,12 +23954,48 @@ struct Model::Impl {
                             }
                         }
                     }
+                    const bool c16 = combine_fp16.load(std::memory_order_relaxed) && !hon;
                     for (int t = 0; !own && t < T; ++t) {
                         int sls[kPicks];
                         int nsl = 0;
                         for (int sl = 0; sl < nslots; ++sl)
                             if (tok_of[sl] == t && nsl < kPicks) sls[nsl++] = sl;
                         if (nsl == 0) continue;
+                        if (c16) {
+                            // (Wave 10, TLLX_LIVE_combine_fp16=1) write FP16 into rp.part[t], set rp.cpu[t]=2 (halves GPU1 PCIe read)
+                            uint16_t* o16 = reinterpret_cast<uint16_t*>(rp.part[t]);
+                            int e = 0;
+#if defined(__AVX2__)
+                            const __m256 vmax = _mm256_set1_ps(65504.0f), vmin = _mm256_set1_ps(-65504.0f);
+                            for (; e + 8 <= D; e += 8) {
+                                __m256 acc = _mm256_setzero_ps();
+                                for (int q = 0; q < nsl; ++q) {
+                                    const int sl = sls[q];
+                                    const float* y = c_yd.data() + (size_t) sl * D;
+                                    acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_set1_ps(wv[sl]), _mm256_loadu_ps(y + e)));
+                                }
+                                acc = _mm256_min_ps(vmax, _mm256_max_ps(vmin, acc));
+#if defined(__F16C__)
+                                _mm_storeu_si128((__m128i*) (o16 + e), _mm256_cvtps_ph(acc, _MM_FROUND_TO_NEAREST_INT));
+#else
+                                alignas(32) float tmp8[8];
+                                _mm256_store_ps(tmp8, acc);
+                                for (int u = 0; u < 8; ++u) o16[e + u] = maya::kernels::f16_from_f32(tmp8[u]);
+#endif
+                            }
+#endif
+                            for (; e < D; ++e) {
+                                float acc = 0.0f;
+                                for (int q = 0; q < nsl; ++q) {
+                                    const int sl = sls[q];
+                                    acc += wv[sl] * c_yd[(size_t) sl * D + (size_t) e];
+                                }
+                                const float v = acc > 65504.0f ? 65504.0f : (acc < -65504.0f ? -65504.0f : acc);
+                                o16[e] = maya::kernels::f16_from_f32(v);
+                            }
+                            rp.cpu[t] = 2;
+                            continue;
+                        }
                         // Single-pass accumulate + single linear write to host-mapped rp.part[t] (exact FP32 add order)
                         float* o = rp.part[t];
                         int e = 0;
@@ -25803,6 +26045,7 @@ struct Model::Impl {
         float cf[kWin];
         for (int i = 0; i <= T; ++i) tok[i] = h_idx[i];
         for (int i = 0; i < T; ++i) cf[i] = h_w[i];
+        if (eg_early >= 3 && pos_off == 0 && made > 0) eg_early_start_draft(tok, made);
         if (dump_d != nullptr) {   // 'D', the block's position, y, T, then the drafts, their confidences, the hidden
             std::vector<float> xs((size_t) T * D);   // rows before the final norm; then each block's ring and stream
             CK(cudaMemcpy(xs.data(), hd.x, xs.size() * 4, cudaMemcpyDeviceToHost));
@@ -31609,7 +31852,8 @@ struct Model::Impl {
 #if defined(MAYA_USE_HIP)
         return 0;
 #else
-        if (pipe_min_t_live < 0 && !wp.nrow) return 0;   // (Wave 9B: TLLX_LIVE_pipe_min_t=-1 -> solo 6+0 unsplit)
+        if (pipe_min_t_live == -1 && !wp.nrow) return 0;   // (Wave 9B: TLLX_LIVE_pipe_min_t=-1 -> solo unsplit)
+        if (pipe_min_t_live == -2 && !wp.nrow && T <= 6) return 0;   // (Wave 10: -2 -> solo 6+0 only for T<=6; T>=7 stays split)
         const int min_rows = pipe_min_t_live > 0 ? pipe_min_t_live : lane_min_rows;
         if (!lane_pipe || T < min_rows || (!wp.nrow && !graphs_step) || !wp.par || !wp.async || wp.vl ||
             !pk.gguf || devs.size() != 2 || groups.size() != 1 || part_srv || part_link() || helper_n ||
@@ -35073,7 +35317,8 @@ struct Model::Impl {
             const int slot = (int) (sq % kRing);
             const bool lead = ds4_lane_pipe::consumes(tp_balance, half != nullptr, mi, l.il, sq);   // (sq 0: host-free)
             const bool publish = ds4_lane_pipe::publishes(
-                tp_balance, half != nullptr, mi, sq, !tp_balance || !half || prior_for(L0) == prior_for(member(L0, 1)));
+                tp_balance, half != nullptr, mi, sq,
+                !tp_balance || !(half || (tp_balance & ds4_lane_pipe::UnsplitPeer)) || prior_for(L0) == prior_for(member(L0, 1)));
             // Eligibility lives on the lead, but the next gate and bias must belong to this GPU.
             auto next_gate = [&](int a) -> const Layer* {
                 const Layer* next = ahead_layer(L0, a);

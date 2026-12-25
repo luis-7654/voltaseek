@@ -226,9 +226,13 @@ __device__ __forceinline__ void v2_attention(const float* __restrict__ q, const 
     const int lo = 4 * lane + 4 * (lane >> 3);   // v2_pad(4 lane); + 144 k for k = 0 .. 3
     float4 qv[4][4];
 #pragma unroll
-    for (int h = 0; h < 4; ++h)
+    for (int h = 0; h < 4; ++h) {
+        const bool ok = h0 + h < heads;
 #pragma unroll
-        for (int k = 0; k < 4; ++k) qv[h][k] = *(const float4*) (q + ((size_t) t * heads + h0 + h) * 512 + 4 * lane + 128 * k);
+        for (int k = 0; k < 4; ++k)
+            qv[h][k] = ok ? *(const float4*) (q + ((size_t) t * heads + h0 + h) * 512 + 4 * lane + 128 * k)
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
     const auto wbase = v2_window(win, t, w0);
     const int* sl = sel + (size_t) t * sel_stride;
     const int sr = threadIdx.x >> 4, sp = threadIdx.x & 15;   // the staging: a thread's row of the tile, its part
@@ -370,7 +374,7 @@ __global__ void __launch_bounds__(kThreads, 4) sparse_v2_combine_kernel(const fl
                                                                         float* __restrict__ out, Finish fin) {
     pdl_wait();
     pdl_trigger();
-    const int h = blockIdx.x, t = blockIdx.y, g = h / kV2Heads, hh = h % kV2Heads, gN = heads / kV2Heads;
+    const int h = blockIdx.x, t = blockIdx.y, g = h / kV2Heads, hh = h % kV2Heads, gN = (heads + kV2Heads - 1) / kV2Heads;
     int n_win, n_sel, w0;
     v2_rows(ar, t, n_win, n_sel, w0);
     const int total = n_win + n_sel, chunk = v2_chunk(total, S);
@@ -406,7 +410,7 @@ __global__ void __launch_bounds__(kThreads, 4) sparse_v2_combine_kernel(const fl
 // depend on how many queries share its window (T follows the drafts, and the drafts follow timing: with the adaptive
 // count the same prompt gave other logits from run to run, window 5 of 19 Dec 2026)
 static inline int v2_splits(int T, int heads, size_t floats, int blocks, int fixed = 0) {
-    const int gT = (heads / kV2Heads) * T;
+    const int gT = ((heads + kV2Heads - 1) / kV2Heads) * T;
     if (gT <= 0) return 0;
     int S = fixed > 0 ? fixed : (blocks + gT - 1) / gT;
     S = S < 1 ? 1 : S > kV2MaxSplits ? kV2MaxSplits : S;
@@ -552,10 +556,13 @@ __device__ __forceinline__ void v2_attention_256(const float* __restrict__ q, co
     const int lo = 4 * lane + 4 * (lane >> 3);
     float4 qv[2][4];
 #pragma unroll
-    for (int h = 0; h < 2; ++h)
+    for (int h = 0; h < 2; ++h) {
+        const bool ok = h0 + h < heads;
 #pragma unroll
         for (int k = 0; k < 4; ++k)
-            qv[h][k] = *(const float4*) (q + ((size_t) t * heads + h0 + h) * 512 + 4 * lane + 128 * k);
+            qv[h][k] = ok ? *(const float4*) (q + ((size_t) t * heads + h0 + h) * 512 + 4 * lane + 128 * k)
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
     const auto wbase = v2_window(win, t, w0);
     const int* sl = sel + (size_t) t * sel_stride;
     const int sr = threadIdx.x >> 5, sp = threadIdx.x & 31;
@@ -740,22 +747,34 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
     // 0. Load & hi+lo split Q (8 warps x 2 heads = 16 heads)
     for (int hj = 0; hj < 2; ++hj) {
         const int hh = warp * 2 + hj;
-        const float* qr = q + ((size_t) t * heads + hb + hh) * 512;
-        float a = 0.0f;
-        for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
-        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-        const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
-        const float up = ldexpf(1.0f, 12 - e);
-        for (int c = lane; c < 512; c += 32) {
-            const float v = qr[c] * up;
-            const __half hi = __float2half_rn(v);
-            Qh[hh * kV7SkLdQ + c] = hi;
-            Ql[hh * kV7SkLdQ + c] = __float2half_rn(v - __half2float(hi));
-        }
-        if (lane == 0) {
-            qf[hh] = scale / (up * kV7SkRowScale);
-            M_s[hh] = -1e30f;
-            L_s[hh] = 0.0f;
+        if (hb + hh < heads) {
+            const float* qr = q + ((size_t) t * heads + hb + hh) * 512;
+            float a = 0.0f;
+            for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
+            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+            const float up = ldexpf(1.0f, 12 - e);
+            for (int c = lane; c < 512; c += 32) {
+                const float v = qr[c] * up;
+                const __half hi = __float2half_rn(v);
+                Qh[hh * kV7SkLdQ + c] = hi;
+                Ql[hh * kV7SkLdQ + c] = __float2half_rn(v - __half2float(hi));
+            }
+            if (lane == 0) {
+                qf[hh] = scale / (up * kV7SkRowScale);
+                M_s[hh] = -1e30f;
+                L_s[hh] = 0.0f;
+            }
+        } else {
+            for (int c = lane; c < 512; c += 32) {
+                Qh[hh * kV7SkLdQ + c] = __float2half_rn(0.0f);
+                Ql[hh * kV7SkLdQ + c] = __float2half_rn(0.0f);
+            }
+            if (lane == 0) {
+                qf[hh] = 0.0f;
+                M_s[hh] = -1e30f;
+                L_s[hh] = 0.0f;
+            }
         }
     }
 
@@ -1038,18 +1057,27 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
     // 0. Load & per-head power-of-2 scale Q into FP16 Qh (8 warps x 2 heads)
     for (int hj = 0; hj < 2; ++hj) {
         const int hh = warp * 2 + hj;
-        const float* qr = q + ((size_t) t * heads + hb + hh) * 512;
-        float a = 0.0f;
-        for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
-        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-        const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
-        const int ex = max(-126, min(127, 12 - e));
-        const float up = __uint_as_float((uint32_t) (ex + 127) << 23);
-        for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(qr[c] * up);
-        if (lane == 0) {
-            qf[hh] = scale / (up * kV7SkRowScale);
-            M_s[hh] = -1e30f;
-            L_s[hh] = 0.0f;
+        if (hb + hh < heads) {
+            const float* qr = q + ((size_t) t * heads + hb + hh) * 512;
+            float a = 0.0f;
+            for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
+            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+            const int ex = max(-126, min(127, 12 - e));
+            const float up = __uint_as_float((uint32_t) (ex + 127) << 23);
+            for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(qr[c] * up);
+            if (lane == 0) {
+                qf[hh] = scale / (up * kV7SkRowScale);
+                M_s[hh] = -1e30f;
+                L_s[hh] = 0.0f;
+            }
+        } else {
+            for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(0.0f);
+            if (lane == 0) {
+                qf[hh] = 0.0f;
+                M_s[hh] = -1e30f;
+                L_s[hh] = 0.0f;
+            }
         }
     }
 
@@ -1346,17 +1374,26 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
     // 0. Load & per-head power-of-2 scale Q into FP16 Qh
     for (int hj = 0; hj < 2; ++hj) {
         const int hh = warp * 2 + hj;
-        const float* qr = q + ((size_t) t * heads + hb + hh) * 512;
-        float a = 0.0f;
-        for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
-        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-        const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
-        const float up = ldexpf(1.0f, 12 - e);
-        for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(qr[c] * up);
-        if (lane == 0) {
-            qf[hh] = (scale / (up * kV7SkRowScale)) * 1.4426950408889634f;
-            M_s[hh] = -1e30f;
-            L_s[hh] = 0.0f;
+        if (hb + hh < heads) {
+            const float* qr = q + ((size_t) t * heads + hb + hh) * 512;
+            float a = 0.0f;
+            for (int c = lane; c < 512; c += 32) a = fmaxf(a, fabsf(qr[c]));
+            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+            const float up = ldexpf(1.0f, 12 - e);
+            for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(qr[c] * up);
+            if (lane == 0) {
+                qf[hh] = (scale / (up * kV7SkRowScale)) * 1.4426950408889634f;
+                M_s[hh] = -1e30f;
+                L_s[hh] = 0.0f;
+            }
+        } else {
+            for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(0.0f);
+            if (lane == 0) {
+                qf[hh] = 0.0f;
+                M_s[hh] = -1e30f;
+                L_s[hh] = 0.0f;
+            }
         }
     }
 

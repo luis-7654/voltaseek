@@ -514,6 +514,8 @@ struct Req {
     unsigned seq;
     int T;
     int na[2];   // lookahead: ahead[t][0 .. na[0]) the next layer's likely picks, ahead[t][kAhead1 ..) +na[1] the one after's
+    int x_fmt;   // (Wave 10, TLLX_LIVE_pub_fp16=1) 0: FP32 x[t], 1: FP16 x[t] (uint16_t packed in first half of x[t])
+    int pad_x[3];
     int ids[kWin][kPicks];
     float w[kWin][kPicks];
     int ahead[kWin][kAhead];
@@ -573,12 +575,15 @@ struct RoutePair {
     int x_sent = 0;   // (DS4_X_EARLY: req->x already copied by the router GEMV's launch - the kernel leaves it)
     int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
     int x_vec = 0;       // (TLLX_LIVE_combine_vec: float4 stores to req->x)
+    int x_fp16 = 0;      // (Wave 10, TLLX_LIVE_pub_fp16=1: FP16 stores to req->x)
     unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
     float prior = 0.0f;   // (DS4_ROUTE_PRIOR: route_publish's prior; 0 = none)
 };
 bool route_pair(const RoutePair& a, cudaStream_t s);
 void set_resident_skip(float w, int k);
 void route_vec_set(bool on);
+/// (Wave 10, TLLX_LIVE_pub_fp16=1) write FP16 into req->x (halves GPU->host PCIe bytes; per-request x_fmt flag)
+void route_pub_fp16_set(bool on);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s);
 /// (DS4_ATTN_PF) wait_seq with a read ahead beside it: block 0 waits for *seq_ptr == seq as wait_seq_kernel does, then

@@ -3716,7 +3716,14 @@ bool q6r_v5_check(int dev, cudaStream_t s, std::string& err) {
 }
 void iq_gu_pass_set(int value) {
 #if DS4_IQ_PLANES
-    g_iq_gu_pass.store(value != 0 ? 1 : 0, std::memory_order_relaxed);
+    g_iq_gu_pass.store(value >= 2 ? 2 : value == 1 ? 1 : 0, std::memory_order_relaxed);
+#else
+    (void) value;
+#endif
+}
+void iq_dn_pass_set(int value) {
+#if DS4_IQ_PLANES
+    g_iq_dn_pass.store(value != 0 ? 1 : 0, std::memory_order_relaxed);
 #else
     (void) value;
 #endif

@@ -189,8 +189,10 @@ bool planes_check(int dev, cudaStream_t s, std::string& err);
 /// (TLLX_LIVE_q6r_v5, q6r::v5) the plane GEMV that switch adds against the one it replaces on GPU `dev` (s: its idle
 /// stream), bit for bit; the switch itself is left as it was
 bool q6r_v5_check(int dev, cudaStream_t s, std::string& err);
-/// (Wave 9A, TLLX_LIVE_iq_gu_pass=0|1) gate_up_planes_kernel rows passes per CTA (1: default, 2: halves 40 KiB SMEM table reloads)
+/// (Wave 9A/10, TLLX_LIVE_iq_gu_pass=0|1|2) gate_up_planes_kernel rows passes per CTA (0: 1, 1: 2, 2: 4)
 void iq_gu_pass_set(int value);
+/// (Wave 10, TLLX_LIVE_iq_dn_pass=0|1) down_planes_kernel rows passes per CTA (0: 2 = 128 rows, 1: 4 = 256 rows)
+void iq_dn_pass_set(int value);
 /// (Wave 9B, TLLX_LIVE_iq_ne2_cap=0|1) cap ds4_iq_planes at NE<=2 so 2U/3U keep kPreload=true & kRowsWarp=2
 void iq_ne2_cap_set(int value);
 /// DS4_LIVE_TUNE: DS4_IQ_TC_RM (the prompt sets' tile rows, 1 / 2 / 4) and MAYA_IQ_MV_ROWS (the Q6_K / Q8_0 GEMVs'

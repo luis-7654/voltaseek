@@ -192,12 +192,12 @@ static void balance_three() {
 }
 
 static void tp_balance() {
-    for (const char* v : {"", "0", "16", "-1", "99", "2x", " 3"}) REQUIRE(lp::balance_mode(v) == 0);
+    for (const char* v : {"", "0", "32", "-1", "99", "2x", " 3"}) REQUIRE(lp::balance_mode(v) == 0);
     REQUIRE(lp::balance_mode(nullptr) == 0);
     REQUIRE(lp::balance_mode("1") == 1 && lp::balance_mode("2 \r\n") == 2 && lp::balance_mode("3") == 3);
     REQUIRE(lp::balance_mode("4") == 4 && lp::balance_mode("5") == 5 && lp::balance_mode("8") == 8 &&
-            lp::balance_mode("15") == 15);
-    for (int mode = 0; mode <= 15; ++mode) {
+            lp::balance_mode("15") == 15 && lp::balance_mode("21") == 21 && lp::balance_mode("31") == 31);
+    for (int mode = 0; mode <= 31; ++mode) {
         for (bool split : {false, true}) for (bool same : {false, true}) {
             unsigned next = 61;
             int ring[64] = {};
@@ -210,9 +210,10 @@ static void tp_balance() {
                 const bool cb = lp::consumes(mode, split, 1, layer, seq);
                 REQUIRE(int(ca) + int(cb) == int(seq != 0));
                 if (seq) {
-                    REQUIRE(b == (split && same && ((mode & lp::PeerPublish) != 0)));
-                    const bool want_cb = split && ((mode & lp::AltConsume) ? ((layer & 1) != 0)
-                                                                           : ((mode & lp::PeerConsume) != 0));
+                    const bool active = split || ((mode & lp::UnsplitPeer) != 0);
+                    REQUIRE(b == (active && same && ((mode & lp::PeerPublish) != 0)));
+                    const bool want_cb = active && ((mode & lp::AltConsume) ? ((layer & 1) != 0)
+                                                                            : ((mode & lp::PeerConsume) != 0));
                     REQUIRE(cb == want_cb);
                     REQUIRE(!ring[seq % 64]);
                     ring[seq % 64] = 2 * layer + side + 1;
