@@ -2867,9 +2867,9 @@ bool q8r_check(int dev, cudaStream_t s, std::string& err) {
             j0.m = &m_raw; j0.xf = d_x; j0.xf_cs = sh.k; j0.ncol = sh.nc; j0.y = d_y0; j0.y_cs = sh.n; j0.bias = d_bias; j0.alpha = 0.75f;
             j1 = j0; j1.m = &m_rep; j1.y = d_y1;
             j2 = j0; j2.m = &m_rep; j2.y = d_y2;
-            ok = mv(&j0, 1, s);
-            if (ok) { q8r_rows_mode_set(1); ok = mv(&j1, 1, s); }
-            if (ok) { q8r_rows_mode_set(2); ok = mv(&j2, 1, s); }
+            ok = maya::ds4::gguf::mv(&j0, 1, s, nullptr);
+            if (ok) { q8r_rows_mode_set(1); ok = maya::ds4::gguf::mv(&j1, 1, s, nullptr); }
+            if (ok) { q8r_rows_mode_set(2); ok = maya::ds4::gguf::mv(&j2, 1, s, nullptr); }
             if (ok) {
                 rows(m_raw, d_f0, false, s);
                 rows(m_rep, d_f1, false, s);
