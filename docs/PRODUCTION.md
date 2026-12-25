@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **23 December 2026, after the rollout of a98164d (19:15 UTC)**, and how to build the engine binary. Keys,
+What the production box runs, read on **25 December 2026, after the Wave 6 + Wave 7 rollout of `a96c15d` (04:06 UTC)**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -8,18 +8,19 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 | | |
 |---|---|
 | Server | HPE DL380 Gen9, 2 × Xeon E5-2680 v4 (Broadwell, 14 cores / 28 threads each), 160 GB DDR4-2133, 2 NUMA nodes (node 0: CPUs 0-13, 28-41; node 1: 14-27, 42-55) |
-| GPUs | 2 × Tesla V100-PCIE-16GB, driver 580.178.04, ECC off |
+| GPUs | 2 × Tesla V100-PCIE-16GB, driver 580.178.04, ECC off (GPU 0 on PCIe 3.0 x8, GPU 1 on PCIe 3.0 x16) |
 | GPU power limit | **250 W** each (the default limit) |
 | HBM2 clock | **1053 MHz** on both cards (raised from the stock 877 MHz by a boot-time helper on the host since 28 Nov 2026; `nvidia-smi` still reports 877 MHz as the maximum and applications clock, the current memory clock reads 1053 MHz) |
-| CPU governor | **`schedutil` on all 56 CPUs since 19 Dec 2026, 14:05 UTC** (before: `performance` on the engine's CPUs). An A/B with `performance` (13:45–14:05 UTC) showed the same TTFT and round times and a CPU-lane median +1–2 ms (38.5 vs 40.4 / 39.2 ms); measurements before 13:48 UTC ran with `performance`. |
+| CPU governor | **`schedutil` on all 56 CPUs since 19 Dec 2026, 14:05 UTC** (C-states kept enabled for idle power). |
+| Persistent host sysctls | `/etc/sysctl.d/99-voltaseek-tuning.conf`: `kernel.numa_balancing = 0` and `vm.compaction_proactiveness = 0` (eliminates AutoNUMA hint faults and `kcompactd` compaction stalls at zero idle wattage). |
 
 ## Engine container
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:wave5b-a98164d13840`, image ID `sha256:98de778d62872ef7c795b4c7c51bfe3dc3de089b0e13156c858d09d809dd8c1b` |
-| Binary | `/opt/maya/build/maya-ds4`, SHA256 `4a65a359da6a6915533bca779b79144099396df99ca08b3e025bb87b21c74a20`, build ID `ee53614-sf3` |
-| Source | [a98164d](https://github.com/luis-7654/voltaseek/commit/a98164d13840c3603818824bca95fec6803a477f), built by the `prod-sm70` workflow. main is two small kernel commits ahead. |
+| Image | `tllx-ds4-bridge:wave7-a96c15d33c54`, image ID `sha256:7a44f2df280f8b621c871e9881cf1db3a0f0b8505e8944278dd3354f11be2b41` |
+| Binary | `/opt/maya/build/maya-ds4`, SHA256 `171313720f4390387c9712b16f98c4c11e3174b6795f22df64bcc40c91d906a0`, build ID `ee53614-sf3` |
+| Source | [a96c15d](https://github.com/luis-7654/voltaseek/commit/a96c15d33c54b9d924962efcfb291085a75149b0), built by the `prod-sm70` workflow (Wave 6 + Wave 7 on `main`). |
 | Concurrent slots | Three in the engine, bridge, readiness check, backend and Console worker. The launch file is mounted read-only. |
 | Container cpuset | `0-12,14-26,28-35,42-49` (42 logical CPUs) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
@@ -100,7 +101,7 @@ DS4_SOLO_STATS=1
 DS4_SPARSE_V2_SPLITS=16
 DS4_SPEC_Q=0.98
 DS4_STREAM_WIN=0
-DS4_TP_SHARES=4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4:4,5:5,4:5,4:5,4
+DS4_TP_SHARES=4,5:5,4:5,4:4,5:5,4:5,4:4,5:5,4:4,5:5,4:5,4:4,5:5,4:5,4:4,5:5,4:4,5:5,4:5,4:4,5:5,4:5,4:4,5:5,4:4,5:5,4:5,4:4,5:5,4:5,4:4,5:5,4:4,5:5,4:5,4:4,5:5,4:5,4:4,5:5,4
 DS4_X_EARLY=0
 DS4_XW_CHECK=0
 DS4_YOCO_MIN=256
@@ -144,6 +145,7 @@ MAYA_DS4_Q4X_HITS=2
 MAYA_DS4_Q4X_MODE=both
 MAYA_DS4_Q4X_PLAN=gain
 MAYA_DS4_Q4X_PRELOAD=85
+MAYA_DS4_Q8_REPACK=1
 MAYA_DS4_RAM_SKIP_W=0.16
 MAYA_DS4_READ_SHARE=40
 MAYA_DS4_READ_SHARE_ALL=1
@@ -178,7 +180,7 @@ TLLX_PREWARM=1
 ### Live-tune file
 
 `DS4_LIVE_TUNE` is read between requests. These are its active entries on
-23 December. The [Q6_K_R comparison](data/2026-12-21-q6k-production/) used FLy 0 for
+25 December (after Wave 6 + Wave 7 rollout). The [Q6_K_R comparison](data/2026-12-21-q6k-production/) used FLy 0 for
 the greedy response checks and the production value of 1 for timing.
 
 ```sh
@@ -276,6 +278,18 @@ TLLX_LIVE_hc_msn=2
 TLLX_LIVE_tp_balance=5
 TLLX_LIVE_lane_tail=1
 TLLX_LIVE_smt_sched=1
+TLLX_LIVE_q6r_stage=1
+TLLX_LIVE_q6r_v5=1
+TLLX_LIVE_direct_ring=1
+TLLX_LIVE_fly_gpu=1
+TLLX_LIVE_sparse_v2=4
+TLLX_LIVE_index_v7=2
+TLLX_LIVE_ahead_off=1
+TLLX_LIVE_launch_free=1
+DS4_PP_AR2=2
+TLLX_LIVE_pp_router_blas=1
+TLLX_LIVE_pp_sparse_fp16=1
+MAYA_DS4_NUMA_HQ=1
 ```
 
 The eight entries before `MAYA_DS4_SOLO_COPY` select [configuration C](data/2026-12-21-verify-prefix/).

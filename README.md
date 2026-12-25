@@ -31,16 +31,17 @@ Both Voltaseek values use the settings production runs.
 
 ## Current speed
 
-Tokens/s per user with production's settings since Dec 23, 19:15 UTC.
-[Dec 21](docs/data/2026-12-21-expert-exchange/) and [Dec 23](docs/data/2026-12-23-wave5/) come from separate test windows.
+Tokens/s per user with production's settings since Dec 25, 04:06 UTC (Wave 6 + Wave 7 on `a96c15d`).
+[Dec 21](docs/data/2026-12-21-expert-exchange/), [Dec 23](docs/data/2026-12-23-wave5/) and Dec 25 (`w121`/`w122`) come from separate test windows.
 
-| | Dec 21 | Now | Goal |
-|---|---:|---:|---:|
-| Solo code | 69.4 | **83.5** | 100 |
-| Solo reasoning | 42.4 | **57.0** | 100 |
-| Complete solo edits | 142.1 | **152.6** | 100 |
-| Two reasoning users | 30.9 | **38.5** | 45 |
-| Three users | 23.3 | **31.7** | 40–50 |
+| | Dec 21 | Dec 23 | Now | Goal |
+|---|---:|---:|---:|---:|
+| Solo code | 69.4 | 83.5 | **88.6** | 100 |
+| Solo reasoning | 42.4 | 57.0 | **57.6** | 100 |
+| Complete solo edits | 142.1 | 152.6 | **153.5** | 100 |
+| Two reasoning users | 30.9 | 38.5 | **44.8** | 45 |
+| Three users | 23.3 | 31.7 | **31.5** | 40–50 |
+| Cold prefill (13.3K tok) | — | 1,367 | **1,679–1,880** | — |
 
 The prompts for three users were not the same on both days.
 
