@@ -904,6 +904,10 @@ IQ_AVX2 void q4x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K
         __m256 accf[NT];
         for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
         for (int i = 0; i < nb; ++i) {
+            if (i + 2 < nb) {
+                _mm_prefetch((const char*) (row + (size_t) (i + 2) * 128), _MM_HINT_T0);
+                _mm_prefetch((const char*) (row + (size_t) (i + 2) * 128 + 64), _MM_HINT_T0);
+            }
             __m256i sumi[NT];
             for (int t = 0; t < NT; ++t) sumi[t] = _mm256_setzero_si256();
             for (int p = 0; p < 4; ++p) {
@@ -1069,6 +1073,10 @@ IQ_AVX2 void q4x16_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8
         __m256 accf[NT];
         for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
         for (int i = 0; i < nb; ++i) {
+            if (i + 2 < nb) {
+                _mm_prefetch((const char*) (row + (size_t) (i + 2) * 128), _MM_HINT_T0);
+                _mm_prefetch((const char*) (row + (size_t) (i + 2) * 128 + 64), _MM_HINT_T0);
+            }
             __m256i sumi[NT];
             for (int t = 0; t < NT; ++t) sumi[t] = _mm256_setzero_si256();
             for (int p = 0; p < 4; ++p) {

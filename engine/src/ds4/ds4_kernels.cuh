@@ -324,6 +324,8 @@ struct AttnRows {
 };
 /// (DS4_V7_WSYNC, live) the prompt's tensor-core attention (sparse_attn_v7_kernel) with phase 1 synchronised by warps
 void set_v7_wsync(bool on);
+/// (Wave 7, TLLX_LIVE_pp_sparse_fp16=1) single-pass FP16 WMMA prefill sparse attention (halves WMMAs & regs on V100).
+void set_pp_sparse_fp16(bool on);
 /// (Wave 4, TLLX_LIVE_sparse_v2=1|2|3) 1=orig 128t FP32, 2=zero-spill 256t FP32, 3=Volta FP16-WMMA split-K tensor cores
 /// (w7sparse + Wave 4/6, TLLX_LIVE_sparse_v2=1|2|3|4): 1=128t FP32, 2=256t zero-spill FP32, 3=WMMA hi+lo, 4=WMMA FP16 2blk/SM
 void sparse_v2_mode_set(int mode);

@@ -32,7 +32,7 @@ constexpr int kQ6_KR = 114;
 /// (MAYA_DS4_IQ_REPACK=1) an IQ2_XXS / IQ1_S expert matrix in planes (ds4_iq_repack.hpp): not ggml type ids - what VRAM
 /// holds, the same bytes a block.  The routed experts' kernels with the clamped SwiGLU in one pass (gate_up, down, the
 /// light and the set forms) and f16_rows take them, nothing else does
-constexpr int kIQ2_XXSR = 116, kIQ1_SR = 119;
+constexpr int kIQ2_XXSR = 116, kIQ2_XSR = 117, kIQ1_SR = 119;
 
 /// The routed experts' activation between gate / up and down (Args::act, SetArgs::act):
 ///   kActSwiglu  DeepSeek's clamped SwiGLU: g = min(g, limit), u = clamp(u, -limit, limit), silu(g) u (limit 0: none)

@@ -6,6 +6,14 @@
 
 namespace IQ3A_NS {
 
+IQ3A_ATTR IQ3V_FI float h2f_a2(uint16_t h) {
+#if defined(__F16C__)
+    return _cvtsh_ss(h);
+#else
+    return h2f(h);
+#endif
+}
+
 IQ3A_ATTR IQ3V_FI __m256i dacc(__m256i s, __m256i d, __m256i c) {   // s + (d . c by int16 pairs), exact
 #if IQ3A_VNNI
     return _mm256_dpwssd_avx_epi32(s, d, c);
@@ -72,6 +80,7 @@ IQ3A_ATTR void rows3g(const uint8_t* w, size_t rb, int nb, const block_q8_K* con
         for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
         for (int i = 0; i < nb; ++i) {
             const uint8_t* blk = row + (size_t) i * BB;
+            if (i + 2 < nb) _mm_prefetch((const char*) (blk + 2 * BB), _MM_HINT_T0);
             __m256i sumi[NT];
             for (int t = 0; t < NT; ++t) sumi[t] = _mm256_setzero_si256();
             const __m256i T = prep3(K, blk + 2 + QK_K / 4, sc);
@@ -87,7 +96,7 @@ IQ3A_ATTR void rows3g(const uint8_t* w, size_t rb, int nb, const block_q8_K* con
                     sumi[t] = dacc(dacc(sumi[t], d1, c1), d2, c2);
                 }
             }
-            const float dx = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+            const float dx = h2f_a2((uint16_t) (blk[0] | (blk[1] << 8)));
             for (int t = 0; t < NT; ++t)
                 accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sumi[t]), accf[t]);
         }
@@ -212,6 +221,10 @@ IQ3A_ATTR void rowsq(const uint8_t* w, size_t rb, int nb, const block_q8_K* cons
         __m256 accf[NT];
         for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
         for (int i = 0; i < nb; ++i) {
+            if (i + 2 < nb) {
+                _mm_prefetch((const char*) (row + (size_t) (i + 2) * 128), _MM_HINT_T0);
+                _mm_prefetch((const char*) (row + (size_t) (i + 2) * 128 + 64), _MM_HINT_T0);
+            }
             __m256i sumi[NT];
             for (int t = 0; t < NT; ++t) sumi[t] = _mm256_setzero_si256();
             for (int p = 0; p < 4; ++p) {
@@ -230,7 +243,7 @@ IQ3A_ATTR void rowsq(const uint8_t* w, size_t rb, int nb, const block_q8_K* cons
             }
             uint16_t dh;
             std::memcpy(&dh, dd + 2 * i, 2);
-            const float dx = h2f(dh);
+            const float dx = h2f_a2(dh);
             for (int t = 0; t < NT; ++t)
                 accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sumi[t]), accf[t]);
         }

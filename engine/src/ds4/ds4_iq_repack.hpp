@@ -32,23 +32,30 @@
 
 namespace maya::ds4::iqr {
 
-constexpr int kRows = 8;                         // rows a group
-constexpr int kXxs = 16, kIq1s = 19;             // ggml's types
-constexpr int kXxsR = 116, kIq1sR = 119;         // ... repacked: not ggml type ids, never in a file
+constexpr int kRows = 8;                                   // rows a group
+constexpr int kXxs = 16, kXs = 17, kIq1s = 19;           // ggml's types
+constexpr int kXxsR = 116, kXsR = 117, kIq1sR = 119;     // ... repacked: not ggml type ids, never in a file
 
-IQR_HD constexpr bool packed(int type) { return type == kXxsR || type == kIq1sR; }
+IQR_HD constexpr bool packed(int type) { return type == kXxsR || type == kXsR || type == kIq1sR; }
 /// the type a matrix of `type` is held as in VRAM (0: as it is)
-IQR_HD constexpr int packed_of(int type) { return type == kXxs ? kXxsR : type == kIq1s ? kIq1sR : 0; }
-IQR_HD constexpr int block_bytes(int type) { return type == kXxsR || type == kXxs ? 66 : 50; }
+IQR_HD constexpr int packed_of(int type) {
+    return type == kXxs ? kXxsR : type == kXs ? kXsR : type == kIq1s ? kIq1sR : 0;
+}
+IQR_HD constexpr int block_bytes(int type) {
+    return type == kXsR || type == kXs ? 74 : type == kXxsR || type == kXxs ? 66 : 50;
+}
 
 /// where row i (0 .. 7) and block b of a group lie, as an offset among 32-byte blocks: o = i row + b block
 struct Place {
     int row, block;
 };
 IQR_HD constexpr Place place(int nb) { return nb < kRows ? Place{32, 256} : Place{32 * nb, 32}; }
-/// the planes' first bytes in a group of rows of nb blocks: QH's (IQ1_S_R alone) and D's
+/// the planes' first bytes in a group of rows of nb blocks: QH's (IQ1_S_R), SC's (IQ2_XS_R) and D's
 IQR_HD constexpr int qh_at(int nb) { return 256 * nb; }
-IQR_HD constexpr int d_at(int type, int nb) { return (type == kXxsR ? 512 : 384) * nb; }
+IQR_HD constexpr int sc_at(int nb) { return 512 * nb; }
+IQR_HD constexpr int d_at(int type, int nb) {
+    return (type == kXsR ? 576 : type == kXxsR ? 512 : 384) * nb;
+}
 
 /// what the window kernels (ds4_iq_planes.cuh) take: a gate and an up of n rows of k values, or a down
 IQR_HD constexpr bool takes(bool gate_up, int n, int k) {
@@ -117,7 +124,10 @@ inline bool repack(int type, uint8_t* w, int n, int k, bool back = false) {
                 const size_t o = (size_t) (i * p.row + b * p.block);
                 move(planes + d_at(type, nb) + o / 16, x, 2);
                 if (type == kXxsR) move(planes + 2 * o, x + 2, 64);
-                else if (back) iq1_block<true>(planes + o, planes + qh_at(nb) + o / 2, x + 2, x + 34);
+                else if (type == kXsR) {
+                    move(planes + 2 * o, x + 2, 64);
+                    move(planes + sc_at(nb) + o / 4, x + 66, 8);
+                } else if (back) iq1_block<true>(planes + o, planes + qh_at(nb) + o / 2, x + 2, x + 34);
                 else iq1_block<false>(x + 2, x + 34, planes + o, planes + qh_at(nb) + o / 2);
             }
     }

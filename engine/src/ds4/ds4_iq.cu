@@ -113,12 +113,40 @@ template <> struct Ty<kQ8_0> { static constexpr int B = 34, TAB = 0, MIN = 0; };
 // sets take it too
 constexpr int kMXFP4 = 39;
 template <> struct Ty<kMXFP4> { static constexpr int B = 17, TAB = 0, MIN = 0; };
-// the two that VRAM may hold in planes (MAYA_DS4_IQ_REPACK, ds4_iq_repack.hpp): the same bytes a block, the same codebook
-static_assert(kIQ2_XXSR == iqr::kXxsR && kIQ1_SR == iqr::kIq1sR && kIQ2_XXS == iqr::kXxs && kIQ1_S == iqr::kIq1s);
+// the types that VRAM may hold in planes (MAYA_DS4_IQ_REPACK, ds4_iq_repack.hpp): the same bytes a block, the same codebook
+static_assert(kIQ2_XXSR == iqr::kXxsR && kIQ2_XSR == iqr::kXsR && kIQ1_SR == iqr::kIq1sR &&
+              kIQ2_XXS == iqr::kXxs && kIQ2_XS == iqr::kXs && kIQ1_S == iqr::kIq1s);
 template <> struct Ty<kIQ2_XXSR> : Ty<kIQ2_XXS> {};
+template <> struct Ty<kIQ2_XSR> : Ty<kIQ2_XS> {};
 template <> struct Ty<kIQ1_SR> : Ty<kIQ1_S> {};
 template <int T> constexpr bool kPlanes = iqr::packed(T);
-template <int T> constexpr int kValues = T == kIQ2_XXSR ? kIQ2_XXS : T == kIQ1_SR ? kIQ1_S : T;   // whose codebook it reads
+template <int T> constexpr int kValues =
+    T == kIQ2_XXSR ? kIQ2_XXS : T == kIQ2_XSR ? kIQ2_XS : T == kIQ1_SR ? kIQ1_S : T;   // whose codebook it reads
+
+// Wave 7 (Volta sm_70): opt into the 96 KiB shared-memory carveout for kernels with >24 KiB SMEM
+// (IQ2_XXS_R / IQ2_XS_R planes = 40 KiB, set_tc_kernel = 43.5-45.5 KiB, q6r staged = 34.5-36.8 KiB) -> 2x occupancy!
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+template <auto K>
+static void iq_max_shared(cudaStream_t s) {
+    static std::atomic<uint64_t> done{0};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+    const uint64_t bit = 1ull << dev;
+    if (done.load(std::memory_order_relaxed) & bit) return;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &st) != cudaSuccess || st != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return;
+    }
+    (void) cudaFuncSetAttribute(K, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                (int) cudaSharedmemCarveoutMaxShared);
+    (void) cudaGetLastError();
+    done.fetch_or(bit, std::memory_order_relaxed);
+}
+#else
+template <auto K>
+static void iq_max_shared(cudaStream_t) {}
+#endif
 template <int T> constexpr int kQK = T == kMXFP4 || T == kQ8_0 || T == kIQ4_NL ? 32 : 256;   // values a block
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_s) == 82 && sizeof(block_iq3_xxs) == 98 &&
                   sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 && sizeof(block_q4_K) == 144 &&
@@ -254,26 +282,29 @@ __device__ __forceinline__ auto row_at(const uint8_t* m, int row, size_t rb, int
         const iqr::Place p = iqr::place(nb);
         const uint8_t* g = m + (size_t) (row - i) * rb;
         const int o = i * p.row;
-        return PRow{g + (T == kIQ2_XXSR ? 2 * o : o), g + iqr::qh_at(nb) + (o >> 1), g + iqr::d_at(T, nb) + (o >> 4), p.block};
+        const uint8_t* const qp = g + (T == kIQ1_SR ? o : 2 * o);
+        const uint8_t* const hp = T == kIQ2_XSR ? g + iqr::sc_at(nb) + (o >> 2) : g + iqr::qh_at(nb) + (o >> 1);
+        return PRow{qp, hp, g + iqr::d_at(T, nb) + (o >> 4), p.block};
     } else {
         return m + (size_t) row * rb;
     }
 }
 // a sub-block's words out of the planes.  IQ1_S_R: q4 its word in QS, h the one in QH (iqr::Iq1); IQ2_XXS_R: q4 its four
-// indices, h its signs and scale
+// indices, h its signs and scale; IQ2_XS_R: q4/h its four 16-bit (grid|sign) words, s23 its 1-byte scale pair
 template <int T>
 __device__ __forceinline__ void iq1_load(const PRow& w, int kb, Raw1& r) {
     const int o = (kb >> 3) * w.block, ib = kb & 7;
     if constexpr (T == kIQ1_SR) {
         r.q4 = *(const uint32_t*) (w.q + o + 4 * ib);
         r.h = *(const uint16_t*) (w.h + (o >> 1) + 2 * ib);
+        r.s23 = 0;
     } else {
         const uint2 v = *(const uint2*) (w.q + 2 * o + 8 * ib);
         r.q4 = v.x;
         r.h = v.y;
+        r.s23 = T == kIQ2_XSR ? (uint32_t) w.h[(o >> 2) + ib] : 0u;
     }
     r.s01 = *(const uint16_t*) (w.d + (o >> 4));
-    r.s23 = 0;
 }
 // CT: IQ1_M's codes from its code table (tab: kIq1mCodes entries of two words, the persistent kernels') - the grid
 // lookup and the delta's bias in one load, the same codes
@@ -551,6 +582,14 @@ __device__ __forceinline__ void decode(const PRow& w, int kb, const uint32_t* ta
     iq1_load<T>(w, kb, r);
     if constexpr (T == kIQ1_SR) {
         iq1_decode<T>(r, kb, tab, s);
+    } else if constexpr (T == kIQ2_XSR) {
+        const uint32_t vw[4] = {r.q4 & 0xffffu, r.q4 >> 16, r.h & 0xffffu, r.h >> 16};
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            signed_grid<T, LUT>(tab, ((const uint2*) tab)[vw[l] & 511u], vw[l] >> 9, &s.q[2 * l]);
+        s.s0 = 2 * (int) (r.s23 & 15u) + 1;
+        s.s1 = 2 * (int) ((r.s23 >> 4) & 15u) + 1;
+        s.d = __half2float(__ushort_as_half((unsigned short) r.s01)) * 0.125f;
     } else {
 #pragma unroll
         for (int l = 0; l < 4; ++l)
@@ -695,6 +734,16 @@ __device__ __forceinline__ void deq8(const PRow& row, int kb, int p, const uint3
         const float dl = d * (float) (int) iqr::iq1_scale(r.h), dt = iqr::iq1_neg(r.h) ? -IQ1S_DELTA : IQ1S_DELTA;
 #pragma unroll
         for (int j = 0; j < 8; ++j) w[j] = dl * ((float) ((int) ((g >> (8 * (j & 3) + 4 * (j >> 2))) & 15u) - 1) + dt);
+    } else if constexpr (T == kIQ2_XSR) {   // (deq8<kIQ2_XS>'s)
+        const uint32_t v = ((p < 2 ? r.q4 : r.h) >> (16 * (p & 1))) & 0xffffu, sc = r.s23;
+        const uint2 g = ((const uint2*) tab)[v & 511u];
+        const uint32_t sg = ksigns8(v >> 9);
+        const float dl = d * (float) (2 * (int) (p < 2 ? sc & 15u : (sc >> 4) & 15u) + 1) * 0.125f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float gv = (float) ((j < 4 ? g.x >> (8 * j) : g.y >> (8 * (j - 4))) & 255u);
+            w[j] = (sg >> j) & 1u ? -(dl * gv) : dl * gv;
+        }
     } else {   // (deq8<kIQ2_XXS>'s)
         const uint2 g = ((const uint2*) tab)[(r.q4 >> (8 * p)) & 255u];
         const uint32_t v = (r.h >> (7 * p)) & 127u, sg = v | ((__popc(v) & 1u) << 7);
@@ -2178,6 +2227,7 @@ bool tc_ok() {
     switch (t) {                             \
         case kIQ1_SR: F(kIQ1_SR); break;     \
         case kIQ2_XXSR: F(kIQ2_XXSR); break; \
+        case kIQ2_XSR: F(kIQ2_XSR); break;   \
         default: DS4_IQ_SWITCH_EXP(t, F)     \
     }
 #endif
@@ -2526,10 +2576,16 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
         if (rm > 1 && a.max_rows > BM) {
             dim3 g2 = grid;
             if (!b.n_tiles) g2.x = (unsigned) ((a.max_rows + BM * rm - 1) / (BM * rm));
-            if (rm == 4) pdl_launch(set_tc_kernel<T, GU, EPI, 4>, g2, kThreads, 0, s, b);
-            else pdl_launch(set_tc_kernel<T, GU, EPI, 2>, g2, kThreads, 0, s, b);
+            if (rm == 4) {
+                iq_max_shared<set_tc_kernel<T, GU, EPI, 4>>(s);
+                pdl_launch(set_tc_kernel<T, GU, EPI, 4>, g2, kThreads, 0, s, b);
+            } else {
+                iq_max_shared<set_tc_kernel<T, GU, EPI, 2>>(s);
+                pdl_launch(set_tc_kernel<T, GU, EPI, 2>, g2, kThreads, 0, s, b);
+            }
             return;
         }
+        iq_max_shared<set_tc_kernel<T, GU, EPI>>(s);
         pdl_launch(set_tc_kernel<T, GU, EPI>, grid, kThreads, 0, s, b);
         return;
     }
@@ -2931,6 +2987,7 @@ int block_bytes(int t) {
         case kQ8_0: return Ty<kQ8_0>::B;
         case kIQ2_XXS: return Ty<kIQ2_XXS>::B;
         case kIQ2_XXSR: return Ty<kIQ2_XXSR>::B;   // (the same bytes, in planes)
+        case kIQ2_XSR: return Ty<kIQ2_XSR>::B;
         case kIQ1_SR: return Ty<kIQ1_SR>::B;
         case kIQ2_XS: return Ty<kIQ2_XS>::B;
         case kQ5_K: return Ty<kQ5_K>::B;
@@ -2955,6 +3012,7 @@ const char* name(int t) {
         case kQ8_0: return "Q8_0";
         case kIQ2_XXS: return "IQ2_XXS";
         case kIQ2_XXSR: return "IQ2_XXS_R";
+        case kIQ2_XSR: return "IQ2_XS_R";
         case kIQ1_SR: return "IQ1_S_R";
         case kIQ2_XS: return "IQ2_XS";
         case kQ5_K: return "Q5_K";

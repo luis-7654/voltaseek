@@ -3035,6 +3035,9 @@ struct Model::Impl {
     bool fly_gpu = false;                 // (Wave 6, TLLX_LIVE_fly_gpu=1: GPU FLy guard, 4B D2H vs 517KB)
     int* h_fly_ok = nullptr;              // pinned 1-int host result for fly_gpu
     bool local_tap = false;               // (Wave 6, TLLX_LIVE_local_tap=1: local GPU taps for DSpark seeding)
+    bool ahead_off = false;               // (Wave 7, TLLX_LIVE_ahead_off=1: skip dead SSD lookahead GEMV on RAM-resident experts)
+    bool pp_router_blas = false;          // (Wave 7, TLLX_LIVE_pp_router_blas=1: cublasSgemm for prefill router instead of gemv_f32)
+    bool pp_sparse_fp16 = false;          // (Wave 7, TLLX_LIVE_pp_sparse_fp16=1: single-pass FP16 WMMA prefill sparse attn)
     std::atomic<bool> taps_local_valid{false};
     bool direct_ring = false;             // (TLLX_LIVE_direct_ring=1: sparse v2 reads the window out of its KV ring)
     int direct_ring_ok = 0;               // (the sparse v2 modes checked, a bit each)
@@ -3239,6 +3242,9 @@ struct Model::Impl {
         int q8r_rows_new = 0;                                       // (Wave 6: TLLX_LIVE_q8r_rows=0|1|2)
         bool fly_gpu_new = false;                                   // (Wave 6: TLLX_LIVE_fly_gpu=0|1)
         bool local_tap_new = false;                                 // (Wave 6: TLLX_LIVE_local_tap=0|1)
+        bool ahead_off_new = false;                                 // (Wave 7: TLLX_LIVE_ahead_off=0|1)
+        bool pp_router_blas_new = false;                            // (Wave 7: TLLX_LIVE_pp_router_blas=0|1)
+        bool pp_sparse_fp16_new = false;                            // (Wave 7: TLLX_LIVE_pp_sparse_fp16=0|1)
         int q4x_gate_new = -1;                                      // (TLLX_LIVE_q4x_nt_gate=0|1; -1: MAYA_DS4_Q4X_NT_GATE, 1)
         bool direct_ring_new = false;                               // (TLLX_LIVE_direct_ring)
         int ar2_one_new = 0;                                        // (TLLX_LIVE_ar2_one=0..4)
@@ -3467,6 +3473,9 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_q8r_rows") == 0) q8r_rows_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_fly_gpu") == 0) fly_gpu_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_local_tap") == 0) local_tap_new = std::atoi(v) != 0;
+            else if (std::strcmp(k, "TLLX_LIVE_ahead_off") == 0) ahead_off_new = std::atoi(v) != 0;
+            else if (std::strcmp(k, "TLLX_LIVE_pp_router_blas") == 0) pp_router_blas_new = std::atoi(v) != 0;
+            else if (std::strcmp(k, "TLLX_LIVE_pp_sparse_fp16") == 0) pp_sparse_fp16_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_q4x_nt_gate") == 0) q4x_gate_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_direct_ring") == 0) direct_ring_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_ar2_one") == 0)
@@ -3683,6 +3692,16 @@ struct Model::Impl {
         if (local_tap != local_tap_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_local_tap=%d\n", (int) local_tap_new);
         local_tap = local_tap_new;
+        if (ahead_off != ahead_off_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_ahead_off=%d\n", (int) ahead_off_new);
+        ahead_off = ahead_off_new;
+        if (pp_router_blas != pp_router_blas_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_pp_router_blas=%d\n", (int) pp_router_blas_new);
+        pp_router_blas = pp_router_blas_new;
+        if (pp_sparse_fp16 != pp_sparse_fp16_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_pp_sparse_fp16=%d\n", (int) pp_sparse_fp16_new);
+        pp_sparse_fp16 = pp_sparse_fp16_new;
+        set_pp_sparse_fp16(pp_sparse_fp16);
         if (hc_msn_new > 0) {
             const bool shape_ok = pk.gguf && g.hc == 4 && g.dim % 32 == 0 && g.dim <= 8 * 1024 && g.sinkhorn >= 1 &&
                                   (2 + g.hc) * g.hc <= 32 && !devs.empty() && devs[0].xq8 != nullptr;
@@ -6817,7 +6836,10 @@ struct Model::Impl {
                 return false;
             }
 #endif
-            if (route_fuse && ahead_mode != 1) {   // (no other lookahead mode changes under it)
+            if (route_fuse && ahead_mode == 0) {   // Wave 7: DS4_AHEAD=0 cleanly disables route_fuse instead of aborting
+                route_fuse = false;
+                route_fuse_win = false;
+            } else if (route_fuse && ahead_mode != 1) {   // (no other lookahead mode changes under it)
                 err = std::string("DS4_ROUTE_FUSE=") + v + " takes one layer of lookahead (DS4_AHEAD 1), not " +
                       std::to_string(ahead_mode);
                 return false;
@@ -27398,7 +27420,15 @@ struct Model::Impl {
         hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s);
         hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
-        gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
+        if (pp_router_blas && c.blas != nullptr && l.gate_w.f != nullptr && T >= 64) {
+            const float one = 1.0f, zero = 0.0f;
+            if (cublasSetStream(c.blas, s) != CUBLAS_STATUS_SUCCESS ||
+                cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one, l.gate_w.f, D, c.x, D, &zero, c.glog,
+                            1024) != CUBLAS_STATUS_SUCCESS)
+                gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);
+        } else {
+            gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
+        }
         // (DS4_PROMPT_ROUTE_PRIOR / DS4_PROMPT_SKIP_LIGHT, the run's copy: both read the chunk's virtual slots, written
         //  before the router then - a group's members alike, their slots made from the lead's placement: plan_streams)
         const int pp_v0 = L0.pv_n, pp_v1 = L0.pv_n + (int) L0.host_list.size();   // (the streamed experts' slots)
@@ -34566,7 +34596,8 @@ struct Model::Impl {
             //  gates in one launch, the routing and the guesses in another; =2 a window's rows too; every other case as
             //  before)
             const bool rf_t = T == 1 || (route_fuse_win && T <= kWin);
-            const Layer* nx1 = route_fuse && rf_t && !l.mtp && publish && ahead_mode == 1 ? next_gate(1) : nullptr;
+            const int eff_ahead = ahead_off ? 0 : ahead_mode;
+            const Layer* nx1 = route_fuse && rf_t && !l.mtp && publish && eff_ahead == 1 ? next_gate(1) : nullptr;
             const int m1 = nx1 != nullptr ? std::max(1, std::min(kAhead1, nx1->k_exp + ahead_extra)) : 0;
             // (MAYA_MIXED_HELPER's lead: the request into this GPU's mirror, then copied out by DMA - a GPU's own
             //  stores into host memory crawl over a USB4 link)
@@ -34613,7 +34644,7 @@ struct Model::Impl {
                 gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
                 // lookahead: the next layers' guesses (their gate on this FFN input), published below
                 int na[2] = {0, 0};
-                for (int a = 1; publish && a <= std::min(2, ahead_mode); ++a) {
+                for (int a = 1; publish && a <= std::min(2, eff_ahead); ++a) {
                     const Layer* nx = next_gate(a);
                     if (nx == nullptr) break;
                     const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra))

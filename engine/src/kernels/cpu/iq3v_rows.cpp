@@ -43,7 +43,7 @@
 #else
 #define IQX_TARGET(s)
 #endif
-#define IQ_AVX2 IQX_TARGET("avx2,fma")
+#define IQ_AVX2 IQX_TARGET("avx2,fma,f16c")
 // AVX-VNNI's intrinsics: GCC 11, Clang 12, MSVC 2022 (as iq2v_rows.cpp)
 // (MAYA_NO_AVXVNNI: the assembler has no AVX-VNNI - Rocky / RHEL 9's binutils 2.35 - so the tier is left out,
 //  vnni_form() says so and the AVX2 form runs in its place; CMake checks it)
@@ -70,6 +70,7 @@
 
 namespace maya::kernels::cpu::iq3v {
 namespace {
+IQ_AVX2 inline float h2f_hw(uint16_t h) { return _cvtsh_ss(h); }
 inline float h2f(uint16_t h) {   // F16 -> F32, exactly
     const uint32_t s = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
     uint32_t b;

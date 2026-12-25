@@ -104,5 +104,7 @@ std::string planes_twins_t(cudaStream_t s) {
     if (!err.empty()) return err = "CUDA" + std::to_string(dev) + ", IQ1_S: " + err, false;
     err = planes_twins_t<kIQ2_XXS, kIQ2_XXSR>(s);
     if (!err.empty()) return err = "CUDA" + std::to_string(dev) + ", IQ2_XXS: " + err, false;
+    err = planes_twins_t<kIQ2_XS, kIQ2_XSR>(s);
+    if (!err.empty()) return err = "CUDA" + std::to_string(dev) + ", IQ2_XS: " + err, false;
     return true;
 }

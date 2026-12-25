@@ -1021,10 +1021,19 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
     __half* Ph = (__half*) (sk_smem + kV7Fp16OffPh);
 
     __shared__ float qf[16], M_s[16], L_s[16], resc_s[16];
+    __shared__ __half e2m1_h[16];
     __shared__ int any_resc_s;
 
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int hb = g * kV2Heads;
+    // Wave 7: FP16 E2M1 LUT (16 values -> __hmul2 instead of FP32 unpack) + probe exact WMMA accumulator row mapping
+    // once in registers so O-rescaling executes in 32 register FMULs with ZERO SMEM round-trips and ZERO __syncwarp().
+    if (tid < 16) {
+        static constexpr float e2m1_f[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                             -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+        e2m1_h[tid] = __float2half_rn(e2m1_f[tid]);
+    }
+    S_mat[tid] = (float) (tid >> 4);
 
     // 0. Load & per-head power-of-2 scale Q into FP16 Qh (8 warps x 2 heads)
     for (int hj = 0; hj < 2; ++hj) {
@@ -1047,6 +1056,13 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
 #pragma unroll
     for (int f = 0; f < 4; ++f) wm::fill_fragment(o[f], 0.0f);
     __syncthreads();
+    uint8_t my_row[8];
+    {
+        wm::fragment<wm::accumulator, 16, 16, 16, float> row_probe;
+        wm::load_matrix_sync(row_probe, S_mat, 16, wm::mem_row_major);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) my_row[k] = (uint8_t) (int) (row_probe.x[k] + 0.5f);
+    }
 
     const auto wbase = v2_window(win, t, w0);
     const int* sl = sel + (size_t) t * sel_stride;
@@ -1108,7 +1124,8 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
                 const uint32_t wv[4] = {c0.x, c0.y, c0.z, c0.w};
 #pragma unroll
                 for (int grp = 0; grp < 2; ++grp) {
-                    const float ks = e4m3_value((uint8_t) ((sc2 >> (8 * grp)) & 0xffu)) * (16384.0f * kV7SkRowScale);
+                    const __half2 ksh = __half2half2(__float2half_rn(
+                        e4m3_value((uint8_t) ((sc2 >> (8 * grp)) & 0xffu)) * kV7SkRowScale));
 #pragma unroll
                     for (int w2 = 0; w2 < 2; ++w2) {
                         const uint32_t word = wv[2 * grp + w2];
@@ -1116,7 +1133,7 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
                             const uint32_t b = word >> (8 * i);
-                            out8.h[i] = __floats2half2_rn(e2m1_val14(b) * ks, e2m1_val14(b >> 4) * ks);
+                            out8.h[i] = __hmul2(__halves2half2(e2m1_h[b & 15u], e2m1_h[(b >> 4) & 15u]), ksh);
                         }
                         *(uint4*) (dst + 8 * (2 * grp + w2)) = out8.v;
                     }
@@ -1140,18 +1157,15 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
             }
             wm::store_matrix_sync(S_tmp + warp * 256, acc, 16, wm::mem_row_major);
         }
-        __syncthreads();
-
-        // 256 threads = 16 heads x 16 rows: reduce 8 k-slices in 1 pass
-        S_mat[tid] = (S_tmp[tid] + S_tmp[256 + tid]) + (S_tmp[512 + tid] + S_tmp[768 + tid]) +
-                     (S_tmp[1024 + tid] + S_tmp[1280 + tid]) + (S_tmp[1536 + tid] + S_tmp[1792 + tid]);
         if (tid == 0) any_resc_s = 0;
         __syncthreads();
 
-        // 3. Phase 2: Online FP32 softmax -> FP16 Ph (16 heads x 16 rows = 256 threads, half-warp XOR 8/4/2/1)
+        // 3. Phase 2: Reduce 8 k-slices + Online FP32 softmax -> FP16 Ph in ONE barrier (saves 1 CTA barrier/16 KV rows!)
         {
+            const float s_val = (S_tmp[tid] + S_tmp[256 + tid]) + (S_tmp[512 + tid] + S_tmp[768 + tid]) +
+                                (S_tmp[1024 + tid] + S_tmp[1280 + tid]) + (S_tmp[1536 + tid] + S_tmp[1792 + tid]);
             const int hh = tid >> 4, rl = tid & 15;
-            const float sv = rl < nr ? S_mat[tid] * qf[hh] : -INFINITY;
+            const float sv = rl < nr ? s_val * qf[hh] : -INFINITY;
             float tm = sv;
             for (int off = 8; off > 0; off >>= 1) tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, off));
             const float m_old = M_s[hh];
@@ -1170,16 +1184,15 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
         }
         __syncthreads();
 
-        // 4. Phase 3: Rescale O (only when max increases) + O += P * V (single-pass FP16 WMMA)
+        // 4. Phase 3: Direct in-register O rescaling (ZERO SMEM round-trips!) + O += P * V (single-pass FP16 WMMA)
         if (any_resc_s != 0) {
-            float* ts = S_tmp + warp * 256;
+            float rc[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) rc[k] = resc_s[my_row[k]];
 #pragma unroll
             for (int f = 0; f < 4; ++f) {
-                wm::store_matrix_sync(ts, o[f], 16, wm::mem_row_major);
-                __syncwarp();
-                for (int idx = lane; idx < 256; idx += 32) ts[idx] *= resc_s[idx >> 4];
-                __syncwarp();
-                wm::load_matrix_sync(o[f], ts, 16, wm::mem_row_major);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) o[f].x[k] *= rc[k];
             }
         }
         {

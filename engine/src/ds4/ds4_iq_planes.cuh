@@ -29,7 +29,7 @@ struct Lane {
     __device__ __forceinline__ Lane(int row, int lane, int nb) {
         const int o = (row & (iqr::kRows - 1)) * (S == 4 ? 32 * nb : 32), ib = lane & 7;
         q = o + (4 - S) * ib;
-        h = iqr::qh_at(nb) + o / 2 + (2 - S / 2) * ib;
+        h = T == kIQ2_XSR ? iqr::sc_at(nb) + o / 4 + (1 - S / 4) * ib : iqr::qh_at(nb) + o / 2 + (2 - S / 2) * ib;
         d = iqr::d_at(T, nb) + o / 16;
     }
     // sub-block kb of the matrix whose group of rows begins at m (the sums are never negative; unsigned, they need no sign
@@ -42,6 +42,7 @@ struct Lane {
             const uint2 v = __ldg((const uint2*) (m + (uint32_t) (2 * (q + S * kb))));
             r.q4 = v.x;
             r.h = v.y;
+            if constexpr (T == kIQ2_XSR) r.s23 = __ldg(m + (uint32_t) (h + (S / 4) * kb));
         }
         r.s01 = __ldg((const uint16_t*) (m + (uint32_t) (d + S / 2 * (kb >> 3))));
     }
@@ -60,6 +61,7 @@ struct Code {
     int q[8];
     float ds;
     uint32_t neg;
+    int s0, s1;
 };
 // a type's tables in a block's shared memory, a sub-block decoded through them, its dot with 32 activations.  A table is
 // addressed in bytes: an index of the block is one mask away, or a shift and a mask.  The scale 2 k + 1 as a float: put
@@ -101,6 +103,53 @@ struct Book<kIQ1_SR> {
         v = __dp4a(c.q[5], xb.y, v);
         v = __dp4a(c.q[7], xb.w, v);
         return fmul_no_fma(c.ds, (float) v);
+    }
+};
+// Wave 7: IQ2_XS_R in planes — 8 copies of 512-entry grid (32 KiB) + 8 copies of 128-entry signs (8 KiB) = 40 KiB SMEM
+// (identical to IQ2_XXS_R -> 2 blocks/SM = 50% occupancy on V100 with MaxShared 96 KiB carveout!)
+template <>
+struct Book<kIQ2_XSR> {
+    static constexpr int kGrids = 8, kSigns = 8, kBlock = 512, kWords = 2 * (512 * kGrids + 128 * kSigns);
+    static constexpr bool kSums = false;
+    __device__ __forceinline__ static void load(uint32_t* tab) {
+        uint2* const t = reinterpret_cast<uint2*>(tab);
+        const int e = (int) threadIdx.x, v = (int) threadIdx.x & 127;
+        const uint2 g = reinterpret_cast<const uint2*>(iq2xs_grid)[e];
+#pragma unroll
+        for (int c = 0; c < kGrids; ++c) t[e * kGrids + c] = g;
+        const unsigned b = ksigns8((uint32_t) v);
+        const uint2 m = make_uint2(n8::mask(b), n8::mask(b >> 4));
+#pragma unroll
+        for (int c = 0; c < kSigns; c += kBlock / 128) t[512 * kGrids + v * kSigns + c + (int) (threadIdx.x >> 7)] = m;
+    }
+    __device__ __forceinline__ static void get(const Raw1& r, const uint32_t* tab, int lane, Code& c) {
+        const char* const grid = (const char*) tab;
+        const char* const sign = (const char*) (tab + 2 * 512 * kGrids);
+        const uint32_t lg = 8u * (uint32_t) (lane & (kGrids - 1)), ls = 8u * (uint32_t) (lane & (kSigns - 1));
+        const uint32_t vw[4] = {r.q4 & 0xffffu, r.q4 >> 16, r.h & 0xffffu, r.h >> 16};
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t v = vw[l];
+            const uint2 g = *(const uint2*) (grid + (((v & 511u) << 6) | lg));
+            const uint2 m = *(const uint2*) (sign + ((((v >> 9) & 127u) << 6) | ls));
+            c.q[2 * l] = n8::apply(g.x, m.x);
+            c.q[2 * l + 1] = n8::apply(g.y, m.y);
+        }
+        c.neg = 0;
+        c.s0 = 2 * (int) (r.s23 & 15u) + 1;
+        c.s1 = 2 * (int) ((r.s23 >> 4) & 15u) + 1;
+        c.ds = fmul_no_fma(__half2float(__ushort_as_half((unsigned short) r.s01)), 0.125f);
+    }
+    __device__ __forceinline__ static float dot(const Code& c, const int4& xa, const int4& xb, int) {
+        int lo = __dp4a(c.q[0], xa.x, 0);
+        lo = __dp4a(c.q[1], xa.y, lo);
+        lo = __dp4a(c.q[2], xa.z, lo);
+        lo = __dp4a(c.q[3], xa.w, lo);
+        int hi = __dp4a(c.q[4], xb.x, 0);
+        hi = __dp4a(c.q[5], xb.y, hi);
+        hi = __dp4a(c.q[6], xb.z, hi);
+        hi = __dp4a(c.q[7], xb.w, hi);
+        return fmul_no_fma(c.ds, (float) (c.s0 * lo + c.s1 * hi));
     }
 };
 template <>
@@ -145,6 +194,53 @@ struct Book<kIQ2_XXSR> {
         return fmul_no_fma(c.ds, (float) v);
     }
 };
+// Wave 7: IQ2_XS_R in planes — 8 copies of 512-entry grid (32 KiB) + 8 copies of 128-entry signs (8 KiB) = 40 KiB SMEM
+// (identical to IQ2_XXS_R -> 2 blocks/SM = 50% occupancy on V100 with MaxShared 96 KiB carveout!)
+template <>
+struct Book<kIQ2_XSR> {
+    static constexpr int kGrids = 8, kSigns = 8, kBlock = 512, kWords = 2 * (512 * kGrids + 128 * kSigns);
+    static constexpr bool kSums = false;
+    __device__ __forceinline__ static void load(uint32_t* tab) {
+        uint2* const t = reinterpret_cast<uint2*>(tab);
+        const int e = (int) threadIdx.x, v = (int) threadIdx.x & 127;
+        const uint2 g = reinterpret_cast<const uint2*>(iq2xs_grid)[e];
+#pragma unroll
+        for (int c = 0; c < kGrids; ++c) t[e * kGrids + c] = g;
+        const unsigned b = ksigns8((uint32_t) v);
+        const uint2 m = make_uint2(n8::mask(b), n8::mask(b >> 4));
+#pragma unroll
+        for (int c = 0; c < kSigns; c += kBlock / 128) t[512 * kGrids + v * kSigns + c + (int) (threadIdx.x >> 7)] = m;
+    }
+    __device__ __forceinline__ static void get(const Raw1& r, const uint32_t* tab, int lane, Code& c) {
+        const char* const grid = (const char*) tab;
+        const char* const sign = (const char*) (tab + 2 * 512 * kGrids);
+        const uint32_t lg = 8u * (uint32_t) (lane & (kGrids - 1)), ls = 8u * (uint32_t) (lane & (kSigns - 1));
+        const uint32_t vw[4] = {r.q4 & 0xffffu, r.q4 >> 16, r.h & 0xffffu, r.h >> 16};
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t v = vw[l];
+            const uint2 g = *(const uint2*) (grid + (((v & 511u) << 6) | lg));
+            const uint2 m = *(const uint2*) (sign + ((((v >> 9) & 127u) << 6) | ls));
+            c.q[2 * l] = n8::apply(g.x, m.x);
+            c.q[2 * l + 1] = n8::apply(g.y, m.y);
+        }
+        c.neg = 0;
+        c.s0 = 2 * (int) (r.s23 & 15u) + 1;
+        c.s1 = 2 * (int) ((r.s23 >> 4) & 15u) + 1;
+        c.ds = fmul_no_fma(__half2float(__ushort_as_half((unsigned short) r.s01)), 0.125f);
+    }
+    __device__ __forceinline__ static float dot(const Code& c, const int4& xa, const int4& xb, int) {
+        int lo = __dp4a(c.q[0], xa.x, 0);
+        lo = __dp4a(c.q[1], xa.y, lo);
+        lo = __dp4a(c.q[2], xa.z, lo);
+        lo = __dp4a(c.q[3], xa.w, lo);
+        int hi = __dp4a(c.q[4], xb.x, 0);
+        hi = __dp4a(c.q[5], xb.y, hi);
+        hi = __dp4a(c.q[6], xb.z, hi);
+        hi = __dp4a(c.q[7], xb.w, hi);
+        return fmul_no_fma(c.ds, (float) (c.s0 * lo + c.s1 * hi));
+    }
+};
 // sums (IQ1_S): entry i's sub-block kb has -14 and -18 times the sum of its activations at i SUBS + kb
 __device__ __forceinline__ int2 sums_of(const int4* x) {
     constexpr int one = 0x01010101;
@@ -170,9 +266,8 @@ template <int NE> constexpr int kRowsWarp = NE <= 2 ? 2 : 1;
 template <int T, int NE> constexpr int kGuRows = Book<T>::kBlock / 32 * kRowsWarp<NE>;
 constexpr int kDnPass = 2;
 template <int T> constexpr int kDnRows = Book<T>::kBlock / 32 * 4 * kDnPass;
-// passes of one entry load the next sub-block's weights before they decode this one's: the loads' latency is the most of
-// such a step.  More entries' dots cover it, and need the registers
-template <int NE> constexpr bool kPreload = NE == 1;
+// passes of 1-2 entries load the next sub-block's weights before they decode this one's (Wave 7: also NE=2!)
+template <int NE> constexpr bool kPreload = NE <= 2;
 
 // grid (n_ff / kGuRows, groups)
 template <int T, int NE>
@@ -316,8 +411,13 @@ template <bool GU, int T, int NE>
 void launch_planes_ne(const Args& a, int groups, cudaStream_t s) {
     constexpr int R = GU ? kGuRows<T, NE> : kDnRows<T>, TH = Book<T>::kBlock;
     const dim3 grid((unsigned) (((GU ? a.n_ff : a.n_embd) + R - 1) / R), (unsigned) groups);
-    if constexpr (GU) pdl_launch(gate_up_planes_kernel<T, NE>, grid, TH, 0, s, a);
-    else pdl_launch(down_planes_kernel<T, NE>, grid, TH, 0, s, a);
+    if constexpr (GU) {
+        if constexpr (Book<T>::kWords * 4 > 24 * 1024) iq_max_shared<gate_up_planes_kernel<T, NE>>(s);
+        pdl_launch(gate_up_planes_kernel<T, NE>, grid, TH, 0, s, a);
+    } else {
+        if constexpr (Book<T>::kWords * 4 > 24 * 1024) iq_max_shared<down_planes_kernel<T, NE>>(s);
+        pdl_launch(down_planes_kernel<T, NE>, grid, TH, 0, s, a);
+    }
 }
 template <bool GU, int T>
 bool launch_planes_t(const Args& a, int groups, int ne_max, cudaStream_t s) {
@@ -331,5 +431,6 @@ template <bool GU>
 bool launch_planes(const Args& a, int groups, int ne_max, cudaStream_t s) {
     const int t = GU ? a.tg : a.td;
     return t == kIQ1_SR ? launch_planes_t<GU, kIQ1_SR>(a, groups, ne_max, s)
-         : t == kIQ2_XXSR ? launch_planes_t<GU, kIQ2_XXSR>(a, groups, ne_max, s) : false;
+         : t == kIQ2_XXSR ? launch_planes_t<GU, kIQ2_XXSR>(a, groups, ne_max, s)
+         : t == kIQ2_XSR ? launch_planes_t<GU, kIQ2_XSR>(a, groups, ne_max, s) : false;
 }

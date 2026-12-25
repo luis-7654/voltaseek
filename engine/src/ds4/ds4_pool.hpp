@@ -312,12 +312,13 @@ private:
             const auto t0 = std::chrono::steady_clock::now();
             uint64_t g;
             unsigned spin = 0;   // (the clock read every 256 spins only: the loop itself is a few ns, the vDSO
+            Smt* s_cached = smt_.load(std::memory_order_acquire);
+            bool is_weak = s_cached != nullptr && s_cached->weak[(size_t) idx];
             for (;;) {           //  clock_gettime it made each iteration was a third of the lane's samples)
                 g = gen_.load(std::memory_order_acquire);
                 if (g != seen || quit_.load(std::memory_order_relaxed)) break;
-                if (Smt* const s = smt_.load(std::memory_order_acquire);
-                    s != nullptr && s->weak[(size_t) idx] && smt_sched().load(std::memory_order_relaxed)) {
-                    nap(*s, (size_t) idx, seen);
+                if (is_weak && smt_sched().load(std::memory_order_relaxed)) {
+                    nap(*s_cached, (size_t) idx, seen);
                     continue;
                 }
                 cpu_relax();
@@ -331,6 +332,8 @@ private:
                     sleeping_.fetch_add(1);
                     cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });
                     sleeping_.fetch_sub(1);
+                    s_cached = smt_.load(std::memory_order_acquire);
+                    is_weak = s_cached != nullptr && s_cached->weak[(size_t) idx];
                 }
             }
             if (quit_.load()) return;
@@ -348,18 +351,20 @@ private:
     bool fetch_;
     int n_ = 0;   // the current batch's size (the caller's side)
     const std::function<void(int)>* fn_ = nullptr;
-    alignas(64) std::atomic<uint64_t> ticket_{0};
-    alignas(64) std::atomic<uint64_t> gen_{0};
-    alignas(64) std::atomic<int> total_{0};
-    alignas(64) std::atomic<int> done_{0};
-    std::atomic<int> sleeping_{0};
-    std::atomic<bool> quit_{false};
+    // Wave 7: 128-byte isolation of hot written atomics (Intel Broadwell adjacent-line prefetcher = 128 B!)
+    // separates done_/sleeping_/stolen_ from read-mostly quit_/active_/smt_ so spinning workers take zero RFO invalidations.
+    alignas(128) std::atomic<uint64_t> ticket_{0};
+    alignas(128) std::atomic<uint64_t> gen_{0};
+    alignas(128) std::atomic<int> total_{0};
+    alignas(128) std::atomic<int> done_{0};
+    alignas(128) std::atomic<int> sleeping_{0};
+    alignas(128) std::atomic<uint64_t> stolen_{0};
+    alignas(128) std::atomic<bool> quit_{false};
     Pool* sib_[4] = {nullptr, nullptr, nullptr, nullptr};   // (w10lane lane_steal: the other nodes' lane pools)
     int nsib_ = 0;
     std::atomic<int> active_{0x7fffffff};   // (w10lane set_active)
     std::unique_ptr<Smt> smt_own_;          // (smt_sched: set_shared's, read through smt_ by the running workers)
     std::atomic<Smt*> smt_{nullptr};
-    std::atomic<uint64_t> stolen_{0};
     std::mutex mu_;
     std::condition_variable cv_;
     std::mutex call_mu_;                     // run()'s callers, one at a time

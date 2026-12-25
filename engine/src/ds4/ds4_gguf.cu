@@ -503,11 +503,14 @@ __device__ __forceinline__ int q8k_nearest(float fval) {   // ggml's nearest_int
     memcpy(&i, &val, 4);
     return (i & 0x007fffff) - 0x00400000;
 }
-template <bool Compact>
+template <bool Compact, int ActiveK = 8>
 __global__ void __launch_bounds__(256) q8k_quant_kernel(const float* __restrict__ x, size_t ldx, int k,
                                                         int8_t* __restrict__ q, float* __restrict__ d) {
     pdl_wait();
     pdl_trigger();
+    if constexpr (!Compact && ActiveK < 8) {
+        if (((int) blockIdx.y & 7) >= ActiveK) return;
+    }
     __shared__ float s_am[8];
     __shared__ int s_at[8];
     const int r = Compact ? moe_skinny::slot(blockIdx.y) : (int) blockIdx.y;
@@ -2473,6 +2476,9 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skinny) {
     // (rows of picks not on the device: unused)
     if (compact)
         pdl_launch(q8k_quant_kernel<true>, dim3((unsigned) (a.n_ff / 256), (unsigned) (a.T * 6)), 256, 0, s,
+                   a.h, (size_t) a.n_ff, a.n_ff, sc->hq, sc->hd);
+    else if (!mx_d && iq_q8k() && a.k == 6)
+        pdl_launch(q8k_quant_kernel<false, 6>, dim3((unsigned) (a.n_ff / 256), (unsigned) (a.T * 8)), 256, 0, s,
                    a.h, (size_t) a.n_ff, a.n_ff, sc->hq, sc->hd);
     else
         (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);

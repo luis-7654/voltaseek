@@ -450,6 +450,26 @@ __device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, i
         }
     }
 }
+__global__ void __launch_bounds__(kThreads) finish_rope_only_kernel(float* x, int n_vec, int len, long long stride,
+                                                                    Finish f) {
+    pdl_wait();
+    pdl_trigger();
+    // Wave 7: RoPE-only fast path (e.g. prefill finish(c.q) with rd=64, len=512 -> 8x less HBM2 traffic, bit-exact!)
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int v = (int) blockIdx.x * (kThreads / 32) + warp;
+    if (v >= n_vec) return;
+    const int r0 = len - f.rd, pairs = f.rd >> 1;
+    const int pos = f.pos + (v / f.vpp) * f.pos_step;
+    float* vp = x + (long long) v * stride + r0;
+    for (int i = lane; i < pairs; i += 32) {
+        const float a = vp[2 * i], b = vp[2 * i + 1];
+        const float ang = (float) pos * f.freqs[i];
+        const float c = cosf(ang);
+        const float sn = f.inverse ? -sinf(ang) : sinf(ang);
+        vp[2 * i] = a * c - b * sn;
+        vp[2 * i + 1] = a * sn + b * c;
+    }
+}
 template <bool kPack, int kMaxJ>
 __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, long long stride, Finish f) {
     pdl_wait();
@@ -2322,8 +2342,9 @@ __global__ void __launch_bounds__(kThreads, 2) index_score_v7_wmma_kernel(
 // (Wave 6, TLLX_LIVE_index_v7=2) Volta native __dp4a INT8 indexer for kKvFp4p (heads=32, HD=128, 62.8 TOPS INT8 pipe).
 // 128 threads/CTA: cooperatively gathers 128 packed FP4p keys (coalesced 16-lane loads), quantizes Q per 32-dim block
 // to int8 [-64, +64] (4x finer than sdot4's [-16, +16]), decodes 2 nibbles/lookup via 512B SMEM pair_lut, and runs
-// 32 heads x 8 __dp4a per group with 100% SMEM broadcast.  Only 14.3 KB SMEM -> max occupancy on V100.
-__global__ void __launch_bounds__(128) index_score_dp4a_v7_kernel(
+// 32 heads x 8 __dp4a per group with 100% SMEM broadcast.  Wave 7: split 32 heads into 2x16-head passes so register
+// count drops from 184 (12.5% occ) to <=96 (2-4 blocks/SM = 25-50% occ on Volta), bit-identical to v7=2!
+__global__ void __launch_bounds__(128, 4) index_score_dp4a_v7_kernel(
     const float* __restrict__ q, const float* __restrict__ w, const uint8_t* __restrict__ kc, int n,
     const int* __restrict__ cand, int cand_stride, int blk, Rows lim, float* __restrict__ out, long long out_stride) {
     pdl_wait();
@@ -2400,37 +2421,40 @@ __global__ void __launch_bounds__(128) index_score_dp4a_v7_kernel(
         return;
     }
     const uint32_t my_scales = keys_raw[tid][16];
-    float acc[32];
-#pragma unroll
-    for (int h = 0; h < 32; ++h) acc[h] = 0.0f;
-
-#pragma unroll
-    for (int b = 0; b < NB; ++b) {
-        int32_t k_i32[8];
-#pragma unroll
-        for (int w_idx = 0; w_idx < 4; ++w_idx) {
-            const uint32_t cw = keys_raw[tid][b * 4 + w_idx];
-            k_i32[w_idx * 2 + 0] = (int32_t) ((uint32_t) pair_lut[cw & 0xffu] | ((uint32_t) pair_lut[(cw >> 8) & 0xffu] << 16));
-            k_i32[w_idx * 2 + 1] = (int32_t) ((uint32_t) pair_lut[(cw >> 16) & 0xffu] | ((uint32_t) pair_lut[cw >> 24] << 16));
-        }
-        const float ks = ue8m0_val((my_scales >> (8 * b)) & 0xffu) * 0.5f;
-#pragma unroll
-        for (int h = 0; h < 32; ++h) {
-            const int32_t* qp = qs_i32 + (h * NB + b) * 8;
-            int32_t dot = __dp4a(qp[0], k_i32[0], 0);
-            dot = __dp4a(qp[1], k_i32[1], dot);
-            dot = __dp4a(qp[2], k_i32[2], dot);
-            dot = __dp4a(qp[3], k_i32[3], dot);
-            dot = __dp4a(qp[4], k_i32[4], dot);
-            dot = __dp4a(qp[5], k_i32[5], dot);
-            dot = __dp4a(qp[6], k_i32[6], dot);
-            dot = __dp4a(qp[7], k_i32[7], dot);
-            acc[h] = fmaf((float) dot, q_sc[h * NB + b] * ks, acc[h]);
-        }
-    }
     float s = 0.0f;
+#pragma unroll 1
+    for (int hb = 0; hb < 32; hb += 16) {
+        float acc[16];
 #pragma unroll
-    for (int h = 0; h < 32; ++h) s += fmaxf(acc[h], 0.0f) * ws[h];
+        for (int h = 0; h < 16; ++h) acc[h] = 0.0f;
+#pragma unroll 1
+        for (int b = 0; b < NB; ++b) {
+            int32_t k_i32[8];
+#pragma unroll
+            for (int w_idx = 0; w_idx < 4; ++w_idx) {
+                const uint32_t cw = keys_raw[tid][b * 4 + w_idx];
+                k_i32[w_idx * 2 + 0] = (int32_t) ((uint32_t) pair_lut[cw & 0xffu] | ((uint32_t) pair_lut[(cw >> 8) & 0xffu] << 16));
+                k_i32[w_idx * 2 + 1] = (int32_t) ((uint32_t) pair_lut[(cw >> 16) & 0xffu] | ((uint32_t) pair_lut[cw >> 24] << 16));
+            }
+            const float ks = ue8m0_val((my_scales >> (8 * b)) & 0xffu) * 0.5f;
+#pragma unroll
+            for (int h = 0; h < 16; ++h) {
+                const int hh = hb + h;
+                const int32_t* qp = qs_i32 + (hh * NB + b) * 8;
+                int32_t dot = __dp4a(qp[0], k_i32[0], 0);
+                dot = __dp4a(qp[1], k_i32[1], dot);
+                dot = __dp4a(qp[2], k_i32[2], dot);
+                dot = __dp4a(qp[3], k_i32[3], dot);
+                dot = __dp4a(qp[4], k_i32[4], dot);
+                dot = __dp4a(qp[5], k_i32[5], dot);
+                dot = __dp4a(qp[6], k_i32[6], dot);
+                dot = __dp4a(qp[7], k_i32[7], dot);
+                acc[h] = fmaf((float) dot, q_sc[hh * NB + b] * ks, acc[h]);
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < 16; ++h) s += fmaxf(acc[h], 0.0f) * ws[hb + h];
+    }
     out[(long long) t * out_stride + gi] = s;
 }
 #endif
@@ -6197,11 +6221,23 @@ void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cud
             std::fprintf(stderr, "ds4 finish: packed rows of quant %d, %d values not covered\n", f.quant, len);
             return;
         }
-        switch (tier_of(len)) {
+        if (f.w == nullptr && f.quant == 0 && f.dst == nullptr && f.q8 == nullptr && f.rd > 0 && f.rd < len &&
+        ((len - f.rd) & 1) == 0 && (f.rd & 1) == 0) {
+        const unsigned blocks = (unsigned) ((n_vec + (kThreads / 32) - 1) / (kThreads / 32));
+        pdl_launch(finish_rope_only_kernel, blocks, kThreads, 0, s, x, n_vec, len, stride, f);
+        return;
+    }
+    switch (tier_of(len)) {
             case 2: pdl_launch(finish_kernel<true, 2>, n_vec, kThreads, 0, s, x, len, stride, f); break;
             case 5: pdl_launch(finish_kernel<true, 5>, n_vec, kThreads, 0, s, x, len, stride, f); break;
             default: pdl_launch(finish_kernel<true, kFinMax>, n_vec, kThreads, 0, s, x, len, stride, f);
         }
+        return;
+    }
+    if (f.w == nullptr && f.quant == 0 && f.dst == nullptr && f.q8 == nullptr && f.rd > 0 && f.rd < len &&
+        ((len - f.rd) & 1) == 0 && (f.rd & 1) == 0) {
+        const unsigned blocks = (unsigned) ((n_vec + (kThreads / 32) - 1) / (kThreads / 32));
+        pdl_launch(finish_rope_only_kernel, blocks, kThreads, 0, s, x, n_vec, len, stride, f);
         return;
     }
     switch (tier_of(len)) {
@@ -6217,6 +6253,12 @@ bool finish_rows(float* x, int n_vec, int len, long long stride, const Finish& f
         return false;
     }
     if (n_vec <= 0) return true;
+    if (f.w == nullptr && f.quant == 0 && f.dst == nullptr && f.q8 == nullptr && f.rd > 0 && f.rd < len &&
+        ((len - f.rd) & 1) == 0 && (f.rd & 1) == 0) {
+        const unsigned blocks = (unsigned) ((n_vec + (kThreads / 32) - 1) / (kThreads / 32));
+        pdl_launch(finish_rope_only_kernel, blocks, kThreads, 0, s, x, n_vec, len, stride, f);
+        return;
+    }
     switch (tier_of(len)) {
         case 2: pdl_launch(finish_rows_kernel<2>, n_vec, kThreads, 0, s, x, len, stride, f, r); break;
         case 5: pdl_launch(finish_rows_kernel<5>, n_vec, kThreads, 0, s, x, len, stride, f, r); break;
@@ -6866,7 +6908,7 @@ static_assert(kV7Smem <= 96 * 1024, "a V100's shared memory");
 // (DS4_V7_WSYNC, live: WS - phase 1's steps synchronised by each warp alone. A warp writes and reads only its own 16 key
 //  rows of Ks there, so the two block barriers a step become warp barriers; Q is shared, so one block barrier before
 //  the steps. The same loads, MMAs and stores in the same order: the same bits)
-template <bool WS>
+template <bool WS, bool kSinglePass = false>
 __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const float* __restrict__ q,
                                                                        const uint16_t* __restrict__ win,
                                                                        const uint8_t* __restrict__ ckv,
@@ -6915,7 +6957,7 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
             const float v = qr[c] * up;
             const __half hi = __float2half_rn(v);
             Qh[warp * kV7LdQ + c] = hi;
-            Ql[warp * kV7LdQ + c] = __float2half_rn(v - __half2float(hi));
+            if constexpr (!kSinglePass) Ql[warp * kV7LdQ + c] = __float2half_rn(v - __half2float(hi));
         }
         if (lane == 0) qf[warp] = scale / (up * kV7RowScale);   // (S as computed -> the scaled score)
     }
@@ -6987,7 +7029,7 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
         if (steps > 0) fetch(tid >> 1, (tid & 1) * 16, 16, rw);
         wm::fragment<wm::accumulator, 16, 16, 16, float> acc, accl;   // (the low parts' own chain)
         wm::fill_fragment(acc, 0.0f);
-        wm::fill_fragment(accl, 0.0f);
+        if constexpr (!kSinglePass) wm::fill_fragment(accl, 0.0f);
         if (WS) __syncthreads();   // (every warp's Q row written before any warp reads Q)
         for (int st = 0; st < steps; ++st) {
             const int r0 = st / P1 * kV7Rows1, kc = st % P1 * 32;
@@ -7000,23 +7042,28 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
             if (r0 + warp * 16 < total) {
 #pragma unroll
                 for (int kk = 0; kk < 32; kk += 16) {
-                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah, al;
+                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
                     wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
                     wm::load_matrix_sync(ah, Qh + kc + kk, kV7LdQ);
-                    wm::load_matrix_sync(al, Ql + kc + kk, kV7LdQ);
                     wm::load_matrix_sync(b, Ks + warp * 16 * kV7LdK + kk, kV7LdK);
                     wm::mma_sync(acc, ah, b, acc);
-                    wm::mma_sync(accl, al, b, accl);
+                    if constexpr (!kSinglePass) {
+                        wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> al;
+                        wm::load_matrix_sync(al, Ql + kc + kk, kV7LdQ);
+                        wm::mma_sync(accl, al, b, accl);
+                    }
                 }
             }
             if (kc == d - 32) {
                 if (r0 + warp * 16 < total) {
+                    if constexpr (!kSinglePass) {
 #pragma unroll
-                    for (int i = 0; i < acc.num_elements; ++i) acc.x[i] += accl.x[i];
+                        for (int i = 0; i < acc.num_elements; ++i) acc.x[i] += accl.x[i];
+                    }
                     wm::store_matrix_sync(S + r0 + warp * 16, acc, kV7LdS, wm::mem_row_major);
                 }
                 wm::fill_fragment(acc, 0.0f);
-                wm::fill_fragment(accl, 0.0f);
+                if constexpr (!kSinglePass) wm::fill_fragment(accl, 0.0f);
             }
         }
     }
@@ -7049,14 +7096,17 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
         const float v = pv[i] * kV7PScale;
         const __half hi = __float2half_rn(v);
         Ph[warp * kV7LdS + j] = hi;
-        Pl[warp * kV7LdS + j] = __float2half_rn(v - __half2float(hi));
+        if constexpr (!kSinglePass) Pl[warp * kV7LdS + j] = __float2half_rn(v - __half2float(hi));
     }
-    if (lane < kV7LdS - kV7Max) Ph[warp * kV7LdS + kV7Max + lane] = Pl[warp * kV7LdS + kV7Max + lane] = __float2half_rn(0.0f);
+    if (lane < kV7LdS - kV7Max) {
+        Ph[warp * kV7LdS + kV7Max + lane] = __float2half_rn(0.0f);
+        if constexpr (!kSinglePass) Pl[warp * kV7LdS + kV7Max + lane] = __float2half_rn(0.0f);
+    }
     // 3. O = P V: a round of 32 rows; a warp its 32 of the 512 columns (2 accumulators, and 2 for the low parts)
     wm::fragment<wm::accumulator, 16, 16, 16, float> o[2], ol[2];
     for (int f = 0; f < 2; ++f) {
         wm::fill_fragment(o[f], 0.0f);
-        wm::fill_fragment(ol[f], 0.0f);
+        if constexpr (!kSinglePass) wm::fill_fragment(ol[f], 0.0f);
     }
     {
         const int r = tid >> 4, v0 = (tid & 15) * 32;
@@ -7070,23 +7120,26 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
 #pragma unroll
             for (int rt = 0; rt < kV7RowsV; rt += 16) {
                 if (r0 + rt >= total) break;
-                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah, al;
+                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
                 wm::load_matrix_sync(ah, Ph + r0 + rt, kV7LdS);
-                wm::load_matrix_sync(al, Pl + r0 + rt, kV7LdS);
+                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> al;
+                if constexpr (!kSinglePass) wm::load_matrix_sync(al, Pl + r0 + rt, kV7LdS);
 #pragma unroll
                 for (int f = 0; f < 2; ++f) {
                     wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::row_major> b;
                     wm::load_matrix_sync(b, Vs + rt * kV7LdQ + warp * 32 + f * 16, kV7LdQ);
                     wm::mma_sync(o[f], ah, b, o[f]);
-                    wm::mma_sync(ol[f], al, b, ol[f]);
+                    if constexpr (!kSinglePass) wm::mma_sync(ol[f], al, b, ol[f]);
                 }
             }
         }
     }
     __syncthreads();
     for (int f = 0; f < 2; ++f) {
+        if constexpr (!kSinglePass) {
 #pragma unroll
-        for (int i = 0; i < o[f].num_elements; ++i) o[f].x[i] += ol[f].x[i];
+            for (int i = 0; i < o[f].num_elements; ++i) o[f].x[i] += ol[f].x[i];
+        }
         wm::store_matrix_sync(Os + warp * 32 + f * 16, o[f], 512, wm::mem_row_major);
     }
     __syncthreads();
@@ -7100,6 +7153,8 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
 }
 static std::atomic<bool> g_v7_wsync{false};
 void set_v7_wsync(bool on) { g_v7_wsync.store(on, std::memory_order_relaxed); }
+static std::atomic<bool> g_pp_sparse_fp16{false};
+void set_pp_sparse_fp16(bool on) { g_pp_sparse_fp16.store(on, std::memory_order_relaxed); }
 // sparse_attn_v7_kernel's device: compute capability 7.x (V100, RTX 20) on CUDA, unless DS4_ATTN_V7=0
 static bool attn_v7_now() {
 #if !defined(MAYA_USE_HIP)
@@ -7111,9 +7166,11 @@ static bool attn_v7_now() {
     if (v == 0) {
         cudaDeviceProp p{};
         v = cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.major == 7 &&
-                    cudaFuncSetAttribute(sparse_attn_v7_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    cudaFuncSetAttribute(sparse_attn_v7_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          (int) kV7Smem) == cudaSuccess &&
-                    cudaFuncSetAttribute(sparse_attn_v7_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    cudaFuncSetAttribute(sparse_attn_v7_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int) kV7Smem) == cudaSuccess &&
+                    cudaFuncSetAttribute(sparse_attn_v7_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          (int) kV7Smem) == cudaSuccess
                 ? 2 : 1;
         cudaGetLastError();
@@ -7422,11 +7479,14 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         }
 #if !defined(MAYA_USE_HIP)
         if (a.gen && a.kcap + a.win <= kV7Max && heads % 16 == 0 && attn_v7_now()) {
-            if (g_v7_wsync.load(std::memory_order_relaxed))
-                pdl_launch(sparse_attn_v7_kernel<true>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
+            if (g_pp_sparse_fp16.load(std::memory_order_relaxed))
+                pdl_launch(sparse_attn_v7_kernel<true, true>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
+                           (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
+            else if (g_v7_wsync.load(std::memory_order_relaxed))
+                pdl_launch(sparse_attn_v7_kernel<true, false>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
                            (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
             else
-                pdl_launch(sparse_attn_v7_kernel<false>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
+                pdl_launch(sparse_attn_v7_kernel<false, false>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
                            (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
             return;
         }

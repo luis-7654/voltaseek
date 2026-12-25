@@ -585,7 +585,7 @@ static bool q6r_mv_at(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t 
         if (STEP == 2 && v5m > 0) {
             const dim3 g2((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
             if (v5m >= 2 && staged && q6r::can_pair(J.j, nj, max_c, true)) {
-#define Q6PAIR_(N) case N: pdl_launch(q6r_pair_kernel<N, true>, g2, kThreads, 0, s, J); break
+#define Q6PAIR_(N) case N: iq_max_shared<q6r_pair_kernel<N, true>>(s); pdl_launch(q6r_pair_kernel<N, true>, g2, kThreads, 0, s, J); break
                 switch (max_c) {
                     Q6PAIR_(2); Q6PAIR_(3); Q6PAIR_(4); Q6PAIR_(5); Q6PAIR_(6);
                     default: break;
@@ -594,13 +594,15 @@ static bool q6r_mv_at(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t 
                 return true;
             }
             if (q6r::can_pair(J.j, nj, max_c, false)) {
-                if (staged) pdl_launch(q6r_pair_kernel<2, true>, g2, kThreads, 0, s, J);
-                else pdl_launch(q6r_pair_kernel<2, false>, g2, kThreads, 0, s, J);
+                if (staged) {
+                    iq_max_shared<q6r_pair_kernel<2, true>>(s);
+                    pdl_launch(q6r_pair_kernel<2, true>, g2, kThreads, 0, s, J);
+                } else pdl_launch(q6r_pair_kernel<2, false>, g2, kThreads, 0, s, J);
                 return true;
             }
         }
         if (staged && max_c >= 2 && max_c <= 8) {
-#define Q6PS_(N) case N: pdl_launch(q6r_kernel<N, 1, false, true, true, STEP>, g1, kThreads, 0, s, J); break
+#define Q6PS_(N) case N: iq_max_shared<q6r_kernel<N, 1, false, true, true, STEP>>(s); pdl_launch(q6r_kernel<N, 1, false, true, true, STEP>, g1, kThreads, 0, s, J); break
             switch (max_c) {
                 Q6PS_(2); Q6PS_(3); Q6PS_(4); Q6PS_(5); Q6PS_(6); Q6PS_(7); Q6PS_(8);
                 default: break;
