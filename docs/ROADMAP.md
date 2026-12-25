@@ -41,6 +41,14 @@ table, which answers point 2 below.
 3. Measure FLy's guard (`MAYA_DS4_FLY_MIN_P`, now 0.02). A stricter one may
    keep most of the speed with fewer rejected tokens.
 
+## Status (Dec 25, 2026)
+
+Production runs [Wave 8](data/2026-12-25-wave8/) on `3a81da3` (`b170271` on `main`): solo code **92.3 tok/s** (`52.2 ms/R`), solo reasoning **61.8 tok/s** (`55.6 ms/R`), solo edits **162.1 tok/s**, two users **45.4 tok/s** each (`61.1 ms/R`), three users **37.2 tok/s** each (`79.0 ms/R` full steps), cold 13.3K prefill **1,724 tok/s** (99.3K beside 2 users **1,639 tok/s**). Next (Wave 9A, staged offline for the 04:00 night window):
+
+1. Fix `DS4_DRAFT_VRAM=69,50,23` tmpfs handling for `l.mtp` draft layers (`+115` extra hot trunk experts per GPU).
+2. Complete planar IQ repack (`kIQ2_SR`) for `L20–29` `down` + `kGuPass=2` SMEM table reuse, single-block SMEM `hc_msn=3`, 8-head packed `kv_rows`, `ar2_kernel` PCIe-x8 backoff, `iq_few` `sizeof(B) > 64` prefetch fix, and opt-in `DS4_LOOKUP_THINK=1`.
+3. Move the Engram table from the shared SATA SSD to its own NVMe once installed.
+
 ## Status (Dec 23, 2026)
 
 Production runs [Wave 4 and 5](data/2026-12-23-wave5/) on `a98164d`: solo code 83.5 tok/s, solo reasoning 57.0, two users

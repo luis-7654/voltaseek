@@ -18,11 +18,11 @@ A [Project Maya](https://github.com/mw00/project-maya) fork tuned for Volta GPUs
 Same [HPE DL380 Gen9](docs/HARDWARE.md), same DeepSeek V4.1 Flash 1214 weights (`UD-IQ1_M`).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/data/2026-12-23-wave5/maya-dark.svg">
-  <img src="docs/data/2026-12-23-wave5/maya-light.svg" width="680" alt="Maya and Voltaseek in tokens per second. Single-user code decode measured 20.4–22.7 and 83.5. Cold prefill measured 171 and 1,367.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/data/2026-12-25-wave8/maya-dark.svg">
+  <img src="docs/data/2026-12-25-wave8/maya-light.svg" width="680" alt="Maya and Voltaseek in tokens per second. Single-user code decode measured 20.4–22.7 and 92.3. Cold prefill measured 171 and 1,724.">
 </picture>
 
-[Maya 1.2.17 · Dec 15](docs/HISTORY.md#dec-15-getting-it-running) · [Voltaseek · Dec 23](docs/data/2026-12-23-wave5/)
+[Maya 1.2.17 · Dec 15](docs/HISTORY.md#dec-15-getting-it-running) · [Voltaseek · Dec 25 (Wave 8)](docs/data/2026-12-25-wave8/)
 
 These December 2026 measurements used different workloads and routing settings.
 The early Maya build already included local CPU optimizations. Voltaseek decoded Python
@@ -31,17 +31,17 @@ Both Voltaseek values use the settings production runs.
 
 ## Current speed
 
-Tokens/s per user with production's settings since Dec 25, 04:06 UTC (Wave 6 + Wave 7 on `a96c15d`).
-[Dec 21](docs/data/2026-12-21-expert-exchange/), [Dec 23](docs/data/2026-12-23-wave5/) and Dec 25 (`w121`/`w122`) come from separate test windows.
+Tokens/s per user with production's settings since Dec 25, 15:59 UTC (Wave 8 on `3a81da3` / `b170271`).
+[Dec 21](docs/data/2026-12-21-expert-exchange/), [Dec 23](docs/data/2026-12-23-wave5/) and [Dec 25 (`w123`)](docs/data/2026-12-25-wave8/) come from separate test windows.
 
-| | Dec 21 | Dec 23 | Now | Goal |
+| | Dec 21 | Dec 23 | Now (Wave 8) | Goal |
 |---|---:|---:|---:|---:|
-| Solo code | 69.4 | 83.5 | **88.6** | 100 |
-| Solo reasoning | 42.4 | 57.0 | **57.6** | 100 |
-| Complete solo edits | 142.1 | 152.6 | **153.5** | 100 |
-| Two reasoning users | 30.9 | 38.5 | **44.8** | 45 |
-| Three users | 23.3 | 31.7 | **31.5** | 40–50 |
-| Cold prefill (13.3K tok) | — | 1,367 | **1,679–1,880** | — |
+| Solo code | 69.4 | 83.5 | **92.3** | 100 |
+| Solo reasoning | 42.4 | 57.0 | **61.8** | 100 |
+| Complete solo edits | 142.1 | 152.6 | **162.1** | 100 |
+| Two users, pooled (reasoning: 39.2) | 30.9 | 44.5 | **45.4** | 45 |
+| Three users | 23.3 | 31.7 | **37.2** | 40–50 |
+| Cold prefill (13.3K tok) | — | 1,367 | **1,724** | — |
 
 The prompts for three users were not the same on both days.
 

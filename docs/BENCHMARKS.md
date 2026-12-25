@@ -1,6 +1,19 @@
 # Benchmarks
 
-**Dec 23, evening** · [Current production speed, Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
+**Dec 25, evening** · [Current production speed, Wave 8](data/2026-12-25-wave8/) · **Dec 23, evening** · [Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
+
+## Wave 8 production rollout, Dec 25 (`w123`, `w124c`)
+
+Full sanitized counters, charts, screening results, and checks are in [data/2026-12-25-wave8/](data/2026-12-25-wave8/). Live since Dec 25, 15:59 UTC on `3a81da3` (`b170271` on `main`, image `tllx-ds4-bridge:wave8-3a81da33481d`, 0 engine error lines).
+
+- **Same-window `w123` (`prod-ref` Wave 7 live → `w8-win` Wave 8 pooled):**
+  - **Solo code:** `59.1 → 52.2 ms/R` (−11.8%), `86.6 → 92.3 tok/s` (peak `103.8`).
+  - **Solo reasoning:** `62.3 → 55.6 ms/R` (−10.7%), `54.1 → 61.8 tok/s` (+14.2%, peak `73.1`).
+  - **Complete solo edits:** `88.3 ms/R`, **`162.1 tok/s`** (peak `176.2`).
+  - **Two users (`p2`, full steps):** `76.4 → 61.1 ms/R` (**−20.1%**, CPU lane `60 → 33 ms`), `39.5 → 45.4 tok/s` per user (`90.9 tok/s` total; mixed `55.1 tok/s` each).
+  - **Three users (`t3`, full steps):** `88.5 → 79.0 ms/R` (−10.7%; `w124c` live acceptance `80.6 ms/R`, CPU lane `91 → 59 ms` **−35%**), `31.6 → 37.2 tok/s` per user (**`111.6 tok/s`** total).
+  - **Cold prefill:** 13.3K `1,599 → 1,724 tok/s` (+7.9%, `w124c` warm `1,697 tok/s`); 99.3K beside 2 users **`1,639 tok/s`**.
+  - **Quality:** 24-task 3-user suite **23/24 correct** (0 truncated, `84.4 tok/s` over 10,075 tokens); 14,256/14,256 expert checksums valid.
 
 ## V100 TP2 decode & prefill switches, Dec 23 (`w112`–`w115`)
 

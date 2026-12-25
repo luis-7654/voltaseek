@@ -1,0 +1,37 @@
+{
+  "title": "Tokens a second, Wave 5 to Wave 8",
+  "kind": "2x V100",
+  "subtitle": "Dec 23 → Dec 25 · per user · separate test windows",
+  "before": "Wave 5 (a98164d, Dec 23)",
+  "after": "Wave 8 (3a81da3, Dec 25)",
+  "unit": " tok/s",
+  "decimals": 1,
+  "lower_is_better": false,
+  "rows": [
+    [
+      "Solo code",
+      83.47372425411662,
+      92.32
+    ],
+    [
+      "Solo reasoning",
+      57.009241732546485,
+      61.78
+    ],
+    [
+      "Solo edits",
+      152.5884419168688,
+      162.13
+    ],
+    [
+      "Two users, each",
+      44.45993295230321,
+      45.44
+    ],
+    [
+      "Three users, each",
+      31.737894842578186,
+      37.21
+    ]
+  ]
+}

@@ -1,6 +1,6 @@
 # Production configuration
 
-What the production box runs, read on **25 December 2026, after the Wave 6 + Wave 7 rollout of `a96c15d` (04:06 UTC)**, and how to build the engine binary. Keys,
+What the production box runs, read on **25 December 2026, after the Wave 8 rollout of `3a81da3` / `b170271` (15:59 UTC)**, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 
 ## Box
@@ -18,9 +18,9 @@ tokens and other secrets are left out on purpose. Update this file with every pr
 
 | | |
 |---|---|
-| Image | `tllx-ds4-bridge:wave7-a96c15d33c54`, image ID `sha256:7a44f2df280f8b621c871e9881cf1db3a0f0b8505e8944278dd3354f11be2b41` |
-| Binary | `/opt/maya/build/maya-ds4`, SHA256 `171313720f4390387c9712b16f98c4c11e3174b6795f22df64bcc40c91d906a0`, build ID `ee53614-sf3` |
-| Source | [a96c15d](https://github.com/luis-7654/voltaseek/commit/a96c15d33c54b9d924962efcfb291085a75149b0), built by the `prod-sm70` workflow (Wave 6 + Wave 7 on `main`). |
+| Image | `tllx-ds4-bridge:wave8-3a81da33481d`, image ID `sha256:1faee3e452cfe3132d8e0d429788923246dd5f8f725850fb95d3ddd4e8ae4150` |
+| Binary | `/opt/maya/build/maya-ds4`, SHA256 `27c25e68c55f057ca45103e02802c7da0f28c83dc1488fd8ccf03189d4e16694`, build ID `ee53614-sf3` |
+| Source | [3a81da3](https://github.com/luis-7654/voltaseek/commit/3a81da33481d) (merged on `main` at [b170271](https://github.com/luis-7654/voltaseek/commit/b170271)), built by the `prod-sm70` workflow (Wave 8 on `main`). |
 | Concurrent slots | Three in the engine, bridge, readiness check, backend and Console worker. The launch file is mounted read-only. |
 | Container cpuset | `0-12,14-26,28-35,42-49` (42 logical CPUs) |
 | CPU lane | 38 threads (`--cpu-threads 38`) over `MAYA_DS4_CPU_LANE_CPUS` (both sockets, SMT pairs), `MAYA_DS4_CPU_LANE=smt` |
@@ -55,7 +55,7 @@ DS4_DSPARK_CONF=0.30
 DS4_DSPARK_SAMPLE=1
 DS4_EG_LATE0=1
 DS4_EG_PRIO=1
-DS4_ENGRAM_CACHE_MB=2048
+DS4_ENGRAM_CACHE_MB=7168
 DS4_ENGRAM_HINT=1
 DS4_ENGRAM_PREFETCH=1
 DS4_ENGRAM_PREFETCH_CHUNKS=-1
@@ -66,6 +66,7 @@ DS4_FLOW_CPU_MAX_TOKS=10
 DS4_FLOW_LM_CHUNKS=0
 DS4_FLOW_STATS=1
 DS4_FLOW_TP=1
+DS4_HC_FP16=1
 DS4_LANE_PIPE=1
 DS4_LANE_RESP_DMA=1
 DS4_LIVE_TUNE=/data/UD-IQ1_M/maya-ds4/slots/live_tune.env
@@ -75,6 +76,7 @@ DS4_LOOKUP_EXTEND=1
 DS4_LOOKUP_PER_SLOT=1
 DS4_LOOKUP_STATS=1
 DS4_MARKOV_Q8=1
+DS4_PLACE_COST_W=1
 DS4_PROMPT_KEEP_MIN=6
 DS4_PROMPT_ROUTE_PRIOR=0.25
 DS4_PROMPT_SINGLETON_TOKS=0
@@ -85,10 +87,13 @@ DS4_PROMPT_TOPK_TO=19
 DS4_PUB_FOLD=1
 DS4_Q6K_REPACK=1
 DS4_RAM_MARGIN_GB=3
+DS4_RESPS_NUMA=1
 DS4_REUSE_CHECK=1
 DS4_RING_MB=26,392
 DS4_ROUTE_FUSE=2
 DS4_ROUTE_PRIOR=0.25
+DS4_ROUTER_BF16=2
+DS4_ROUTER_CHECK=1
 DS4_ROUTE_WARP=1
 DS4_SESSION_SWAP=1
 DS4_SESSION_SWAP_BURST=4
@@ -102,6 +107,7 @@ DS4_SPARSE_V2_SPLITS=16
 DS4_SPEC_Q=0.98
 DS4_STREAM_WIN=0
 DS4_TP_SHARES=4,5:5,4:5,4:4,5:5,4:5,4:4,5:5,4:4,5:5,4:5,4:4,5:5,4:5,4:4,5:5,4:4,5:5,4:5,4:4,5:5,4:5,4:4,5:5,4:4,5:5,4:5,4:4,5:5,4:5,4:4,5:5,4:4,5:5,4:5,4:4,5:5,4:5,4:4,5:5,4
+DS4_W4_LANE_MEMBER=1
 DS4_X_EARLY=0
 DS4_XW_CHECK=0
 DS4_YOCO_MIN=256
@@ -133,6 +139,7 @@ MAYA_DS4_LANE_PIPE_GRAPHS=0
 MAYA_DS4_LANE_WAVE=1
 MAYA_DS4_LANE_XQ=1
 MAYA_DS4_MULTI_STATS=1
+MAYA_DS4_POOL_FETCH=1
 MAYA_DS4_PREFILL_CHUNK=8704
 MAYA_DS4_PREFIX_EPOCH=ds4-1214-UD-IQ1_M-sf3-ee53614-v1
 MAYA_DS4_PREFIX_KEEP=32
@@ -140,11 +147,11 @@ MAYA_DS4_PREFIX_LEARNING_DIR=/data/UD-IQ1_M/maya-ds4/slots/learned-fields-v1
 MAYA_DS4_PREFIX_TIERS=1
 MAYA_DS4_PROMPT_PICK=length:256
 MAYA_DS4_PROMPT_SKIP=2
-MAYA_DS4_Q4X_GB=5
+MAYA_DS4_Q4X_GB=0
 MAYA_DS4_Q4X_HITS=2
 MAYA_DS4_Q4X_MODE=both
 MAYA_DS4_Q4X_PLAN=gain
-MAYA_DS4_Q4X_PRELOAD=85
+MAYA_DS4_Q4X_PRELOAD=0
 MAYA_DS4_Q8_REPACK=1
 MAYA_DS4_RAM_SKIP_W=0.16
 MAYA_DS4_READ_SHARE=40
@@ -180,7 +187,7 @@ TLLX_PREWARM=1
 ### Live-tune file
 
 `DS4_LIVE_TUNE` is read between requests. These are its active entries on
-25 December (after Wave 6 + Wave 7 rollout). The [Q6_K_R comparison](data/2026-12-21-q6k-production/) used FLy 0 for
+25 December (after Wave 8 rollout). The [Q6_K_R comparison](data/2026-12-21-q6k-production/) used FLy 0 for
 the greedy response checks and the production value of 1 for timing.
 
 ```sh
@@ -279,7 +286,7 @@ TLLX_LIVE_tp_balance=5
 TLLX_LIVE_lane_tail=1
 TLLX_LIVE_smt_sched=1
 TLLX_LIVE_q6r_stage=1
-TLLX_LIVE_q6r_v5=1
+TLLX_LIVE_q6r_v5=2
 TLLX_LIVE_direct_ring=1
 TLLX_LIVE_fly_gpu=1
 TLLX_LIVE_sparse_v2=4
@@ -287,9 +294,21 @@ TLLX_LIVE_index_v7=2
 TLLX_LIVE_ahead_off=1
 TLLX_LIVE_launch_free=1
 DS4_PP_AR2=2
-TLLX_LIVE_pp_router_blas=1
+TLLX_LIVE_pp_router_blas=2
 TLLX_LIVE_pp_sparse_fp16=1
 MAYA_DS4_NUMA_HQ=1
+TLLX_LIVE_rows_few=1
+DS4_EG_JOINT=1
+TLLX_LIVE_eg_early=2
+TLLX_LIVE_ar2_one=1
+TLLX_LIVE_q8r_rows=1
+TLLX_LIVE_n8_pair=1
+TLLX_LIVE_n8_sign=1
+TLLX_LIVE_moe_skinny=3
+TLLX_LIVE_iq_act_copy=1
+TLLX_LIVE_iq2_one=1
+TLLX_LIVE_iq1_one=1
+TLLX_LIVE_iq1_fast8=1
 ```
 
 The eight entries before `MAYA_DS4_SOLO_COPY` select [configuration C](data/2026-12-21-verify-prefix/).
