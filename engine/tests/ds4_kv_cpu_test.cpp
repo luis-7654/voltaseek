@@ -233,7 +233,8 @@ int attn_case(std::vector<Conv> cs, int lo, int mode, bool backups) {
     };
     if (mode == 1) go(sparse_v2_rows_kernel, sparse_v2_ring_kernel, kV2Threads);
     else if (mode == 2) go(sparse_v2_256_rows_kernel, sparse_v2_256_ring_kernel, kV2_256_Threads);
-    else go(sparse_v7_splitk_rows_kernel, sparse_v7_splitk_ring_kernel, kV7SkThreads);
+    else if (mode == 3) go(sparse_v7_splitk_rows_kernel, sparse_v7_splitk_ring_kernel, kV7SkThreads);
+    else go(sparse_v7_fp16_rows_kernel, sparse_v7_fp16_ring_kernel, kV7Fp16Threads);
     pdl_launch(sparse_v2_combine_kernel<false>, dim3(kHeads, (unsigned) T), kThreads, 0, nullptr, (const float*) p0.p(), a, sink.p(), kHeads, S,
                o0.p(), Finish());
     pdl_launch(sparse_v2_combine_kernel<false>, dim3(kHeads, (unsigned) T), kThreads, 0, nullptr, (const float*) p1.p(), b, sink.p(), kHeads, S,
@@ -248,7 +249,7 @@ int attn_case(std::vector<Conv> cs, int lo, int mode, bool backups) {
 }
 void test_ring() {
     int n = 0;
-    for (int mode : {1, 2, 3}) {
+    for (int mode : {1, 2, 3, 4}) {
         for (long long p0 : {1000ll, 4096ll, 4099ll, 127ll, 128ll, 3ll, 60ll})   // (young rings too: the window starts at 0)
             for (int T : {1, 3}) n += attn_case({conv(p0, T)}, 0, mode, T > 1);
         n += attn_case({conv(1021, 8)}, 0, mode, true);   // (new rows on both sides of the ring's end)
@@ -358,7 +359,7 @@ void test_check() {
     Buf<uint16_t> rows((size_t) kAttnScratchT * kSel * kHd);
     Buf<float> v2((size_t) kSplits * (kNh / kV2Heads) * kWin * kV2Slot);
     scr.rows = rows.p(), scr.max_t = kAttnScratchT, scr.cap = kSel, scr.v2 = v2.p(), scr.v2_floats = v2.n;
-    for (int mode : {1, 2, 3}) {
+    for (int mode : {1, 2, 3, 4}) {
         sparse_v2_mode_set(mode);
         pass(direct_ring_check(0, nullptr, kNh, kSel, scr, err), "direct_ring_check, mode " + std::to_string(mode));
     }

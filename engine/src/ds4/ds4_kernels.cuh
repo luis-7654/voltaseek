@@ -257,7 +257,8 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt = kKvFp4p, bool tc = true, bool tile128 = false);
 /// (Wave 4, TLLX_LIVE_index_v7=1) Volta sm_70 FP16-WMMA tensor-core indexer for kKvFp4p (heads=32, hd=128).
-void index_v7_set(bool on);
+/// (Wave 4 / Wave 6, TLLX_LIVE_index_v7=0|1|2): 0=tile128 FP32, 1=Volta FP16 WMMA, 2=Volta INT8 __dp4a (62.8 TOPS).
+void index_v7_set(int mode);
 /// index_score_rows' keys a row each: row t's conversation's own array.  Passed by value with the launch, so the
 /// caller may fill the next layer's at once (#1743: a pinned host array uploaded with cudaMemcpyAsync and filled again
 /// for the next layer before the copy ran gave a row another layer's keys)
@@ -324,7 +325,13 @@ struct AttnRows {
 /// (DS4_V7_WSYNC, live) the prompt's tensor-core attention (sparse_attn_v7_kernel) with phase 1 synchronised by warps
 void set_v7_wsync(bool on);
 /// (Wave 4, TLLX_LIVE_sparse_v2=1|2|3) 1=orig 128t FP32, 2=zero-spill 256t FP32, 3=Volta FP16-WMMA split-K tensor cores
+/// (w7sparse + Wave 4/6, TLLX_LIVE_sparse_v2=1|2|3|4): 1=128t FP32, 2=256t zero-spill FP32, 3=WMMA hi+lo, 4=WMMA FP16 2blk/SM
 void sparse_v2_mode_set(int mode);
+/// (Wave 6, TLLX_LIVE_v2_splits=N): live override for DS4_SPARSE_V2_SPLITS (0 = env default, 1..64 = override).
+void sparse_v2_splits_set(int splits);
+/// (Wave 6, TLLX_LIVE_fly_gpu=1): GPU-side FLy guard (100% bit-identical to fly_guard_host, writes 1 int 0/1 to `out`).
+void fly_guard_gpu(const float* logits, int V, int tok, float temperature, int topk, float min_p, int* out,
+                   cudaStream_t s);
 /// (TLLX_LIVE_direct_ring) the window rows' other source: query t's out of its conversation's ring as the window left it
 /// (kKvFp8 rows, n of them, a power of two) - AttnRows::win0[t] + j is still row e of a window buffer of its own run
 /// (e < n: the ring's row (at + e) % n, positions p0 - n + e; e >= n: the window's new row e - n, in the ring already),

@@ -28,6 +28,7 @@ constexpr int kFmtMXFP4 = 2;   // x3::ExpertLayout::fmt (and an expert's matrix 
 constexpr int kFmtQ8_0 = 3;    // x3::Mat::fmt: ggml's Q8_0, an FP16 scale and 32 int8 in 34 bytes (UD-Q4_K_XL's dense)
 constexpr int kFmtGG = 4;      // x3::Mat::fmt: ggml's low-bit block type m.gg_type (ds4_iq.cuh's: IQ2_XXS ..
                                // Q4_K), [n][k / 256]
+constexpr int kFmtQ8_0R = 5;   // x3::Mat::fmt: planar Q8_0 (MAYA_DS4_Q8_REPACK=1), per row [nb*32B int8 qs][nb*2B fp16 d]
 constexpr int kMxBlock = 32, kMxBytes = 17, kQ8Bytes = 34;
 constexpr int kTypeMXFP4 = 39;   // ggml's type id
 
@@ -127,5 +128,13 @@ void lane_parity_mode(int mode);
 
 /// Launch failures of these kernels since the process started (each is also printed).
 int launch_errors();
+
+/// (Wave 6, MAYA_DS4_Q8_REPACK=1) in-place planar repack of a Q8_0 matrix of n rows of k values (k % 256 == 0):
+/// each row becomes [nb*32 bytes int8 qs][nb*2 bytes fp16 d] (exact same nb*34 bytes, 16-byte aligned rows and planes).
+bool q8r_repack(uint8_t* w, int n, int k);
+/// TLLX_LIVE_q8r_rows: 0 auto (R=2 when grid allows), 1 force R=1 row/warp, 2 force R=2 rows/warp.
+void q8r_rows_mode_set(int mode);
+/// Startup bit-exact verification of q8r_mv_kernel (R=1 and R=2) and q8r_rows_kernel against q8_mv_kernel / q8_rows_kernel.
+bool q8r_check(int dev, cudaStream_t s, std::string& err);
 
 }  // namespace maya::ds4::gguf

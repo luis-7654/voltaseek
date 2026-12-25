@@ -337,18 +337,34 @@ __device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, i
     }
     if (f.rd > 0) {
         const int r0 = len - f.rd;
+        const bool even_r0 = (r0 & 1) == 0;
 #pragma unroll
         for (int j = 0; j < kMaxJ; ++j) {
             if (j >= nj) break;
             const int e = threadIdx.x + j * kThreads;
             const float other = __shfl_xor_sync(0xffffffffu, r[j], 1);
-            if (e >= r0 && e < len) {
+            const bool in_r = e >= r0 && e < len;
+            if (even_r0) {
+                float c = 0.0f, sn = 0.0f;
+                if (in_r && ((e - r0) & 1) == 0) {
+                    const int i = (e - r0) >> 1;
+                    const float ang = (float) pos * f.freqs[i];
+                    c = cosf(ang);
+                    sn = f.inverse ? -sinf(ang) : sinf(ang);
+                }
+                const float c_o = __shfl_xor_sync(0xffffffffu, c, 1);
+                const float sn_o = __shfl_xor_sync(0xffffffffu, sn, 1);
+                if (in_r) {
+                    if (((e - r0) & 1) == 0) r[j] = r[j] * c - other * sn;   // re = a c - b s
+                    else r[j] = other * sn_o + r[j] * c_o;                   // im = a s + b c
+                }
+            } else if (in_r) {
                 const int i = (e - r0) >> 1;
                 const float ang = (float) pos * f.freqs[i];
                 const float c = cosf(ang);
                 const float sn = f.inverse ? -sinf(ang) : sinf(ang);
-                if (((e - r0) & 1) == 0) r[j] = r[j] * c - other * sn;   // re = a c - b s
-                else r[j] = other * sn + r[j] * c;                          // im = a s + b c
+                if (((e - r0) & 1) == 0) r[j] = r[j] * c - other * sn;
+                else r[j] = other * sn + r[j] * c;
             }
         }
     }
@@ -2302,6 +2318,121 @@ __global__ void __launch_bounds__(kThreads, 2) index_score_v7_wmma_kernel(
         (void) out_stride;
 #endif
 }
+
+// (Wave 6, TLLX_LIVE_index_v7=2) Volta native __dp4a INT8 indexer for kKvFp4p (heads=32, HD=128, 62.8 TOPS INT8 pipe).
+// 128 threads/CTA: cooperatively gathers 128 packed FP4p keys (coalesced 16-lane loads), quantizes Q per 32-dim block
+// to int8 [-64, +64] (4x finer than sdot4's [-16, +16]), decodes 2 nibbles/lookup via 512B SMEM pair_lut, and runs
+// 32 heads x 8 __dp4a per group with 100% SMEM broadcast.  Only 14.3 KB SMEM -> max occupancy on V100.
+__global__ void __launch_bounds__(128) index_score_dp4a_v7_kernel(
+    const float* __restrict__ q, const float* __restrict__ w, const uint8_t* __restrict__ kc, int n,
+    const int* __restrict__ cand, int cand_stride, int blk, Rows lim, float* __restrict__ out, long long out_stride) {
+    pdl_wait();
+    pdl_trigger();
+    constexpr int kKTile = 128, HD = 128, heads = 32, NB = 4;
+    constexpr size_t stride = kv_row_bytes(kKvFp4p, HD);
+    __shared__ int s_row_idx[kKTile];
+    __shared__ uint32_t keys_raw[kKTile][17];
+    __shared__ int32_t qs_i32[heads * NB * 8];
+    __shared__ float q_sc[heads * NB];
+    __shared__ float ws[heads];
+    __shared__ uint16_t pair_lut[256];
+
+    const int tid = (int) threadIdx.x, t = (int) blockIdx.y;
+    // Build 256-entry 2-nibble E2M1->2xint8 lookup table (2 entries per thread)
+    {
+        static constexpr int8_t e2m1_i8[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        const int b0 = tid * 2, b1 = tid * 2 + 1;
+        pair_lut[b0] = (uint16_t) (((uint32_t) (uint8_t) e2m1_i8[b0 & 15]) | (((uint32_t) (uint8_t) e2m1_i8[b0 >> 4]) << 8));
+        pair_lut[b1] = (uint16_t) (((uint32_t) (uint8_t) e2m1_i8[b1 & 15]) | (((uint32_t) (uint8_t) e2m1_i8[b1 >> 4]) << 8));
+    }
+    int ln, lk;
+    rows_at(lim, t, ln, lk);
+    {
+        const int gi = (int) blockIdx.x * kKTile + tid;
+        int p = gi;
+        if (gi >= n || (cand && gi >= lk * blk)) p = -1;
+        else if (cand) p = cand[(size_t) t * cand_stride + gi / blk] * blk + gi % blk;
+        s_row_idx[tid] = p < ln ? p : -1;
+    }
+    if (tid < heads) ws[tid] = w[(size_t) t * 64 + tid];
+
+    // Quantize Q[32][128] into 128 blocks of 32 values: 16 groups of 8 threads x 8 passes
+    const int g8 = tid >> 3, lane8 = tid & 7;
+    for (int blk_id = g8; blk_id < heads * NB; blk_id += 16) {
+        const int h = blk_id >> 2, b = blk_id & 3;
+        const float4 v = *(const float4*) (q + ((size_t) t * heads + h) * HD + b * 32 + lane8 * 4);
+        float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        for (int o = 4; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+        const bool nz = a >= 1.17549435e-38f;
+        const int e = nz ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+        const float sc = nz ? ldexpf(1.0f, 5 - e) : 0.0f;
+        const uint32_t b0 = (uint8_t) (int8_t) __float2int_rn(v.x * sc);
+        const uint32_t b1 = (uint8_t) (int8_t) __float2int_rn(v.y * sc);
+        const uint32_t b2 = (uint8_t) (int8_t) __float2int_rn(v.z * sc);
+        const uint32_t b3 = (uint8_t) (int8_t) __float2int_rn(v.w * sc);
+        qs_i32[blk_id * 8 + lane8] = (int32_t) (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        if (lane8 == 0) q_sc[blk_id] = nz ? ldexpf(1.0f, e - 5) : 0.0f;
+    }
+    __syncthreads();
+
+    // Cooperative coalesced gather of 128 keys (17 uint32 each): 8 keys/pass x 16 passes
+    const int col = tid & 15, row_off = tid >> 4;
+#pragma unroll 4
+    for (int u = 0; u < 16; ++u) {
+        const int row = u * 8 + row_off;
+        const int ridx = s_row_idx[row];
+        if (ridx >= 0) {
+            const uint32_t* src = (const uint32_t*) (kc + (size_t) ridx * stride);
+            keys_raw[row][col] = src[col];
+            if (col == 0) keys_raw[row][16] = src[16];
+        } else {
+            keys_raw[row][col] = 0u;
+            if (col == 0) keys_raw[row][16] = 0u;
+        }
+    }
+    __syncthreads();
+
+    const int gi = (int) blockIdx.x * kKTile + tid;
+    if (gi >= n) return;
+    const int my_ridx = s_row_idx[tid];
+    if (my_ridx < 0) {
+        out[(long long) t * out_stride + gi] = -INFINITY;
+        return;
+    }
+    const uint32_t my_scales = keys_raw[tid][16];
+    float acc[32];
+#pragma unroll
+    for (int h = 0; h < 32; ++h) acc[h] = 0.0f;
+
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        int32_t k_i32[8];
+#pragma unroll
+        for (int w_idx = 0; w_idx < 4; ++w_idx) {
+            const uint32_t cw = keys_raw[tid][b * 4 + w_idx];
+            k_i32[w_idx * 2 + 0] = (int32_t) ((uint32_t) pair_lut[cw & 0xffu] | ((uint32_t) pair_lut[(cw >> 8) & 0xffu] << 16));
+            k_i32[w_idx * 2 + 1] = (int32_t) ((uint32_t) pair_lut[(cw >> 16) & 0xffu] | ((uint32_t) pair_lut[cw >> 24] << 16));
+        }
+        const float ks = ue8m0_val((my_scales >> (8 * b)) & 0xffu) * 0.5f;
+#pragma unroll
+        for (int h = 0; h < 32; ++h) {
+            const int32_t* qp = qs_i32 + (h * NB + b) * 8;
+            int32_t dot = __dp4a(qp[0], k_i32[0], 0);
+            dot = __dp4a(qp[1], k_i32[1], dot);
+            dot = __dp4a(qp[2], k_i32[2], dot);
+            dot = __dp4a(qp[3], k_i32[3], dot);
+            dot = __dp4a(qp[4], k_i32[4], dot);
+            dot = __dp4a(qp[5], k_i32[5], dot);
+            dot = __dp4a(qp[6], k_i32[6], dot);
+            dot = __dp4a(qp[7], k_i32[7], dot);
+            acc[h] = fmaf((float) dot, q_sc[h * NB + b] * ks, acc[h]);
+        }
+    }
+    float s = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 32; ++h) s += fmaxf(acc[h], 0.0f) * ws[h];
+    out[(long long) t * out_stride + gi] = s;
+}
 #endif
 
 template <int HD, int KF>
@@ -3295,6 +3426,11 @@ __global__ void __launch_bounds__(kV7SkThreads, 1) sparse_v7_splitk_rows_kernel(
     int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
     v7_splitk_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
 }
+__global__ void __launch_bounds__(kV7Fp16Threads, 2) sparse_v7_fp16_rows_kernel(
+    const float* __restrict__ q, const uint16_t* __restrict__ win, AttnCkv c, const int* __restrict__ sel,
+    int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
+    v7_fp16_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
+}
 // cpu-test]
 #endif
 
@@ -3781,7 +3917,14 @@ __device__ __forceinline__ void ext_row_to_ring(const uint16_t* __restrict__ src
     const size_t rb = kv_row_bytes(kKvFp8, d);
     uint8_t* row = ring + (size_t) ((p0 + t) % n) * rb;
     if (backup != nullptr) {
-        for (size_t i = threadIdx.x; i < rb; i += blockDim.x) backup[(size_t) t * rb + i] = row[i];
+        uint8_t* dst_b = backup + (size_t) t * rb;
+        if ((rb & 15u) == 0 && (((uintptr_t) row | (uintptr_t) dst_b) & 15u) == 0) {
+            const size_t n16 = rb >> 4;
+            for (size_t i = threadIdx.x; i < n16; i += blockDim.x)
+                reinterpret_cast<uint4*>(dst_b)[i] = reinterpret_cast<const uint4*>(row)[i];
+        } else {
+            for (size_t i = threadIdx.x; i < rb; i += blockDim.x) dst_b[i] = row[i];
+        }
         __syncthreads();
     }
     for (int e0 = 0; e0 < d; e0 += blockDim.x) {   // (d a multiple of 32: a warp's 32 values one group)
@@ -6401,8 +6544,8 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
 }
 // cpu-test]
 
-static std::atomic<bool> g_index_v7{false};
-void index_v7_set(bool on) { g_index_v7.store(on, std::memory_order_relaxed); }
+static std::atomic<int> g_index_v7{0};
+void index_v7_set(int mode) { g_index_v7.store(mode < 0 ? 0 : mode > 2 ? 2 : mode, std::memory_order_relaxed); }
 
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
@@ -6495,7 +6638,13 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
         }
     }
 #if !defined(MAYA_USE_HIP)
-    if (g_index_v7.load(std::memory_order_relaxed) && kfmt == kKvFp4p && heads == 32 && hd == 128 && T <= kWin) {
+    const int iv7 = g_index_v7.load(std::memory_order_relaxed);
+    if (iv7 > 0 && kfmt == kKvFp4p && heads == 32 && hd == 128 && T <= kWin) {
+        if (iv7 == 2) {
+            pdl_launch(index_score_dp4a_v7_kernel, dim3(cdiv(n, 128), T), 128, 0, s, q, w, (const uint8_t*) k, n,
+                       cand, cand_stride, blk, lim, out, out_stride);
+            return;
+        }
         static std::atomic<int> iv7_prep[64];
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && !iv7_prep[dev].load(std::memory_order_relaxed)) {
@@ -7057,12 +7206,18 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
 
 // [cpu-test: v2-host
 static std::atomic<int> g_sparse_v2_mode{1};
-void sparse_v2_mode_set(int mode) { g_sparse_v2_mode.store(mode < 1 ? 1 : mode > 3 ? 3 : mode, std::memory_order_relaxed); }
+void sparse_v2_mode_set(int mode) { g_sparse_v2_mode.store(mode < 1 ? 1 : mode > 4 ? 4 : mode, std::memory_order_relaxed); }
+
+static std::atomic<int> g_v2_splits_live{0};
+void sparse_v2_splits_set(int splits) {
+    g_v2_splits_live.store(splits >= 1 && splits <= 64 ? splits : 0, std::memory_order_relaxed);
+}
 
 #if !defined(MAYA_USE_HIP)
 // (w7sparse) DS4_SPARSE_V2_BLOCKS: the blocks sparse_v2_kernel aims at (splits = that / (heads / 16 x queries), at most
 // what the scratch holds); read once, default 240 (three a multiprocessor of a V100's 80)
-// DS4_SPARSE_V2_SPLITS=N (1..64, 0/unset: by T): a fixed split count, deterministic per token (see v2_splits)
+// DS4_SPARSE_V2_SPLITS=N (1..64, 0/unset: by T): a fixed split count, deterministic per token (see v2_splits);
+// TLLX_LIVE_v2_splits=N overrides it live (clamped by scr->v2_floats in v2_splits).
 static int v2_fixed_splits() {
     static const int n = [] {
         const char* v = std::getenv("DS4_SPARSE_V2_SPLITS");
@@ -7071,7 +7226,8 @@ static int v2_fixed_splits() {
         if (r) std::fprintf(stderr, "ds4: DS4_SPARSE_V2_SPLITS=%d: sparse attention v2 with a fixed split count\n", r);
         return r;
     }();
-    return n;
+    const int live = g_v2_splits_live.load(std::memory_order_relaxed);
+    return live > 0 ? live : n;
 }
 static int v2_blocks() {
     static const int b = [] {
@@ -7086,7 +7242,7 @@ static int v2_blocks() {
 template <int Form = 0>
 static void v2_prep(cudaStream_t s, int mode = 1) {
     static std::atomic<int> done[64];
-    const int bit = 1 << (mode + 4 * Form);
+    const int bit = 1 << (mode + 5 * Form);
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || (done[dev].load(std::memory_order_relaxed) & bit))
         return;
@@ -7097,24 +7253,29 @@ static void v2_prep(cudaStream_t s, int mode = 1) {
     }
     const auto most = [&](auto* kern) {
         if (mode == 3) (void) cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV7SkSmem);
+        else if (mode == 4) (void) cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV7Fp16Smem);
         (void) cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
     };
     if constexpr (Form == 2) {
-        if (mode == 3) most(sparse_v7_splitk_ring_kernel);
+        if (mode == 4) most(sparse_v7_fp16_ring_kernel);
+        else if (mode == 3) most(sparse_v7_splitk_ring_kernel);
         else if (mode == 2) most(sparse_v2_256_ring_kernel);
         else most(sparse_v2_ring_kernel);
     } else if constexpr (Form == 1) {
-        if (mode == 3) most(sparse_v7_splitk_rows_kernel);
+        if (mode == 4) most(sparse_v7_fp16_rows_kernel);
+        else if (mode == 3) most(sparse_v7_splitk_rows_kernel);
         else if (mode == 2) most(sparse_v2_256_rows_kernel);
         else most(sparse_v2_rows_kernel);
     } else {
-        if (mode == 3) most(sparse_v7_splitk_kernel);
+        if (mode == 4) most(sparse_v7_fp16_kernel);
+        else if (mode == 3) most(sparse_v7_splitk_kernel);
         else if (mode == 2) most(sparse_v2_256_kernel);
         else most(sparse_v2_kernel);
     }
     cudaGetLastError();
     std::fprintf(stderr, "ds4: CUDA%d sparse attention v2 mode=%d (%s, %d blocks%s)\n", dev, mode,
-                 mode == 3 ? "Volta FP16-WMMA split-K" : mode == 2 ? "256t zero-spill FP32" : "128t FP32", v2_blocks(),
+                 mode == 4 ? "Volta FP16-WMMA 2blk/SM" : mode == 3 ? "Volta FP16-WMMA split-K"
+                 : mode == 2 ? "256t zero-spill FP32" : "128t FP32", v2_blocks(),
                  Form == 2 ? ", the window's rows from the rings" : "");
     done[dev].fetch_or(bit, std::memory_order_relaxed);
 }
@@ -7136,7 +7297,10 @@ static void v2_ring_launch(const float* q, const RingWin& rw, const AttnCkv& c, 
     const int mode = g_sparse_v2_mode.load(std::memory_order_relaxed);
     v2_prep<2>(s, mode);
     const dim3 grid(S, heads / kV2Heads, T);
-    if (mode == 3)
+    if (mode == 4)
+        pdl_launch(sparse_v7_fp16_ring_kernel, grid, kV7Fp16Threads, kV7Fp16Smem, s, q, rw, c, sel, sel_stride, a, heads, S,
+                   scale, part);
+    else if (mode == 3)
         pdl_launch(sparse_v7_splitk_ring_kernel, grid, kV7SkThreads, kV7SkSmem, s, q, rw, c, sel, sel_stride, a, heads, S,
                    scale, part);
     else if (mode == 2)
@@ -7193,7 +7357,10 @@ static bool v2_launch(const float* q, const uint16_t* win, const void* ckv, cons
     } else {
         v2_prep<0>(s, mode);
         const uint8_t* rows = (const uint8_t*) ckv;
-        if (mode == 3)
+        if (mode == 4)
+            pdl_launch(sparse_v7_fp16_kernel, grid, kV7Fp16Threads, kV7Fp16Smem, s, q, win, rows, sel, sel_stride, a, heads, S,
+                       scale, part);
+        else if (mode == 3)
             pdl_launch(sparse_v7_splitk_kernel, grid, kV7SkThreads, kV7SkSmem, s, q, win, rows, sel, sel_stride, a, heads, S,
                        scale, part);
         else if (mode == 2)
@@ -7329,6 +7496,9 @@ bool sparse_attn_v2_rows(const float* q, const uint16_t* win, const AttnCkv& c, 
     const int mode = g_sparse_v2_mode.load(std::memory_order_relaxed);
     if (rw == nullptr) v2_prep<1>(s, mode);
     if (rw != nullptr) v2_ring_launch(q, *rw, c, sel, sel_stride, a, heads, T, S, scale, scr.v2, s);
+    else if (mode == 4)
+        pdl_launch(sparse_v7_fp16_rows_kernel, dim3(S, heads / kV2Heads, T), kV7Fp16Threads, kV7Fp16Smem, s, q, win, c,
+                   sel, sel_stride, a, heads, S, scale, scr.v2);
     else if (mode == 3)
         pdl_launch(sparse_v7_splitk_rows_kernel, dim3(S, heads / kV2Heads, T), kV7SkThreads, kV7SkSmem, s, q, win, c,
                    sel, sel_stride, a, heads, S, scale, scr.v2);
@@ -8395,6 +8565,61 @@ bool tiers_check(int, cudaStream_t, std::string&) { return true; }
 bool direct_ring_check(int, cudaStream_t, int, int, const AttnScratch&, std::string& err) { return err = "CUDA only", false; }
 bool ar2_one_check(const int*, const cudaStream_t*, int, std::string& err) { return err = "CUDA only", false; }
 #endif
+
+// (Wave 6, TLLX_LIVE_fly_gpu=1) GPU-side FLy guard: 1 block of 1024 threads, exact max and rank count over V logits,
+// double exp((lt - mx) / t) < min_p — 100% bit-identical to fly_guard_host, returning 1 int (4 B) instead of 517 KB D2H.
+__global__ void __launch_bounds__(1024) fly_guard_kernel(const float* __restrict__ logits, int V, int tok,
+                                                         float temperature, int topk, float min_p, int* __restrict__ out) {
+    pdl_wait();
+    pdl_trigger();
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (tok < 0 || tok >= V) {
+        if (tid == 0) *out = 0;
+        return;
+    }
+    const float lt = logits[tok];
+    float mx = lt;
+    int rank = 0;
+    for (int i = tid; i < V; i += 1024) {
+        const float v = logits[i];
+        mx = fmaxf(mx, v);
+        rank += (v > lt) ? 1 : 0;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        rank += __shfl_xor_sync(0xffffffffu, rank, o);
+    }
+    __shared__ float s_mx[32];
+    __shared__ int s_rank[32];
+    if (lane == 0) {
+        s_mx[warp] = mx;
+        s_rank[warp] = rank;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float wmx = s_mx[lane];
+        int wrk = s_rank[lane];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            wmx = fmaxf(wmx, __shfl_xor_sync(0xffffffffu, wmx, o));
+            wrk += __shfl_xor_sync(0xffffffffu, wrk, o);
+        }
+        if (lane == 0) {
+            bool pass = !(topk > 0 && wrk >= topk);
+            if (pass && min_p > 0.0f) {
+                const float t = temperature > 0.0f ? temperature : 1.0f;
+                if (exp((double) (lt - wmx) / (double) t) < (double) min_p) pass = false;
+            }
+            *out = pass ? 1 : 0;
+        }
+    }
+}
+
+void fly_guard_gpu(const float* logits, int V, int tok, float temperature, int topk, float min_p, int* out,
+                   cudaStream_t s) {
+    pdl_launch(fly_guard_kernel, 1, 1024, 0, s, logits, V, tok, temperature, topk, min_p, out);
+}
 
 }  // namespace maya::ds4
 

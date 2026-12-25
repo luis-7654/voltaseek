@@ -122,7 +122,12 @@ int q6_shape(const char* name, std::vector<Q6Job> jobs, int cols, std::mt19937& 
     const Set sets[] = {{"plain", false, false, false, false, 0}, {"planes", true, false, false, false, 0},
                         {"qb8", true, true, false, false, 0},     {"triplet", true, true, true, false, 0},
                         {"stage", true, true, false, true, 0},    {"stage alone", true, false, false, true, 0},
-                        {"v5", true, true, false, false, 1},      {"v5 staged", true, true, false, true, 1}};
+                        {"v5", true, true, false, false, 1},      {"v5 staged", true, true, false, true, 1},
+                        {"v5 wide", true, true, false, true, 2}};
+    bool pairs_wide = cols >= 2 && cols <= 6;
+    for (const Q6Job& q : jobs)
+        pairs_wide = pairs_wide && q.k >= 1024 && q.k <= q6r::kTripletMaxK && q.k % 1024 == 0 &&
+                     cols * (q.k / 32) <= q6r::stage_entries(cols);
     for (const Set& s : sets) {
         q6r::qb8.live.store(s.qb8);
         q6r::triplet.live.store(s.triplet);
@@ -133,8 +138,11 @@ int q6_shape(const char* name, std::vector<Q6Job> jobs, int cols, std::mt19937& 
         expect(same(y0, y1), std::string(name) + " columns " + std::to_string(cols) + ": " + s.what + " differs");
         // (a switch that fell back would compare a kernel with itself)
         const void* const ran = cuda_cpu::st().last;
-        const bool pair = ran == (const void*) q6r_pair_kernel<2, true> || ran == (const void*) q6r_pair_kernel<2, false>;
-        expect(pair == (s.v5 && pairs),
+        const bool pair = ran == (const void*) q6r_pair_kernel<2, true> || ran == (const void*) q6r_pair_kernel<2, false> ||
+                          ran == (const void*) q6r_pair_kernel<3, true> || ran == (const void*) q6r_pair_kernel<4, true> ||
+                          ran == (const void*) q6r_pair_kernel<5, true> || ran == (const void*) q6r_pair_kernel<6, true>;
+        const bool want_pair = s.v5 >= 2 ? pairs_wide : (s.v5 == 1 && pairs);
+        expect(pair == want_pair,
                std::string(name) + " columns " + std::to_string(cols) + ": " + s.what + " ran another kernel");
         ++runs;
     }

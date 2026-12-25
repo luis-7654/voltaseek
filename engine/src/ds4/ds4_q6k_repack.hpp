@@ -61,7 +61,7 @@ inline Switch f16_warp{"MAYA_DS4_Q6K_F16_WARP", "DS4_Q6K_F16_WARP"};
 inline Switch qb8{"MAYA_DS4_Q6K_QB8", "DS4_Q6K_QB8"};
 inline Switch triplet{"MAYA_DS4_Q6K_TRIPLET", "DS4_Q6K_TRIPLET"};
 inline Switch stage_all{"MAYA_DS4_Q6K_STAGE", "DS4_Q6K_STAGE"};
-// (TLLX_LIVE_q6r_v5) 1: two rows a warp for the plane GEMVs of two columns
+// (TLLX_LIVE_q6r_v5) 1: two rows a warp for NC=2; 2: two rows a warp for NC=2..6 staged
 inline std::atomic<int> v5{0};
 
 constexpr int kTripletMaxK = 6144;
@@ -93,11 +93,13 @@ inline bool can_qb8(int jobs, int k, int rows, int cols) {
     return jobs == 1 && k == 1280 && rows > 0 && rows % 8 == 0 && cols >= 1 && cols <= 16;
 }
 
-// (v5) two rows a warp: every job two columns wide, rows of whole 32-lane steps (k a multiple of 1024) in groups of one
-// or two, so that a warp's pair lies in one group or in two groups of a row
+// (v5) two rows a warp: rows of whole 32-lane steps (k a multiple of 1024) in groups of one or two,
+// so that a warp's pair lies in one group or in two groups of a row.  wide=false (v5=1): NC==2;
+// wide=true (v5=2, staged): NC in 2..6 (covers solo 3+3, 2-user 4+4, 3-user 6+6 without spilling)
 template <typename Job>
-inline bool can_pair(const Job* jobs, int count, int nc) {
-    if (count < 1 || count > 8 || nc != 2) return false;
+inline bool can_pair(const Job* jobs, int count, int nc, bool wide = false) {
+    if (count < 1 || count > 8) return false;
+    if (wide ? (nc < 2 || nc > 6) : (nc != 2)) return false;
     for (int j = 0; j < count; ++j)
         if (jobs[j].ncol != nc || jobs[j].k < 1024 || jobs[j].k > kTripletMaxK || jobs[j].k % 1024) return false;
     return true;
