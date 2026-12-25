@@ -1124,8 +1124,12 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
                 const uint32_t wv[4] = {c0.x, c0.y, c0.z, c0.w};
 #pragma unroll
                 for (int grp = 0; grp < 2; ++grp) {
+#if !defined(DS4_CUDA_CPU)
                     const __half2 ksh = __half2half2(__float2half_rn(
                         e4m3_value((uint8_t) ((sc2 >> (8 * grp)) & 0xffu)) * kV7SkRowScale));
+#else
+                    const float ks = e4m3_value((uint8_t) ((sc2 >> (8 * grp)) & 0xffu)) * (16384.0f * kV7SkRowScale);
+#endif
 #pragma unroll
                     for (int w2 = 0; w2 < 2; ++w2) {
                         const uint32_t word = wv[2 * grp + w2];
@@ -1133,7 +1137,11 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
                             const uint32_t b = word >> (8 * i);
+#if !defined(DS4_CUDA_CPU)
                             out8.h[i] = __hmul2(__halves2half2(e2m1_h[b & 15u], e2m1_h[(b >> 4) & 15u]), ksh);
+#else
+                            out8.h[i] = __floats2half2_rn(e2m1_val14(b) * ks, e2m1_val14(b >> 4) * ks);
+#endif
                         }
                         *(uint4*) (dst + 8 * (2 * grp + w2)) = out8.v;
                     }

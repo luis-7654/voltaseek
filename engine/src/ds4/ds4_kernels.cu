@@ -6221,20 +6221,14 @@ void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cud
             std::fprintf(stderr, "ds4 finish: packed rows of quant %d, %d values not covered\n", f.quant, len);
             return;
         }
-        if (f.w == nullptr && f.quant == 0 && f.dst == nullptr && f.q8 == nullptr && f.rd > 0 && f.rd < len &&
-        ((len - f.rd) & 1) == 0 && (f.rd & 1) == 0) {
-        const unsigned blocks = (unsigned) ((n_vec + (kThreads / 32) - 1) / (kThreads / 32));
-        pdl_launch(finish_rope_only_kernel, blocks, kThreads, 0, s, x, n_vec, len, stride, f);
-        return;
-    }
-    switch (tier_of(len)) {
+        switch (tier_of(len)) {
             case 2: pdl_launch(finish_kernel<true, 2>, n_vec, kThreads, 0, s, x, len, stride, f); break;
             case 5: pdl_launch(finish_kernel<true, 5>, n_vec, kThreads, 0, s, x, len, stride, f); break;
             default: pdl_launch(finish_kernel<true, kFinMax>, n_vec, kThreads, 0, s, x, len, stride, f);
         }
         return;
     }
-    if (f.w == nullptr && f.quant == 0 && f.dst == nullptr && f.q8 == nullptr && f.rd > 0 && f.rd < len &&
+    if (f.w == nullptr && f.quant == 0 && f.dst == nullptr && f.q8 == nullptr && f.vpp >= 1 && f.rd > 0 && f.rd < len &&
         ((len - f.rd) & 1) == 0 && (f.rd & 1) == 0) {
         const unsigned blocks = (unsigned) ((n_vec + (kThreads / 32) - 1) / (kThreads / 32));
         pdl_launch(finish_rope_only_kernel, blocks, kThreads, 0, s, x, n_vec, len, stride, f);
@@ -6253,12 +6247,6 @@ bool finish_rows(float* x, int n_vec, int len, long long stride, const Finish& f
         return false;
     }
     if (n_vec <= 0) return true;
-    if (f.w == nullptr && f.quant == 0 && f.dst == nullptr && f.q8 == nullptr && f.rd > 0 && f.rd < len &&
-        ((len - f.rd) & 1) == 0 && (f.rd & 1) == 0) {
-        const unsigned blocks = (unsigned) ((n_vec + (kThreads / 32) - 1) / (kThreads / 32));
-        pdl_launch(finish_rope_only_kernel, blocks, kThreads, 0, s, x, n_vec, len, stride, f);
-        return;
-    }
     switch (tier_of(len)) {
         case 2: pdl_launch(finish_rows_kernel<2>, n_vec, kThreads, 0, s, x, len, stride, f, r); break;
         case 5: pdl_launch(finish_rows_kernel<5>, n_vec, kThreads, 0, s, x, len, stride, f, r); break;
