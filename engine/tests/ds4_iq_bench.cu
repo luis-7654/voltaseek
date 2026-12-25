@@ -1535,7 +1535,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
             for (int i = 0; i < (int) fg[q][j].num_elements; ++i)
                 fg[q][j].x[i] = act_out<EPI>(fg[q][j].x[i], fu[q][j].x[i], a.limit);
         wm::store_matrix_sync(ow, fg[q][j], 16, wm::mem_row_major);
-        __syncthreads();   // (uniform: every warp stores, then reads its own tile)
+        __syncwarp();   // (each warp owns its disjoint smem + warp*256 tile)
         for (int i = lane; i < 16 * 16; i += 32) {
             const int r = q * BM + wm_ * 16 + i / 16, c = c0 + (wn + j) * 16 + i % 16;
             if (r >= nr) continue;
@@ -1545,7 +1545,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
             else if constexpr (EPI == 2) a.graw[lr * a.n_ff + c] = ow[i];
             else a.h[lr * a.ldo + c] = __half_as_ushort(__float2half_rn(act_split(a.graw[lr * a.n_ff + c], ow[i], a.limit, a.act)));
         }
-        __syncthreads();
+        __syncwarp();
     }
 #endif
 }
