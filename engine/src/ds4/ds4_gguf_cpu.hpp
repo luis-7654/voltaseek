@@ -3,6 +3,7 @@
 // call (mx_rows: int8 dots, the CPU's best vector tier at run time; a scalar loop otherwise).
 #pragma once
 
+#include "maya/kernels/cpu/iq_few.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -20,7 +21,11 @@ void mx_cpu_rows(const uint8_t* w, size_t rb, int k, int r0, int r1, const float
 /// native experts (maya::kernels::cpu::native_*: its AVX-512 / AVX2 multi-token rows where they are ggml's bit for bit,
 /// ggml's dots otherwise; ds4_iq_cpu.cpp): an activation quantized once to the weight type's vec_dot_type (Q8_K: an F32
 /// scale per 256 values - the device takes one per 32, so the two sides agree to that rounding), each row one dot.
+using LaneOptions = maya::kernels::cpu::iq_few::Options;
+bool lane_rows_check(LaneOptions opt);
+void lane_pack_qs(void* row, int nb, int first, int count);
 struct IqCpu {
+    LaneOptions lane;
     int tg = 0, td = 0, n_embd = 0, n_ff = 0;
     int gu_act = 0, d_act = 0;                 // the activations' ggml types
     int gu_blk = 0, d_blk = 0;                 // block size when activation quant is block-independent

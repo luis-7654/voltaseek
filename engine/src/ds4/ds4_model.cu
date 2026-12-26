@@ -18276,10 +18276,22 @@ struct Model::Impl {
         const bool xq_tickets = xq_on && xq_flow && ne <= kSlots;
         alignas(64) std::atomic<int> xq_flag[kWin];
         for (int t = 0; t < kWin; ++t) xq_flag[t].store(0, std::memory_order_relaxed);
+        // Each quantizer also publishes the aligned bytes in its row's unused tail. No second
+        // activation copy on Down. Leave split NUMA scratch and non-window inputs alone.
+        if (w15::get(w15::lane_pack) && xq_flow && ne <= kSlots && !cpu_numa_fast.load(std::memory_order_relaxed) &&
+            fm.gu_blk == 256 && fm.d_blk == 256 && fm.gu_blk_bytes == 292 && fm.d_blk_bytes == 292 &&
+            fm.act_bytes + E + 63 <= (size_t) E * 4 && fm.h_bytes + FF + 63 <= (size_t) E * 4 &&
+            !std::getenv("DS4_CPU_FLOW_CHECK")) {
+            fm.lane.packed = true;
+            for (const Ent& en : ents)
+                for (int i = 0; i < en.n; ++i)
+                    if (en.tok[i] >= kWin) fm.lane.packed = false;
+        }
         if (!xq_tickets) {
             for (int q = 0; q < nq; ++q) {
                 const int t = xq_tok[q];
                 gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act_of(t));
+                if (fm.lane.packed) gg::lane_pack_qs(x_act_of(t), E / 256, 0, E / 256);
             }
         }
         static const bool flow = std::getenv("DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("DS4_CPU_FLOW")) != 0;
@@ -18326,7 +18338,7 @@ struct Model::Impl {
             alignas(64) uint8_t abuf[gg::kMxCpuMaxN * kAct];
             for (int i = 0; i < en.n; ++i) {
                 hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
-                if (act_copy && fm.h_bytes <= kAct) {
+                if (act_copy && !fm.lane.packed && fm.h_bytes <= kAct) {
                     std::memcpy(abuf + (size_t) i * kAct, hp[i], fm.h_bytes);
                     hp[i] = abuf + (size_t) i * kAct;
                 }
@@ -18456,6 +18468,7 @@ struct Model::Impl {
                         if constexpr (decltype(timed)::value) rec->begin(ds4_iq_stats::XQ);
                         if constexpr (decltype(timed)::value) rec->run();
                         gg::iq_cpu_quant(fm.gu_act, x + (size_t) xq_tok[j] * ldx, E, x_act_of(xq_tok[j]));
+                        if (fm.lane.packed) gg::lane_pack_qs(x_act_of(xq_tok[j]), E / 256, 0, E / 256);
                         if constexpr (decltype(timed)::value) rec->done();
                         xq_flag[xq_tok[j]].store(1, std::memory_order_release);
                     }
@@ -18526,6 +18539,12 @@ struct Model::Impl {
                                 gg::iq_cpu_quant(fm.d_act, hsrc, band.count * fm.d_blk,
                                                  aq + (size_t) (kWin + slot) * E * 4 + (size_t) band.first * fm.d_blk_bytes);
                             }
+                        }
+                        if (fm.lane.packed) {
+                            const auto band = quant_band(blocks, writers, X);
+                            const Ent& en = ents[ord ? ord[j] : j];
+                            for (int i = 0; i < en.n; ++i)
+                                gg::lane_pack_qs(aq + (size_t) (kWin + en.slot0 + i) * E * 4, blocks, band.first, band.count);
                         }
                         if constexpr (decltype(timed)::value) rec->done();
                         if (!nf_split_mid) {

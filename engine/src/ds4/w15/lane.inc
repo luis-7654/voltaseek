@@ -6,6 +6,10 @@ bool w15_check_lane(w15::Id id, int value, std::string& why) {
         why = "IQ cost bands changed rows or completion counts";
         return false;
     }
+    if (id == w15::lane_pack && !gg::lane_rows_check({true})) {
+        why = "packed IQ rows differ or AVX2/FMA/F16C unavailable";
+        return false;
+    }
     return true;
 }
 // The switch has its new value (another file's setter, a cache to drop); no window running.
