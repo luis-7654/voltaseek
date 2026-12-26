@@ -2619,14 +2619,15 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
     // FF <= 2048. A wider window can overwrite them, so re-arm afterwards.
     if (a.n_ff > 2048) sc->gpuexp_zeroed = false;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL) && !defined(DS4_Q6_BENCH)
-    if (w15::get(w15::gpuexp_q8k) && !mx_gu && h_sums && a.n_ff <= 2048 && graphs::t_mode == graphs::Mode::kEager) {
+    const bool ticket = w15::get(w15::gpuexp_ticket) != 0;
+    if ((ticket || w15::get(w15::gpuexp_q8k)) && !mx_gu && h_sums && a.n_ff <= 2048 && graphs::t_mode == graphs::Mode::kEager) {
         auto* counters = reinterpret_cast<unsigned*>(sc->hs + (size_t) kMaxEnt * 8 * kMaxEmbd / 32) - 1024;
         if (!sc->gpuexp_zeroed) {
             if (cudaMemsetAsync(counters, 0, 4096, s) != cudaSuccess) return false;
             sc->gpuexp_zeroed = true;
         }
-        if (iq::gpuexp_round(ia, groups, counters, s)) {
-            if (!iq::down(ia, groups, entries, s)) return false;
+        if (const int done = iq::gpuexp_round(ia, groups, counters, s, ticket)) {
+            if (done == 1 && !iq::down(ia, groups, entries, s)) return false;
             if (a.do_combine) win_combine(a, s);
             check("win_experts Q8_K");
             return true;

@@ -1,7 +1,7 @@
 // Wave 15, the decode's VRAM experts (ds4_iq_planes.cuh, win_experts): members of Model::Impl (included in its body, ds4_model.cu).
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_gpuexp(w15::Id id, int value, std::string& why) {
-    if (id != w15::gpuexp_q8xor && id != w15::gpuexp_q8k) return true;
+    if (id != w15::gpuexp_q8xor && id != w15::gpuexp_q8k && id != w15::gpuexp_ticket) return true;
     if (devs.empty()) return why = "no GPU", false;
     for (Dev& d : devs)
         if (!(id == w15::gpuexp_q8xor ? gg::q8r_xor_check(d.id, d.st, why)

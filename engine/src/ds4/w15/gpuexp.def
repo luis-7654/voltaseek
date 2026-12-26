@@ -2,3 +2,4 @@
 // W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with gpuexp_, 0 is off and the default
 W15(gpuexp_q8xor, "TLLX_LIVE_gpuexp_q8xor", 0, 1, "Scatter Q8_0_R columns along the warp's XOR sum tree")
 W15(gpuexp_q8k, "TLLX_LIVE_gpuexp_q8k", 0, 1, "Round each 256 values in their last gate/up CTA")
+W15(gpuexp_ticket, "TLLX_LIVE_gpuexp_ticket", 0, 1, "Gate/up, Q8_K and two-ahead Down with CTA tickets (supersedes gpuexp_q8k)")

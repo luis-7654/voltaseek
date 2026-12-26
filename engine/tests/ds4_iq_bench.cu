@@ -3795,10 +3795,10 @@ bool gpuexp_check(int dev, cudaStream_t s, int id, std::string& err) {
     return err = "CUDA only", false;
 #endif
 }
-bool gpuexp_round(const Args& a, int groups, unsigned* counters, cudaStream_t s) {
+int gpuexp_round(const Args& a, int groups, unsigned* counters, cudaStream_t s, bool ticket) {
 #if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
     if (a.grp_ptr && a.hs && a.n_embd == 5120 && (a.n_ff == 768 || a.n_ff == 1024 || a.n_ff == 1280))
-        return gpuexp_launch(a, groups, counters, s);
+        return gpuexp_launch(a, groups, counters, s, ticket);
 #endif
     return false;
 }
