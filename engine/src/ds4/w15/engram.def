@@ -1,3 +1,4 @@
 // Wave 15, the decode's Engram reads, row cache and hints.
 // W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with engram_, 0 is off and the default
 W15(engram_cut, "TLLX_LIVE_engram_cut", 0, 1, "Fetch multi drafts in the verification window after the confidence cut")
+W15(engram_wait, "TLLX_LIVE_engram_wait", 0, 1, "Decode eg_io_ms counts exposed wait including flight shares once per table")

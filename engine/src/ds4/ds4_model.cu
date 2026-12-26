@@ -17097,6 +17097,7 @@ struct Model::Impl {
                                                      //  of 256, 2 IQ4_NL blocks of 32, 3 Q5_K superblocks of 256)
         // (TLLX_LIVE_eg_early=4: a decode window's batch takes the rows a read ahead is fetching from there)
         const bool window = dst == nullptr && submit && !defer_dups && cts == nullptr && eg_early >= 4;
+        b.time_wait = !dst && account && w15::get(w15::engram_wait);
         std::unordered_map<uint64_t, int> first;   // a row this batch reads already -> its read
         if (!defer_dups) first.reserve((size_t) T * cols);
         int64_t hits = 0;
@@ -17188,12 +17189,15 @@ struct Model::Impl {
     void eg_finish(EgBatch& b, bool account = true) {
         if (b.post.load(std::memory_order_acquire) == 2) return;
         const int64_t t0 = now_ns();
-        eg_io.wait(b);
+        // When measuring wait, elect the consumer before waiting. Both ranks can arrive here.
+        if (!b.time_wait) eg_io.wait(b);
         int want = 0;
         if (b.post.compare_exchange_strong(want, 1, std::memory_order_acq_rel)) {
+            if (b.time_wait) eg_io.wait(b);
             const int hd = pk.eg_hd;
             if (!b.shared.empty())
                 eg_io.take_shared(b, eg_cache_blk ? eg_cache.row_bytes() : (size_t) hd, eg_cache_blk ? 0 : (size_t) hd / 32);
+            const int64_t ready = b.time_wait ? now_ns() : 0;
             for (const auto& d : b.dups) {
                 const EgRead& r = b.reads[(size_t) d.first];
                 if (b.ok[(size_t) d.first] == 1) {
@@ -17235,11 +17239,12 @@ struct Model::Impl {
                 eg_pf_hits_n += b.lookups - b.io_reads;
                 eg_pf_reads_n += b.io_reads;
             }
-            if (account) eg_io_ns += b.t1.load() - b.t0;
+            if (account) eg_io_ns += b.io_ns(t0, ready);
             else eg_pf_io_ns += b.t1.load() - b.t0;
             b.live = false;
             b.post.store(2, std::memory_order_release);
         } else {
+            if (b.time_wait) eg_io.wait(b);
             while (b.post.load(std::memory_order_acquire) != 2) std::this_thread::yield();
         }
         if (account) eg_wait_ns += now_ns() - t0;

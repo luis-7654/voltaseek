@@ -185,6 +185,7 @@ struct EgBatch {
     int64_t t0 = 0;                                                     // submitted (now_ns())
     std::atomic<int64_t> t1{0};                                         // the last read done
     bool live = false;                                                  // submitted and not yet finished
+    bool time_wait = false;                                             // time the decode consumer, including shares
     int64_t lookups = 0;                                                // logical lookups before sorted dedup
     int io_reads = 0;                                                   // canonical read attempts submitted (after dedup)
     void clear() {
@@ -195,8 +196,12 @@ struct EgBatch {
         left.store(0);
         post.store(0);
         live = false;
+        time_wait = false;
         lookups = 0;
         io_reads = 0;
+    }
+    int64_t io_ns(int64_t start, int64_t end) const {
+        return time_wait ? (reads.empty() && shared.empty() ? 0 : end - start) : t1.load() - t0;
     }
 };
 

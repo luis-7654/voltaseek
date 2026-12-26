@@ -41,6 +41,22 @@ bool engram_check_prefix(std::string& why) {
 bool w15_check_engram(w15::Id id, int value, std::string& why) {
     (void) value;
     if (id == w15::engram_cut) return engram_check_prefix(why);
+    if (id == w15::engram_wait) {
+        EgBatch b;
+        b.t0 = 5;
+        b.t1.store(11);
+        const bool legacy = b.io_ns(9, 21) == 6;
+        b.time_wait = true;
+        const bool cached = b.io_ns(9, 21) == 0;
+        b.shared.push_back({});
+        const bool shared = b.io_ns(9, 21) == 12;
+        b.reads.emplace_back();
+        if (!legacy || !cached || !shared || b.io_ns(9, 21) != 12) {
+            why = "Engram wait accounting";
+            return false;
+        }
+        return engram_check_prefix(why);
+    }
     return true;
 }
 void w15_applied_engram(w15::Id id, int value) { (void) id, (void) value; }
