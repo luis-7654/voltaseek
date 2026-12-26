@@ -30,6 +30,18 @@ bool w15_check_lane(w15::Id id, int value, std::string& why) {
             }
         }
     }
+    if (id == w15::lane_stats) {
+        ds4_iq_stats::Sample s{};
+        ds4_iq_stats::Totals t;
+        for (int n : {1, 2, 8, 8}) s.width(n);
+        t.add({1, 4, 9, ds4_iq_stats::SUM});
+        t.add({2, 3, 5, ds4_iq_stats::SUM});
+        if (s.hist[1] != 1 || s.hist[2] != 1 || s.hist[8] != 2 || t.wait[ds4_iq_stats::SUM] != 4 ||
+            t.work[ds4_iq_stats::SUM] != 7) {
+            why = "IQ histogram or SUM accounting";
+            return false;
+        }
+    }
     return true;
 }
 // The switch has its new value (another file's setter, a cache to drop); no window running.

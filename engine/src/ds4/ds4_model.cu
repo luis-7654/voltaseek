@@ -18479,7 +18479,18 @@ struct Model::Impl {
         struct alignas(64) DownDone { std::atomic<int> v{0}; };
         DownDone dn_done[kMaxNH];
         const int tickets = xq_n + J0 + ne + J2 + J3;
-        if (sample) sample->reserve_rows(NH, tickets);
+        if (sample) {
+            sample->reserve_rows(NH, tickets);
+            if (sample->detail) {
+                std::fill_n(sample->hist, 9, 0);
+                for (const Ent& en : ents) sample->width(en.n);
+                sample->gu = J0;
+                sample->down = J2;
+                sample->sums = J3;
+                sample->singles = singles;
+                sample->packed = fm.lane.packed;
+            }
+        }
         // Compile the ordinary path without per-ticket branches or clock reads.
         auto make_job = [&](int X, auto timed) {
             return [&, X, timed](int j) {
@@ -18589,8 +18600,11 @@ struct Model::Impl {
                 j -= ne;   // (a down job: its entry's h quantized, which took its gate / up jobs all done)
                 if (j >= J2) {   // (the weighted sum of a band of this node's rows)
                     const int b0 = (j - J2) * LaneSum::kBand;
+                    if constexpr (decltype(timed)::value) if (sample->detail) rec->begin(ds4_iq_stats::SUM);
                     flow_until(dn_done[X].v, J2);
+                    if constexpr (decltype(timed)::value) if (sample->detail) rec->run();
                     lane_sum_band(*ls, X * Eh + b0, X * Eh + std::min(Eh, b0 + LaneSum::kBand));
+                    if constexpr (decltype(timed)::value) if (sample->detail) rec->done();
                     return;
                 }
                 if constexpr (decltype(timed)::value) rec->begin(ds4_iq_stats::DOWN);
@@ -24426,8 +24440,10 @@ struct Model::Impl {
                 if (!ents.empty()) {
                     const int64_t misses0 = store ? store->counts().misses.load(std::memory_order_relaxed) : 0;
                     static thread_local ds4_iq_stats::Sample trace{};
-                    auto* sample = ds4_iq_stats::selected(iq_every.load(std::memory_order_relaxed)) ? &trace : nullptr;
-                    if (sample) sample->nodes = 0;
+                    const bool detail = w15::get(w15::lane_stats) != 0;
+                    const int every = iq_every.load(std::memory_order_relaxed);
+                    auto* sample = ds4_iq_stats::selected(detail && !every ? 64 : every) ? &trace : nullptr;
+                    if (sample) sample->nodes = 0, sample->detail = detail;
                     const double tc = now_ms();
                     const float* rx = &r.x[0][0];
                     static thread_local std::vector<float> x_unpack;
