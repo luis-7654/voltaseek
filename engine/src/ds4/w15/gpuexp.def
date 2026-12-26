@@ -4,3 +4,4 @@ W15(gpuexp_q8xor, "TLLX_LIVE_gpuexp_q8xor", 0, 1, "Scatter Q8_0_R columns along 
 W15(gpuexp_q8k, "TLLX_LIVE_gpuexp_q8k", 0, 1, "Round each 256 values in their last gate/up CTA")
 W15(gpuexp_ticket, "TLLX_LIVE_gpuexp_ticket", 0, 1, "Gate/up, Q8_K and two-ahead Down with CTA tickets (supersedes gpuexp_q8k)")
 W15(gpuexp_iq1cta, "TLLX_LIVE_gpuexp_iq1cta", 0, 1, "Fit three IQ1_S gate/up CTAs per SM for NE=2")
+W15(gpuexp_ne4, "TLLX_LIVE_gpuexp_ne4", 0, 1, "Gate/up with four entries a pass, two rows a warp and preload")

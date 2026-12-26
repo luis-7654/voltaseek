@@ -355,7 +355,7 @@ template <int T, int kDnP = 2> constexpr int kDnRows = Book<T>::kBlock / 32 * 4 
 // passes of 1-2 entries load the next sub-block's weights before they decode this one's (Wave 7: also NE=2!)
 template <int NE> constexpr bool kPreload = NE <= 2;
 
-template <int T, int NE, int kPass, bool LEAN>
+template <int T, int NE, int kPass, bool LEAN, bool Wide = false>
 __device__ __forceinline__ void gate_up_planes_block(const Args& a, int grp, int bx, uint32_t* tab, bool init) {
     using B = typename BookOf<T, LEAN>::type;
     __shared__ uint32_t lane_at[LEAN ? 32 : 1];   // (LeanGrid: a lane's copy of the grid, in bytes)
@@ -363,7 +363,7 @@ __device__ __forceinline__ void gate_up_planes_block(const Args& a, int grp, int
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) return;
-    constexpr int RW = kRowsWarp<NE>, LPR = 32 / RW;   // (LPR lanes a row, RW chains of its 32 each)
+    constexpr int RW = kRowsWarp<Wide ? 2 : NE>, LPR = 32 / RW;   // (LPR lanes a row, RW chains of its 32 each)
     const int tid = (int) threadIdx.x, lane32 = tid & 31, lane = lane32 & (LPR - 1), nsb = a.n_embd >> 5;
     const auto entry = [&](int m) { return a.grp_ptr != nullptr ? a.grp_ent[m] : m; };
     if (init) B::load(tab);
@@ -384,7 +384,7 @@ __device__ __forceinline__ void gate_up_planes_block(const Args& a, int grp, int
         __syncthreads();
         const auto lk = lookup_at<LEAN>(lane_at, lane32);
         for (int p = 0; p < kPass; ++p) {
-            const int row = bx * (kGuRows<T, NE> * kPass) + p * kGuRows<T, NE> + (tid >> 5) * RW + lane32 / LPR;
+            const int row = bx * (kGuRows<T, Wide ? 2 : NE> * kPass) + p * kGuRows<T, Wide ? 2 : NE> + (tid >> 5) * RW + lane32 / LPR;
             if (row >= a.n_ff) break;   // (a whole warp: n_ff even)
             const Lane<T, 4> at(row, lane, nsb >> 3);
             const uint8_t *const g = rows_at<T>(blob + a.tr[0], row, a.n_embd), *const u = rows_at<T>(blob + a.tr[1], row, a.n_embd);
@@ -392,13 +392,13 @@ __device__ __forceinline__ void gate_up_planes_block(const Args& a, int grp, int
 #pragma unroll
             for (int i = 0; i < RW * NE; ++i) ag[i / NE][i % NE] = au[i / NE][i % NE] = 0.0f;
             Raw1 pg, pu;
-            if constexpr (kPreload<NE>) at.load(g, lane, pg), at.load(u, lane, pu);
+            if constexpr (kPreload<Wide ? 2 : NE>) at.load(g, lane, pg), at.load(u, lane, pu);
             for (int k0 = lane; k0 < nsb; k0 += 32) {   // (nsb: whole steps)
 #pragma unroll
                 for (int h = 0; h < RW; ++h) {   // (chain h: a row a warp's lanes `lane` and `lane + 16`)
                     const int kb = k0 + LPR * h;
                     Raw1 ng, nu;
-                    if constexpr (kPreload<NE>) {
+                    if constexpr (kPreload<Wide ? 2 : NE>) {
                         if (h + 1 < RW || kb + LPR < nsb) at.load(g, kb + LPR, ng), at.load(u, kb + LPR, nu);
                     } else {
                         at.load(g, kb, pg), at.load(u, kb, pu);
@@ -406,7 +406,7 @@ __device__ __forceinline__ void gate_up_planes_block(const Args& a, int grp, int
                     Code cg, cu;
                     B::get(pg, tab, lk, cg);
                     B::get(pu, tab, lk, cu);
-                    if constexpr (kPreload<NE>) pg = ng, pu = nu;
+                    if constexpr (kPreload<Wide ? 2 : NE>) pg = ng, pu = nu;
 #pragma unroll
                     for (int i = 0; i < NE; ++i)
                         if (i == 0 || i < ne) {

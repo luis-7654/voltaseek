@@ -198,7 +198,35 @@ __global__ void __launch_bounds__(256, 3) gpuexp_iq1cta_kernel(const Args a) {
     gate_up_planes_block<kIQ1_SR, 2, 2, false>(a, blockIdx.y, blockIdx.x, tab, true);
 }
 
-bool gpuexp_gate(const Args& a, int groups, int entries, cudaStream_t s, bool iq1) {
+// Four entries from the same expert share a weight load. Keep the two
+// independent FMA chains per row and the preload of the two-entry form.
+template <int T>
+__global__ void __launch_bounds__(Book<T>::kBlock, 512 / Book<T>::kBlock)
+gpuexp_ne4_kernel(const Args a) {
+    pdl_wait();
+    pdl_trigger();
+    constexpr bool lean = T != kIQ1_SR;
+    using B = typename BookOf<T, lean>::type;
+    __shared__ __align__(16) uint32_t tab[B::kWords];
+    gate_up_planes_block<T, 4, 2, lean, true>(a, blockIdx.y, blockIdx.x, tab, true);
+}
+
+template <int T>
+void gpuexp_ne4_t(const Args& a, int groups, cudaStream_t s) {
+    const dim3 grid(a.n_ff / (2 * kGuRows<T, 2>), groups);
+    iq_max_shared<gpuexp_ne4_kernel<T>>(s);
+    pdl_launch(gpuexp_ne4_kernel<T>, grid, Book<T>::kBlock, 0, s, a);
+}
+
+bool gpuexp_gate(const Args& a, int groups, int entries, cudaStream_t s, bool iq1, bool wide) {
+    if (wide && entries >= 2) {
+        if (a.tg == kIQ1_SR) gpuexp_ne4_t<kIQ1_SR>(a, groups, s);
+        else if (!g_iq_lean.load(std::memory_order_relaxed)) return false;
+        else if (a.tg == kIQ2_XXSR) gpuexp_ne4_t<kIQ2_XXSR>(a, groups, s);
+        else if (a.tg == kIQ2_XSR) gpuexp_ne4_t<kIQ2_XSR>(a, groups, s);
+        else return false;
+        return true;
+    }
     if (a.tg == kIQ1_SR && entries == 2 && iq1) {
         const dim3 grid(a.n_ff / (2 * kGuRows<kIQ1_SR, 2>), groups);
         iq_max_shared<gpuexp_iq1cta_kernel>(s);
@@ -255,8 +283,8 @@ std::string gpuexp_twins_t(cudaStream_t s, int ff, int id) {
             gguf::act_q8k(a.h, N, ff, t.at<int8_t>(hq, side), t.at<float>(hd, side), t.at<int2>(hs, side), s);
             if (ticket) launch_planes_ne<false, TD, 2, 2>(a, G + 3, s);
             ref = a;
-        } else if (id == w15::gpuexp_iq1cta) {
-            if (!gpuexp_gate(a, G + 3, 2, s, true)) return "IQ1_S launch refused";
+        } else if (id == w15::gpuexp_iq1cta || id == w15::gpuexp_ne4) {
+            if (!gpuexp_gate(a, G + 3, 2, s, id == w15::gpuexp_iq1cta, id == w15::gpuexp_ne4)) return "gate refused";
             gguf::act_q8k(a.h, N, ff, t.at<int8_t>(hq, side), t.at<float>(hd, side), t.at<int2>(hs, side), s);
         } else if (ticket) {
             unsigned* state = t.at<unsigned>(counters, side);
