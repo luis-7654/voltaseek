@@ -2338,7 +2338,8 @@ struct Model::Impl {
     std::atomic<LaneTag> layer_of[kTags];
     unsigned reserve_lane(int il, int cut = 0, bool second = false, int regime = 0) {
         const unsigned seq = ++seq_issued;
-        const unsigned char flags = (unsigned char) ((second ? 1 : 0) | ((regime & 3) << 1) | (trace_round.active ? 8 : 0));
+        const unsigned char flags = (unsigned char) ((second ? 1 : 0) | ((regime & 3) << 1) |
+                                                       (trace_round.active ? 8 : 0) | (trace_experts.active ? 16 : 0));
         layer_of[seq % kTags].store({(short) il, (signed char) cut, flags}, std::memory_order_release);
         return seq;
     }
@@ -24323,6 +24324,7 @@ struct Model::Impl {
                     }
                 }
                 std::sort(picks.begin(), picks.end());
+                if ((tag.second & 16) && !l.mtp) trace_experts.lane(next, picks);
                 if (tag.cut > 0) {
                     sharing.add(picks, tag.cut * kPicks, kc::kExl3CpuMaxN);
                     if (sharing.requests % 1024 == 0) report_sharing();
@@ -32419,6 +32421,7 @@ struct Model::Impl {
             else if (lane_balance) cut = lane_cost[lane_band(p0)][T].choose(T);
         }
         wp.lane_cut = lane_pipe == 1 ? cut : 0;
+        if (trace_experts.active) trace_experts.rows = T;
         const int runs = wp.nrow > 0 ? ds4_lane_pipe::runs(T, wp.rseq) : 1;
         wp.one_stream = one_stream_for(runs);
         wp.paired_attn = nullptr;
@@ -32802,7 +32805,7 @@ struct Model::Impl {
     };
     struct GraphWin {
         unsigned seq = 0, T = 0;
-        bool spec = false, traced = false;
+        bool spec = false, traced = false, plans = false;
         uint64_t phase = 0;
         // Unsplit: one graph per device. Split: [device][layer][side],
         // with each combine's current pointers rebuilt on every fill.
@@ -33535,7 +33538,7 @@ struct Model::Impl {
         int bent_ix = -1;   // (the fuse hook's bent entry, for its un-bend's trace)
         for (GraphWin& b : gwins)
             if (!b.mem.empty() && !b.key.split && b.seq == (unsigned) sq_bound && b.T == (unsigned) T && b.spec == spec_win &&
-                b.phase == ph && b.traced == gpu_trace.active)
+                b.phase == ph && b.traced == gpu_trace.active && b.plans == trace_experts.active)
                 w = &b;
         // the window's host bookkeeping as it starts: the fill below advances it once, as any window's one traversal
         // does, and a recap's capture - the only other traversal a window ever runs - restores it first and advances
@@ -33813,6 +33816,7 @@ struct Model::Impl {
         w->spec = spec_win;
         w->phase = ph;
         w->traced = gpu_trace.active;
+        w->plans = trace_experts.active;
         if (gpu_trace.active) gpu_trace.mode = "capture";
         // the capture's own window: the graphs run what the traversals recorded, the values they journaled
         if (graphs_debug())
@@ -34206,6 +34210,7 @@ struct Model::Impl {
             key.layer(L[(size_t) il].ratio, pa, pb, wp.seq[il] != 0);
         // Distinct length keeps timed nodes out of ordinary replays.
         if (gpu_trace.active) key.layers.push_back(1);
+        if (trace_experts.active) key.layers.push_back(2);
         GraphWin* w = nullptr;
         for (auto& b : gwins) if (b.key == key) { w = &b; break; }
         if (lane_hot && !admission.admit(key, w != nullptr)) {
@@ -36023,6 +36028,9 @@ struct Model::Impl {
             }
             if (rh_mir() && publish && !rh_req_out(slot, T, s, err)) return false;
             if (!trace_post(ds4_trace::Experts)) return false;
+            if (trace_experts.active && !l.mtp && graphs::t_mode != graphs::Mode::kFill)
+                CK(cudaMemcpyAsync(trace_experts.plan(l.dev, l.il, half && half->row), d.plan_ptr,
+                                   (size_t) T * kPicks * sizeof(*d.plan_ptr), cudaMemcpyDeviceToHost, s));
             if (sxm != 2 && !shared_go(sxm == 1 ? d.sx : s)) return false;
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.vlay : l.lay;   // (the slots' and the room's experts)
@@ -38285,8 +38293,13 @@ void Model::lane_bench_mode(int min_rows, bool eager) {
     p_->lane_pipe = min_rows > 0 ? 1 : 0;
 }
 
-void Model::trace_begin(double t, int users, int every) {
+void Model::trace_begin(double t, int users, int every, int experts) {
     auto& p = *p_;
+    auto& x = p.trace_experts;
+    x.active = experts && ++x.step % experts == 0;
+    x.users = users;
+    x.rows = 0;
+    if (!every) return;
     p.trace_round.begin(t, p.seq_issued, users, every);
     p.gpu_trace.host = &p.trace_round.main;
     p.gpu_trace.samples = &p.trace_round.samples;
@@ -38295,7 +38308,9 @@ void Model::trace_end(bool ok) {
     auto& p = *p_;
     p.gpu_trace.host = nullptr;
     p.gpu_trace.samples = nullptr;
-    p.trace_round.end(now_ms(), p.seq_issued, ok);
+    if (p.trace_round.active) p.trace_round.end(now_ms(), p.seq_issued, ok);
+    if (p.trace_experts.active && ok) p.trace_report_experts();
+    p.trace_experts.active = false;
 }
 const Stats& Model::stats() const { return p_->st; }
 std::string Model::describe() const { return p_->describe(); }

@@ -89,6 +89,25 @@ constexpr int sub_detail[SubWidth + 1] = {-1, -1, DetailQaKv, DetailQb, -1, -1, 
 using PartTimes = std::array<double, PartCount>;
 using DetailTimes = std::array<double, DetailCount>;
 
+// A zero slot is a dropped pick or an expert outside this rank's VRAM.
+// Scratch after k may still hold picks from another layer.
+inline int distinct_slots(const unsigned long long* slots, int rows, int k, int stride) {
+    std::array<unsigned long long, 16*8> used;
+    if (rows < 0 || k < 0 || k > stride || rows * k > int(used.size())) return -1;
+    int n = 0;
+    for (int r = 0; r < rows; ++r)
+        for (int i = 0; i < k; ++i)
+            if (auto slot = slots[r*stride+i]) used[n++] = slot;
+    std::sort(used.begin(), used.begin()+n);
+    return int(std::unique(used.begin(), used.begin()+n) - used.begin());
+}
+
+inline bool check_slots() {
+    const unsigned long long p[] = {7, 7, 9, 0, 7, 9, 8, 0, 9};
+    return distinct_slots(p, 3, 2, 3) == 2 && distinct_slots(p, 1, 2, 3) == 1 &&
+           distinct_slots(p, 0, 2, 3) == 0 && distinct_slots(p, 3, 3, 3) == 3;
+}
+
 // Sweep the host clocks together. The highest active category owns each
 // interval. Simultaneous rank submissions have a bucket of their own.
 struct RoundTimes {

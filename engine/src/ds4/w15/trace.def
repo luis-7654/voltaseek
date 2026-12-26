@@ -5,3 +5,4 @@ W15(trace_skip_sync, "TLLX_LIVE_trace_skip_sync", 0, 1, "Read gpu_trace after th
 W15(trace_round, "TLLX_LIVE_trace_round", 0, 63, "Mean exclusive host times every N decode rounds, with device waits inside sampled head syncs")
 W15(trace_denom, "TLLX_LIVE_trace_denom", 0, 1, "Use completed trunk windows for STAT and anatomy, including undrafted rounds")
 W15(trace_eg, "TLLX_LIVE_trace_eg", 0, 1, "Report the Engram prefetch wait delta per physical decode window")
+W15(trace_experts, "TLLX_LIVE_trace_experts", 0, 63, "Sample distinct GPU plans and CPU picks per layer and half every N rounds")

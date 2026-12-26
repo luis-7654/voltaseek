@@ -107,10 +107,17 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
         why = "round partition failed";
         return false;
     }
-    if (id != w15::trace_unsplit && id != w15::trace_skip_sync) return true;
+    if (id != w15::trace_unsplit && id != w15::trace_skip_sync && id != w15::trace_experts) return true;
     if (!trace_tp2()) {
         why = "requires two complete TP ranks";
         return false;
+    }
+    if (id == w15::trace_experts) {
+        if (!ds4_trace::check_slots()) {
+            why = "distinct slot count";
+            return false;
+        }
+        if (!trace_experts.data && !halloc(trace_experts.data, 4 * kMaxL * kWin * kPicks, why)) return false;
     }
     for (auto& d : devs) {
         check::OnDevice device(d.id);
@@ -126,6 +133,16 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
         if (!copy(0)) return false;
         r.mark(r.events[0], d.st);
         if (!copy(1)) return false;
+        if (id == w15::trace_experts) {
+            auto* target = trace_experts.plan(int(&d-devs.data()), g.nl-1, true);
+            constexpr size_t bytes = kWin * kPicks * sizeof(*target);
+            static_assert(bytes <= 257 * sizeof(float));
+            if (cudaMemcpyAsync(target, pair.at<float>(out, 1), bytes, cudaMemcpyDeviceToHost, d.st) != cudaSuccess ||
+                cudaStreamSynchronize(d.st) != cudaSuccess) return false;
+            float reference[257];
+            if (cudaMemcpyAsync(reference, pair.at<float>(out, 0), bytes, cudaMemcpyDeviceToHost, d.st) != cudaSuccess ||
+                cudaStreamSynchronize(d.st) != cudaSuccess || std::memcmp(reference, target, bytes)) return false;
+        }
         r.mark(r.events[1], d.st);
         for (auto m : {ds4_trace::Post, ds4_trace::ArBegin, ds4_trace::ArEnd, ds4_trace::Route,
                        ds4_trace::Experts, ds4_trace::Posted, ds4_trace::Reduced, ds4_trace::Ready, ds4_trace::Done})
@@ -140,7 +157,61 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
     return true;
 }
 void w15_applied_trace(w15::Id id, int value) {
+    if (id == w15::trace_experts) trace_experts.step = 0;
     if (id == w15::trace_round) trace_round.every = 0;
     if (id == w15::trace_denom || id == w15::trace_eg)
         trace_count_windows = w15::get(w15::trace_denom) || w15::get(w15::trace_eg);
+}
+
+// A replay writes the same pinned slices as its capture. Only samples have
+// these copies. Count actual non-null slots independently on each rank.
+struct TraceExperts {
+    using Slot = unsigned long long;
+    Slot* data = nullptr;
+    int rows = 0, users = 0;
+    unsigned step = 0;
+    bool active = false;
+    std::atomic<uint64_t> cpu[kTags]{};
+    Slot* plan(int di, int il, bool second) {
+        return data + ((di * kMaxL + il) * 2 + int(second)) * kWin * kPicks;
+    }
+    void lane(unsigned seq, const std::vector<std::pair<int, int>>& picks) {
+        unsigned n = 0;
+        for (size_t j = 0; j < picks.size(); ++j)
+            n += !j || picks[j-1].first != picks[j].first;
+        cpu[seq % kTags].store((uint64_t(seq) << 32) | n, std::memory_order_release);
+    }
+    int count(unsigned seq) {
+        if (!seq) return 0;
+        auto v = cpu[seq % kTags].load(std::memory_order_acquire);
+        return (v >> 32) == seq ? int(unsigned(v)) : -1;
+    }
+} trace_experts;
+
+void trace_report_experts() {
+    auto& x = trace_experts;
+    if (!x.rows) return;
+    for (auto& d : devs) {
+        check::OnDevice device(d.id);
+        if (!device.ok || cudaStreamSynchronize(d.st) != cudaSuccess) {
+            std::fprintf(stderr, "ds4: trace_experts discarded (stream error)\n");
+            return;
+        }
+    }
+    const int cut = wplan.lane_cut;
+    for (int side = 0; side < (cut ? 2 : 1); ++side) {
+        const int rows = !cut ? x.rows : side ? x.rows - cut : cut;
+        std::string layers;
+        for (int il = 0; il < g.nl; ++il) {
+            auto rank = [&](int di) {
+                return ds4_trace::distinct_slots(x.plan(di, il, side), rows, L[il].k_exp, kPicks);
+            };
+            const unsigned seq = side ? wplan.seq_b[il] : wplan.seq[il];
+            char b[48];
+            std::snprintf(b, sizeof b, "%s%d/%d/%d", il ? "," : "", rank(0), rank(1), x.count(seq));
+            layers += b;
+        }
+        std::fprintf(stderr, "ds4: trace_experts step=%u users=%d half=%d rows=%d layers=%d gpu0/gpu1/cpu=%s\n",
+                     x.step, x.users, side, rows, g.nl, layers.c_str());
+    }
 }

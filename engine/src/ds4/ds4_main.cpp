@@ -725,8 +725,9 @@ struct RoundTrace {
     bool on, ok = false;
     RoundTrace(maya::ds4::Model& m, double start, int users) : model(m) {
         const int every = maya::ds4::w15::get(maya::ds4::w15::trace_round);
-        on = every != 0;
-        if (on) model.trace_begin(start, users, every);
+        const int experts = maya::ds4::w15::get(maya::ds4::w15::trace_experts);
+        on = every || experts;
+        if (on) model.trace_begin(start, users, every, experts);
     }
     ~RoundTrace() { if (on) model.trace_end(ok); }
 };

@@ -542,7 +542,7 @@ public:
     /// says the numbers it went by.
     static int mixed_plan(const std::string& pack, int reserve_mib, double margin_gb, std::string& msg,
                           std::string& err);
-    void trace_begin(double t, int users, int every);
+    void trace_begin(double t, int users, int every, int experts);
     void trace_end(bool ok);
     const Stats& stats() const;
     std::string describe() const;
