@@ -19,6 +19,9 @@ struct FullDraft {
     static constexpr int kScales = 16;
     float qs[kScales] = {};
 
+    int points = 0;   // copied suffix, after the complete block and before the bonus
+    int prefix_rows() const { return count - points; }
+
     static int available(bool enabled, int block, int limit, int64_t left, int64_t room) {
         if (!enabled || left < block || room <= 1) return 0;
         return (int) std::min<int64_t>(room - 1, limit);
@@ -37,7 +40,8 @@ struct FullDraft {
     bool matches(int slot, int n, int size, int win, float temp, float tp, int tk, float mp,
                  uint64_t s, uint64_t pos) const {
         return slot == seq && n == rows && size == count && (count == rows || count + 1 == rows) &&
-               offset >= 0 && offset <= win - count && temp == temperature && tp == top_p && tk == top_k &&
+               points >= 0 && points <= count && (!points || (!no_bonus() && prefix_rows() == 5)) &&
+               rows <= win && offset >= 0 && offset <= win - prefix_rows() && temp == temperature && tp == top_p && tk == top_k &&
                mp == min_p && s == seed && pos == counter;
     }
 };

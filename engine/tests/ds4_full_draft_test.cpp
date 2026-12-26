@@ -55,6 +55,18 @@ static void check_solo() {
 }
 
 static void check_layout() {
+    FullDraft suffix;
+    suffix.offset = 10;
+    suffix.count = 8;
+    suffix.rows = 9;
+    suffix.points = 3;
+    auto valid = [&] { return suffix.matches(-1, suffix.rows, 8, 16, 0, 1, 0, 0, 0, 0); };
+    assert(valid() && suffix.prefix_rows() == 5);
+    --suffix.rows;
+    assert(!valid());
+    ++suffix.rows;
+    --suffix.points;
+    assert(!valid());
     std::array<int, 3> perm{0, 1, 2};
     do {
         for (int code = 0; code < 216; ++code) {

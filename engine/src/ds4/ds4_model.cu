@@ -36391,6 +36391,7 @@ struct Model::Impl {
         bool prepared = false;
         int q_offset = -1;   // DSpark order, independent of the trunk's physical row
         bool no_bonus = false;
+        int points = 0;
         bool open = false;   // (its verdict not taken yet: verify_multi)
         bool qcal = false;   // (MAYA_DS4_DSPARK_QCAL: its target lists come back with the prepared picks)
         float qs0[kWin] = {};   // (... the scale each proposal row was drawn at)
@@ -36410,6 +36411,7 @@ struct Model::Impl {
         }
         r.q_offset = full && full->sampled() ? full->offset : -1;
         r.no_bonus = full && full->no_bonus();
+        r.points = full ? full->points : 0;
         r.qcal = qcal_on && r.q_offset >= 0 && d_specp != nullptr;
         r.qcal_rows.clear();
         for (int t = 0; t < kWin; ++t)
@@ -36444,7 +36446,7 @@ struct Model::Impl {
                 maya::kernels::sample_verify(lg, n, g.vocab, sp, q, d_ints + 32 + base, d_ints + 16 + base, hd.st, hr, h,
                                              target);
             else
-                maya::kernels::sample_verify_window(lg, n, g.vocab, sp, q, q ? n : 0, d_ints + 32 + base,
+                maya::kernels::sample_verify_window(lg, n, g.vocab, sp, q, q ? n - r.points : 0, d_ints + 32 + base,
                                                     d_ints + 16 + base, hd.st, hr, h, target);
         }
         if (i + 1 == (int) mruns.size()) {
@@ -37018,9 +37020,13 @@ struct Model::Impl {
             if (r.qcal) {
                 int raw = m;
                 while (raw < offered && result[raw] == drafts[(size_t) raw]) ++raw;
-                qcal_collect(raw, offered, r.r0, r.q_offset, r.qs0, r.qcal_rows);
+                qcal_collect(std::min(raw, offered - r.points), offered - r.points, r.r0, r.q_offset, r.qs0, r.qcal_rows);
             }
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, result, drafts.data(), temperature, lg, hd, q.toks, r.p0);
+            if (fly_cfg().window > 0 && m < n - r.points) {
+                m = fly_apply(m, n - r.points, result, drafts.data(), temperature, lg, hd, q.toks, r.p0);
+                if (r.points && m == n - r.points)
+                    while (m < n && result[m] == drafts[m]) ++m;
+            }
             next = result[m];
         } else if (temperature <= 0.0f) {
             maya::kernels::SamplerParams sp;

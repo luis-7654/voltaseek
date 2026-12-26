@@ -3822,6 +3822,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             FullDraft run[8], active[8];
             int slots[8], lengths[8], ys[8];
             bool closing[8];
+            int rooms[8];
             for (int i = 0; i < n; ++i) {
                 Act& a = *group[i];
                 const Req& r = a.r;
@@ -3830,6 +3831,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 closing[i] = close_think(a);
                 if (closing[i]) room = 1;
                 else if (a.in_think) room = r.soft_room(std::min(room, r.think_budget - a.produced), a.produced);
+                rooms[i] = (int) std::min<long long>(room, m.verify_max());
                 run[i] = {a.seq, r.temperature, r.top_p, r.min_p, r.top_k, r.seed, a.counter};
                 run[i].count = FullDraft::available(r.spec < 0 ? spec : r.spec != 0, block, m.draft_limit(), left, room);
                 if (qcal_mode == 1 && r.temperature > 0) {   // (before any draw of this round)
@@ -3903,6 +3905,29 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     drafts[i] = std::move(proposed[j++]);
                     drafts[i].resize(run[i].count);
                 }
+            }
+            // Never displace a proposal or a bonus. Rotate first claim on unused rows.
+            if (w15::get(w15::verify_suffix) && lk && (n == 2 || n == 3) && block == 5 &&
+                !DS4_OPT15(CHECK) && m.can_extend_full()) {
+                int free_rows = m.verify_max();
+                for (int i = 0; i < n; ++i) free_rows -= run[i].rows;
+                const bool think = m.live_knob("DS4_LOOKUP_THINK", lookup_cfg().think ? 1.0 : 0.0) != 0.0;
+                for (int j = 0; free_rows > 0 && j < n; ++j) {
+                    const int i = (turn % n + j) % n;
+                    Act& a = *group[i];
+                    auto& d = run[i];
+                    if (d.count != block || d.no_bonus() || rooms[i] <= d.rows ||
+                        !a.r.lookup || (a.in_think && !think)) continue;
+                    lookup_own(a);
+                    d.points = maya::ds4::append_full_suffix(*a.sfx, drafts[i], block, rooms[i], d.rows + free_rows,
+                                  m.max_context() - m.seq_pos(a.seq), lookup_cfg().ext_min, lookup_cfg().ext_max, &a.copy);
+                    d.rows += d.points;
+                    d.count += d.points;
+                    free_rows -= d.points;
+                }
+                split = maya::ds4::verify_split(run, n, balance);
+            }
+            for (int i = 0; i < n; ++i) {
                 slots[i] = run[i].seq;
                 lengths[i] = run[i].rows;
                 inputs[i].push_back(group[i]->tok);
@@ -3930,9 +3955,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (!m.verify_multi(order.run(i), drafts[i], d.temperature, d.top_p, d.top_k, d.min_p,
                                     d.seed, d.counter, prefix, next, err)) return false;
                 const int kept = d.kept(prefix, next, drafts[i].data());
-                if (adapt_verify) a.verification[a.in_think].observe(d.count, kept);
-                if (by_conf && live_conf_cut) live_verify[n].confidence.observe(thinks[i], sure[i].data(), d.count, kept);
-                if (by_conf && conf_verify) conf_book.observe(thinks[i], sure[i].data(), d.count, kept);
+                const int ds = d.prefix_rows(), hits = std::min(ds, kept);
+                if (d.points) {
+                    a.copy.observe(ds, d.points, kept);
+                    a.lk_off += d.points;
+                    a.lk_acc += kept - hits;
+                    ++a.lkt.ext_rounds;
+                    a.lkt.ext_offered += d.points;
+                    a.lkt.ext_accepted += kept - hits;
+                    a.lkt.ext_reached += kept >= ds;
+                }
+                if (adapt_verify) a.verification[a.in_think].observe(ds, hits);
+                if (by_conf && live_conf_cut) live_verify[n].confidence.observe(thinks[i], sure[i].data(), ds, hits);
+                if (by_conf && conf_verify) conf_book.observe(thinks[i], sure[i].data(), ds, hits);
                 all_rows += d.rows, all_tokens += prefix + 1;
                 if (qcal_mode && d.sampled()) {
                     auto& cal = qcal_book.at(d.temperature, d.top_p, d.top_k, d.min_p, a.in_think);

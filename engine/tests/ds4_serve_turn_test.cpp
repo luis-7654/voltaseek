@@ -54,6 +54,7 @@ static void check_solo() {
 }
 
 static void check_suffix() {
+    assert(check_group_suffix());
     assert(valid_full_suffix(13, 8, 5, true, true, true, 5));
     assert(valid_full_suffix(13, 8, 5, false, false, false, 0));
     assert(!valid_full_suffix(13, 8, 5, true, true, false, 5)); // different seed, counter or distribution
