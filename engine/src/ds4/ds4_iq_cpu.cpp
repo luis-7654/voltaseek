@@ -193,7 +193,11 @@ void lane_sum_rows_f16(uint16_t* out, const float* const* y, const float* w, int
             const volatile float p = w[q] * y[q][e];
             a += p;
         }
+#if defined(MAYA_NATIVE_EXPERTS)
         out[e] = maya::kernels::f16_from_f32(a > 65504.0f ? 65504.0f : (a < -65504.0f ? -65504.0f : a));
+#else
+        out[e] = 0;
+#endif
     }
 }
 void lane_rows_f32(const uint16_t* src, float* dst, int n) {
@@ -201,7 +205,11 @@ void lane_rows_f32(const uint16_t* src, float* dst, int n) {
 #if defined(DS4_LANE_SUM_AVX2)
     if (lane_f16c()) j = lane_f32_avx2(src, dst, n);
 #endif
+#if defined(MAYA_NATIVE_EXPERTS)
     for (; j < n; ++j) dst[j] = maya::kernels::f32_from_f16(src[j]);
+#else
+    for (; j < n; ++j) dst[j] = 0.0f;
+#endif
 }
 void lane_add_rows(float* out, const float* const* y, const float* w, int n, int e0, int e1, bool first) {
     if (first) return lane_sum_rows(out, y, w, n, e0, e1, false);
