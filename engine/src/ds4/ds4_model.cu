@@ -1369,6 +1369,10 @@ struct Worker {
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk, [&] { return !busy; });
     }
+    bool wait_until(std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lk(mu);
+        return cv.wait_until(lk, deadline, [&] { return !busy; });
+    }
     bool idle() {
         std::lock_guard<std::mutex> lk(mu);
         return !busy;
@@ -32031,6 +32035,7 @@ struct Model::Impl {
         if (ahead_next) eg_ahead_start(*whole, tk - x0, k1);
         main_at.store("a run of chunks: waiting for the devices", std::memory_order_relaxed);
         size_t reported = 0;
+        const bool wait_cv = w15::get(w15::ttft_cv);
         for (;;) {
             bool all = true;
             for (auto& w : workers) all = all && w->idle();
@@ -32058,6 +32063,12 @@ struct Model::Impl {
                     progress(run.p0[reported - 1] + run.T[reported - 1] - run.p0[0]);
             }
             if (all) break;
+            if (wait_cv) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+                for (auto& w : workers)
+                    if (!w->wait_until(deadline)) break;
+                continue;
+            }
             // (DS4_RUN_POLL_MS, 50: how often it looks whether the devices are done; the progress stays at 50 ms - a
             //  live switch too: the live-tune file's line, else the environment.  A run that ends right after a look
             //  waited up to 50 ms here for nothing, 25 ms a prompt read on average)
