@@ -17269,7 +17269,8 @@ struct Model::Impl {
         if (eg_early < 3 || n_draft < 1 || n_draft >= kWin || pk.eg_layers <= 0 || eg_cache.capacity() == 0 ||
             !imgs.empty() || part_srv || part_link())
             return;
-        eg_early_end();   // (reap token 0 batch submitted before draft_() so its rows land in eg_cache first)
+        // (Wave 10C, Opus R4 P1) never block on Layer 14 (li>0) before forward(): reap li==0 (Layer 1) and only
+        // non-blocking-poll li>0; if li>0 is still in flight, let token 0 finish without stalling forward().
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
         const size_t per = (size_t) cols * (hd + hd / 32);
         if (!per || (int) eg_early_b.size() < pk.eg_layers) return;
@@ -17282,7 +17283,9 @@ struct Model::Impl {
         }
         for (int li = 0; li < pk.eg_layers; ++li) {
             if (li < (int) g.eg_layers.size() && away(g.eg_layers[(size_t) li])) continue;
+            eg_early_reap(li, li == 0);
             EgBatch& b = *eg_early_b[(size_t) li];
+            if (b.live) continue;
             b.clear();
             const std::string P = "layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.";
             const Tensor* tw = pk.get(P + "weight");
@@ -20859,6 +20862,14 @@ struct Model::Impl {
                         break;
                     }
                     ++runs;
+                    // (Wave 10B) hc_msn_wide / hc_msn_batch stash per-token inv_n in padding slot mixes[t*32+31]
+                    // (only slots [0..NM) are semantic outputs; compare all real mixes + pre/post/comb/copy/x/qd/q byte-for-byte).
+                    if (NM < 32) {
+                        for (int t = 0; t < T; ++t)
+                            std::memcpy(back + set_bytes + ((size_t) t * 32 + (size_t) NM) * 4,
+                                        back + ((size_t) t * 32 + (size_t) NM) * 4,
+                                        (size_t) (32 - NM) * 4);
+                    }
                     if (std::memcmp(back, back + set_bytes, set_bytes) != 0) {
                         size_t at = 0;
                         while (back[at] == back[set_bytes + at]) ++at;
@@ -33933,8 +33944,10 @@ struct Model::Impl {
                 tr->waited[2 * il + side] = pa.wait_ptr ? ds4_trace::SplitWait : ds4_trace::SplitLocal;
             if (resp_dma && mapped) {
                 wait_seq(&resps[slot].seq, sq, d.dma_st);
+                const size_t dma_row_bytes = (combine_fp16.load(std::memory_order_relaxed) && helper_n == 0)
+                                                 ? (size_t) D * 2 : (size_t) D * 4;
                 CK(cudaMemcpy2DAsync(d.dma_part[side], (size_t) D * 4, &resps[slot].part[0][0], (size_t) kMaxDim * 4,
-                                     (size_t) D * 4, (size_t) pa.T, cudaMemcpyHostToDevice, d.dma_st));
+                                     dma_row_bytes, (size_t) pa.T, cudaMemcpyHostToDevice, d.dma_st));
                 CK(cudaMemcpyAsync(d.dma_flag[side], resps[slot].cpu, (size_t) pa.T * sizeof(int), cudaMemcpyHostToDevice,
                                    d.dma_st));
                 pa.wait_ptr = nullptr;
@@ -34018,8 +34031,10 @@ struct Model::Impl {
                 if (inline_dma) {
                     wait_seq(&resps[slot].seq, sq, s);
                     if (tr && waited) tr->mark(m[ds4_trace::Ready], s);
+                    const size_t dma_row_bytes = (combine_fp16.load(std::memory_order_relaxed) && helper_n == 0)
+                                                     ? (size_t) D * 2 : (size_t) D * 4;
                     CK(cudaMemcpy2DAsync(d.dma_part[side], (size_t) D * 4, &resps[slot].part[0][0], (size_t) kMaxDim * 4,
-                                         (size_t) D * 4, (size_t) ca.T, cudaMemcpyHostToDevice, s));
+                                         dma_row_bytes, (size_t) ca.T, cudaMemcpyHostToDevice, s));
                     CK(cudaMemcpyAsync(d.dma_flag[side], resps[slot].cpu, (size_t) ca.T * sizeof(int),
                                        cudaMemcpyHostToDevice, s));
                     ca.wait_ptr = nullptr;
