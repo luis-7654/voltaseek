@@ -136,8 +136,15 @@ struct HcMsn {
     float mix_eps = 0.0f;
     unsigned* cnt = nullptr;
     HcFuse f;
+    // (Wave 13, TLLX_LIVE_hc_q8k) given: f.x's rows as ggml's Q8_K as well - q [T][dim], scales [T][dim / 32] and, where
+    // ks is, IQ1_S's sums [T][dim / 32]: what q8k_quant (ds4_gguf.cu) makes of them
+    int8_t* kq = nullptr;
+    float* kd = nullptr;
+    int2* ks = nullptr;
 };
-void hc_msn(const HcMsn& a, cudaStream_t s, int T);
+/// true: a.kq, a.kd (and a.ks) were given and are written - hc_msn_q8k_ok's shapes, TLLX_LIVE_hc_msn=2|3, f.q given
+bool hc_msn(const HcMsn& a, cudaStream_t s, int T);
+bool hc_msn_q8k_ok(int dim, int hc, int T);
 /// (Wave 4/9A, TLLX_LIVE_hc_msn=1|2|3) 1=hc_msn 1024t, 2=hc_msn_wide (T,n_mix+1), 3=hc_msn_batch (fn shared across T + 1-pass SMEM norm), bit-exact.
 void hc_msn_wide_set(bool on);
 void hc_msn_mode_set(int mode);

@@ -168,6 +168,8 @@ bool set_down(const SetArgs& a, cudaStream_t s);
 /// apart - as FP16 rows (ldd apart), the values the tensor-core tiles multiply (their loader's, rounded to FP16 the same
 /// way), for the caller's GEMM: the tiles decode an expert's weights again for every 64 of its rows.
 bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
+/// f16_rows of one matrix (w1 null) or of two alike, the second's rows after the first's; TLLX_LIVE_pp_dec: in one launch
+bool f16_rows2(int type, const uint8_t* w0, const uint8_t* w1, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
 /// dst[r] = x[idx[r]] for r < n (FP16 rows of k values; x ldx apart, dst k apart)
 void gather_f16(const uint16_t* x, int ldx, const int* idx, int n, int k, uint16_t* dst, cudaStream_t s);
 /// h[r][c] = FP16 of the tiles' clamped SwiGLU of gu[r][c] (gate) and gu[r][ff + c] (up), F32 rows ld apart
@@ -190,6 +192,14 @@ void q6k_repack_tail_set(int value);
 /// (MAYA_DS4_IQ_REPACK) the kernels that read IQ1_S and IQ2_XXS experts in planes against those for the GGUF's blocks on
 /// GPU `dev` (s: its idle stream), bit for bit, on random experts
 bool planes_check(int dev, cudaStream_t s, std::string& err);
+/// (Wave 13) the kernels TLLX_LIVE_iq_lean and TLLX_LIVE_pp_dec add against those they replace on GPU `dev` (s: its idle
+/// stream), bit for bit; the switches are left as they were
+bool planes_lean_check(int dev, cudaStream_t s, std::string& err);
+bool pp_dec_check(int dev, cudaStream_t s, std::string& err);
+/// (Wave 13, TLLX_LIVE_iq_lean=0|1) the token / window experts' IQ2 types without the sign table
+void iq_lean_set(int value);
+/// (Wave 13, TLLX_LIVE_pp_dec=0|1) the prompt's experts out of planes decoded with 3 conversions per 8 values
+void pp_dec_set(int value);
 /// (TLLX_LIVE_q6r_v5, q6r::v5) the plane GEMV that switch adds against the one it replaces on GPU `dev` (s: its idle
 /// stream), bit for bit; the switch itself is left as it was
 bool q6r_v5_check(int dev, cudaStream_t s, std::string& err);

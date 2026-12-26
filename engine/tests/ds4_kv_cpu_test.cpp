@@ -11,6 +11,8 @@
 //           the launches they stand for: picks, weights, plan, the whole request, every group array
 //   v7      TLLX_LIVE_v7_h2: every pair of FP4 codes at every scale unpacked in FP16 against the FP32 path, then the
 //           prompt's tensor-core attention with it against without
+//   q8k     TLLX_LIVE_hc_q8k: hc_msn's norm block with the Q8_K rows of its x (both grids): ggml's rounding in plain C++
+//           on them, ties and an all-zero block among them, and every other output as without
 //   check   the checks the engine itself makes on its GPUs before it uses these kernels, their host parts included
 // ds4_kernels_cpu.inc: tools/ds4/cpu_test_parts.py's extract of ds4_kernels.cu
 #define DS4_CUDA_CPU 1
@@ -519,6 +521,86 @@ void test_route() {
 }  // namespace
 }  // namespace maya::ds4
 
+namespace maya::ds4 {
+namespace {
+// quantize_row_q8_K_ref on one row, the scale in each of a block's eight 32s, and IQ1_S's sums
+void q8k_ref(const float* x, int dim, int8_t* q, float* d, int2* sums) {
+    for (int b = 0; b < dim; b += 256) {
+        float mx = 0.0f, am = 0.0f;
+        for (int j = 0; j < 256; ++j)
+            if (std::fabs(x[b + j]) > am) am = std::fabs(x[b + j]), mx = x[b + j];
+        const float is = am > 0.0f ? -127.0f / mx : 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            int sum = 0;
+            for (int j = b + 32 * k; j < b + 32 * k + 32; ++j) {
+                const volatile float p = is * x[j];
+                q[j] = am > 0.0f ? (int8_t) std::min(127, (int) std::nearbyintf(p)) : (int8_t) 0;
+                sum += q[j];
+            }
+            d[b / 32 + k] = am > 0.0f ? 1.0f / is : 0.0f;
+            sums[b / 32 + k] = make_int2(-14 * sum, -18 * sum);
+        }
+    }
+}
+void test_q8k() {
+    int runs = 0;
+    for (const auto& [dim, T, mode] : {std::array{2560, 3, 2}, std::array{5120, 2, 3}, std::array{1024, 6, 3}, std::array{1280, 2, 2}}) {
+        const int H = 4, NM = 24, hd = H * dim;
+        Buf<float> h = noise((size_t) T * hd, 2.0f), fn = noise((size_t) NM * hd, 0.01f), lag = noise((size_t) T * 8, 1.0f), w = noise((size_t) dim, 1.0f);
+        for (int t = 0; t < T; ++t)
+            for (int s = 0; s < H; ++s)
+                for (int e = 0; e < 512; ++e) {   // block 0: +-2 at many places, the first one's sign the scale's; block 1: zeros
+                    float& v = h[(size_t) (t * H + s) * dim + e];
+                    v = e >= 256 || s > 0 ? 0.0f : e % 7 == 3 ? (e * 13 + t) % 5 < 2 ? -2.0f : 2.0f : 0.25f * v;
+                }
+        for (int e = 0; e < 512; ++e) w[(size_t) e] = 1.0f;
+        const float scale[3] = {1.0f, 0.5f, 0.7f};
+        Buf<float> base = noise(32, 0.5f);
+        struct Out {
+            Buf<float> mix, pre, post, comb, x, qd, kd;
+            Buf<int8_t> q, kq;
+            Buf<int2> ks;
+            Buf<unsigned> cnt;
+        } o[2];
+        for (int k = 0; k < 2; ++k) {
+            Out& u = o[k];
+            const size_t n = (size_t) T;
+            u.mix = Buf<float>(n * 32), u.pre = Buf<float>(n * 8), u.post = Buf<float>(n * 8), u.comb = Buf<float>(n * 64);
+            u.x = Buf<float>(n * dim), u.qd = Buf<float>(n * dim / 32), u.kd = Buf<float>(n * dim / 32);
+            u.q = Buf<int8_t>(n * dim), u.kq = Buf<int8_t>(n * dim), u.ks = Buf<int2>(n * dim / 32), u.cnt = Buf<unsigned>(n);
+            HcMsn a;
+            a.fn = fn.p(), a.n_mix = NM, a.mix_eps = 1e-6f, a.cnt = u.cnt.p();
+            a.f.mixes = u.mix.p(), a.f.scale = scale, a.f.base = base.p(), a.f.hc = H, a.f.iters = 3, a.f.hc_eps = 1e-6f;
+            a.f.pre = u.pre.p(), a.f.post = u.post.p(), a.f.comb = u.comb.p(), a.f.h = h.p(), a.f.mix = lag.p(), a.f.w = w.p();
+            a.f.dim = dim, a.f.eps = 1e-6f, a.f.x = u.x.p(), a.f.q = u.q.p(), a.f.qd = u.qd.p(), a.f.q8_planes = 1;
+            a.kq = u.kq.p(), a.kd = u.kd.p(), a.ks = u.ks.p();
+            const dim3 wide((unsigned) T, NM + 1);
+            const unsigned one = (unsigned) (NM * ((T + 7) / 8) + T);
+            if (mode == 2 && k) pdl_launch(hc_msn_wide_kernel<float, true>, wide, kThreads, 0, nullptr, a, a.fn);
+            else if (mode == 2) pdl_launch(hc_msn_wide_kernel<float>, wide, kThreads, 0, nullptr, a, a.fn);
+            else if (k) pdl_launch(hc_msn_batch_kernel<float, 8, true>, one, kThreads, 0, nullptr, a, a.fn, T);
+            else pdl_launch(hc_msn_batch_kernel<float, 8>, one, kThreads, 0, nullptr, a, a.fn, T);
+            ++runs;
+        }
+        for (int t = 0; t < T; ++t)
+            q8k_ref(o[0].x.p() + (size_t) t * dim, dim, o[0].kq.p() + (size_t) t * dim, o[0].kd.p() + (size_t) t * dim / 32,
+                    o[0].ks.p() + (size_t) t * dim / 32);
+        const std::string at = "q8k: " + std::to_string(dim) + " wide, " + std::to_string(T) + " rows, grid " + std::to_string(mode);
+        expect(same(o[0].mix, o[1].mix) && same(o[0].pre, o[1].pre) && same(o[0].post, o[1].post) && same(o[0].comb, o[1].comb) &&
+                   same(o[0].x, o[1].x) && same(o[0].q, o[1].q) && same(o[0].qd, o[1].qd) && same(o[0].cnt, o[1].cnt),
+               at + ": an old output");
+        expect(same(o[0].kq, o[1].kq), at + ": the int8 rows");
+        expect(same(o[0].kd, o[1].kd), at + ": the scales");
+        expect(same(o[0].ks, o[1].ks), at + ": the sums");
+        int used = 0;
+        for (size_t i = 0; i < o[1].kq.n; ++i) used += o[1].kq[i] != 0;
+        expect(used > (int) o[1].kq.n / 5, at + ": hardly any value");
+    }
+    std::printf("q8k: %d launches\n", runs);
+}
+}  // namespace
+}  // namespace maya::ds4
+
 int main(int argc, char** argv) {
     using namespace maya::ds4;
     setenv("DS4_SPARSE_V2_SPLITS", "8", 1);   // (several conversations' windows: a fixed split count, as in production)
@@ -534,6 +616,7 @@ int main(int argc, char** argv) {
         if (want("ar2")) test_ar2();
         if (want("route")) test_route();
         if (want("v7")) test_v7();
+        if (want("q8k")) test_q8k();
         if (want("check")) test_check();
     }
     if (g_fail) return std::printf("%d failures\n", g_fail), 1;

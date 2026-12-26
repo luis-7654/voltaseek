@@ -2414,6 +2414,20 @@ void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t 
     q8k_quant(x, (size_t) k, rows, k, q, d, s);
     check("act_q8k");
 }
+void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, int2* sums, cudaStream_t s) {
+    q8k_quant(x, (size_t) k, rows, k, q, d, s, sums);
+    check("act_q8k");
+}
+bool win_x_room(const x3::ExpertLayout& lay, int T, int n_embd, int8_t*& q, float*& d, int2*& sums, cudaStream_t s) {
+    if (T < 1 || T > kMaxEnt || lay.fmt != kFmtMXFP4 || mx_role(lay, true) || !iq_q8k() || n_embd % 256 != 0 || n_embd > kMaxEmbd)
+        return false;
+    Scratch* sc = scratch(s);
+    if (sc == nullptr) return false;
+    q = sc->xq;
+    d = sc->xd;
+    sums = expert_type(lay, 0) == iq::kIQ1_SR ? sc->xs : nullptr;   // (the one type whose kernels read them)
+    return true;
+}
 
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: a's cpu_part / cpu_flag - the answer's ring slot; the plan itself is device side)
@@ -2538,7 +2552,8 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
         ia.hs = h_sums ? sc->hs : nullptr;
     }
     if (mx_gu) q8_quant(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
-    else iq_act_quant(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s, x_sums ? sc->xs : nullptr);
+    else if (!a.x_q8k || !iq_q8k() || a.n_embd % 256 != 0)   // (x_q8k: win_x_room's rows, written by hc_msn)
+        iq_act_quant(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s, x_sums ? sc->xs : nullptr);
     // NE begrenzt nur die Einträge je Durchlauf. Beide IQ-Kernel iterieren
     // bis grp_start[g+1], auch wenn mehrere Zeilen denselben Experten wählen.
     const bool compact = moe_skinny::use(skinny >= 1, a.T, a.k, a.n_embd, a.n_ff) && !mx_gu && !mx_d && iq_q8k();

@@ -170,6 +170,7 @@ struct WinArgs {
     bool do_experts = true;
     bool do_combine = true;
     bool n8_pair = false, n8_sign = false;
+    bool x_q8k = false;   // (ds4 GGUF: x is in win_x_room's buffers as Q8_K rows already)
 };
 bool win_experts(const WinArgs& a, cudaStream_t s);
 /// Whether the current device runs the several-activation kernels (win_experts; mv's ncol > 1): every device does

@@ -1372,6 +1372,76 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
 }
 
 #if DS4_IQ_PLANES
+// (Wave 13, TLLX_LIVE_pp_dec=1) deq8's eight values out of planes, rounded to FP16 as its callers round them, in 3
+// conversions instead of 17.  A sub-block's half has one scale and its grids three magnitudes, so the thread rounds those
+// three products (each exact in F32: 11 bits of d, 5 of 2 k + 1, 6 of the grid) and picks every value by its two bytes;
+// an IQ2 sign is the FP16 word's top bit.  A grid entry is held as the bytes to pick: value n of the three is bytes 2 n
+// and 2 n + 1 - 0x22 n + 0x10 as a PRMT selector -, a pair of values in 16 bits.  The IQ2 grids' bytes 8, 25, 43 are n
+// in their high nibble; IQ1_S's entries hold n itself, eight nibbles, and become selectors where they are used (as bytes
+// they would double the 8 KB table)
+template <int T>
+__device__ __forceinline__ void load_sel(uint32_t* tab) {
+    if constexpr (T == kIQ1_SR) load_tab<T>(tab);
+    else {
+        const uint32_t* src = kValues<T> == kIQ2_XXS  ? (const uint32_t*) iq2xxs_grid
+                              : kValues<T> == kIQ2_XS ? (const uint32_t*) iq2xs_grid
+                                                      : (const uint32_t*) iq2s_grid;
+        for (int i = threadIdx.x; i < Ty<T>::TAB; i += blockDim.x)
+            tab[i] = ((src[i] >> 4) & 0x0f0f0f0fu) * 0x22u + 0x10101010u;
+    }
+}
+template <int T>
+__device__ __forceinline__ uint4 deq8h(const PRow& row, int kb, int p, const uint32_t* tab) {
+    Raw1 r;
+    iq1_load<T>(row, kb, r);
+    const float d = __half2float(__ushort_as_half((unsigned short) r.s01));
+    uint2 sel;
+    uint32_t sg = 0u, odd = 0u;   // (bit j: value j negative; IQ2_XXS and IQ2_XS: bit 7 is the others' parity, in odd)
+    float v0, v1, v2;
+    if constexpr (T == kIQ1_SR) {
+        const uint32_t g = tab[iqr::iq1_index(r.q4, r.h, p)];
+        const float dl = d * (float) (int) iqr::iq1_scale(r.h), dt = iqr::iq1_neg(r.h) ? -IQ1S_DELTA : IQ1S_DELTA;
+        v0 = dl * (dt - 1.0f), v1 = dl * dt, v2 = dl * (dt + 1.0f);
+        sel.x = (g & 0x0f0f0f0fu) * 0x22u + 0x10101010u;
+        sel.y = ((g >> 4) & 0x0f0f0f0fu) * 0x22u + 0x10101010u;
+    } else {
+        uint32_t idx, k;
+        if constexpr (T == kIQ2_XSR) {
+            const uint32_t v = ((p < 2 ? r.q4 : r.h) >> (16 * (p & 1))) & 0xffffu;
+            idx = v & 511u, sg = v >> 9, odd = (uint32_t) __popc(sg) << 31;
+            k = (r.s23 >> (p < 2 ? 0 : 4)) & 15u;
+        } else if constexpr (T == kIQ2_SR) {
+            idx = ((r.q4 >> (8 * p)) & 255u) | ((r.s23 << (8 - 2 * p)) & 0x300u);
+            sg = (r.h >> (8 * p)) & 255u;
+            k = (r.s23 >> (p < 2 ? 8 : 12)) & 15u;
+        } else {
+            idx = (r.q4 >> (8 * p)) & 255u;
+            sg = (r.h >> (7 * p)) & 127u, odd = (uint32_t) __popc(sg) << 31;
+            k = r.h >> 28;
+        }
+        sel = ((const uint2*) tab)[idx];
+        const float dl = d * (float) (int) (2u * k + 1u) * 0.125f;
+        v0 = dl * 8.0f, v1 = dl * 25.0f, v2 = dl * 43.0f;
+    }
+    const uint32_t lo = (uint32_t) __half_as_ushort(__float2half_rn(v0)) | (uint32_t) __half_as_ushort(__float2half_rn(v1)) << 16,
+                   hi = (uint32_t) __half_as_ushort(__float2half_rn(v2));
+    uint4 o;
+    o.x = __byte_perm(lo, hi, sel.x);
+    o.y = __byte_perm(lo, hi, sel.x >> 16);
+    o.z = __byte_perm(lo, hi, sel.y);
+    o.w = __byte_perm(lo, hi, sel.y >> 16);
+    if constexpr (T != kIQ1_SR) {   // (bits 2 i and 2 i + 1 at the two words' tops: one product, its two terms apart)
+        o.x ^= (sg * (1u << 15 | 1u << 30)) & 0x80008000u;
+        o.y ^= (sg * (1u << 13 | 1u << 28)) & 0x80008000u;
+        o.z ^= (sg * (1u << 11 | 1u << 26)) & 0x80008000u;
+        o.w ^= (sg * (1u << 9 | 1u << 24) + odd) & 0x80008000u;
+    }
+    return o;
+}
+#endif
+static std::atomic<int> g_pp_dec{0};   // (Wave 13, TLLX_LIVE_pp_dec=0|1)
+
+#if DS4_IQ_PLANES
 #include "ds4_iq_planes.cuh"   // (the token / window experts whose matrices are in planes)
 #endif
 
@@ -1478,7 +1548,7 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
 // all of them - an expert's weights decoded once per 64 * RM of its rows, not once per 64 (the decode is most of the
 // tile's work); each output's sums in the same order (the same MMAs over the same K steps): the same bits
 constexpr int kLdT = 40;
-template <int T, bool GATE_UP, int EPI = 0, int RM = 1>
+template <int T, bool GATE_UP, int EPI = 0, int RM = 1, bool LEAN = false>
 __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     pdl_wait();
     pdl_trigger();
@@ -1528,7 +1598,11 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     const int r0 = lo + (tile & 65535) * BR;
     if (r0 >= hi || hi - lo <= a.skip_le) return;   // (uniform; skip_le: the light kernels' experts)
     if (a.skip_ge > 0 && hi - lo >= a.skip_ge) return;   // (the caller's FP16 GEMMs')
-    load_tab<T>(tab);
+#if DS4_IQ_PLANES
+    if constexpr (LEAN) load_sel<T>(tab);
+    else
+#endif
+        load_tab<T>(tab);
     const int nr = min(BR, hi - r0);
     const int nrm = (nr + BM - 1) / BM;   // (the row groups that hold rows: uniform, the others skipped)
     const int c0 = blockIdx.y * BN;
@@ -1549,6 +1623,13 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     const int tr = tid >> 2, tq = tid & 3;
     auto stage = [&](int kb, Tiles& Tl) {
         for (int m = 0; m < (TWO ? 2 : 1); ++m) {
+#if DS4_IQ_PLANES
+            if constexpr (LEAN) {   // (TLLX_LIVE_pp_dec: the same FP16 values)
+                *reinterpret_cast<uint4*>(m == 0 ? &Tl.wg[tr][tq * 8] : &Tl.wu[tr][tq * 8]) =
+                    deq8h<T>(row_at<T>(blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2], c0 + tr, rb, K), kb, tq, tab);
+                continue;
+            }
+#endif
             float w8[8];
             deq8<T>(row_at<T>(blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2], c0 + tr, rb, K), kb, tq, tab, w8);
             // (Opus R7 #5) Single 16-byte uint4 SMEM store instead of 8x 2-byte stores (eliminates 4-way bank conflicts, bit-exact).
@@ -2226,6 +2307,9 @@ bool tc_ok() {
 #endif
 }
 
+#if !defined(DS4_PLUGIN_SDK) || defined(DS4_CUDA_CPU)
+#include "ds4_pp_dec.cuh"   // (the busy experts' FP16 rows, their gather and SwiGLU)
+#endif
 #if DS4_IQ_PLANES
 #include "ds4_iq_planes_check.cuh"
 #endif
@@ -2606,11 +2690,27 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
                 iq_max_shared<set_tc_kernel<T, GU, EPI, 4>>(s);
                 pdl_launch(set_tc_kernel<T, GU, EPI, 4>, g2, kThreads, 0, s, b);
             } else {
+#if DS4_IQ_PLANES
+                if constexpr (iqr::packed(T) && EPI == 0)
+                    if (g_pp_dec.load(std::memory_order_relaxed) != 0) {
+                        iq_max_shared<set_tc_kernel<T, GU, 0, 2, true>>(s);
+                        pdl_launch(set_tc_kernel<T, GU, 0, 2, true>, g2, kThreads, 0, s, b);
+                        return;
+                    }
+#endif
                 iq_max_shared<set_tc_kernel<T, GU, EPI, 2>>(s);
                 pdl_launch(set_tc_kernel<T, GU, EPI, 2>, g2, kThreads, 0, s, b);
             }
             return;
         }
+#if DS4_IQ_PLANES
+        if constexpr (iqr::packed(T) && EPI == 0)
+            if (g_pp_dec.load(std::memory_order_relaxed) != 0) {
+                iq_max_shared<set_tc_kernel<T, GU, 0, 1, true>>(s);
+                pdl_launch(set_tc_kernel<T, GU, 0, 1, true>, grid, kThreads, 0, s, b);
+                return;
+            }
+#endif
         iq_max_shared<set_tc_kernel<T, GU, EPI>>(s);
         pdl_launch(set_tc_kernel<T, GU, EPI>, grid, kThreads, 0, s, b);
         return;
@@ -3686,6 +3786,30 @@ bool planes_check(int dev, cudaStream_t s, std::string& err) {
     return err = "CUDA only", false;
 #endif
 }
+bool planes_lean_check(int dev, cudaStream_t s, std::string& err) {
+#if DS4_IQ_PLANES
+    return planes_lean_twins(dev, s, err);
+#else
+    (void) dev, (void) s;
+    return err = "CUDA only", false;
+#endif
+}
+bool pp_dec_check(int dev, cudaStream_t s, std::string& err) {
+#if DS4_IQ_PLANES
+    return pp_dec_twins(dev, s, err);
+#else
+    (void) dev, (void) s;
+    return err = "CUDA only", false;
+#endif
+}
+void iq_lean_set(int value) {
+#if DS4_IQ_PLANES
+    g_iq_lean.store(value != 0 ? 1 : 0, std::memory_order_relaxed);
+#else
+    (void) value;
+#endif
+}
+void pp_dec_set(int value) { g_pp_dec.store(value != 0 ? 1 : 0, std::memory_order_relaxed); }
 bool q6r_v5_check(int dev, cudaStream_t s, std::string& err) {
     err.clear();
 #if !defined(MAYA_USE_HIP)
@@ -3829,58 +3953,6 @@ bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t x
 }
 
 // ---------------------------------------------------------------- the busy experts' FP16 weights (f16_rows)
-// 8 values a thread: row r's sub-block kb, piece p - deq8's values rounded as the tensor-core tiles round them
-template <int T>
-__global__ void __launch_bounds__(kThreads) f16_rows_kernel(const uint8_t* __restrict__ w, int k, int n,
-                                                             uint16_t* __restrict__ dst, int ldd) {
-    pdl_wait();
-    pdl_trigger();
-    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
-    load_tab<T>(tab);
-    __syncthreads();
-    const int nq = k / 8;
-    const size_t rb = row_bytes_t<T>(k);
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < (long long) n * nq;
-         i += (long long) gridDim.x * blockDim.x) {
-        const int r = (int) (i / nq), q = (int) (i % nq);
-        float w8[8];
-        deq8<T>(row_at<T>(w, r, rb, k), q >> 2, q & 3, tab, w8);
-        union {
-            uint4 v;
-            uint16_t h[8];
-        } u;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) u.h[j] = __half_as_ushort(__float2half_rn(w8[j]));
-        *reinterpret_cast<uint4*>(dst + (size_t) r * ldd + (size_t) q * 8) = u.v;
-    }
-}
-__global__ void __launch_bounds__(kThreads) gather_f16_kernel(const uint16_t* __restrict__ x, int ldx,
-                                                               const int* __restrict__ idx, int n, int k,
-                                                               uint16_t* __restrict__ dst) {
-    pdl_wait();
-    pdl_trigger();
-    const int nq = k / 8;
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < (long long) n * nq;
-         i += (long long) gridDim.x * blockDim.x) {
-        const int r = (int) (i / nq), q = (int) (i % nq);
-        *reinterpret_cast<uint4*>(dst + (size_t) r * k + (size_t) q * 8) =
-            *reinterpret_cast<const uint4*>(x + (size_t) idx[r] * ldx + (size_t) q * 8);
-    }
-}
-__global__ void __launch_bounds__(kThreads) swiglu_f16_kernel(const float* __restrict__ gu, int ld, int n, int ff,
-                                                               float limit, uint16_t* __restrict__ h, int ldh) {
-    pdl_wait();
-    pdl_trigger();
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < (long long) n * ff;
-         i += (long long) gridDim.x * blockDim.x) {
-        const int r = (int) (i / ff), c = (int) (i % ff);
-        const float* g = gu + (size_t) r * ld;
-        h[(size_t) r * ldh + c] = __half_as_ushort(__float2half_rn(swiglu(g[c], g[ff + c], limit)));
-    }
-}
-static unsigned grid_for(long long items) {
-    return (unsigned) std::max<long long>(1, std::min<long long>(4096, (items + kThreads - 1) / kThreads));
-}
 bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, cudaStream_t s) {
     if (k % block_values(type) != 0 || k % 32 != 0 || n < 1 || ldd % 8 != 0 || ((uintptr_t) dst & 15) != 0)
         return false;
@@ -3912,10 +3984,31 @@ bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, 
 #undef FR_
     return cudaGetLastError() == cudaSuccess;
 }
+bool f16_rows2(int type, const uint8_t* w0, const uint8_t* w1, int k, int n, uint16_t* dst, int ldd, cudaStream_t s) {
+#if DS4_IQ_PLANES
+    if (g_pp_dec.load(std::memory_order_relaxed) != 0 && iqr::packed(type) && k % 256 == 0 && k > 0 && n > 0 &&
+        n % iqr::kRows == 0 && ldd % 8 == 0 && ((uintptr_t) dst & 15) == 0) {
+#define FL_(T) if constexpr (iqr::packed(T)) launch_rows_lean<T>(w0, w1, k, n, dst, ldd, s)
+        DS4_IQ_SWITCH_VRAM(type, FL_)
+#undef FL_
+        return cudaGetLastError() == cudaSuccess;
+    }
+#endif
+    return f16_rows(type, w0, k, n, dst, ldd, s) && (w1 == nullptr || f16_rows(type, w1, k, n, dst + (size_t) n * ldd, ldd, s));
+}
 void gather_f16(const uint16_t* x, int ldx, const int* idx, int n, int k, uint16_t* dst, cudaStream_t s) {
+    if (g_pp_dec.load(std::memory_order_relaxed) != 0 && n > 0 && n <= 65535) {
+        launch_gather_rows(x, ldx, idx, n, k, dst, s);
+        return;
+    }
     pdl_launch(gather_f16_kernel, grid_for((long long) n * (k / 8)), kThreads, 0, s, x, ldx, idx, n, k, dst);
 }
 void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h, int ldh, cudaStream_t s) {
+    if (g_pp_dec.load(std::memory_order_relaxed) != 0 && n > 0 && n <= 65535 && ff % 4 == 0 && ld % 4 == 0 && ldh % 4 == 0 &&
+        ((uintptr_t) gu & 15) == 0 && ((uintptr_t) h & 7) == 0) {
+        launch_swiglu_rows(gu, ld, n, ff, limit, h, ldh, s);
+        return;
+    }
     pdl_launch(swiglu_f16_kernel, grid_for((long long) n * ff), kThreads, 0, s, gu, ld, n, ff, limit, h, ldh);
 }
 

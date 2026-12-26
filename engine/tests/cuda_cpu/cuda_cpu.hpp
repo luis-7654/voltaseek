@@ -329,6 +329,11 @@ inline T __shfl_down_sync(unsigned mask, T v, unsigned d, int width = 32) {
     if (mask != 0xffffffffu) ::cuda_cpu::die("a shuffle over part of a warp");
     return ::cuda_cpu::exchange(v, [&](int l) { return (l & (width - 1)) + (int) d < width ? l + (int) d : l; });
 }
+inline unsigned __ballot_sync(unsigned mask, bool on) {
+    unsigned v = on ? 1u << (threadIdx.x & 31) : 0u;
+    for (int o = 16; o > 0; o >>= 1) v |= __shfl_xor_sync(mask, v, o);
+    return v;
+}
 template <class T>
 inline T atomicAdd(T* p, T v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
 

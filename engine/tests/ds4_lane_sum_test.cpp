@@ -8,6 +8,7 @@
 #endif
 #include "../src/ds4/ds4_gguf_cpu.hpp"
 #include "../src/ds4/ds4_pool.hpp"
+#include "maya/kernels/f16_bits.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -68,6 +69,70 @@ void test_rows() {
                 assert(std::memcmp(o, want.data(), D * sizeof(float)) == 0);
                 for (int g = 1; g <= 16; ++g) assert(o[-g] == 7.0f && o[D - 1 + g] == 7.0f);
             }
+}
+
+// (Wave 13) TLLX_LIVE_combine_fp16's sums against the plain loop's, held and rounded by f16_from_f32 as serve_lane did;
+// TLLX_LIVE_pub_fp16's rows, every FP16 number there is; TLLX_LIVE_pp_lane_sum's rows batch by batch against the zeroed
+// row with a pick added at a time
+void test_half() {
+    std::mt19937 rng(13);
+    Rows y(kPicks, rng);
+    std::uniform_real_distribution<float> W(0.0f, 1.5f);
+    std::vector<float> want(D);
+    std::vector<uint16_t> half(D), room(D + 64);
+    for (int n = 1; n <= kPicks; ++n)
+        for (int off : {0, 1, 4, 8})   // (Resp's parts: a multiple of 8)
+            for (int stream = 0; stream < 2; ++stream) {
+                const float* yp[kPicks];
+                float w[kPicks];
+                for (int q = 0; q < n; ++q) yp[q] = y.v.data() + (size_t) q * D, w[q] = W(rng);
+                plain(want.data(), yp, w, n);
+                for (int e = 0; e < D; ++e)
+                    half[(size_t) e] = maya::kernels::f16_from_f32(std::max(-65504.0f, std::min(65504.0f, want[(size_t) e])));
+                std::fill(room.begin(), room.end(), (uint16_t) 7);
+                uint16_t* const o = room.data() + (16 - ((uintptr_t) room.data() & 15)) / 2 % 8 + 16 + off;
+                for (int e = 0; e < D;) {
+                    const int to = off == 0 ? std::min(D, e + kBand) : std::min(D, e + 1 + (int) (rng() % 700));
+                    gg::lane_sum_rows_f16(o, yp, w, n, e, to, stream != 0);
+                    e = to;
+                }
+                assert(std::memcmp(o, half.data(), D * 2) == 0);
+                assert(o[-1] == 7 && o[D] == 7);
+            }
+    std::vector<uint16_t> all;
+    for (int h = 0; h < 65536; ++h)
+        if ((h & 0x7fff) <= 0x7c00) all.push_back((uint16_t) h);
+    std::vector<float> f(all.size());
+    gg::lane_rows_f32(all.data(), f.data(), (int) all.size());
+    for (size_t i = 0; i < all.size(); ++i) {
+        const float v = maya::kernels::f32_from_f16(all[i]);
+        assert(std::memcmp(&v, &f[i], 4) == 0);
+    }
+}
+void test_add() {
+    std::mt19937 rng(14);
+    std::uniform_real_distribution<float> W(0.0f, 1.5f);
+    for (int run = 0; run < 40; ++run) {
+        Rows y(kPicks, rng);
+        float w[kPicks];
+        for (float& v : w) v = W(rng);
+        std::vector<float> want(D, 0.0f), got(D, 7.0f);
+        for (int q = 0; q < kPicks; ++q)
+            for (int e = 0; e < D; ++e) {
+                const volatile float p = w[q] * y.v[(size_t) q * D + (size_t) e];
+                want[(size_t) e] = want[(size_t) e] + p;
+            }
+        for (int q = 0; q < kPicks;) {
+            const int n = std::min(kPicks - q, 1 + (int) (rng() % 5));
+            const float* yp[kPicks];
+            for (int i = 0; i < n; ++i) yp[i] = y.v.data() + (size_t) (q + i) * D;
+            const int mid = (int) (rng() % D);
+            gg::lane_add_rows(got.data(), yp, w + q, n, 0, mid, q == 0);
+            gg::lane_add_rows(got.data(), yp, w + q, n, mid, D, q == 0);
+            q += n;
+        }
+        assert(std::memcmp(want.data(), got.data(), D * 4) == 0);
+    }
 }
 
 // a request's slots on two nodes: `down` tickets write each node's half of every slot's row, the sum's tickets follow
@@ -142,6 +207,28 @@ void test_flow(bool bench) {
     }
     Pool::lane_steal().store(0);
     if (!bench) return;
+    {   // one row's sum of two picks as FP16, and one FP16 row unpacked: the F16C unit against the conversions in C++
+        Rows src(2, rng);
+        const float* yp[2] = {src.v.data(), src.v.data() + D};
+        const float w[2] = {0.4f, 0.3f};
+        std::vector<uint16_t> o(D);
+        std::vector<float> f(D);
+        double us[4] = {};
+        for (int r = 0; r < 400; ++r)
+            for (int m = 0; m < 4; ++m) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (m == 0) gg::lane_sum_rows_f16(o.data(), yp, w, 2, 0, D, false);
+                if (m == 1)
+                    for (int e = 0; e < D; ++e)
+                        o[(size_t) e] = maya::kernels::f16_from_f32(std::max(-65504.0f, std::min(65504.0f, w[0] * yp[0][e] + w[1] * yp[1][e])));
+                if (m == 2) gg::lane_rows_f32(o.data(), f.data(), D);
+                if (m == 3)
+                    for (int e = 0; e < D; ++e) f[(size_t) e] = maya::kernels::f32_from_f16(o[(size_t) e]);
+                __asm__ volatile("" : : "r"(o.data()), "r"(f.data()) : "memory");
+                us[m] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 400;
+            }
+        std::printf("FP16 rows: a sum of two %.2f us (C++ %.2f), a row unpacked %.2f us (C++ %.2f)\n", us[0], us[1], us[2], us[3]);
+    }
     for (const auto& c : {std::pair<int, int>{1, 1}, {3, 2}, {8, 6}, {12, 12}, {24, 16}}) {
         const int slots = c.first, T = c.second;
         Rows src(slots, rng);
@@ -173,6 +260,8 @@ void test_flow(bool bench) {
 
 int main(int argc, char** argv) {
     test_rows();
+    test_half();
+    test_add();
     test_flow(argc > 1 && std::strcmp(argv[1], "--bench") == 0);
     std::printf("ds4_lane_sum_test: the plain loop's bits\n");
     return 0;

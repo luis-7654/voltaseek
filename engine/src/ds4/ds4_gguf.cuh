@@ -117,6 +117,11 @@ void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int 
 /// (ggml's Q8_K): q[r][k] int8 and d[r][k / 32] (each 256's scale in its eight 32-blocks) - what the low-bit experts'
 /// kernels take (unless DS4_IQ_Q8K=0)
 void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t s);
+/// act_q8k with IQ1_S's sums per 32 values (sums [rows][k / 32], or null)
+void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, int2* sums, cudaStream_t s);
+/// (Wave 13, TLLX_LIVE_hc_q8k) where win_experts on this stream keeps the window's x as Q8_K rows: a caller that writes
+/// them there itself (q, d and, unless null, sums) sets WinArgs::x_q8k.  false: these experts take no such rows
+bool win_x_room(const x3::ExpertLayout& lay, int T, int n_embd, int8_t*& q, float*& d, int2*& sums, cudaStream_t s);
 
 /// DS4_LANE_PARITY (MAYA_DS4_LANE_PARITY=1, off by default; mw00/project-maya#644): the low-bit experts' token kernels
 /// take exp_portable in their SwiGLU, and the CPU lane computes its low-bit experts in their arithmetic

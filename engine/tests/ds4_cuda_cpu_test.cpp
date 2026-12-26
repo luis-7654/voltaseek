@@ -4,6 +4,7 @@
 //         against mv_kernel on the GGUF's own bytes; the FP16 rows
 //   iq1, iq2       MAYA_DS4_IQ_REPACK: IQ1_S and IQ2_XXS experts in planes (ds4_iq_repack.hpp, ds4_iq_planes.cuh) against
 //   set1, set2     the kernels on the GGUF's bytes - token and window experts; the light and the tile sets of a prompt
+//   dec1, dec2     TLLX_LIVE_pp_dec: the prompt experts' FP16 values from three products, against deq8's
 //   check1, check2 the check the engine makes of all of them on its GPUs before it loads one
 // Build: g++ -O2 -std=c++20 -ffp-contract=off -I tests/cuda_cpu -I src/ds4 -I include -I third_party/ggml
 #define DS4_CUDA_CPU 1
@@ -363,8 +364,9 @@ int window_case(int E, int FF, int groups, int most, bool plan, std::mt19937& rn
         b.hq = (const int8_t*) (pl ? hq_p.p() : hq.p());
         b.xq_planar = pl;
         b.hq_planar = pl;
-        for (int cap2 : {0, 1}) {
-            g_iq_ne2_cap.store(cap2, std::memory_order_relaxed);
+        for (int cap2 : {0, 1, 2}) {   // (2: TLLX_LIVE_iq_lean's books, every group in passes of at most two)
+            g_iq_ne2_cap.store(cap2 != 0, std::memory_order_relaxed);
+            g_iq_lean.store(cap2 == 2, std::memory_order_relaxed);
             for (int gp : {0, 1, 2}) {
                 g_iq_gu_pass.store(gp, std::memory_order_relaxed);
                 g_iq_dn_pass.store(gp & 1, std::memory_order_relaxed);
@@ -379,6 +381,7 @@ int window_case(int E, int FF, int groups, int most, bool plan, std::mt19937& rn
         }
     }
     g_iq_ne2_cap.store(0, std::memory_order_relaxed);
+    g_iq_lean.store(0, std::memory_order_relaxed);
     g_iq_gu_pass.store(0, std::memory_order_relaxed);
     g_iq_dn_pass.store(0, std::memory_order_relaxed);
     return runs;
@@ -467,6 +470,13 @@ void test_check(const char* name) {   // (the engine's own before it loads an ex
     std::printf("%s: the engine's own check\n", name);
 }
 
+template <int T, int R>
+void test_pp_dec(const char* name) {   // (TLLX_LIVE_pp_dec's kernels: the engine's check before the switch goes on)
+    const std::string err = pp_dec_twins_t<T, R, 2048, 256>(nullptr);
+    expect(err.empty(), std::string(name) + ": " + err);
+    std::printf("%s: the decoder of three products\n", name);
+}
+
 }  // namespace
 }  // namespace maya::ds4::gguf::iq
 
@@ -484,6 +494,10 @@ int main(int argc, char** argv) {
         if (only.empty() || only == "set2") test_sets<kIQ2_XXS, kIQ2_XXSR>("set2");
         if (only.empty() || only == "set2xs") test_sets<kIQ2_XS, kIQ2_XSR>("set2xs");
         if (only.empty() || only == "set2s") test_sets<kIQ2_S, kIQ2_SR>("set2s");
+        if (seed == 1 && (only.empty() || only == "dec1")) test_pp_dec<kIQ1_S, kIQ1_SR>("dec1");
+        if (seed == 1 && (only.empty() || only == "dec2")) test_pp_dec<kIQ2_XXS, kIQ2_XXSR>("dec2");
+        if (seed == 1 && (only.empty() || only == "dec2xs")) test_pp_dec<kIQ2_XS, kIQ2_XSR>("dec2xs");
+        if (seed == 1 && (only.empty() || only == "dec2s")) test_pp_dec<kIQ2_S, kIQ2_SR>("dec2s");
         if (seed == 1 && (only.empty() || only == "check1")) test_check<kIQ1_S, kIQ1_SR>("check1");
         if (seed == 1 && (only.empty() || only == "check2")) test_check<kIQ2_XXS, kIQ2_XXSR>("check2");
         if (seed == 1 && (only.empty() || only == "check2xs")) test_check<kIQ2_XS, kIQ2_XSR>("check2xs");

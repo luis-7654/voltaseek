@@ -75,6 +75,7 @@
 #include "ds4_ram_slice.hpp"
 #include "ds4_reader_cpus.hpp"
 #include "ds4_tp_kind.hpp"
+#include "ds4_twin_check.cuh"
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
@@ -3094,6 +3095,10 @@ struct Model::Impl {
     int pub_fold = 0;                     // (Wave 12, TLLX_LIVE_pub_fold=-1|0|1|2: route_pub_fold_set)
     bool pub_fold_ok = false;             // (=2's kernel checked on every GPU: route_group_check)
     std::atomic<int> lane_sum{0};         // (Wave 12, TLLX_LIVE_lane_sum=0|1|2|3: struct LaneSum)
+    bool hc_q8k = false, hc_q8k_ok = false;   // (Wave 13, TLLX_LIVE_hc_q8k=0|1: hc_msn writes win_experts' Q8_K rows; checked)
+    int iq_lean = 0, pp_dec = 0;              // (Wave 13, TLLX_LIVE_iq_lean, TLLX_LIVE_pp_dec=0|1)
+    bool iq_lean_ok = false, pp_dec_ok = false;   // (their kernels checked on every GPU)
+    std::atomic<bool> pp_lane_sum{false};     // (Wave 13, TLLX_LIVE_pp_lane_sum=0|1: chunk_cpu_moe's sums, gg::lane_add_rows)
     std::atomic<bool> combine_fp16{false};// (Wave 10, TLLX_LIVE_combine_fp16=0|1: FP16 wire on CPU->GPU1 rp.part)
     bool pub_fp16_live = false;           // (Wave 10, TLLX_LIVE_pub_fp16=0|1: FP16 wire on GPU1->CPU req->x)
     int q6r_wide_live = 0;                // (Wave 9B, #65, TLLX_LIVE_q6r_wide=0|1: Q6_K_R staging for NC=4..6 K=6144, NC=7..12 K=5120, QB8 NC=9..16)
@@ -3342,6 +3347,9 @@ struct Model::Impl {
         bool v7_h2_new = false;                                     // (Wave 12, TLLX_LIVE_v7_h2=0|1)
         int pub_fold_new = 0;                                       // (Wave 12, TLLX_LIVE_pub_fold=-1|0|1|2)
         int lane_sum_new = 0;                                       // (Wave 12, TLLX_LIVE_lane_sum=0|1|2|3)
+        bool hc_q8k_new = false;                                    // (Wave 13, TLLX_LIVE_hc_q8k=0|1)
+        int iq_lean_new = 0, pp_dec_new = 0;                        // (Wave 13, TLLX_LIVE_iq_lean, TLLX_LIVE_pp_dec=0|1)
+        bool pp_lane_sum_new = false;                               // (Wave 13, TLLX_LIVE_pp_lane_sum=0|1)
         bool combine_fp16_new = false;                              // (Wave 10, TLLX_LIVE_combine_fp16=0|1)
         bool pub_fp16_new = false;                                  // (Wave 10, TLLX_LIVE_pub_fp16=0|1)
         int q6r_wide_new = 0;                                       // (Wave 9B, TLLX_LIVE_q6r_wide=0|1)
@@ -3578,6 +3586,10 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_iq_dn_pass") == 0) iq_dn_pass_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_iq_ne2_cap") == 0) iq_ne2_cap_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_iq_act_planar") == 0) iq_act_planar_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_hc_q8k") == 0) hc_q8k_new = std::atoi(v) != 0;
+            else if (std::strcmp(k, "TLLX_LIVE_iq_lean") == 0) iq_lean_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_pp_dec") == 0) pp_dec_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_pp_lane_sum") == 0) pp_lane_sum_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_combine_fp16") == 0) combine_fp16_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_v7_h2") == 0) v7_h2_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_pub_fold") == 0) pub_fold_new = std::max(-1, std::min(2, std::atoi(v)));
@@ -3889,6 +3901,7 @@ struct Model::Impl {
         }
         if (live_hc_msn != hc_msn_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_hc_msn=%d\n", hc_msn_new);
+        if (live_hc_msn != hc_msn_new) hc_q8k_ok = false;   // (TLLX_LIVE_hc_q8k: checked with the grid it runs in)
         live_hc_msn = hc_msn_new;
         hc_msn_mode_set(live_hc_msn);
         if (iq_gu_pass_live != iq_gu_pass_new)
@@ -3920,6 +3933,33 @@ struct Model::Impl {
         if (pub_fold != pub_fold_new) std::fprintf(stderr, "ds4: TLLX_LIVE_pub_fold=%d\n", pub_fold_new);
         pub_fold = pub_fold_new;
         route_pub_fold_set(pub_fold);
+        // (Wave 13: each switch's kernels bit for bit against those they replace, on every GPU, before its first use)
+        const auto on_every_gpu = [&](bool (*run)(int, cudaStream_t, std::string&), std::string& e) {
+            for (Dev& d : devs)
+                if (!run(d.id, d.st, e)) return false;
+            return !devs.empty();
+        };
+        const auto checked = [](const char* name, bool want, bool& ok, auto run) {
+            if (!want || ok) return want;
+            std::string e;
+            ok = run(e);
+            if (ok) std::fprintf(stderr, "ds4: %s=1: the old launches' bits, verified on every GPU\n", name);
+            else std::fprintf(stderr, "ds4: %s=1 refused: %s\n", name, e.c_str());
+            return ok;
+        };
+        iq_lean_new = checked("TLLX_LIVE_iq_lean", iq_lean_new != 0, iq_lean_ok,
+                              [&](std::string& e) { return on_every_gpu(gg::iq::planes_lean_check, e); });
+        pp_dec_new = checked("TLLX_LIVE_pp_dec", pp_dec_new != 0, pp_dec_ok,
+                             [&](std::string& e) { return on_every_gpu(gg::iq::pp_dec_check, e); });
+        hc_q8k_new = checked("TLLX_LIVE_hc_q8k", hc_q8k_new, hc_q8k_ok, [&](std::string& e) { return hc_q8k_check(e); });
+        if (iq_lean != iq_lean_new) std::fprintf(stderr, "ds4: TLLX_LIVE_iq_lean=%d\n", iq_lean_new);
+        if (pp_dec != pp_dec_new) std::fprintf(stderr, "ds4: TLLX_LIVE_pp_dec=%d\n", pp_dec_new);
+        if (hc_q8k != hc_q8k_new) std::fprintf(stderr, "ds4: TLLX_LIVE_hc_q8k=%d\n", (int) hc_q8k_new);
+        gg::iq::iq_lean_set(iq_lean = iq_lean_new);
+        gg::iq::pp_dec_set(pp_dec = pp_dec_new);
+        hc_q8k = hc_q8k_new;
+        if (pp_lane_sum.exchange(pp_lane_sum_new) != pp_lane_sum_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_pp_lane_sum=%d\n", (int) pp_lane_sum_new);
         if (lane_sum.exchange(lane_sum_new) != lane_sum_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_lane_sum=%d\n", lane_sum_new);
         if (combine_fp16.load(std::memory_order_relaxed) != combine_fp16_new)
@@ -9537,8 +9577,7 @@ struct Model::Impl {
     bool fat_gate_up(Chunk& c, const x3::SetArgs& sa, const uint8_t* blob, int row, int n, int a, int D, int FF,
                      cudaStream_t s, std::string& err) {
         const int tg = gg::expert_type(sa.lay, 0);
-        if (!gg::iq::f16_rows(tg, blob + sa.lay.trellis[0], D, FF, c.fat_w, D, s) ||
-            !gg::iq::f16_rows(tg, blob + sa.lay.trellis[1], D, FF, c.fat_w + (size_t) FF * D, D, s)) {
+        if (!gg::iq::f16_rows2(tg, blob + sa.lay.trellis[0], blob + sa.lay.trellis[1], D, FF, c.fat_w, D, s)) {
             err = "the busy experts' path: gate / up not decoded";
             return false;
         }
@@ -9559,7 +9598,7 @@ struct Model::Impl {
     // y[lr0 + r] = down(h16[lr0 + r]), r < n
     bool fat_down(Chunk& c, const x3::SetArgs& sa, const uint8_t* blob, int lr0, int n, int D, int FF, cudaStream_t s,
                   std::string& err) {
-        if (!gg::iq::f16_rows(gg::expert_type(sa.lay, 2), blob + sa.lay.trellis[2], FF, D, c.fat_w, FF, s)) {
+        if (!gg::iq::f16_rows2(gg::expert_type(sa.lay, 2), blob + sa.lay.trellis[2], nullptr, FF, D, c.fat_w, FF, s)) {
             err = "the busy experts' path: down not decoded";
             return false;
         }
@@ -11395,6 +11434,10 @@ struct Model::Impl {
         // the quantized scratch to a whole window when most of its rows have no CPU pick.
         cc_need.assign((size_t) T, 0);
         for (int t : cc_tok) cc_need[(size_t) t] = 1;
+        // (Wave 13, TLLX_LIVE_pp_lane_sum) a row's first batch writes its sum instead of adding to the zeros this thread
+        // alone put there (20 KB a row, mapped memory), all its picks in one pass, in AVX2: the same products and sums in
+        // the same order.  rows_out's rows have a pick each, so every one is written; cc_need 2: it was
+        const bool fresh = rows_out != nullptr && pp_lane_sum.load(std::memory_order_relaxed);
         std::vector<int> orow;   // (w4pre, rows_out: row t's place in out)
         if (rows_out != nullptr) {
             orow.assign((size_t) T, -1);
@@ -11403,7 +11446,7 @@ struct Model::Impl {
                     orow[(size_t) t] = (int) rows_out->size();
                     rows_out->push_back(t);
                 }
-            std::memset(out, 0, rows_out->size() * (size_t) E * sizeof(float));
+            if (!fresh) std::memset(out, 0, rows_out->size() * (size_t) E * sizeof(float));
         }
         const bool selected = prompt_sparse_rows && rows_out && exp_mask;
         std::vector<int> xw_rows;
@@ -11565,7 +11608,22 @@ struct Model::Impl {
                     const int t = sparse ? cc_sparse.rows[index] : index;
                     if (!orow.empty() && orow[(size_t) t] < 0) return;   // (w4pre: no pick of this row here)
                     float* o = out + (size_t) (orow.empty() ? t : orow[(size_t) t]) * E;
+                    const float* ys[kPicks];
+                    float ws[kPicks];
+                    int have = 0;
+                    const auto flush = [&] {
+                        if (have == 0) return;
+                        gg::lane_add_rows(o, ys, ws, have, 0, E, cc_need[(size_t) t] == 1);
+                        cc_need[(size_t) t] = 2;   // (this row's jobs: one a batch)
+                        have = 0;
+                    };
                     const auto add_pick = [&](int pj) {
+                        if (fresh) {
+                            ys[have] = yd + (size_t) (pj - jb0) * E;
+                            ws[have] = cc_w[(size_t) pj];
+                            if (++have == kPicks) flush();
+                            return;
+                        }
                         const float w = cc_w[(size_t) pj];
                         const float* y = yd + (size_t) (pj - jb0) * E;
                         for (int i = 0; i < E; ++i) o[i] += w * y[i];
@@ -11574,6 +11632,7 @@ struct Model::Impl {
                         for (int q = cc_sparse.head[t]; q >= 0; q = cc_sparse.next[q]) add_pick(jb0 + q);
                     } else
                         for (int q = cc_tcnt[t]; q < cc_tcnt[t + 1]; ++q) add_pick(cc_tlist[q]);
+                    flush();
                 };
             run_nodes((jobs + NH - 1) / NH, f);
             a = b;
@@ -18014,6 +18073,7 @@ struct Model::Impl {
         static constexpr int kBand = 256;   // rows a ticket
         int slots = 0;        // the request's: a call with fewer (the RAM store's split) leaves the sum to the caller
         bool stream = false, done = false;
+        bool half = false;    // (Wave 13: TLLX_LIVE_combine_fp16's parts)
         int nt = 0;           // the tokens with a slot: their part, how many slots, which (rows of c_yd), the weights
         float* part[kWin];
         int n[kWin];
@@ -18028,7 +18088,8 @@ struct Model::Impl {
         for (int k = 0; k < ls.nt; ++k) {
             const float* y[kPicks];
             for (int q = 0; q < ls.n[k]; ++q) y[q] = c_yd.data() + (size_t) ls.sl[k][q] * g.dim;
-            gg::lane_sum_rows(ls.part[k], y, ls.w[k], ls.n[k], e0, e1, ls.stream);
+            if (ls.half) gg::lane_sum_rows_f16(reinterpret_cast<uint16_t*>(ls.part[k]), y, ls.w[k], ls.n[k], e0, e1, ls.stream);
+            else gg::lane_sum_rows(ls.part[k], y, ls.w[k], ls.n[k], e0, e1, ls.stream);
         }
     }
 
@@ -21284,6 +21345,56 @@ struct Model::Impl {
 #endif
         return true;
     }
+    // (Wave 13, TLLX_LIVE_hc_q8k, before its first use; no window runs) hc_msn's Q8_K rows of x against the launch they
+    // replace (gg::act_q8k), every other output against hc_msn without them, on every GPU, 3 and 6 rows
+    bool hc_q8k_check(std::string& err) {
+        const int D = g.dim, H = g.hc, NM = (2 + H) * H;
+        for (size_t di = 0; di < devs.size(); ++di) {
+            Dev& d = devs[di];
+            const Layer* l = nullptr;
+            for (const Layer& l0 : L)
+                for (int m = 0; l == nullptr && !l0.mtp && m < l0.nm; ++m)
+                    if (member(l0, m).dev == (int) di) l = &member(l0, m);
+            if (l == nullptr) continue;
+            const check::OnDevice on(d.id);
+            if (!on.ok) return err = "no device", false;
+            for (const int T : {3, 6}) {
+                if (!hc_msn_q8k_ok(D, H, T)) return err = "TLLX_LIVE_hc_msn=2 or 3 has to be on", false;
+                check::Twins t(d.st);
+                const size_t n = (size_t) T, x32 = n * (size_t) (D / 32);
+                const auto none = [] { return (int8_t) 0x5a; };
+                const auto zero = [] { return 0u; };
+                const auto seven = [] { return make_int2(7, 7); };
+                const int in = t.floats(n * H * D, 2.0f), lag = t.floats(n * 8, 1.0f), cnt = t.add<unsigned>(n, true, zero);
+                const int mix = t.floats(n * 32, 0.0f, true), pre = t.floats(n * 8, 0.0f, true), post = t.floats(n * 8, 0.0f, true),
+                          comb = t.floats(n * 64, 0.0f, true), x = t.floats(n * D, 0.0f, true);
+                const int q = t.add<int8_t>(n * D, true, none), qd = t.floats(x32, 0.0f, true);
+                const int kq = t.add<int8_t>(n * D, true, none), kd = t.floats(x32, 0.0f, true),
+                          ks = t.add<int2>(x32, true, seven);
+                if (!t.ok()) return err = "no memory for the check, or a call failed", false;
+                for (int k = 0; k < 2; ++k) {
+                    HcMsn ma;
+                    ma.fn = l->hcf_fn;
+                    ma.fn_h = l->hcf_fn_h;
+                    ma.n_mix = NM;
+                    ma.mix_eps = g.eps;
+                    ma.cnt = t.at<unsigned>(cnt, k);
+                    ma.f = hc_args(*l, true, t.at<float>(mix, k), t.at<float>(in, k), t.at<float>(lag, k), t.at<float>(x, k),
+                                   t.at<int8_t>(q, k), t.at<float>(qd, k), t.at<float>(pre, k), t.at<float>(post, k),
+                                   t.at<float>(comb, k), nullptr);
+                    if (k) {
+                        ma.kq = t.at<int8_t>(kq, k);
+                        ma.kd = t.at<float>(kd, k);
+                        ma.ks = t.at<int2>(ks, k);
+                    }
+                    if (hc_msn(ma, d.st, T) != (k == 1)) return err = "a launch was refused", false;
+                    if (k == 0) gg::act_q8k(t.at<float>(x, k), T, D, t.at<int8_t>(kq, k), t.at<float>(kd, k), t.at<int2>(ks, k), d.st);
+                }
+                if (!t.same()) return err = std::string("CUDA") + std::to_string(d.id) + (t.ok() ? ": other bits" : ": a call failed"), false;
+            }
+        }
+        return true;
+    }
     bool hc_fuse_check(std::string& err, int T = 1, bool ffn_q8 = false) {
         const int D = g.dim, HD = g.hd, QL = g.q_lora, FF = g.ff;
         constexpr size_t kGuard = 64;
@@ -24309,26 +24420,22 @@ struct Model::Impl {
                                 const int t = en.tok[i];
                                 if (t >= 0 && t < kWin && !done_u[t]) {
                                     done_u[t] = true;
-                                    const uint16_t* src16 = reinterpret_cast<const uint16_t*>(r.x[t]);
-                                    float* dst32 = x_unpack.data() + (size_t) t * kMaxDim;
-                                    int j = 0;
-#if defined(__AVX2__) && defined(__F16C__)
-                                    for (; j + 8 <= Du; j += 8)
-                                        _mm256_storeu_ps(dst32 + j, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (src16 + j))));
-#endif
-                                    for (; j < Du; ++j) dst32[j] = f16_to_f32(src16[j]);
+                                    // (Wave 13: on the F16C unit - this file's host code is built without it)
+                                    gg::lane_rows_f32(reinterpret_cast<const uint16_t*>(r.x[t]), x_unpack.data() + (size_t) t * kMaxDim, Du);
                                 }
                             }
                         rx = x_unpack.data();
                     }
-                    // (TLLX_LIVE_lane_sum: not where the picks go up on their own, nor with FP16 parts)
+                    // (TLLX_LIVE_lane_sum: not where the picks go up on their own; FP16 parts - TLLX_LIVE_combine_fp16 -
+                    //  always here, on this thread at least)
                     const bool own = lane_par && lane_par_layer(l);
                     const bool c16 = combine_fp16.load(std::memory_order_relaxed) && !hon;
-                    const int sum_mode = own || c16 ? 0 : lane_sum.load(std::memory_order_relaxed);
+                    const int sum_mode = own ? 0 : std::max(c16 ? 1 : 0, lane_sum.load(std::memory_order_relaxed));
                     static thread_local LaneSum ls;
                     if (sum_mode > 0) {
                         ls.slots = nslots;
                         ls.stream = sum_mode == 3;
+                        ls.half = c16;
                         ls.done = false;
                         ls.nt = 0;
                         int at[kWin];   // token -> its place among the ones with a slot
@@ -24377,7 +24484,7 @@ struct Model::Impl {
                     }
                     if (sum_mode > 0) {
                         if (!ls.done) lane_sum_band(ls, 0, D);
-                        for (int sl = 0; sl < nslots; ++sl) rp.cpu[tok_of[sl]] = 1;
+                        for (int sl = 0; sl < nslots; ++sl) rp.cpu[tok_of[sl]] = c16 ? 2 : 1;   // (2: FP16 rows)
                     }
                     for (int t = 0; !own && sum_mode == 0 && t < T; ++t) {
                         int sls[kPicks];
@@ -24385,41 +24492,6 @@ struct Model::Impl {
                         for (int sl = 0; sl < nslots; ++sl)
                             if (tok_of[sl] == t && nsl < kPicks) sls[nsl++] = sl;
                         if (nsl == 0) continue;
-                        if (c16) {
-                            // (Wave 10, TLLX_LIVE_combine_fp16=1) write FP16 into rp.part[t], set rp.cpu[t]=2 (halves GPU1 PCIe read)
-                            uint16_t* o16 = reinterpret_cast<uint16_t*>(rp.part[t]);
-                            int e = 0;
-#if defined(__AVX2__)
-                            const __m256 vmax = _mm256_set1_ps(65504.0f), vmin = _mm256_set1_ps(-65504.0f);
-                            for (; e + 8 <= D; e += 8) {
-                                __m256 acc = _mm256_setzero_ps();
-                                for (int q = 0; q < nsl; ++q) {
-                                    const int sl = sls[q];
-                                    const float* y = c_yd.data() + (size_t) sl * D;
-                                    acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_set1_ps(wv[sl]), _mm256_loadu_ps(y + e)));
-                                }
-                                acc = _mm256_min_ps(vmax, _mm256_max_ps(vmin, acc));
-#if defined(__F16C__)
-                                _mm_storeu_si128((__m128i*) (o16 + e), _mm256_cvtps_ph(acc, _MM_FROUND_TO_NEAREST_INT));
-#else
-                                alignas(32) float tmp8[8];
-                                _mm256_store_ps(tmp8, acc);
-                                for (int u = 0; u < 8; ++u) o16[e + u] = maya::kernels::f16_from_f32(tmp8[u]);
-#endif
-                            }
-#endif
-                            for (; e < D; ++e) {
-                                float acc = 0.0f;
-                                for (int q = 0; q < nsl; ++q) {
-                                    const int sl = sls[q];
-                                    acc += wv[sl] * c_yd[(size_t) sl * D + (size_t) e];
-                                }
-                                const float v = acc > 65504.0f ? 65504.0f : (acc < -65504.0f ? -65504.0f : acc);
-                                o16[e] = maya::kernels::f16_from_f32(v);
-                            }
-                            rp.cpu[t] = 2;
-                            continue;
-                        }
                         // Single-pass accumulate + single linear write to host-mapped rp.part[t] (exact FP32 add order).
                         // (Wave 11A) Use non-temporal _mm256_stream_ps when 32B-aligned: rp.part is write-only for CPU
                         // (read by GPU over PCIe), avoiding RFO DDR4 reads and L1/L2 eviction (100% bit-exact).
@@ -35729,6 +35801,7 @@ struct Model::Impl {
                  l.s3.fmt == gg::kFmtGG && l.s3.gg_type == gg::iq::kQ6_KR;
 #endif
         const bool ffn_do_q8 = live_msn || (hc_fuse_win && hc_q8);
+        bool x_q8k = false;   // (TLLX_LIVE_hc_q8k: win_experts' Q8_K rows of d.x written by hc_msn)
         if (msn) {   // (DS4_HC_MSN / TLLX_LIVE_hc_msn: the FFN's mix, split and norm in one launch)
             HcMsn ma;
             ma.fn = l.hcf_fn;
@@ -35739,7 +35812,12 @@ struct Model::Impl {
             ma.f = hc_args(l, true, d.mix, d.h, d.a_pre, d.x, ffn_do_q8 ? d.xq8 : nullptr,
                            ffn_do_q8 ? d.xd8 : nullptr, d.f_pre, d.f_post, d.f_comb, d.pre);
             ma.f.q8_planes = ffn_pl ? 1 : 0;
-            hc_msn(ma, s, T);
+            // (a window alone: a token's own path rounds x itself.  Nothing between here and win_experts, on this stream,
+            //  uses its scratch rows: the shared expert's int8 rows are the GEMVs')
+            if (hc_q8k && wp.async && T >= 2 && l.n_cls <= 1 && graphs::t_mode == graphs::Mode::kEager && hc_msn_q8k_ok(D, H, T) &&
+                !gg::win_x_room(nm > 1 ? l.vlay : l.lay, T, D, ma.kq, ma.kd, ma.ks, s))
+                ma.kq = nullptr;
+            x_q8k = hc_msn(ma, s, T);
         } else if (ms) {
             if (l.hcf_fn_h != nullptr)
                 hc_mix_split(d.h, l.hcf_fn_h, H * D, (2 + H) * H, T, g.eps, d.mix, hcc, l.hcf_scale, l.hcf_base, H,
@@ -36062,6 +36140,7 @@ struct Model::Impl {
                 }
                 wa.x = d.x;
                 wa.x_stride = (size_t) D;
+                wa.x_q8k = x_q8k;
                 wa.h = d.xg;
                 wa.part = d.ed;
                 wa.sh_out = d.sh_out;

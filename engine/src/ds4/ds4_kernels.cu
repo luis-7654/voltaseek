@@ -28,6 +28,7 @@
 #include <string>
 #include <cstring>
 #include <cctype>
+#include <type_traits>
 #include <vector>
 #include <chrono>
 #include <memory>
@@ -491,6 +492,7 @@ __global__ void __launch_bounds__(kThreads) finish_rows_kernel(float* x, int len
 
 // cpu-test]
 // ---------------------------------------------------------------- hyper-connections
+// [cpu-test: fn-ld
 // mix m of token t (a block of kThreads; every thread gets it): h_t . fn[m] times rsqrt(mean(h_t^2) + eps) -
 // hc_mix_kernel's and hc_mix_split_kernel's code
 __device__ __forceinline__ float4 fn_ld(const float* __restrict__ w, int k) { return *(const float4*) (w + k); }
@@ -500,6 +502,7 @@ __device__ __forceinline__ float4 fn_ld(const uint16_t* __restrict__ w, int k) {
     const float2 a = __half22float2(hp[0]), b = __half22float2(hp[1]);
     return make_float4(a.x, a.y, b.x, b.y);
 }
+// cpu-test]
 template <typename Tfn>
 __device__ __forceinline__ float hc_mix_value(const float* __restrict__ h, const Tfn* __restrict__ fn, int hcdim,
                                               float eps, int m, int t) {
@@ -956,12 +959,65 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a, const Tfn* 
     if (on) comb[lane] = c;
 }
 
+// [cpu-test: hc-q8k
+// (Wave 13, TLLX_LIVE_hc_q8k=1) the norm block's x as ggml's Q8_K rows too - ds4_gguf.cu's q8k_quant_kernel, whose launch
+// win_experts then leaves out.  A 256-thread pass over the 1024-stride is one 256-value block of the row, a warp of it
+// the warp of that kernel, and the pass already holds the warp's largest magnitude: q8k_peak adds which sign the first
+// lane with it has (that kernel's tie: the lower index), q8k_finish the block's scale and its values.  dim % 256 == 0
+struct Q8kRoom {   // (a block's shared memory: 32 blocks of 256 values at most)
+    float peak[32 * 8], iscale[32], d[32];
+};
+__device__ __forceinline__ void q8k_peak(Q8kRoom& s, int g, int wid, int lane, float v, float am) {
+    const unsigned eq = __ballot_sync(0xffffffffu, fabsf(v) == am), neg = __ballot_sync(0xffffffffu, v < 0.0f);
+    if (lane == 0) s.peak[g * 8 + wid] = (eq & (0u - eq) & neg) != 0u ? -am : am;
+}
+// val(e): the row's value e, a thread's own ones alone
+template <class V>
+__device__ __forceinline__ void q8k_finish(Q8kRoom& s, int dim, int wid, int lane, const V& val, int8_t* q, float* d,
+                                           int2* sums) {
+    __syncthreads();
+    if (wid == 0 && lane < dim / 256) {
+        float mx = s.peak[lane * 8];
+#pragma unroll
+        for (int i = 1; i < 8; ++i) {
+            const float m = s.peak[lane * 8 + i];
+            if (fabsf(m) > fabsf(mx)) mx = m;
+        }
+        const float is = fabsf(mx) > 0.0f ? __fdiv_rn(-127.0f, mx) : 0.0f;
+        s.iscale[lane] = is;
+        s.d[lane] = fabsf(mx) > 0.0f ? __fdiv_rn(1.0f, is) : 0.0f;
+    }
+    __syncthreads();
+    for (int vw = 0; vw < 4; ++vw) {
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int g = vw + 4 * u, e = g * 256 + wid * 32 + lane;
+            if (e >= dim) continue;
+            const float is = s.iscale[g];
+            // (q8k_nearest: ggml's nearest_int on the product rounded to F32)
+            const float t = __fadd_rn(__fmul_rn(is, val(e)), 12582912.0f);
+            int i;
+            memcpy(&i, &t, 4);
+            const int8_t qv = is != 0.0f ? (int8_t) min(127, (i & 0x007fffff) - 0x00400000) : (int8_t) 0;
+            q[e] = qv;
+            if (lane == 0) d[e / 32] = s.d[g];
+            if (sums == nullptr) continue;
+            int sv = (int) qv;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sv += __shfl_xor_sync(0xffffffffu, sv, o);
+            if (lane == 0) sums[e / 32] = make_int2(-14 * sv, -18 * sv);
+        }
+    }
+}
+// cpu-test]
+
+// [cpu-test: hc-wide
 // (Wave 4, TLLX_LIVE_hc_msn=2) 256-thread wide grid dim3(T, n_mix + 1):
 // Launches (n_mix + 1) * T blocks (75 blocks on 80 SMs at T=3 vs 21 for hc_msn_kernel), with T tokens of the same m
 // scheduled side-by-side to share fn[m] in V100 L2 cache.  Each mix block runs the exact 256-thread loop and 8-warp
 // reduction of hc_msn_kernel; the norm block (blockIdx.y == n_mix) emulates the exact 32-virtual-warp reduction order
 // of 1024-thread block_sum(ss) so every output (mixes, pre, post, comb, pre_copy, x, q, qd) is 100% bit-identical.
-template <typename Tfn>
+template <typename Tfn, bool kQ8K = false>
 __global__ void __launch_bounds__(kThreads, 4) hc_msn_wide_kernel(const HcMsn a, const Tfn* __restrict__ fn) {
     pdl_wait();
     pdl_trigger();
@@ -973,6 +1029,7 @@ __global__ void __launch_bounds__(kThreads, 4) hc_msn_wide_kernel(const HcMsn a,
     if (m == a.n_mix) {
         __shared__ float wsum[32];
         __shared__ float inv_s;
+        __shared__ std::conditional_t<kQ8K, Q8kRoom, int> room;
         const float* mix = f.mix + 8 * t;
         const float* h = f.h + t * (size_t) hcdim;
         float* x = f.x + t * (size_t) dim;
@@ -1029,6 +1086,7 @@ __global__ void __launch_bounds__(kThreads, 4) hc_msn_wide_kernel(const HcMsn a,
                     float am = fabsf(v);
 #pragma unroll
                     for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    if constexpr (kQ8K) q8k_peak(room, vw + 4 * u, wid, lane, v, am);
                     const float sc = am / 127.0f;
                     const int at = f.q8_planes ? q6r::x_index(dim, e / 32, e & 31) : e;
                     q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
@@ -1051,6 +1109,9 @@ __global__ void __launch_bounds__(kThreads, 4) hc_msn_wide_kernel(const HcMsn a,
                 }
             }
         }
+        if constexpr (kQ8K)   // (hc 4, dim a multiple of 256, q given: hc_msn)
+            q8k_finish(room, dim, wid, lane, [&](int e) { return x[e]; }, a.kq + t * (size_t) dim,
+                       a.kd + t * (size_t) (dim / 32), a.ks != nullptr ? a.ks + t * (size_t) (dim / 32) : nullptr);
         return;
     }
     __shared__ float red[2][8];
@@ -1195,7 +1256,7 @@ __global__ void __launch_bounds__(kThreads, 4) hc_msn_wide_kernel(const HcMsn a,
 //   (3x less HBM2 at Solo T=3, 6x at 2U T=6, 4.5x at 3U T=9), 1 atomicAdd per chunk, parallel multi-warp Sinkhorn.
 // - Norm blocks (T blocks): cache r[dim] in 20 KiB SMEM (dim <= 5120) so h (80 KiB) is read ONCE instead of twice.
 // 100% bit-identical to hc_msn_kernel / hc_msn_wide_kernel (verified byte-for-byte by hc_msn_live_check).
-template <typename Tfn, int kMaxT>
+template <typename Tfn, int kMaxT, bool kQ8K = false>
 __global__ void __launch_bounds__(kThreads, 3) hc_msn_batch_kernel(const HcMsn a, const Tfn* __restrict__ fn, int T) {
     pdl_wait();
     pdl_trigger();
@@ -1204,6 +1265,7 @@ __global__ void __launch_bounds__(kThreads, 3) hc_msn_batch_kernel(const HcMsn a
             float sr[5120];
             float wsum[32];
             float inv_s;
+            std::conditional_t<kQ8K, Q8kRoom, int> room;
         } norm;
         struct {
             float red[kMaxT][2][8];
@@ -1278,10 +1340,13 @@ __global__ void __launch_bounds__(kThreads, 3) hc_msn_batch_kernel(const HcMsn a
                     }
                     const float v = f.w != nullptr ? r * inv * f.w[e] : r;
                     x[e] = v;
+                    if constexpr (kQ8K)
+                        if (cache_r) sm.norm.sr[e] = v;
                     if (q == nullptr) continue;
                     float am = fabsf(v);
 #pragma unroll
                     for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    if constexpr (kQ8K) q8k_peak(sm.norm.room, vw + 4 * u, wid, lane, v, am);
                     const float sc = am / 127.0f;
                     const int at = f.q8_planes ? q6r::x_index(dim, e / 32, e & 31) : e;
                     q[at] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
@@ -1308,6 +1373,9 @@ __global__ void __launch_bounds__(kThreads, 3) hc_msn_batch_kernel(const HcMsn a
                 }
             }
         }
+        if constexpr (kQ8K)   // (hc 4, dim a multiple of 256, q given: hc_msn)
+            q8k_finish(sm.norm.room, dim, wid, lane, [&](int e) { return cache_r ? sm.norm.sr[e] : x[e]; }, a.kq + t * (size_t) dim,
+                       a.kd + t * (size_t) (dim / 32), a.ks != nullptr ? a.ks + t * (size_t) (dim / 32) : nullptr);
         return;
     }
     const int chunk = bid / a.n_mix;
@@ -1439,6 +1507,8 @@ __global__ void __launch_bounds__(kThreads, 3) hc_msn_batch_kernel(const HcMsn a
     }
     if (on) comb[lane] = c;
 }
+
+// cpu-test]
 
 // ---------------------------------------------------------------- gemv over F16 weights, a warp a row
 __global__ void __launch_bounds__(kThreads) gemv_f16_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x,
@@ -7370,37 +7440,31 @@ void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T) {
 static std::atomic<int> g_hc_msn_mode{0};
 void hc_msn_mode_set(int mode) { g_hc_msn_mode.store(mode, std::memory_order_relaxed); }
 void hc_msn_wide_set(bool on) { g_hc_msn_mode.store(on ? 2 : 0, std::memory_order_relaxed); }
-void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
-    if (T <= 0) return;
+bool hc_msn_q8k_ok(int dim, int hc, int T) {   // (the launches hc_msn makes for this shape take HcMsn's kq)
     const int mode = g_hc_msn_mode.load(std::memory_order_relaxed);
+    return mode >= 2 && hc == 4 && dim > 0 && dim % 256 == 0 && dim <= 8 * 1024 && T > 0 && T <= kWin;
+}
+template <typename Tfn, bool kQ8K>
+static void hc_msn_launch(const HcMsn& a, const Tfn* fn, int mode, cudaStream_t s, int T) {
     if (mode == 3 && T <= kWin) {
-        if (T <= 4) {
-            const unsigned blocks = (unsigned) (a.n_mix + T);
-            if (a.fn_h != nullptr) pdl_launch(hc_msn_batch_kernel<uint16_t, 4>, blocks, kThreads, 0, s, a, a.fn_h, T);
-            else pdl_launch(hc_msn_batch_kernel<float, 4>, blocks, kThreads, 0, s, a, a.fn, T);
-        } else {
-            const unsigned blocks = (unsigned) (a.n_mix * ((T + 7) / 8) + T);
-            if (a.fn_h != nullptr) pdl_launch(hc_msn_batch_kernel<uint16_t, 8>, blocks, kThreads, 0, s, a, a.fn_h, T);
-            else pdl_launch(hc_msn_batch_kernel<float, 8>, blocks, kThreads, 0, s, a, a.fn, T);
-        }
-        return;
-    }
-    const bool wide = mode >= 2;
+        const int per = T <= 4 ? 4 : 8;
+        const unsigned blocks = (unsigned) (a.n_mix * ((T + per - 1) / per) + T);
+        if (per == 4) pdl_launch(hc_msn_batch_kernel<Tfn, 4, kQ8K>, blocks, kThreads, 0, s, a, fn, T);
+        else pdl_launch(hc_msn_batch_kernel<Tfn, 8, kQ8K>, blocks, kThreads, 0, s, a, fn, T);
+    } else if (mode >= 2)
+        pdl_launch(hc_msn_wide_kernel<Tfn, kQ8K>, dim3((unsigned) T, (unsigned) (a.n_mix + 1)), kThreads, 0, s, a, fn);
+    else pdl_launch(hc_msn_kernel<Tfn>, dim3((a.n_mix + 3) / 4 + 1, T), 1024, 0, s, a, fn);
+}
+bool hc_msn(const HcMsn& a, cudaStream_t s, int T) {
+    if (T <= 0) return false;
+    const int mode = g_hc_msn_mode.load(std::memory_order_relaxed);
+    const bool k = a.kq != nullptr && a.kd != nullptr && a.f.q != nullptr && hc_msn_q8k_ok(a.f.dim, a.f.hc, T);
     if (a.fn_h != nullptr) {
-        if (wide) {
-            pdl_launch(hc_msn_wide_kernel<uint16_t>, dim3((unsigned) T, (unsigned) (a.n_mix + 1)), kThreads, 0, s, a, a.fn_h);
-            return;
-        }
-        const int nmb = (a.n_mix + 3) / 4;
-        pdl_launch(hc_msn_kernel<uint16_t>, dim3(nmb + 1, T), 1024, 0, s, a, a.fn_h);
-        return;
-    }
-    if (wide) {
-        pdl_launch(hc_msn_wide_kernel<float>, dim3((unsigned) T, (unsigned) (a.n_mix + 1)), kThreads, 0, s, a, a.fn);
-        return;
-    }
-    const int nmb = (a.n_mix + 3) / 4;
-    pdl_launch(hc_msn_kernel<float>, dim3(nmb + 1, T), 1024, 0, s, a, a.fn);
+        if (k) hc_msn_launch<uint16_t, true>(a, a.fn_h, mode, s, T);
+        else hc_msn_launch<uint16_t, false>(a, a.fn_h, mode, s, T);
+    } else if (k) hc_msn_launch<float, true>(a, a.fn, mode, s, T);
+    else hc_msn_launch<float, false>(a, a.fn, mode, s, T);
+    return k;
 }
 void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd, float* out, cudaStream_t s, int fmt) {
     if (T > 0) pdl_launch(engram_dequant_tok_kernel, T * cols, kThreads, 0, s, src, per, cols, hd, out, fmt);

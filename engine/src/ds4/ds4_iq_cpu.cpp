@@ -12,6 +12,7 @@
 #include "maya/kernels/cpu/iq3v_rows.hpp"
 #include "maya/kernels/cpu/iq_few.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
+#include "maya/kernels/f16_bits.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -121,8 +122,102 @@ DS4_LANE_SUM_TGT void lane_sum_avx2(float* out, const float* const* y, const flo
     lane_sum_one(out, y, w, n, e, e1);
     if (stream) _mm_sfence();
 }
+// (Wave 13) the same sums on top of what `out` holds: the prompt lane's further batches (lane_add_rows)
+DS4_LANE_SUM_TGT void lane_add_avx2(float* out, const float* const* y, const float* w, int n, int e0, int e1) {
+    int e = e0;
+    for (; e + 16 <= e1; e += 16) {
+        __m256 a = _mm256_loadu_ps(out + e), b = _mm256_loadu_ps(out + e + 8);
+        for (int q = 0; q < n; ++q) {
+            const __m256 v = _mm256_set1_ps(w[q]);
+            a = _mm256_add_ps(a, lane_mul(v, y[q] + e));
+            b = _mm256_add_ps(b, lane_mul(v, y[q] + e + 8));
+        }
+        _mm256_storeu_ps(out + e, a), _mm256_storeu_ps(out + e + 8, b);
+    }
+    for (; e < e1; ++e) {
+        float a = out[e];
+        for (int q = 0; q < n; ++q) {
+            float p = w[q] * y[q][e];
+            __asm__("" : "+x"(p));
+            a += p;
+        }
+        out[e] = a;
+    }
+}
+// (Wave 13) TLLX_LIVE_combine_fp16's and _pub_fp16's conversions on the F16C unit.  vcvtps2ph to nearest even gives
+// f16_from_f32's bits for every number once it lies in +-65504, vcvtph2ps is exact
+#define DS4_LANE_F16_TGT __attribute__((target("avx2,f16c")))
+DS4_LANE_F16_TGT inline __m128i lane_half(__m256 v) {   // (serve_lane's clamp, then the rounding)
+    v = _mm256_min_ps(_mm256_set1_ps(65504.0f), _mm256_max_ps(_mm256_set1_ps(-65504.0f), v));
+    return _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+}
+DS4_LANE_F16_TGT int lane_sum_f16_avx2(uint16_t* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream) {
+    stream = stream && ((uintptr_t) (out + e0) & 15u) == 0;   // (whole 16-byte stores)
+    int e = e0;
+    for (; e + 16 <= e1; e += 16) {
+        __m256 a = _mm256_setzero_ps(), b = a;
+        for (int q = 0; q < n; ++q) {
+            const __m256 v = _mm256_set1_ps(w[q]);
+            __m256 p = _mm256_mul_ps(v, _mm256_loadu_ps(y[q] + e)), r = _mm256_mul_ps(v, _mm256_loadu_ps(y[q] + e + 8));
+            __asm__("" : "+x"(p), "+x"(r));
+            a = _mm256_add_ps(a, p), b = _mm256_add_ps(b, r);
+        }
+        __m128i* const o = reinterpret_cast<__m128i*>(out + e);
+        if (stream) _mm_stream_si128(o, lane_half(a)), _mm_stream_si128(o + 1, lane_half(b));
+        else _mm_storeu_si128(o, lane_half(a)), _mm_storeu_si128(o + 1, lane_half(b));
+    }
+    if (stream) _mm_sfence();
+    return e;
+}
+DS4_LANE_F16_TGT int lane_f32_avx2(const uint16_t* src, float* dst, int n) {
+    int j = 0;
+    for (; j + 8 <= n; j += 8)
+        _mm256_storeu_ps(dst + j, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + j))));
+    return j;
+}
+bool lane_f16c() {
+    static const bool on = __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("f16c") != 0;
+    return on;
+}
 #endif
 }  // namespace
+void lane_sum_rows_f16(uint16_t* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream) {
+    int e = e0;
+#if defined(DS4_LANE_SUM_AVX2)
+    if (lane_f16c()) e = lane_sum_f16_avx2(out, y, w, n, e0, e1, stream);
+#endif
+    (void) stream;
+    for (; e < e1; ++e) {
+        float a = 0.0f;
+        for (int q = 0; q < n; ++q) {
+            const volatile float p = w[q] * y[q][e];
+            a += p;
+        }
+        out[e] = maya::kernels::f16_from_f32(a > 65504.0f ? 65504.0f : (a < -65504.0f ? -65504.0f : a));
+    }
+}
+void lane_rows_f32(const uint16_t* src, float* dst, int n) {
+    int j = 0;
+#if defined(DS4_LANE_SUM_AVX2)
+    if (lane_f16c()) j = lane_f32_avx2(src, dst, n);
+#endif
+    for (; j < n; ++j) dst[j] = maya::kernels::f32_from_f16(src[j]);
+}
+void lane_add_rows(float* out, const float* const* y, const float* w, int n, int e0, int e1, bool first) {
+    if (first) return lane_sum_rows(out, y, w, n, e0, e1, false);
+#if defined(DS4_LANE_SUM_AVX2)
+    static const bool avx2 = __builtin_cpu_supports("avx2") != 0;
+    if (avx2) return lane_add_avx2(out, y, w, n, e0, e1);
+#endif
+    for (int e = e0; e < e1; ++e) {
+        float a = out[e];
+        for (int q = 0; q < n; ++q) {
+            const volatile float p = w[q] * y[q][e];
+            a += p;
+        }
+        out[e] = a;
+    }
+}
 void lane_sum_rows(float* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream) {
 #if defined(DS4_LANE_SUM_AVX2)
     static const bool avx2 = __builtin_cpu_supports("avx2") != 0;

@@ -43,6 +43,13 @@ void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int
 /// file's host code no -march: a loop there is SSE2 at best).  stream: `out` written past the caches; the
 /// lines the range covers in part, at its two ends, through them), in order before the return.
 void lane_sum_rows(float* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream);
+/// (Wave 13, TLLX_LIVE_combine_fp16) lane_sum_rows' sums held to +-65504 and rounded to FP16, to nearest even
+/// (f16_from_f32's bits); `stream` takes effect where out + e0 is 16-byte aligned
+void lane_sum_rows_f16(uint16_t* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream);
+/// (Wave 13, TLLX_LIVE_pub_fp16) n FP16 values as F32, exact
+void lane_rows_f32(const uint16_t* src, float* dst, int n);
+/// (Wave 13, TLLX_LIVE_pp_lane_sum) out[e] = lane_sum_rows' sum (first), or that sum continued from out[e]
+void lane_add_rows(float* out, const float* const* y, const float* w, int n, int e0, int e1, bool first);
 /// One matrix's rows alone (maya-mm3: MiniMax's gate and up, of different types or not, then its own swigluoai):
 /// out[t][r] = row_r . act[t] for rows [r0, r1) of a matrix of `type` with k inputs (rb bytes a row), act[t]
 /// iq_cpu_quant(iq_cpu_act_type(type), ...)'s - the arithmetic of iq_cpu_down's rows (ggml-cpu's dot, or the own rows
