@@ -53,6 +53,40 @@ class Recording(MockEngine):
         yield from super().generate(ids, max_new, sampling, cancel, embeddings)
 
 
+class MultiJoin(unittest.TestCase):
+    def setUp(self):
+        self.engine = StrataEngine.__new__(StrataEngine)
+        self.engine._multi_join_lock = threading.Lock()
+        self.engine._multi_join = {}
+
+    def test_multi_join_live(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(os.environ, clear=True):
+            path = Path(d) / "tune"
+            os.environ["DS4_LIVE_TUNE"] = str(path)
+            ids = [12] * 4096 + [34]
+            expected = ",".join(map(str, ids))
+            self.assertEqual(self.engine._multi_ids(ids), expected)
+            self.assertFalse(self.engine._multi_join)
+            path.write_text("TLLX_LIVE_ttft_join=1\n")
+            self.assertEqual(self.engine._multi_ids(ids), expected)
+            ids[0] = 45
+            self.assertEqual(self.engine._multi_join["ids"][0], 12)
+            self.assertEqual(self.engine._multi_ids(ids), ",".join(map(str, ids)))
+            path.write_text("")
+            self.assertEqual(self.engine._multi_ids([]), "")
+            os.environ.update(TLLX_LIVE_ttft_join="1", MAYA_PROMPT_MEMO="0")
+            self.assertEqual(self.engine._multi_ids([1]), "1")
+            self.assertEqual(self.engine._multi_join["ids"], ids)
+
+    def test_multi_join_parallel(self):
+        from concurrent.futures import ThreadPoolExecutor
+        batches = [[7] * 4096 + [i] * n for i in range(6) for n in (0, 1, 4095, 4096, 4097)]
+        with unittest.mock.patch.dict(os.environ, TLLX_LIVE_ttft_join="1", MAYA_PROMPT_MEMO="1"), \
+                ThreadPoolExecutor(4) as pool:
+            self.assertEqual(list(pool.map(self.engine._multi_ids, batches)),
+                             [",".join(map(str, ids)) for ids in batches])
+
+
 class RestorePoints(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
