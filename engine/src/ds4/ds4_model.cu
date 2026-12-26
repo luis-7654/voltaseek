@@ -19812,6 +19812,8 @@ struct Model::Impl {
         int dev[2] = {0, 1};             // member -> device
         uint8_t* base[2] = {nullptr, nullptr};
         size_t bytes[2] = {0, 0};
+        uint8_t* ring[2] = {};
+        size_t extra[2] = {};
         std::vector<ds4_room::Put> plan;
         std::vector<size_t> live;        // the plan's experts switched on
         ds4_room::Filler fill;
@@ -19972,7 +19974,7 @@ struct Model::Impl {
             } else
                 want = file;
             if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess ||
-                cudaMemcpy(have.data(), room.base[m] + p.at[m], unit(x), cudaMemcpyDeviceToHost) != cudaSuccess)
+                cudaMemcpy(have.data(), vram_addr(room.base[m], room.bytes[m], room.ring[m], p.at[m]), unit(x), cudaMemcpyDeviceToHost) != cudaSuccess)
                 return false;
             if (l.nm > 1) vram_form(l, m, have.data(), true);
             for (int r = 0; r < 3; ++r) {
@@ -19997,7 +19999,7 @@ struct Model::Impl {
                 if (l.nm > 1) ram_to_half(l, from, m, s.half[m]), vram_form(l, m, s.half[m]);
                 else ram_to_blob(l, from, s.half[m]);
                 ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess &&
-                     cudaMemcpyAsync(room.base[m] + p.at[m], s.half[m], unit(x), cudaMemcpyHostToDevice, s.st[m]) == cudaSuccess;
+                     cudaMemcpyAsync(vram_addr(room.base[m], room.bytes[m], room.ring[m], p.at[m]), s.half[m], unit(x), cudaMemcpyHostToDevice, s.st[m]) == cudaSuccess;
             }
             for (int m = 0; m < 2; ++m)
                 ok = cudaSetDevice(devs[(size_t) room.dev[m]].id) == cudaSuccess && cudaStreamSynchronize(s.st[m]) == cudaSuccess && ok;
@@ -20015,7 +20017,28 @@ struct Model::Impl {
     }
     void room_open() {
         for (Layer& l : L) l.room_mark.assign(room_takes(l) ? (size_t) l.n_exp : 0, 0);
-        room.plan = ds4_room::pack(room_wants(), room.bytes, [&](int il, int m) { return room_part(L[(size_t) il], m); });
+        const int mode = w15::get(w15::vram_room);
+        if (mode) {
+            for (int m = 0; m < 2; ++m) {
+                Chunk& c = *chunks[(size_t) room.dev[m]];
+                room.base[m] = c.own;
+                room.bytes[m] = c.room_bytes;
+                room.ring[m] = mode == 2 ? c.ring : nullptr;
+            }
+        }
+        size_t rings[2] = {};
+        if (mode == 2)
+            for (int m = 0; m < 2; ++m) rings[m] = chunks[(size_t) room.dev[m]]->ring_base_bytes();
+        room.plan = ds4_room::pack(room_wants(), room.bytes, [&](int il, int m) { return room_part(L[(size_t) il], m); },
+                                  mode == 2 ? rings : nullptr);
+        if (mode) {
+            for (const auto& p : room.plan)
+                for (int m = 0; m < 2; ++m)
+                    if (p.at[m] >= room.bytes[m])
+                        room.extra[m] = std::max(room.extra[m], p.at[m] - room.bytes[m] + room_part(L[(size_t) p.layer], m));
+            std::fprintf(stderr, "ds4: vram_room=%d: %zu planned, ring bytes %zu + %zu\n",
+                         mode, room.plan.size(), room.extra[0], room.extra[1]);
+        }
         room.live.clear();
         for (const ds4_room::Put& p : room.plan) L[(size_t) p.layer].room_mark[(size_t) p.expert] = 1;
         room.open = true;
@@ -20038,9 +20061,9 @@ struct Model::Impl {
             for (int m = 0; m < 2; ++m) {
                 if (room_part(l, m) == 0) continue;
                 const Layer& x = room_layer(l, m);
-                if (l.nm == 1) set_vm_at(l, p.expert, room.base[m] + p.at[m]);
+                if (l.nm == 1) set_vm_at(l, p.expert, vram_addr(room.base[m], room.bytes[m], room.ring[m], p.at[m]));
                 tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + p.expert));
-                tick_upd[(size_t) x.dev].push_back((unsigned long long) (room.base[m] + p.at[m]));
+                tick_upd[(size_t) x.dev].push_back((unsigned long long) (vram_addr(room.base[m], room.bytes[m], room.ring[m], p.at[m])));
             }
             room.live.push_back(i);
         }
@@ -20077,7 +20100,10 @@ struct Model::Impl {
         bool ok = true;
         for (int m = 0; m < 2; ++m) {
             const Dev& d = devs[(size_t) room.dev[m]];
-            ok = cudaSetDevice(d.id) == cudaSuccess && cudaMemsetAsync(room.base[m], 0, room.bytes[m], d.st) == cudaSuccess && ok;
+            ok = cudaSetDevice(d.id) == cudaSuccess && cudaMemsetAsync(room.base[m], 0, room.bytes[m], d.st) == cudaSuccess &&
+                 (!room.extra[m] || cudaMemsetAsync(room.ring[m], 0, room.extra[m], d.st) == cudaSuccess) && ok;
+            room.extra[m] = 0;
+            room.ring[m] = nullptr;
         }
         for (int m = 0; m < 2; ++m) {
             const Dev& d = devs[(size_t) room.dev[m]];
