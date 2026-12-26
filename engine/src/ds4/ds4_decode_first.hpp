@@ -5,6 +5,17 @@
 
 namespace maya::ds4 {
 
+// Only choose within the active read turn. A new short prompt cannot
+// jump a reader that has already given way three times.
+struct ReadChoice {
+    size_t left;
+    unsigned skipped;
+    bool before(ReadChoice other) const {
+        if (skipped >= 3 || other.skipped >= 3) return skipped > other.skipped;
+        return left < other.left;
+    }
+};
+
 // A read cannot be preempted inside the piece. Track a decaying upper
 // cost per row by context, reuse and size (including restream overhead).
 struct ReadBudget {

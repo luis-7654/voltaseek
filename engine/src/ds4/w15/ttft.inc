@@ -1,6 +1,14 @@
 // Wave 15, the time to the first token: members of Model::Impl (included in its body, ds4_model.cu).
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_ttft(w15::Id id, int value, std::string& why) {
+    if (id == w15::ttft_short) {
+        ReadChoice old{10000, 0}, fresh{1, 0};
+        while (old.skipped < 4 && fresh.before(old)) ++old.skipped;
+        if (old.skipped != 3 || !old.before(fresh) || fresh.before(fresh) || old.before({10, 4})) {
+            why = "short read priority, ties or starvation bound";
+            return false;
+        }
+    }
     if (id == w15::ttft_marks) {
         const int stride = value == 1 ? 64 : 256;
         if (decode_mark_due(value, stride - 1, 0) || !decode_mark_due(value, stride, 0) ||

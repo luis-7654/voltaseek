@@ -3124,6 +3124,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             maya::ds4::SoloCopy copy;
             DraftFeedback feedback;
             ds4_fair::Phase phase[2];   // one request, answer and thinking calibrated independently
+            unsigned bypassed = 0;
             int64_t last_mark = 0;
             long long planned = 0, probes = 0, planned_tokens = 0;
             long long produced = 0, limit = 0, d_off = 0, d_acc = 0;
@@ -4564,7 +4565,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // until a line comes (a request: the run ends at the next chunk all stages reach, and pieces again)
         const auto read_turn_next = [&](bool answering) {
             Act* a = read_line.front();
-            read_line.pop_front();
+            if (read_pieces && w15::get(w15::ttft_short)) {
+                if (read_line.size() > 1)
+                    std::fprintf(stderr, "ds4: ttft_short rid=%lld left=%zu bypassed=%u readers=%zu\n",
+                                 a->r.rid, a->r.ids.size() - a->P.done, a->bypassed, read_line.size());
+                read_line.pop_front();
+                a->bypassed = 0;
+                for (Act* x : read_line) ++x->bypassed;
+            } else read_line.pop_front();
             const bool alone = read_line.empty() && !answering;
             const double tp = now_ms();
             m.set_window_ok(alone && read_bench.empty());
@@ -4615,6 +4623,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const bool answering = std::any_of(acts.begin(), acts.end(),
                                                    [](const std::unique_ptr<Act>& a) { return !a->reading; });
                 if (!answering && (decode_first || (read_share_all && read_share > 0))) piece_ms = 0;
+                // Apply the one-piece exception to the reader actually selected.
+                if (read_pieces && read_line.size() > 1 && w15::get(w15::ttft_short)) {
+                    const auto choice = [](const Act* x) {
+                        return maya::ds4::ReadChoice{x->r.ids.size() - x->P.done, x->bypassed};
+                    };
+                    const auto best = std::min_element(read_line.begin(), read_line.end(),
+                        [&](Act* x, Act* y) { return choice(x).before(choice(y)); });
+                    std::rotate(read_line.begin(), best, best + 1);
+                }
                 const bool read_due = !read_line.empty() && (!answering || piece_due());
                 const bool publish = decode_first && read_due && answering &&
                     std::any_of(acts.begin(), acts.end(), [](const auto& a) {
