@@ -26,10 +26,12 @@ inline void pdl_trigger() {}
 template <typename... P, typename... A>
 inline void pdl_launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t, cudaStream_t, A&&... args) {
     cuda_cpu::launch(kernel, grid, block, args...);
+    cuda_cpu::null_land();
 }
 template <typename... P, typename... A>
 inline void raw_launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t, cudaStream_t, A&&... args) {
     cuda_cpu::launch(kernel, grid, block, args...);
+    cuda_cpu::null_land();
 }
 namespace graphs {
 struct Dyn { Dyn() {} };   // (no graphs there)

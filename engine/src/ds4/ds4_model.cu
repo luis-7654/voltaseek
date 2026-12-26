@@ -3093,7 +3093,7 @@ struct Model::Impl {
     int iq_act_planar_live = 0;           // (Wave 10B, TLLX_LIVE_iq_act_planar=0|1: planar Q8_K activations in IQ planes)
     bool v7_h2 = false;                   // (Wave 12, TLLX_LIVE_v7_h2=1: set_v7_h2)
     int pub_fold = 0;                     // (Wave 12, TLLX_LIVE_pub_fold=-1|0|1|2: route_pub_fold_set)
-    bool pub_fold_ok = false;             // (=2's kernel checked on every GPU: route_group_check)
+    bool pub_fold_ok = false;             // (=2's kernel checked on every GPU: pub_fold_check)
     std::atomic<int> lane_sum{0};         // (Wave 12, TLLX_LIVE_lane_sum=0|1|2|3: struct LaneSum)
     bool hc_q8k = false, hc_q8k_ok = false;   // (Wave 13, TLLX_LIVE_hc_q8k=0|1: hc_msn writes win_experts' Q8_K rows; checked)
     int iq_lean = 0, pp_dec = 0;              // (Wave 13, TLLX_LIVE_iq_lean, TLLX_LIVE_pp_dec=0|1)
@@ -3922,7 +3922,7 @@ struct Model::Impl {
         gg::iq::iq_act_planar_set(iq_act_planar_live);
         if (pub_fold_new == 2 && !pub_fold_ok && !devs.empty()) {
             std::string pe;
-            pub_fold_ok = route_group_check(pe);
+            pub_fold_ok = pub_fold_check(pe);
             if (!pub_fold_ok) {
                 std::fprintf(stderr, "ds4: TLLX_LIVE_pub_fold=2 refused: %s - the environment's\n", pe.c_str());
                 pub_fold_new = 0;
@@ -4021,12 +4021,14 @@ struct Model::Impl {
                     std::vector<float> hx((size_t) kWin * D);
                     uint32_t st = 0x13579bdfu;
                     for (float& v : hx) { st = st * 1664525u + 1013904223u; v = (float) ((int) (st % 2001u) - 1000) / 300.0f; }
-                    cudaMemcpy(dx, hx.data(), xbytes, cudaMemcpyHostToDevice);
+                    // (on the launches' own stream, which does not wait for the null stream: ds4_kernels.cu's route_group_check)
+                    const cudaStream_t rs = devs[di].st;
+                    cudaMemcpyAsync(dx, hx.data(), xbytes, cudaMemcpyHostToDevice, rs);
                     std::vector<uint32_t> r0a((size_t) kWin * 1024), r1a((size_t) kWin * 1024),
                         r0b((size_t) kWin * 1024), r1b((size_t) kWin * 1024);
                     for (int Tt : {2, 3, 4, 6, 8, 10}) {
-                        cudaMemset(dy0a, 0, ybytes); cudaMemset(dy1a, 0, ybytes);
-                        cudaMemset(dy0b, 0, ybytes); cudaMemset(dy1b, 0, ybytes);
+                        cudaMemsetAsync(dy0a, 0, ybytes, rs); cudaMemsetAsync(dy1a, 0, ybytes, rs);
+                        cudaMemsetAsync(dy0b, 0, ybytes, rs); cudaMemsetAsync(dy1b, 0, ybytes, rs);
                         router_rows_set(2);
                         gemv_f32_pair(l0->gate_w, n0, dy0a, l1->gate_w, n1, dy1a, dx, D, devs[di].st, Tt, 1024);
                         router_rows_set(3);
@@ -4037,7 +4039,7 @@ struct Model::Impl {
                         cudaMemcpy(r0b.data(), dy0b, ybytes, cudaMemcpyDeviceToHost);
                         cudaMemcpy(r1b.data(), dy1b, ybytes, cudaMemcpyDeviceToHost);
                         if (r0a != r0b || r1a != r1b) { ok = false; break; }
-                        cudaMemset(dy0a, 0, ybytes); cudaMemset(dy0b, 0, ybytes);
+                        cudaMemsetAsync(dy0a, 0, ybytes, rs); cudaMemsetAsync(dy0b, 0, ybytes, rs);
                         router_rows_set(2);
                         gemv_f32(l0->gate_w, dx, n0, D, Tt, dy0a, 1024, devs[di].st);
                         router_rows_set(3);
@@ -22362,114 +22364,21 @@ struct Model::Impl {
         return true;
     }
 
-    // (TLLX_LIVE_pub_fold=2, before its first use; no window runs) route_pair's launch that publishes and groups against
-    // the three launches it stands for, on every GPU: random windows of 2 .. kWin rows with shared, unheld and no picks -
-    // the picks, weights, plan, the request and every group array byte for byte, the arrival count zero again after
-    bool route_group_check(std::string& err) {
-        const int D = g.dim, n = 256, k = 6;
-        constexpr size_t kEnt = (size_t) kWin * kPicks;
-        enum { kIdx, kW, kPlan, kPtr, kStart, kGrp, kCount, kReq, kRegions };
-        const size_t rb[kRegions] = {kEnt * 4, kEnt * 4, kEnt * 8, kEnt * 8, (kEnt + 1) * 4, kEnt * 4, 4, sizeof(Req)};
-        size_t at[kRegions], set = 0;
-        for (int r = 0; r < kRegions; ++r) at[r] = set, set = (set + rb[r] + 255) / 256 * 256;
-        const size_t n_in = (size_t) kWin * (1024 + D) + 1024 + 2 * 256;   // logits | x | biases | the VRAM table
-        struct Back {   // (the caller's device again on every way out)
-            int id = -1;
-            Back() { if (cudaGetDevice(&id) != cudaSuccess) id = -1; }
-            ~Back() { if (id >= 0) cudaSetDevice(id); }
-        } back_to;
-        for (Dev& d : devs) {
-            float* in = nullptr;
-            uint8_t* out = nullptr;
-            if (cudaSetDevice(d.id) != cudaSuccess || cudaMalloc((void**) &in, n_in * 4) != cudaSuccess ||
-                cudaMalloc((void**) &out, 2 * set) != cudaSuccess) {
-                (void) cudaGetLastError();
-                if (in != nullptr) cudaFree(in);
-                err = "no room for the check on CUDA" + std::to_string(d.id);
-                return false;
-            }
-            float *x = in + (size_t) kWin * 1024, *bias = x + (size_t) kWin * D;
-            unsigned long long* vram = (unsigned long long*) (bias + 1024);
-            std::vector<float> h(n_in);
-            std::vector<uint8_t> back(2 * set);
-            uint32_t st = 0x2545f491u + (uint32_t) d.id;
-            const auto rnd = [&] { return (st = st * 1664525u + 1013904223u) >> 8; };
-            std::string bad;
-            for (int run = 0; run < 12 && bad.empty(); ++run) {
-                const int T = run % 6 == 5 ? kWin : 2 + (int) (rnd() % (unsigned) (kWin - 1));
-                for (size_t i = 0; i < (size_t) kWin * (1024 + D) + 1024; ++i) h[i] = (float) (int) (rnd() % 2001u) / 250.0f - 4.0f;
-                for (int t = 1; t < T; ++t)   // (rows that share picks: another row's logits, some of them moved)
-                    if (rnd() % 3 != 0)
-                        for (int i = 0; i < n; ++i)
-                            if (rnd() % 64 != 0) h[(size_t) t * 1024 + i] = h[(size_t) (t - 1) * 1024 + i];
-                for (int i = 0; i < n; ++i) {
-                    const unsigned long long p = run % 6 == 4 || rnd() % 5 == 0 ? 0ull : 0x100000ull + (unsigned long long) i * 4096;
-                    std::memcpy(h.data() + ((float*) vram - in) + 2 * i, &p, 8);
-                }
-                bool ok = cudaMemcpy(in, h.data(), n_in * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
-                          cudaMemset(out, 0xA5, 2 * set) == cudaSuccess;
-                for (int b = 0; b < 2 && ok; ++b) {
-                    uint8_t* o = out + (size_t) b * set;
-                    RoutePair a;
-                    a.logits = in;
-                    a.bias = bias;
-                    a.n = n;
-                    a.k = k;
-                    a.route_scale = g.route_scale;
-                    a.vram = vram;
-                    a.x = x;
-                    a.dim = D;
-                    a.idx = (int*) (o + at[kIdx]);
-                    a.w = (float*) (o + at[kW]);
-                    a.plan_ptr = (unsigned long long*) (o + at[kPlan]);
-                    a.req = (Req*) (o + at[kReq]);
-                    a.seq = 77u + (unsigned) run;
-                    a.T = T;
-                    gf::MoeWin mw;
-                    mw.plan_ptr = a.plan_ptr;
-                    mw.T = T;
-                    mw.k = k;
-                    mw.grp_ptr = (unsigned long long*) (o + at[kPtr]);
-                    mw.grp_start = (int*) (o + at[kStart]);
-                    mw.grp_ent = (int*) (o + at[kGrp]);
-                    mw.n_groups = (int*) (o + at[kCount]);
-                    bool grouped = false;
-                    if (b == 1) {
-                        a.pub_cnt = d.pub_cnt;
-                        a.grp_ptr = mw.grp_ptr;
-                        a.grp_start = mw.grp_start;
-                        a.grp_ent = mw.grp_ent;
-                        a.n_groups = mw.n_groups;
-                    }
-                    route_pub_fold_set(b == 1 ? 2 : -1);
-                    ok = route_pair(a, d.st, &grouped) && grouped == (b == 1);
-                    if (b == 0) gf::moe_win_group(mw, d.st, true);
-                }
-                route_pub_fold_set(pub_fold);
-                unsigned left = 1;
-                ok = ok && cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(d.st) == cudaSuccess &&
-                     cudaMemcpy(back.data(), out, 2 * set, cudaMemcpyDeviceToHost) == cudaSuccess &&
-                     cudaMemcpy(&left, d.pub_cnt, 4, cudaMemcpyDeviceToHost) == cudaSuccess;
-                if (!ok) {
-                    (void) cudaGetLastError();
-                    bad = "a launch refused or a CUDA error";
-                } else if (left != 0) bad = "the arrival count is left at " + std::to_string(left);
-                else
-                    for (size_t o = 0; o < set && bad.empty(); ++o)
-                        if (back[o] != back[set + o]) {
-                            int r = kRegions - 1;
-                            while (r > 0 && at[r] > o) --r;
-                            bad = "window " + std::to_string(run) + " (" + std::to_string(T) + " rows): array " +
-                                  std::to_string(r) + ", byte " + std::to_string(o - at[r]);
-                        }
-            }
-            cudaFree(in);
-            cudaFree(out);
-            if (!bad.empty()) {
-                err = "CUDA" + std::to_string(d.id) + ": " + bad;
-                return false;
-            }
-        }
+    // (TLLX_LIVE_pub_fold=2, before its first use; no window runs) ds4_kernels.cu's check on every GPU
+    bool pub_fold_check(std::string& err) {
+        const auto group = [](const RoutePair& a, cudaStream_t s) {
+            gf::MoeWin mw;
+            mw.plan_ptr = a.plan_ptr;
+            mw.T = a.T;
+            mw.k = a.k;
+            mw.grp_ptr = a.grp_ptr;
+            mw.grp_start = a.grp_start;
+            mw.grp_ent = a.grp_ent;
+            mw.n_groups = a.n_groups;
+            gf::moe_win_group(mw, s, true);
+        };
+        for (Dev& d : devs)
+            if (!route_group_check(d.id, d.st, g.dim, g.route_scale, d.pub_cnt, group, err)) return false;
         return true;
     }
 

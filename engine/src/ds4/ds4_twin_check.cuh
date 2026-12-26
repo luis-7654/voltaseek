@@ -15,7 +15,7 @@ namespace maya::ds4::check {
 // a launch into side 0, the one to check into side 1, then every byte of both compared
 class Twins {
 public:
-    explicit Twins(cudaStream_t s) : s_(s) {}
+    explicit Twins(cudaStream_t s, uint32_t seed = 0x51a7c3d9u) : s_(s), x_(seed) {}
     Twins(const Twins&) = delete;
     Twins& operator=(const Twins&) = delete;
     ~Twins() {
@@ -48,8 +48,8 @@ public:
     template <class T>
     T* at(int i, int side) const { return static_cast<T*>(b_[(size_t) i].d[side]); }
     bool ok() const { return ok_; }
-    // both sides' outputs so far (the stream drained first)
-    bool same() {
+    // both sides' outputs so far (the stream drained first); at: the first buffer that differs
+    bool same(int* at = nullptr) {
         if (!ok_ || cudaStreamSynchronize(s_) != cudaSuccess) return ok_ = false;
         std::vector<char> h[2];
         for (const Pair& b : b_) {
@@ -60,7 +60,10 @@ public:
                     cudaStreamSynchronize(s_) != cudaSuccess)
                     return ok_ = false;
             }
-            if (std::memcmp(h[0].data(), h[1].data(), b.n) != 0) return false;
+            if (std::memcmp(h[0].data(), h[1].data(), b.n) != 0) {
+                if (at != nullptr) *at = (int) (&b - b_.data());
+                return false;
+            }
         }
         return true;
     }
@@ -81,7 +84,7 @@ private:
     cudaStream_t s_;
     std::vector<Pair> b_;
     std::vector<std::vector<char>> keep_;
-    uint32_t x_ = 0x51a7c3d9u;
+    uint32_t x_;
     bool ok_ = true;
 };
 // the current device for a scope

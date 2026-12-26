@@ -440,13 +440,45 @@ inline cudaError_t cudaMalloc(T** p, size_t n) {
     *p = static_cast<T*>(std::aligned_alloc(256, (n + 255) / 256 * 256));
     return *p ? cudaSuccess : cudaErrorMemoryAllocation;
 }
-inline cudaError_t cudaFree(void* p) { return std::free(p), cudaSuccess; }
+namespace cuda_cpu { inline void null_land(); }
+inline cudaError_t cudaFree(void* p) { return ::cuda_cpu::null_land(), std::free(p), cudaSuccess; }
 inline cudaError_t cudaHostAlloc(void** p, size_t n, unsigned) { return cudaMalloc(p, n); }
 inline cudaError_t cudaFreeHost(void* p) { return cudaFree(p); }
-inline cudaError_t cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind) { return std::memcpy(d, s, n), cudaSuccess; }
-inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind k, cudaStream_t = nullptr) { return cudaMemcpy(d, s, n, k); }
-inline cudaError_t cudaMemset(void* d, int v, size_t n) { return std::memset(d, v, n), cudaSuccess; }
-inline cudaError_t cudaMemsetAsync(void* d, int v, size_t n, cudaStream_t = nullptr) { return cudaMemset(d, v, n); }
+// ... but for the null stream with late_null() on: a fill, and an upload out of pageable memory, may return before they
+// are done, and a non-blocking stream (all of the engine's) does not wait for them.  Then the worst order CUDA allows:
+// they land after the next launch - or before the null stream's next readback, which does wait
+namespace cuda_cpu {
+struct NullOp {
+    void* d;
+    std::vector<char> from;
+};
+inline bool& late_null() {
+    static thread_local bool on = false;
+    return on;
+}
+inline std::vector<NullOp>& null_ops() {
+    static thread_local std::vector<NullOp> q;
+    return q;
+}
+inline void null_land() {
+    for (const NullOp& o : null_ops()) std::memcpy(o.d, o.from.data(), o.from.size());
+    null_ops().clear();
+}
+}  // namespace cuda_cpu
+inline cudaError_t cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind k) {
+    if (::cuda_cpu::late_null() && k == cudaMemcpyHostToDevice) {
+        const char* const c = static_cast<const char*>(s);
+        return ::cuda_cpu::null_ops().push_back({d, std::vector<char>(c, c + n)}), cudaSuccess;
+    }
+    ::cuda_cpu::null_land();
+    return std::memcpy(d, s, n), cudaSuccess;
+}
+inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind, cudaStream_t = nullptr) { return std::memcpy(d, s, n), cudaSuccess; }
+inline cudaError_t cudaMemset(void* d, int v, size_t n) {
+    if (::cuda_cpu::late_null()) return ::cuda_cpu::null_ops().push_back({d, std::vector<char>(n, (char) v)}), cudaSuccess;
+    return std::memset(d, v, n), cudaSuccess;
+}
+inline cudaError_t cudaMemsetAsync(void* d, int v, size_t n, cudaStream_t = nullptr) { return std::memset(d, v, n), cudaSuccess; }
 inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
 inline cudaError_t cudaStreamQuery(cudaStream_t) { return cudaSuccess; }
 enum cudaStreamCaptureStatus { cudaStreamCaptureStatusNone };

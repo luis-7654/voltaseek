@@ -379,8 +379,13 @@ void test_ar2() {
     std::printf("ar2: %d windows\n", runs);
 }
 
+void groups_of(const unsigned long long* plan, int T, int k, unsigned long long* gp, int* gs, int* ge, int* ng);
 void test_check() {
     std::string err;
+    struct Late {   // (the null stream's fills and uploads land as late as CUDA lets them: a check may not count on them)
+        Late() { cuda_cpu::late_null() = true; }
+        ~Late() { cuda_cpu::null_land(), cuda_cpu::late_null() = false; }
+    } late;
     const auto pass = [&](bool ok, const std::string& what) { expect(ok, what + ": " + err), err.clear(); };
     pass(tiers_check(0, nullptr, err), "tiers_check");
     pass(tiers_on(), "tiers_check left the general kernels on");
@@ -397,6 +402,17 @@ void test_check() {
     const cudaStream_t s[2] = {nullptr, nullptr};
     for (int nx : {1, 2, 4}) pass(ar2_one_check(devs, s, nx, err), "ar2_one_check, blocks " + std::to_string(nx));
     pass(g_ar2_one.load() == 0, "ar2_one_check left its switch on");
+    unsigned count = 0;
+    const auto group = [](const RoutePair& a, cudaStream_t) { groups_of(a.plan_ptr, a.T, a.k, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups); };
+    for (int dim : {1024, 5120}) pass(route_group_check(0, nullptr, dim, 1.5f, &count, group, err), "route_group_check, " + std::to_string(dim) + " wide");
+    pass(g_route_pub_fold.load() == 0, "route_group_check left its switch on");
+    // (and it does look: a grouping that swaps two entries is found, and named)
+    const auto wrong = [](const RoutePair& a, cudaStream_t) {
+        groups_of(a.plan_ptr, a.T, a.k, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups);
+        if (*a.n_groups > 1) std::swap(a.grp_ent[0], a.grp_ent[1]);
+    };
+    expect(!route_group_check(0, nullptr, 1024, 1.5f, &count, wrong, err) && err.find("the groups' entries") != std::string::npos,
+           "route_group_check misses a wrong group: " + err);
     std::printf("check: the engine's own checks pass\n");
 }
 void test_v7() {

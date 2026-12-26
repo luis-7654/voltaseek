@@ -1,4 +1,4 @@
-// include/maya/kernels/cpu/iq_few.hpp - the CPU lane's IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S rows for one to four tokens
+// include/maya/kernels/cpu/iq_few.hpp - the CPU lane's IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S rows for one to eight tokens
 // (iq_few.cpp): ggml-cpu's vec_dot to the bit.  Most of a decode step's lane calls bring an expert one or two tokens.
 #pragma once
 
@@ -7,7 +7,7 @@
 
 namespace maya::kernels::cpu::iq_few {
 
-constexpr int kMaxN = 5120, kMaxNt = 4;   // values a row, tokens a call at most
+constexpr int kMaxN = 5120, kMaxNt = 8;   // values a row, tokens a call at most
 /// whether `type` (a ggml type) has these rows; the caller checks the CPU: AVX2, FMA, F16C
 bool has(int type);
 /// out[t][r - r0] = (row r of w) . act[t] for rows [r0, r1), t < nt: w's rows hold n values (n % 256 == 0, at most

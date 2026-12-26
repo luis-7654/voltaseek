@@ -1,4 +1,4 @@
-// src/kernels/cpu/iq_few.cpp - IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S rows for one to four tokens (see iq_few.hpp).
+// src/kernels/cpu/iq_few.cpp - IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S rows for one to eight tokens (see iq_few.hpp).
 //
 // The older one-token rows issue 3 of Broadwell's 4 uops a cycle with no port full: a block's ~85 loads fill the load
 // buffer (72), or its table assembly the vector registers (RESOURCE_STALLS / RESOURCE_STALLS2 on an E5-2680 v4).  So:
@@ -7,6 +7,10 @@
 //  - the indices then loaded two at a time where they are 16 bits;
 //  - a chunk's four table entries by two movq + pinsrq pairs and an insert (five registers; broadcasts and blends: seven);
 //  - one prefetch a cache line of the row after next.
+// Five to eight tokens (Wave 14, TLLX_LIVE_rows_wide): the same loop.  A block's tables, signs and scales are built once a
+// pass, and eight sums still leave registers for them.  Against the rows production took there, on an E5-2680 v4 beside a
+// loaded lane, 5 / 6 / 7 / 8 tokens, gate and up: IQ2_XXS -19 / -20 / -37 / -32 %, IQ2_XS -21 / -28 / -36 / -33 %, IQ2_S
+// -15 / -14 / -32 / -29 %; whole lane calls of six tokens an expert -12 to -14 % (IQ1_S halves, as before, among them).
 // Timings, alone on a core and beside another thread, and why the lane leaves IQ1_S out: docs/data/2026-12-23-cpu-rows.
 #include "maya/kernels/cpu/iq_few.hpp"
 
@@ -198,7 +202,7 @@ FEW_ATTR void iq2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* 
                 // (IQ2_S has its sign bytes in chunk order: kPos is its own inverse)
                 const __m256i s = _mm256_shuffle_epi8(sg, _mm256_load_si256((const __m256i*) kT.ctrl[TY == kS ? kPos[c] : c]));
                 const __m256i neg = _mm256_add_epi8(_mm256_and_si256(s, K.bitsel), K.k7f);   // (negative where the bit is set)
-                FEW_UNROLL(4)
+                FEW_UNROLL(8)
                 for (int t = 0; t < NT; ++t) {
                     const __m256i p = _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_load_si256((const __m256i*) (qs[t][i] + 32 * c)), neg));
                     sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(p, cv));
@@ -281,7 +285,7 @@ FEW_ATTR void iq1s(const uint8_t* w, size_t rb, int nb, const block_q8_K* const*
                 const __m256i sv = c < 4 ? sa : sb;
                 const __m256i sc = (c & 3) == 0 ? _mm256_shuffle_epi32(sv, 0x00) : (c & 3) == 1 ? _mm256_shuffle_epi32(sv, 0x55)
                                  : (c & 3) == 2 ? _mm256_shuffle_epi32(sv, 0xAA) : _mm256_shuffle_epi32(sv, 0xFF);
-                FEW_UNROLL(4)
+                FEW_UNROLL(8)
                 for (int t = 0; t < NT; ++t) {
                     sum[t] = _mm256_add_epi16(sum[t], _mm256_maddubs_epi16(sc, _mm256_sign_epi8(_mm256_load_si256((const __m256i*) (qs[t][i] + 32 * c)), g)));
                     FEW_CHAIN(NT, sum[t]);
@@ -323,7 +327,11 @@ void rows(int type, const uint8_t* w, size_t rb, int n, const void* const* act, 
         case 1: return pick<1>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
         case 2: return pick<2>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
         case 3: return pick<3>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
-        default: return pick<4>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
+        case 4: return pick<4>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
+        case 5: return pick<5>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
+        case 6: return pick<6>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
+        case 7: return pick<7>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
+        default: return pick<8>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
     }
 }
 

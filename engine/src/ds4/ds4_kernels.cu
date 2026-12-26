@@ -7149,6 +7149,7 @@ bool pdl_on() {
 }
 
 // MAYA_DS4_RESIDENT_SKIP_W / MAYA_DS4_RESIDENT_TOPK (MAYA_ names alias them), read once; 0 = off
+// [cpu-test: route-switches
 namespace {
 struct ResidentSkip {
     float w;
@@ -7187,6 +7188,7 @@ std::atomic<int> g_route_pub_fold{0};   // (Wave 12, TLLX_LIVE_pub_fold)
 void route_vec_set(bool on) { g_route_vec.store(on, std::memory_order_relaxed); }
 void route_pub_fp16_set(bool on) { g_route_pub_fp16.store(on, std::memory_order_relaxed); }
 void route_pub_fold_set(int mode) { g_route_pub_fold.store(mode, std::memory_order_relaxed); }
+// cpu-test]
 
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
@@ -7208,6 +7210,7 @@ void route_ahead(const float* logits, const float* bias, int n, int m, int T, Re
     if (req != nullptr && m > 0 && T > 0 && n <= 1024 && off + m <= kAhead)
         pdl_launch(route_ahead_kernel, T, 512, 0, s, logits, bias, n, m, req, off);
 }
+// [cpu-test: route-pair-host
 bool route_pair(const RoutePair& a, cudaStream_t s, bool* grouped) {
     if (grouped != nullptr) *grouped = false;
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the mailbox's ring slot and the request's sequence, both inside)
@@ -7232,7 +7235,11 @@ bool route_pair(const RoutePair& a, cudaStream_t s, bool* grouped) {
     }();
     // (TLLX_LIVE_pub_fold: -1 off, 0 the environment's, 1 on, 2 on with the grouping; a graph keeps the launches it was
     //  captured with, so the environment's there)
+#if defined(DS4_CUDA_CPU)
+    const int fold = g_route_pub_fold.load(std::memory_order_relaxed);
+#else
     const int fold = graphs::t_mode == graphs::Mode::kEager ? g_route_pub_fold.load(std::memory_order_relaxed) : 0;
+#endif
     if (fold < 0 || (fold == 0 && !pub_env)) b.pub_cnt = nullptr;
     const bool grp = fold == 2 && grouped != nullptr && b.pub_cnt != nullptr && b.grp_ptr != nullptr &&
                      b.grp_start != nullptr && b.grp_ent != nullptr && b.n_groups != nullptr;
@@ -7246,6 +7253,7 @@ bool route_pair(const RoutePair& a, cudaStream_t s, bool* grouped) {
                (const unsigned*) nullptr, b.x_fp16);
     return cudaGetLastError() == cudaSuccess;
 }
+// cpu-test]
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the answer's ring slot and the sequence it must reach)
     pdl_launch(wait_seq_kernel, 1, 32, 0, s, seq_ptr, seq);
@@ -9940,11 +9948,87 @@ bool ar2_one_check(const int devs[2], const cudaStream_t s[2], int blocks, std::
     if (!ok) err = "not ar2_kernel's sums (or no memory for the check)";
     return ok;
 }
+
+// (TLLX_LIVE_pub_fold=2) route_pair's launch that publishes and groups against the three launches it stands for: random
+// windows of 2 .. kWin rows with shared, unheld and no picks - the picks, weights, plan, the request and every group
+// array byte for byte, the arrival count zero again after.  Every fill and upload goes in on s itself (Twins): the
+// engine's streams are non-blocking and wait for nothing on the null stream, where cudaMemset and an upload out of
+// pageable memory return before they are done - with those the first launch's picks could end up under the fill
+bool route_group_check(int dev, cudaStream_t s, int dim, float route_scale, unsigned* pub_cnt, GroupLaunch group, std::string& err) {
+    const OnDevice on(dev);
+    constexpr int n = 256, k = 6;
+    constexpr size_t kEnt = (size_t) kWin * kPicks;
+    const int was = g_route_pub_fold.load(std::memory_order_relaxed);
+    struct Back {
+        int was;
+        ~Back() { route_pub_fold_set(was); }
+    } back{was};
+    err.clear();
+    if (!on.ok) return err = "CUDA" + std::to_string(dev) + ": no device", false;
+    for (int run = 0; run < 12; ++run) {
+        Twins t(s, 0x2545f491u + 77u * (unsigned) run);
+        const int T = run % 6 == 5 ? kWin : 2 + (int) (t.bits() % (unsigned) (kWin - 1));
+        const std::string at = "CUDA" + std::to_string(dev) + ", window " + std::to_string(run) + " (" + std::to_string(T) + " rows): ";
+        // (scores on a coarse grid: ties; rows that share picks: another row's logits, some of them moved)
+        const auto score = [&] { return (float) (int) (t.bits() % 2001u) / 250.0f - 4.0f; };
+        std::vector<float> lg((size_t) kWin * 1024);
+        for (float& v : lg) v = score();
+        for (int q = 1; q < T; ++q)
+            if (t.bits() % 3 != 0)
+                for (int i = 0; i < n; ++i)
+                    if (t.bits() % 64 != 0) lg[(size_t) q * 1024 + i] = lg[(size_t) (q - 1) * 1024 + i];
+        size_t e = 0, v = 0;
+        const int logits = t.add<float>(lg.size(), false, [&] { return lg[e++]; });
+        const int bias = t.add<float>(1024, false, score), x = t.floats((size_t) kWin * dim, 1.0f);
+        const int vram = t.add<unsigned long long>((size_t) n, false, [&] {
+            const unsigned long long p = 0x100000ull + 4096ull * v++;
+            return run % 6 == 4 || t.bits() % 5 == 0 ? 0ull : p;
+        });
+        const auto none = [] { return (int) 0xA5A5A5A5; };
+        const auto none8 = [] { return 0xA5A5A5A5A5A5A5A5ull; };
+        const char* const names[] = {"the picks", "the weights", "the plan", "the groups' experts", "the groups' starts",
+                                     "the groups' entries", "the groups' count", "the request"};
+        const int out[8] = {t.add<int>(kEnt, true, none), t.add<int>(kEnt, true, none), t.add<unsigned long long>(kEnt, true, none8),
+                            t.add<unsigned long long>(kEnt, true, none8), t.add<int>(kEnt + 1, true, none), t.add<int>(kEnt, true, none),
+                            t.add<int>(1, true, none), t.add<int>(sizeof(Req) / 4, true, none)};
+        if (!t.ok()) return err = at + "no memory, or a call failed", false;
+        for (int b = 0; b < 2; ++b) {
+            RoutePair a;
+            a.logits = t.at<float>(logits, b), a.bias = t.at<float>(bias, b), a.n = n, a.k = k, a.route_scale = route_scale;
+            a.vram = t.at<unsigned long long>(vram, b), a.x = t.at<float>(x, b), a.dim = dim;
+            a.idx = t.at<int>(out[0], b), a.w = t.at<float>(out[1], b), a.plan_ptr = t.at<unsigned long long>(out[2], b);
+            a.req = t.at<Req>(out[7], b), a.seq = 77u + (unsigned) run, a.T = T;
+            RoutePair g = a;   // (the group arrays, for the grouping's own launch)
+            g.grp_ptr = t.at<unsigned long long>(out[3], b), g.grp_start = t.at<int>(out[4], b);
+            g.grp_ent = t.at<int>(out[5], b), g.n_groups = t.at<int>(out[6], b);
+            bool grouped = false;
+            route_pub_fold_set(b ? 2 : -1);
+            if (b) g.pub_cnt = pub_cnt;
+            const bool ok = route_pair(b ? g : a, s, &grouped);
+            route_pub_fold_set(was);
+            if (!ok || grouped != (b == 1)) return err = at + "a launch was refused", false;
+            if (b == 0) group(g, s);
+        }
+        int bad = -1;
+        if (!t.same(&bad)) {
+            err = at + (t.ok() ? "other bits" : "a call failed");
+            for (int q = 0; q < 8 && t.ok(); ++q)
+                if (out[q] == bad) err += std::string(" in ") + names[q];
+            return false;
+        }
+        unsigned left = 1;
+        if (cudaMemcpyAsync(&left, pub_cnt, 4, cudaMemcpyDeviceToHost, s) != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess)
+            return err = at + "a call failed", false;
+        if (left != 0) return err = at + "the arrival count is left at " + std::to_string(left), false;
+    }
+    return true;
+}
 // cpu-test]
 #else
 bool tiers_check(int, cudaStream_t, std::string&) { return true; }
 bool direct_ring_check(int, cudaStream_t, int, int, const AttnScratch&, std::string& err) { return err = "CUDA only", false; }
 bool ar2_one_check(const int*, const cudaStream_t*, int, std::string& err) { return err = "CUDA only", false; }
+bool route_group_check(int, cudaStream_t, int, float, unsigned*, GroupLaunch, std::string& err) { return err = "CUDA only", false; }
 #endif
 
 // (Wave 6, TLLX_LIVE_fly_gpu=1) GPU-side FLy guard: 1 block of 1024 threads, exact max and rank count over V logits,

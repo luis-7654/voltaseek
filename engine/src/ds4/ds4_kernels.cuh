@@ -596,6 +596,10 @@ struct RoutePair {
 bool route_pair(const RoutePair& a, cudaStream_t s, bool* grouped = nullptr);
 /// (Wave 12) TLLX_LIVE_pub_fold: 0 DS4_PUB_FOLD's value, 1 / -1 on / off, 2 on and the plan grouped in the same launch.
 void route_pub_fold_set(int mode);
+/// (=2, before its first use) that launch against the ones it stands for, on GPU dev and stream s: false (err) where any
+/// byte differs.  dim: the model's; pub_cnt: the device's arrival count; group: moe_win_group's launch into g's grp_ fields.
+using GroupLaunch = void (*)(const RoutePair& g, cudaStream_t s);
+bool route_group_check(int dev, cudaStream_t s, int dim, float route_scale, unsigned* pub_cnt, GroupLaunch group, std::string& err);
 void set_resident_skip(float w, int k);
 void route_vec_set(bool on);
 /// (Wave 10, TLLX_LIVE_pub_fp16=1) write FP16 into req->x (halves GPU->host PCIe bytes; per-request x_fmt flag)
