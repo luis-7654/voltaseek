@@ -28,6 +28,13 @@ inline int latest_point(const std::vector<int64_t>& at, int64_t limit, int64_t p
     return b;
 }
 
+// Never split a speculative block. Use the first committed position at
+// or past each stride, relative to the prompt, not the output queue.
+inline bool decode_mark_due(int mode, int64_t rows, int64_t last) {
+    const int stride = mode == 1 ? 64 : 256;
+    return mode && rows > 0 && rows / stride > last / stride;
+}
+
 // a restore point a prompt's read keeps: where, and whether it is the shared start (kept before the others)
 struct MarkAt {
     int64_t pos = 0;

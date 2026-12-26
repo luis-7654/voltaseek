@@ -29,8 +29,9 @@
 #include "ds4_conf_verify.hpp"
 #include "ds4_step_trace.cuh"
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
-#if !defined(MAYA_USE_HIP)
+#include "ds4_decode_first.hpp"
 #include "ds4_w15.hpp"      // (Wave 15's switches, w15/*.def)
+#if !defined(MAYA_USE_HIP)
 #include "ds4_plugin.hpp"   // (TLLX_LIVE_plugin: runtime kernel plugins, live_tune_reload)
 #endif
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
@@ -1375,6 +1376,10 @@ struct Worker {
     void wait() {
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk, [&] { return !busy; });
+    }
+    bool wait_until(std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lk(mu);
+        return cv.wait_until(lk, deadline, [&] { return !busy; });
     }
     bool idle() {
         std::lock_guard<std::mutex> lk(mu);
@@ -20870,6 +20875,8 @@ struct Model::Impl {
             }
         }
     }
+    bool serve_final = false, settle_pending = false;
+    bool serve_cut = false, cut_pending = false;
     void cache_settle() {
         const double t0 = now_ms();
         const int64_t s0 = st.swaps;
@@ -32500,6 +32507,7 @@ struct Model::Impl {
         if (ahead_next) eg_ahead_start(*whole, tk - x0, k1);
         main_at.store("a run of chunks: waiting for the devices", std::memory_order_relaxed);
         size_t reported = 0;
+        const bool wait_cv = w15::get(w15::ttft_cv);
         for (;;) {
             bool all = true;
             for (auto& w : workers) all = all && w->idle();
@@ -32527,6 +32535,12 @@ struct Model::Impl {
                     progress(run.p0[reported - 1] + run.T[reported - 1] - run.p0[0]);
             }
             if (all) break;
+            if (wait_cv) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+                for (auto& w : workers)
+                    if (!w->wait_until(deadline)) break;
+                continue;
+            }
             // (DS4_RUN_POLL_MS, 50: how often it looks whether the devices are done; the progress stays at 50 ms - a
             //  live switch too: the live-tune file's line, else the environment.  A run that ends right after a look
             //  waited up to 50 ms here for nothing, 25 ms a prompt read on average)
@@ -32775,8 +32789,19 @@ struct Model::Impl {
         // (a part with more to come: the next part reads on, and the last one seeds the drafter - its last chunk's
         //  taps, as one call's; a part before the skip's cut never reaches the layers they are taken at - and settles
         //  the cache once, after the whole prompt)
-        if (run_end) {
-            if (settle) cache_settle();
+        const bool more_cuts = run_end && serve_cut && !part_run && !warm_reads() &&
+                               took == n && !yielded && pm.last < 0;
+        if (more_cuts) {
+            cut_pending |= settle;
+            std::fprintf(stderr, "ds4: ttft_cuts rows=%d settle=%d keep_seed=%d\n", took, int(settle), int(g.n_mtp > 0));
+        } else if (run_end) {
+            cut_pending = false;
+            // The final head is ready. Leave timing-trained path selection,
+            // remote parts and file warming in their original order.
+            if (settle && serve_final && logits_rows == 1 && took == n && !yielded &&
+                !part_run && !warm_reads() && pm.last < 0)
+                settle_pending = true;
+            else if (settle) cache_settle();
             warm_after(took);
         }
         // the drafter seeded from the run's last rows - when they went through every layer: not after a yield, nor a
@@ -32786,7 +32811,10 @@ struct Model::Impl {
         const bool kv_only = fp.skip >= 0 && cut_kl >= k1;
         const int nr = std::min(T_last, tap_cap);
         const double trc_warm = now_ms();
-        if (run_end && took == n && !kv_only && !part_run && !seed_drafter(pos - nr, nr, 0, err)) return false;
+        // A shared start is saved immediately, including live DSpark rings.
+        // A short continuation after restore cannot reconstruct those rows.
+        if (run_end && (!more_cuts || g.n_mtp > 0) && took == n && !kv_only && !part_run &&
+            !seed_drafter(pos - nr, nr, 0, err)) return false;
         const double trc_seed = now_ms();
         // feed_marks' restore points the run went past (a yield's: those before where it stopped), in order, as mark()
         // keeps them; then feed_mark's checkpoint `snap_slot` - each from what the layers kept of it
@@ -38351,6 +38379,23 @@ bool Model::feed_part_(const FeedPlan& plan, const int* tokens, int k0, int k1, 
 int Model::prompt_chunk() const { return p_->chunk; }
 int Model::pipeline_stages() const { return std::max(1, (int) p_->groups.size()); }
 int Model::reserve_short_mib() const { return p_->reserve_short_mib; }
+void Model::serve_cut(bool on) { p_->serve_cut = on; }
+void Model::finish_cuts(bool defer) {
+    // A window tail, Stop or yield has no final chunk to do the settle.
+    if (!p_->cut_pending) return;
+    p_->cut_pending = false;
+    if (defer) p_->settle_pending = true;
+    else p_->cache_settle();
+}
+void Model::serve_final(bool on) { p_->serve_final = on; }
+bool Model::settle_pending() const { return p_->settle_pending; }
+void Model::finish_settle() {
+    if (!p_->settle_pending) return;
+    p_->settle_pending = false;
+    const double t = now_ms();
+    p_->cache_settle();
+    std::fprintf(stderr, "ds4: ttft_settle ms=%.2f\n", now_ms() - t);
+}
 void Model::set_prompt_reused(bool reused) { p_->prompt_reused = reused; }
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
 void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
@@ -38776,6 +38821,14 @@ void Model::pin() {
     if (p_->part_link()) p_->part_mirror(part::kPin, part::Writer());
 }
 void Model::mark(bool shared) { p_->mark(shared); }
+bool Model::mark_generated() {
+    Impl& p = *p_;
+    if (p.part_link() || p.marks_cap() <= 0 ||
+        ((int) p.mk.size() >= p.marks_cap() &&
+         std::all_of(p.mk.begin(), p.mk.end(), [](const auto& c) { return c.shared; }))) return false;
+    p.mark(false);
+    return true;
+}
 int Model::marks_cap() const { return Impl::marks_cap(); }
 size_t Model::check_bytes() const { return p_->check_bytes(); }
 std::vector<int64_t> Model::check_positions() const { return p_->check_positions(); }

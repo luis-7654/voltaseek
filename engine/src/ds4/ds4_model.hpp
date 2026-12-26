@@ -342,6 +342,12 @@ public:
     int pipeline_stages() const;
     /// Called from feed() while a run of chunks goes through the layers, with the tokens done so far.
     void set_prompt_reused(bool reused);
+    // Serve only, for the last chunk. Drain on publication, cancellation or failure, before another feed.
+    void serve_cut(bool on);
+    void finish_cuts(bool defer);
+    void serve_final(bool on);
+    bool settle_pending() const;
+    void finish_settle();
     void set_progress(std::function<void(int64_t)> f);
     /// Asked while a run of chunks goes through the layers: true (a Stop) ends it early - one GPU after the layer it is
     /// on, several at a chunk all of them reach - and feed() returns false with cancelled() true.  The state past the
@@ -464,6 +470,7 @@ public:
     /// besides the three above: restore() and a slot go back to these too.  At most marks_cap() a conversation
     /// (MAYA_DS4_RESTORE_POINTS, 4; 0: none kept), the least recently used giving way; each check_bytes() of host RAM.
     void mark(bool shared = false);
+    bool mark_generated();
     /// DS4_DSTEST_CANCEL_KEEP: the state at the read's piece boundary ahead of the running piece (resume_snap before
     /// a run of chunks); a Stop keeps it as a restore point at that boundary and restores the state there (keep_resume),
     /// so the next prompt a request's piece read so far shares reads on from that point instead of reading it again.

@@ -225,6 +225,35 @@ static void check_publication() {
 }
 
 static void check_budget() {
+    // Replace each winner by a fresh short request. Even the longest
+    // of eight readers must get a turn despite continuous arrivals.
+    ReadChoice line[8] = {};
+    for (size_t i = 0; i < 8; ++i) line[i].left = i + 1;
+    for (int turn = 0; turn < 10; ++turn) {
+        auto* pick = std::min_element(line, line + 8, [](ReadChoice a, ReadChoice b) { return a.before(b); });
+        if (turn < 3) assert(pick == line);
+        for (auto& r : line) ++r.skipped;
+        *pick = {1, 0};
+    }
+    for (auto r : line) assert(r.left == 1);
+    for (int mode : {1, 2}) {
+        ShareClock clock;
+        int ms = 0;
+        for (int n = 1; n <= 100; ++n) {
+            clock.begin(mode, .5, true);
+            int rounds = 0;
+            while (!DecodeFirst::due(rounds, rounds * 60 + clock.surplus, 100, 1, .5, 750)) {
+                clock.record(60);
+                ++rounds;
+            }
+            ms += 60 * rounds;
+            assert(rounds >= 1 && clock.queued == 60 * rounds && ms >= 100 * n);
+            clock.take(mode, 60 * rounds, 100);
+        }
+        assert(ms == (mode == 1 ? 12000 : 10020));
+        clock.begin(mode, .4, true);
+        assert(clock.surplus == 0);
+    }
     DecodeFirst pace;
     ReadBudget read;
     assert(!pace.due(0, 0, 0, 1, 0, 750));
