@@ -415,6 +415,7 @@ public:
         // counts.  A copy from memory (mem) with clen nonzero takes those columns alone, row by row, straight to dst
         // (copy_cols: crows x clen bytes; len is not used) - no whole copy, no compaction after
         size_t crows = 0, cpitch = 0, coff = 0, clen = 0;
+        int source_node = -1;
     };
     explicit IoQueue(int n, bool iocp_direct = false) {
 #if defined(_WIN32)
@@ -438,7 +439,41 @@ public:
 #else
         (void) iocp_direct;
 #endif
-        for (int i = 0; i < n; ++i) th_.emplace_back([this] { loop(); });
+        for (int i = 0; i < n; ++i) th_.emplace_back([this, i] { loop(i); });
+    }
+    // Between windows. Keep the exact inherited mask for each thread.
+    bool reader_nodes(const std::vector<std::vector<os::Core>>& nodes, int parts) {
+#if defined(__linux__)
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!parts && original_.empty()) return true;
+        if (parts < 0 || (size_t) parts > std::min(nodes.size(), th_.size())) return false;
+        if (original_.empty()) {
+            std::vector<cpu_set_t> masks(th_.size());
+            for (size_t i = 0; i < th_.size(); ++i)
+                if (pthread_getaffinity_np(th_[i].native_handle(), sizeof(cpu_set_t), &masks[i])) return false;
+            original_ = std::move(masks);
+        }
+        bool ok = true;
+        for (size_t i = 0; i < th_.size(); ++i) {
+            cpu_set_t mask = original_[i];
+            if (parts) {
+                CPU_ZERO(&mask);
+                for (const auto& core : nodes[i % parts])
+                    for (int cpu : core.cpus)
+                        if (cpu >= 0 && cpu < CPU_SETSIZE) CPU_SET(cpu, &mask);
+            }
+            if (pthread_setaffinity_np(th_[i].native_handle(), sizeof mask, &mask)) ok = false;
+        }
+        if (!ok && parts)
+            for (size_t i = 0; i < th_.size(); ++i)
+                pthread_setaffinity_np(th_[i].native_handle(), sizeof(cpu_set_t), &original_[i]);
+        reader_parts_ = ok ? parts : 0;
+        if (ok && !parts) original_.clear();
+        return ok;
+#else
+        (void) nodes;
+        return parts == 0;
+#endif
     }
     ~IoQueue() {
         {
@@ -571,7 +606,11 @@ private:
         copy_cols(j.dst, j.mem, j.crows, j.cpitch, j.coff, j.clen);
         return true;
     }
-    void loop() {
+    int reader_parts_ = 0;
+#if defined(__linux__)
+    std::vector<cpu_set_t> original_;
+#endif
+    void loop(int worker) {
         for (;;) {
             Job j;
             {
@@ -579,8 +618,16 @@ private:
                 cv_.wait(lk, [&] { return quit_ || !q_.empty() || !pq_.empty(); });
                 if (quit_ && q_.empty() && pq_.empty()) return;
                 if (!q_.empty()) {
-                    j = q_.front();
-                    q_.pop_front();
+                    auto it = q_.begin();
+                    if (reader_parts_ && it->source_node >= 0) {
+                        // Prefer the local part, steal from the head if it is all remote.
+                        const int node = worker % reader_parts_;
+                        const auto local = std::find_if(it, q_.end(), [node](const Job& x) { return x.source_node == node; });
+                        if (local != q_.end()) it = local;
+                    }
+                    j = *it;
+                    if (it == q_.begin()) q_.pop_front();
+                    else q_.erase(it);
                 } else {
                     j = pq_.front();
                     pq_.pop_front();

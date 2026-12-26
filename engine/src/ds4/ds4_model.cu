@@ -10888,6 +10888,7 @@ struct Model::Impl {
                             j.dst = sb + (size_t) (lo - lo0) * rb;
                             j.left = &it.left;
                             j.bad = &it.bad;
+                            j.source_node = X;
                             j.mem = ram_part[(size_t) cs][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r] +
                                     (size_t) (lo - X * per) * rb;
                             if (cut) {   // (IoQueue::copy_mem: crows rows' [coff, coff + clen) alone, to dst)
@@ -11234,6 +11235,7 @@ struct Model::Impl {
                     j.dst = sb + (size_t) (lo - lo0) * rb;
                     j.left = &c.pf_left[s];
                     j.bad = &c.pf_bad[s];
+                    j.source_node = X;
                     j.mem = ram_part[(size_t) cs][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r] +
                             (size_t) (lo - X * per) * rb;
                     if (cut) {

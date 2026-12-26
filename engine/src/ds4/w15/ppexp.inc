@@ -33,6 +33,26 @@ bool ppexp_cache_check(std::string& why) {
 }
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_ppexp(w15::Id id, int value, std::string& why) {
+    if (id == w15::ppexp_numa) {
+        if (!copy_mode || NH < 2) return why = "no split RAM copies", false;
+        bool tested = false;
+        for (auto& c : chunks) if (c && c->io) {
+            if (!c->io->reader_nodes(core_threads, NH)) return why = "reader affinity unavailable", false;
+            uint8_t src[2][261], dst[2][261] = {};
+            std::atomic<int> left{2};
+            IoQueue::Job j[2];
+            for (int k = 0; k < 2; ++k) {
+                for (size_t i = 0; i < sizeof src[k]; ++i) src[k][i] = (uint8_t) (i + 17 * k);
+                j[k].source_node = k, j[k].mem = src[k], j[k].dst = dst[k], j[k].len = sizeof src[k], j[k].left = &left;
+            }
+            c->io->push(j, 2);
+            c->io->wait_left(left, true, 500);
+            if (!c->io->reader_nodes(core_threads, 0) || std::memcmp(src, dst, sizeof src))
+                return why = "reader affinity restore or copy", false;
+            tested = true;
+        }
+        if (!tested) return why = "no prompt readers", false;
+    }
     if (id == w15::ppexp_epoch) {
         uint8_t src[257], dst[257] = {};
         for (size_t i = 0; i < sizeof src; ++i) src[i] = (uint8_t) (i * 13 + 19);
@@ -69,7 +89,14 @@ bool w15_check_ppexp(w15::Id id, int value, std::string& why) {
 }
 // The switch has its new value (another file's setter, a cache to drop); no window running.
 void w15_applied_ppexp(w15::Id id, int value) {
-    (void) value;
+    if (id == w15::ppexp_numa) {
+        for (auto& c : chunks) if (c && c->io && !c->io->reader_nodes(core_threads, value ? NH : 0)) {
+            for (auto& other : chunks) if (other && other->io) other->io->reader_nodes(core_threads, 0);
+            w15::g_val[id].store(0, std::memory_order_relaxed);
+            std::fprintf(stderr, "ds4 ppexp: reader affinity failed, using inherited masks\n");
+            break;
+        }
+    }
     if (id == w15::ppexp_gpu || id == w15::ppexp_short)
         for (auto& c : chunks) if (c) {
             c->pf_gpu.clear();
