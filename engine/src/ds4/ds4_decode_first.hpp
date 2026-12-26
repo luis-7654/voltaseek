@@ -16,6 +16,26 @@ struct ReadChoice {
     }
 };
 
+// Only credit decode time already delivered beyond the requested share.
+// No borrowing from future rounds, no carry across an idle queue.
+struct ShareClock {
+    double surplus = 0, queued = 0, last = 0, fraction = 0;
+    void begin(int mode, double share, bool waiting) {
+        if (!waiting || !mode || share <= 0 || fraction != share) *this = {};
+        if (mode != 2) surplus = 0;
+        fraction = share;
+    }
+    void record(double ms) {
+        queued += ms;
+        last = ms;
+    }
+    void take(int mode, double decoded, double piece) {
+        const double due = piece * fraction / (1.0 - fraction);
+        surplus = mode == 2 && due > 0 ? std::clamp(decoded + surplus - due, 0.0, last) : 0;
+        queued = last = 0;
+    }
+};
+
 // A read cannot be preempted inside the piece. Track a decaying upper
 // cost per row by context, reuse and size (including restream overhead).
 struct ReadBudget {

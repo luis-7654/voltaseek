@@ -1,6 +1,23 @@
 // Wave 15, the time to the first token: members of Model::Impl (included in its body, ds4_model.cu).
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_ttft(w15::Id id, int value, std::string& why) {
+    if (id == w15::ttft_share) {
+        ShareClock clock;
+        clock.begin(value, .5, true);
+        clock.record(60);
+        clock.record(60);
+        clock.take(value, 120, 100);
+        if (clock.surplus != (value == 2 ? 20 : 0) || clock.queued != 0 ||
+            DecodeFirst::due(0, clock.surplus, 10, 1, .5, 750)) {
+            why = "READ_SHARE surplus changed minimum rounds or charged the wrong time";
+            return false;
+        }
+        clock.begin(value, .5, false);
+        if (clock.surplus != 0) {
+            why = "READ_SHARE credited an idle queue";
+            return false;
+        }
+    }
     if (id == w15::ttft_short) {
         ReadChoice old{10000, 0}, fresh{1, 0};
         while (old.skipped < 4 && fresh.before(old)) ++old.skipped;

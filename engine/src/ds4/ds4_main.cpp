@@ -3734,14 +3734,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         bool turn_queued = false;   // (one turn in the queue at a time: each queues the next as it ends)
         int rounds = 0;             // (the rounds since the last piece, and their time; the last piece's time)
         double rounds_ms = 0, piece_ms = 0;
+        maya::ds4::ShareClock share_clock;
         // (with a share, a prompt whole in one piece next goes after a round: its read is short and its first token
         //  the one waited for - the share is the answers' between a long read's pieces)
         // (MAYA_DS4_READ_SHARE_ALL: the one-piece prompt after a round only while no piece paused the answers -
         //  piece_ms 0 - else after the share as a long read's piece)
-        const auto share_due = [&] { return rounds_ms >= piece_ms * read_share / (1.0 - read_share); };
+        const auto share_due = [&] { return rounds_ms + share_clock.surplus >= piece_ms * read_share / (1.0 - read_share); };
         const auto piece_due = [&] {
             if (decode_first)
-                return pacing.due(rounds, rounds_ms, piece_ms, read_rounds, read_share, gap_ms);
+                return pacing.due(rounds, rounds_ms + share_clock.surplus, piece_ms, read_rounds, read_share, gap_ms);
             if (read_share <= 0) return rounds >= read_rounds;
             if (rounds > 0 && !read_line.empty() && one_piece(read_line.front()) && (!read_share_all || piece_ms <= 0))
                 return true;
@@ -4623,6 +4624,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const bool answering = std::any_of(acts.begin(), acts.end(),
                                                    [](const std::unique_ptr<Act>& a) { return !a->reading; });
                 if (!answering && (decode_first || (read_share_all && read_share > 0))) piece_ms = 0;
+                const int share_mode = w15::get(w15::ttft_share);
+                share_clock.begin(share_mode, read_share, answering && !read_line.empty());
                 // Apply the one-piece exception to the reader actually selected.
                 if (read_pieces && read_line.size() > 1 && w15::get(w15::ttft_short)) {
                     const auto choice = [](const Act* x) {
@@ -4638,6 +4641,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         return maya::ds4::DecodeFirst::ready(*a);
                     });
                 if (read_due && !publish) {
+                    if (share_mode && read_share > 0 && answering) {
+                        const double waited = share_clock.queued, credit = share_clock.surplus;
+                        share_clock.take(share_mode, rounds_ms, piece_ms);
+                        std::fprintf(stderr, "ds4: ttft_share rid=%lld queued_decode_ms=%.2f rounds=%d piece_ms=%.2f "
+                                     "credit_ms=%.2f next_ms=%.2f\n", read_line.front()->r.rid, waited, rounds,
+                                     piece_ms, credit, share_clock.surplus);
+                    }
                     const double t = now_ms();
                     read_turn_next(answering);
                     if (answering) piece_ms = now_ms() - t;
@@ -4652,6 +4662,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     const double dt = now_ms() - t;
                     if (!publish) {
                         rounds_ms += dt;
+                        if (share_mode && read_share > 0 && !read_line.empty()) share_clock.record(dt);
                         if (decode_first && computed) pacing.record(n, dt);
                         ++rounds;
                     }
