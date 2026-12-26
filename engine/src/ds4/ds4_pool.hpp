@@ -517,8 +517,20 @@ public:
             if (j.left != nullptr) j.left->fetch_sub(1, std::memory_order_acq_rel);
         }
     }
-    void wait_any(int us) {
-        const uint64_t seen = done_.load(std::memory_order_acquire);
+    uint64_t completion_epoch() const { return done_.load(std::memory_order_acquire); }
+    void wait_any(int us) { wait_since(completion_epoch(), us); }
+    void wait_left(const std::atomic<int>& left, bool epoch, int us) {
+        if (!epoch) {
+            while (left.load(std::memory_order_acquire) != 0) wait_any(us);
+            return;
+        }
+        for (;;) {
+            const uint64_t seen = completion_epoch();
+            if (!left.load(std::memory_order_acquire)) return;
+            wait_since(seen, us);
+        }
+    }
+    void wait_since(uint64_t seen, int us) {
         // Short spin avoids OS condition_variable wakeup latency (~0.3-0.5 ms on Windows) when NVMe completions
         // arrive every ~0.1-0.2 ms.
         for (int s = 0; s < 256; ++s) {

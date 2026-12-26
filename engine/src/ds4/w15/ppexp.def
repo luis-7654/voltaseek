@@ -3,3 +3,4 @@
 W15(ppexp_native, "TLLX_LIVE_ppexp_native", 0, 1, "Round three products per eight native IQ weights in prompt tiles")
 W15(ppexp_gpu, "TLLX_LIVE_ppexp_gpu", 0, 1, "Rank prompt prefetches by observed GPU assignments after the CPU split")
 W15(ppexp_short, "TLLX_LIVE_ppexp_short", 0, 2, "Prefetch at 256-767 prompt rows: 1 needs 12 rows, max 8 experts; 2 needs 8, max 16")
+W15(ppexp_epoch, "TLLX_LIVE_ppexp_epoch", 0, 1, "Observe the reader completion epoch before pumping the prompt ring")

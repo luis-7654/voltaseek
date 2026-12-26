@@ -1119,6 +1119,8 @@ struct Chunk {
     int bc_n = 0, bc_w = 0;                  // a batch's compacted bounds: bc_n regions of bc_w, by batch count
     int *bc_pin = nullptr, *bc_dev = nullptr;
     uint64_t n_batch = 0;
+    bool io_epoch = false;
+    uint64_t io_advanced = 0;
     double wait_ms = 0;                      // the compute waiting for a read
     // (DS4_CHUNK_CPU_MAX) a small chunk slice's streamed experts on the CPU lane instead (chunk_cpu_layer): its
     // inputs read back and its sum sent up through these pinned buffers (cc_cap rows; forward_chunks sizes them),
@@ -1581,7 +1583,7 @@ struct Model::Impl {
         c.at.store("stopping on a Stop: waiting for its expert reads and streams", std::memory_order_relaxed);
         if (c.flow)
             for (size_t i = c.base; i < c.n_read; ++i)
-                while (fit(c, i).left.load(std::memory_order_acquire) != 0) c.io->wait_any(500);
+                c.io->wait_left(fit(c, i).left, c.io_epoch, 500);
         if (c.cs != nullptr) cudaStreamSynchronize(c.cs);
         cudaStreamSynchronize(devs[(size_t) di].st);
         err = kHalted;
@@ -11026,7 +11028,7 @@ struct Model::Impl {
     bool pf_reset(Chunk& c, std::string& err) {
         for (int s = 0; s < Chunk::kPfStage; ++s) {
             if (c.pf_sslot[s] >= 0 && !c.pf_sdma[s])
-                while (c.pf_left[s].load(std::memory_order_acquire) != 0) c.io->wait_any(50);
+                c.io->wait_left(c.pf_left[s], c.io_epoch, 50);
             if (c.pf_sdma[s] && c.pf_sev[s] != nullptr) CK(cudaEventSynchronize(c.pf_sev[s]));
             c.pf_sslot[s] = -1;
             c.pf_sdma[s] = false;
@@ -11077,8 +11079,7 @@ struct Model::Impl {
     void pf_drain(Chunk& c) {
         if (c.io == nullptr) return;
         for (int s = 0; s < Chunk::kPfStage; ++s)
-            while (c.pf_sslot[s] >= 0 && !c.pf_sdma[s] && c.pf_left[s].load(std::memory_order_acquire) != 0)
-                c.io->wait_any(50);
+            if (c.pf_sslot[s] >= 0 && !c.pf_sdma[s]) c.io->wait_left(c.pf_left[s], c.io_epoch, 50);
     }
     // (DS4_PF_CACHE) the likely streamed experts of the device's next flow slice (chunk k, layer il, T rows), queued
     // for the cache: those the profile expects on at least DS4_PF_MIN_ROWS of its rows (the routing's picks a row, by
@@ -11360,13 +11361,18 @@ struct Model::Impl {
             // has landed: the experts' outputs are summed batch after batch (the VRAM ones' shares between them), so
             // the sums come out the same on every run whatever the reads' timing
             const size_t i0 = c.n_comp, i1 = std::min({le, i0 + bmax, (i0 / R + 1) * R});
+            const uint64_t seen = c.io_epoch ? c.io->completion_epoch() : 0;
             if (!flow_pump(c, err)) return false;
             if (c.n_dma < i1) {   // not all of the batch landed: wait for a read, or for a staging slot's copy
                 if (va && !va_ahead()) return false;   // (DS4_VA_MB: the device works on a later VRAM share meanwhile)
                 const double tw = now_ms();
                 kick(s);
-                if (c.n_read > c.n_dma) c.io->wait_any(500);
-                else {
+                if (c.n_read > c.n_dma) {
+                    if (!c.io_epoch) c.io->wait_any(500);
+                    else if (c.io->completion_epoch() != seen || !fit(c, c.n_dma).left.load(std::memory_order_acquire))
+                        ++c.io_advanced;
+                    else c.io->wait_since(seen, 500);
+                } else {
                     const Chunk::Item& it = fit(c, c.n_read);
                     if (it.stage >= 0) CK(cudaEventSynchronize(c.stage_ev[(size_t) it.stage]));
                 }
@@ -29718,6 +29724,8 @@ struct Model::Impl {
             c.items.clear();
             c.base = c.n_read = c.n_dma = c.n_comp = 0;
             c.n_file = 0;
+            c.io_epoch = w15::get(w15::ppexp_epoch) != 0;
+            c.io_advanced = 0;
             if (!w4_ring_start(d, c, err)) return false;
             std::fill(c.stage_item.begin(), c.stage_item.end(), -1);
             c.fl_layers.clear();
@@ -30157,7 +30165,7 @@ struct Model::Impl {
             const double a = now_ms();
             left.store((int) jobs.size());
             c.io->push(jobs.data(), (int) jobs.size());
-            while (left.load(std::memory_order_acquire) != 0) c.io->wait_any(500);
+            c.io->wait_left(left, c.io_epoch, 500);
             return now_ms() - a;
         };
         {
@@ -30530,7 +30538,7 @@ struct Model::Impl {
             cudaStreamSynchronize(devs[di].st);   // (nothing of the run's still reads or writes them: the device's
             cudaStreamSynchronize(c.cs);          // copies done, every read the run issued done - a failed run's too)
             for (size_t i = c.base; i < c.n_read; ++i)
-                while (fit(c, i).left.load(std::memory_order_acquire) != 0) c.io->wait_any(500);
+                c.io->wait_left(fit(c, i).left, c.io_epoch, 500);
             if (c.lm_pinned) cudaFreeHost(c.lm_state);
             else os::anon_free(c.lm_state, c.lm_state_bytes);
             os::anon_free(c.lc, c.lc_bytes);
@@ -32279,6 +32287,9 @@ struct Model::Impl {
                                      for (const auto& ps : c.pf_slot) n += ps.state == 3;
                                      return n;
                                  }()));
+                if (c.io_epoch)
+                    std::fprintf(stderr, "ds4 ppexp CUDA%d: %llu reader waits skipped\n", devs[di].id,
+                                 (unsigned long long) c.io_advanced);
                 if (c.pf_short_plans)
                     std::fprintf(stderr, "ds4 ppexp CUDA%d: %llu short PF plans\n", devs[di].id,
                                  (unsigned long long) c.pf_short_plans);

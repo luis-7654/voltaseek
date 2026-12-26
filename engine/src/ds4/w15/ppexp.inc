@@ -33,6 +33,20 @@ bool ppexp_cache_check(std::string& why) {
 }
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_ppexp(w15::Id id, int value, std::string& why) {
+    if (id == w15::ppexp_epoch) {
+        uint8_t src[257], dst[257] = {};
+        for (size_t i = 0; i < sizeof src; ++i) src[i] = (uint8_t) (i * 13 + 19);
+        std::atomic<int> left{1};
+        IoQueue q(2);
+        IoQueue::Job j;
+        j.mem = src, j.dst = dst, j.len = sizeof src, j.left = &left;
+        const uint64_t seen = q.completion_epoch();
+        q.push(&j, 1);
+        q.wait_left(left, true, 500);
+        q.wait_since(seen, 500);   // completion between the pump and the wait
+        if (q.completion_epoch() == seen || std::memcmp(src, dst, sizeof src))
+            return why = "reader completion or bytes", false;
+    }
     if (id == w15::ppexp_short) {
         if (ppexp_short_mode(255, value) || ppexp_short_mode(768, value) ||
             ppexp_short_mode(256, value) != value || ppexp_short_mode(767, value) != value)
