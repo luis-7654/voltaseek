@@ -31,5 +31,5 @@ one() {
   rm -rf "$t"; return $rc
 }
 export -f one
-[ $# -gt 0 ] || set -- src/ds4/*.cu src/kernels/cuda/sampler.cu
+[ $# -gt 0 ] || set -- src/ds4/ds4_{model,kernels,vision,gguf,iq,lt}.cu src/kernels/cuda/sampler.cu tests/ds4_multi_attn_test.cu
 printf '%s\n' "$@" | xargs -P 4 -I{} bash -c 'one "$1"' _ {}
