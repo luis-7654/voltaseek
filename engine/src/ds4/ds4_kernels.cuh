@@ -331,6 +331,8 @@ struct AttnRows {
 };
 /// (DS4_V7_WSYNC, live) the prompt's tensor-core attention (sparse_attn_v7_kernel) with phase 1 synchronised by warps
 void set_v7_wsync(bool on);
+/// (Wave 12, TLLX_LIVE_v7_h2=1, with pp_sparse_fp16) its compressed rows unpacked in packed FP16, not by FP32: the same bits
+void set_v7_h2(bool on);
 /// (Wave 7, TLLX_LIVE_pp_sparse_fp16=1) single-pass FP16 WMMA prefill sparse attention (halves WMMAs & regs on V100).
 void set_pp_sparse_fp16(bool on);
 /// (Wave 4, TLLX_LIVE_sparse_v2=1|2|3) 1=orig 128t FP32, 2=zero-spill 256t FP32, 3=Volta FP16-WMMA split-K tensor cores
@@ -578,8 +580,15 @@ struct RoutePair {
     int x_fp16 = 0;      // (Wave 10, TLLX_LIVE_pub_fp16=1: FP16 stores to req->x)
     unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
     float prior = 0.0f;   // (DS4_ROUTE_PRIOR: route_publish's prior; 0 = none)
+    // (TLLX_LIVE_pub_fold=2) moe_win_group's outputs for this window's plan (MoeWin's fields), [T * kPicks] each, one
+    // more start, one count
+    unsigned long long* grp_ptr = nullptr;
+    int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;
 };
-bool route_pair(const RoutePair& a, cudaStream_t s);
+/// grouped (given and the grp_ fields set): whether the launch grouped the plan too - moe_win_group's launch is done.
+bool route_pair(const RoutePair& a, cudaStream_t s, bool* grouped = nullptr);
+/// (Wave 12) TLLX_LIVE_pub_fold: 0 DS4_PUB_FOLD's value, 1 / -1 on / off, 2 on and the plan grouped in the same launch.
+void route_pub_fold_set(int mode);
 void set_resident_skip(float w, int k);
 void route_vec_set(bool on);
 /// (Wave 10, TLLX_LIVE_pub_fp16=1) write FP16 into req->x (halves GPU->host PCIe bytes; per-request x_fmt flag)

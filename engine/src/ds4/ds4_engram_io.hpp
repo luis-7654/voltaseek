@@ -170,6 +170,13 @@ struct EgRead {
 
 /// A batch of rows (one Engram layer of a window): reads, the other places a row read once goes, and its state.
 struct EgBatch {
+    /// (TLLX_LIVE_eg_early=4) a row another batch is reading already: read `read` of src, wanted here too
+    struct Share {
+        EgBatch* src;
+        int read;
+        uint8_t *dst, *scales;
+    };
+    std::vector<Share> shared;   // (each src outlives this batch's EgReader::take_shared: EgFlight::harvest's rule)
     std::vector<EgRead> reads;
     std::vector<std::pair<int, std::pair<uint8_t*, uint8_t*>>> dups;   // read i -> another (codes, scales)
     std::vector<uint8_t> ok;                                            // 0 pending/failed, 1 read, 2 sorted duplicate
@@ -181,6 +188,7 @@ struct EgBatch {
     int64_t lookups = 0;                                                // logical lookups before sorted dedup
     int io_reads = 0;                                                   // canonical read attempts submitted (after dedup)
     void clear() {
+        shared.clear();
         reads.clear();
         dups.clear();
         ok.clear();
@@ -192,9 +200,13 @@ struct EgBatch {
     }
 };
 
+/// The order a batch's reads are taken in: every kEgNow one before any kEgNext one, those before any kEgLow one.
+/// kEgLow (read ahead of need: a prompt's next part) is 1: submit(b, true).  kEgNext (TLLX_LIVE_eg_early=4): a decode
+/// window's rows of a later Engram layer - 13 layers from their use, where the first one's are waited for at once
+enum EgPrio { kEgNow = 0, kEgLow = 1, kEgNext = 2 };
+
 /// The reader's threads: each read on whichever is free, in submission order, with that thread's own file handles.
-/// A batch submitted `low` (read ahead of need: a prompt's next part) waits behind every other one - its reads only
-/// where no other is queued.
+/// A batch submitted `low` (kEgLow) waits behind every other one - its reads only where no other is queued.
 class EgReader {
 public:
     ~EgReader() {
@@ -269,7 +281,7 @@ public:
     }
     int threads() const { return (int) th_.size(); }
     bool ram_only() const { return ram_only_; }
-    void submit(EgBatch& b, bool low = false) {
+    void submit(EgBatch& b, int prio = kEgNow) {
         b.io_reads = (int) b.reads.size();
         b.ok.assign(b.reads.size(), 0);
         b.post.store(0);
@@ -284,7 +296,7 @@ public:
         int jobs = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            std::deque<Job>& q = low ? qlo_ : q_;
+            std::deque<Job>& q = prio == kEgLow ? qlo_ : prio == kEgNext ? qnext_ : q_;
             for (int i = 0; i < n; i += step, ++jobs) {
                 Job j;
                 j.b = &b;
@@ -469,6 +481,33 @@ public:
         std::unique_lock<std::mutex> lk(done_mu_);
         done_cv_.wait(lk, [&] { return b.left.load(std::memory_order_acquire) == 0; });
     }
+    /// b's shared rows (EgBatch::Share), each waited for and copied: code bytes to dst, scale bytes to scales (ns 0:
+    /// none).  One whose read failed is read again here, for b alone, as b's own read would have been; failed again:
+    /// zeros, as a window's failed read.
+    void take_shared(EgBatch& b, size_t nd, size_t ns) {
+        EgBatch again;
+        for (const EgBatch::Share& h : b.shared) {
+            wait(*h.src);
+            const EgRead& r = h.src->reads[(size_t) h.read];
+            if (h.src->ok[(size_t) h.read] == 1) {
+                std::memcpy(h.dst, r.dst, nd);
+                if (ns != 0) std::memcpy(h.scales, r.scales, ns);
+                continue;
+            }
+            EgRead q = r;
+            q.dst = h.dst;
+            q.scales = h.scales;
+            again.reads.push_back(q);
+        }
+        if (again.reads.empty()) return;
+        submit(again);
+        wait(again);
+        for (size_t i = 0; i < again.reads.size(); ++i)
+            if (again.ok[i] != 1) {
+                std::memset(again.reads[i].dst, 0, nd);
+                if (ns != 0) std::memset(again.reads[i].scales, 0, ns);
+            }
+    }
 
 private:
     struct RamRange { int file; uint64_t off, n; uint8_t* base; size_t mapped, delta; };
@@ -489,9 +528,9 @@ private:
             Job job;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return quit_ || !q_.empty() || !qlo_.empty(); });
-                if (quit_ && q_.empty() && qlo_.empty()) break;
-                std::deque<Job>& q = !q_.empty() ? q_ : qlo_;   // (the batches read ahead only after the rest)
+                cv_.wait(lk, [&] { return quit_ || !q_.empty() || !qnext_.empty() || !qlo_.empty(); });
+                if (quit_ && q_.empty() && qnext_.empty() && qlo_.empty()) break;
+                std::deque<Job>& q = !q_.empty() ? q_ : !qnext_.empty() ? qnext_ : qlo_;   // (read ahead: after the rest)
                 job = q.front();
                 q.pop_front();
             }
@@ -642,10 +681,65 @@ public:
             }
         }
     }
-    std::deque<Job> q_, qlo_;
+    std::deque<Job> q_, qnext_, qlo_;
     bool quit_ = false;
     std::mutex done_mu_;
     std::condition_variable done_cv_;
+};
+
+/// (TLLX_LIVE_eg_early=4) The rows read ahead of the decode's next window, one batch an Engram layer and call, and
+/// which rows are on their way: a window that needs one takes it from there (EgBatch::Share) and neither reads it again
+/// nor waits for the rest of its batch before its own reads go out.  Not thread-safe; a batch's buffer stays until
+/// harvest(), which the caller runs only while no window's batch is open (its shares taken).
+class EgFlight {
+public:
+    static constexpr int kBatches = 24;   // (a round issues two to six; more in flight: that round reads no further ahead)
+    struct Fly {
+        EgBatch b;
+        std::vector<uint8_t> buf;
+        bool open = false;
+    };
+    bool empty() const { return at_.empty(); }
+    /// Row `key` on its way: its batch and read; nullptr: it is not.
+    const std::pair<EgBatch*, int>* find(uint64_t key) const {
+        const auto it = at_.find(key);
+        return it == at_.end() ? nullptr : &it->second;
+    }
+    /// A free batch, cleared; nullptr: all in flight.
+    Fly* take() {
+        for (auto& f : fly_) {
+            if (f == nullptr) f.reset(new Fly());
+            if (f->open) continue;
+            f->b.clear();
+            return f.get();
+        }
+        return nullptr;
+    }
+    /// f's reads (key, file and offsets set) given their places, `row` bytes each with the scales `nd` in, and entered.
+    void enter(Fly& f, size_t row, size_t nd) {
+        f.buf.resize(f.b.reads.size() * row);
+        for (size_t i = 0; i < f.b.reads.size(); ++i) {
+            EgRead& r = f.b.reads[i];
+            r.dst = f.buf.data() + i * row;
+            r.scales = r.dst + nd;
+            at_[r.key] = {&f.b, (int) i};
+        }
+        f.open = true;
+    }
+    /// Every batch whose reads are done (wait: every one) to done(batch) - which puts its rows into the cache - and free.
+    template <class Done>
+    void harvest(bool wait, Done&& done) {
+        for (auto& f : fly_) {
+            if (f == nullptr || !f->open || (!wait && f->b.left.load(std::memory_order_acquire) != 0)) continue;
+            done(f->b);
+            for (const EgRead& r : f->b.reads) at_.erase(r.key);
+            f->open = false;
+        }
+    }
+
+private:
+    std::unique_ptr<Fly> fly_[kBatches];
+    std::unordered_map<uint64_t, std::pair<EgBatch*, int>> at_;
 };
 
 }  // namespace maya::ds4

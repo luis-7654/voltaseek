@@ -68,6 +68,77 @@
 
 namespace maya::ds4::gguf {
 
+// ---- lane_sum_rows (ds4_gguf_cpu.hpp).  Each product goes through an empty asm: with -march=broadwell gcc makes a
+// product and a sum one FMA, intrinsics too, and the lane's plain loop never did.  (A target without fma cannot take
+// the intrinsics then: they carry the command line's.)
+namespace {
+#if defined(IQ_X86) && (defined(__GNUC__) || defined(__clang__))
+#define DS4_LANE_SUM_AVX2 1
+#define DS4_LANE_SUM_TGT __attribute__((target("avx2")))
+DS4_LANE_SUM_TGT inline __m256 lane_mul(__m256 w, const float* y) {
+    __m256 p = _mm256_mul_ps(w, _mm256_loadu_ps(y));
+    __asm__("" : "+x"(p));
+    return p;
+}
+DS4_LANE_SUM_TGT void lane_sum_one(float* out, const float* const* y, const float* w, int n, int e0, int e1) {
+    for (int e = e0; e < e1; ++e) {
+        float a = 0.0f;
+        for (int q = 0; q < n; ++q) {
+            float p = w[q] * y[q][e];
+            __asm__("" : "+x"(p));
+            a += p;
+        }
+        out[e] = a;
+    }
+}
+DS4_LANE_SUM_TGT void lane_sum_avx2(float* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream) {
+    int e = e0;
+    if (stream) {
+        const int head = (int) ((64u - ((uintptr_t) (out + e) & 63u)) & 63u) / 4;   // (`out` is a float's address)
+        const int to = head < e1 - e ? e + head : e1;
+        lane_sum_one(out, y, w, n, e, to);
+        e = to;
+    }
+    for (; e + 32 <= e1; e += 32) {
+        __m256 a = _mm256_setzero_ps(), b = a, c = a, d = a;
+        for (int q = 0; q < n; ++q) {
+            const float* p = y[q] + e;
+            const __m256 v = _mm256_set1_ps(w[q]);
+            a = _mm256_add_ps(a, lane_mul(v, p));
+            b = _mm256_add_ps(b, lane_mul(v, p + 8));
+            c = _mm256_add_ps(c, lane_mul(v, p + 16));
+            d = _mm256_add_ps(d, lane_mul(v, p + 24));
+        }
+        float* o = out + e;
+        if (stream) {
+            _mm256_stream_ps(o, a), _mm256_stream_ps(o + 8, b);
+            _mm256_stream_ps(o + 16, c), _mm256_stream_ps(o + 24, d);
+        } else {
+            _mm256_storeu_ps(o, a), _mm256_storeu_ps(o + 8, b);
+            _mm256_storeu_ps(o + 16, c), _mm256_storeu_ps(o + 24, d);
+        }
+    }
+    lane_sum_one(out, y, w, n, e, e1);
+    if (stream) _mm_sfence();
+}
+#endif
+}  // namespace
+void lane_sum_rows(float* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream) {
+#if defined(DS4_LANE_SUM_AVX2)
+    static const bool avx2 = __builtin_cpu_supports("avx2") != 0;
+    if (avx2) return lane_sum_avx2(out, y, w, n, e0, e1, stream);
+#endif
+    (void) stream;
+    for (int e = e0; e < e1; ++e) {
+        float a = 0.0f;
+        for (int q = 0; q < n; ++q) {
+            const volatile float p = w[q] * y[q][e];   // (rounded on its own, never part of an FMA)
+            a += p;
+        }
+        out[e] = a;
+    }
+}
+
 namespace {
 std::atomic<int> live_iq1_lut{-1}, live_iq2_fast{-1}, live_iq2_fast2{-1};
 std::atomic<uint64_t> live_iq2_select{0};   // (0: the environment's; else iq2_select_pack)

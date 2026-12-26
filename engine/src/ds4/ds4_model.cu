@@ -130,6 +130,7 @@
 #include <tuple>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(_MSC_VER)
 #define strtok_r strtok_s
@@ -3073,7 +3074,8 @@ struct Model::Impl {
     std::atomic<bool> lane_tail{false};   // (TLLX_LIVE_lane_tail=1: a call's last expert in shrinking bands, ds4_lane_bands.hpp)
     bool combine_vec = false;             // (TLLX_LIVE_combine_vec=1: float4 mx_combine and route_publish/route_pair)
     bool combine_vec_ok = false;
-    int eg_early = 0;                     // (TLLX_LIVE_eg_early=1|2: 1=non-blocking reap, 2=blocking reap for layer 0)
+    int eg_early = 0;                     // (TLLX_LIVE_eg_early=1|2: 1=non-blocking reap, 2=blocking reap for layer 0;
+                                          //  4: Wave 12, eg_fly_issue)
     bool resp_inline_dma = false;         // (Wave 8, TLLX_LIVE_resp_inline_dma=1: DMA-copy resps inline under one_stream)
     bool route_solo_fuse = false;         // (Wave 8, TLLX_LIVE_route_solo_fuse=1: x_early + warp_topk + pub_fold with ahead_off=1)
     bool mk_sample = false;               // (TLLX_LIVE_mk_sample=1: sharded Markov head + top-k merge for sampled drafting)
@@ -3088,6 +3090,10 @@ struct Model::Impl {
     int iq_dn_pass_live = 0;              // (Wave 10, TLLX_LIVE_iq_dn_pass=0|1: kDnPass=2|4 halves 40 KiB SMEM reloads)
     int iq_ne2_cap_live = 0;              // (Wave 9B, #56, TLLX_LIVE_iq_ne2_cap=0|1: cap planes NE<=2 for 2U/3U kPreload+2rows/warp)
     int iq_act_planar_live = 0;           // (Wave 10B, TLLX_LIVE_iq_act_planar=0|1: planar Q8_K activations in IQ planes)
+    bool v7_h2 = false;                   // (Wave 12, TLLX_LIVE_v7_h2=1: set_v7_h2)
+    int pub_fold = 0;                     // (Wave 12, TLLX_LIVE_pub_fold=-1|0|1|2: route_pub_fold_set)
+    bool pub_fold_ok = false;             // (=2's kernel checked on every GPU: route_group_check)
+    std::atomic<int> lane_sum{0};         // (Wave 12, TLLX_LIVE_lane_sum=0|1|2|3: struct LaneSum)
     std::atomic<bool> combine_fp16{false};// (Wave 10, TLLX_LIVE_combine_fp16=0|1: FP16 wire on CPU->GPU1 rp.part)
     bool pub_fp16_live = false;           // (Wave 10, TLLX_LIVE_pub_fp16=0|1: FP16 wire on GPU1->CPU req->x)
     int q6r_wide_live = 0;                // (Wave 9B, #65, TLLX_LIVE_q6r_wide=0|1: Q6_K_R staging for NC=4..6 K=6144, NC=7..12 K=5120, QB8 NC=9..16)
@@ -3333,6 +3339,9 @@ struct Model::Impl {
         int iq_dn_pass_new = 0;                                     // (Wave 10, TLLX_LIVE_iq_dn_pass=0|1)
         int iq_ne2_cap_new = 0;                                     // (Wave 9B, TLLX_LIVE_iq_ne2_cap=0|1)
         int iq_act_planar_new = 0;                                  // (Wave 10B, TLLX_LIVE_iq_act_planar=0|1)
+        bool v7_h2_new = false;                                     // (Wave 12, TLLX_LIVE_v7_h2=0|1)
+        int pub_fold_new = 0;                                       // (Wave 12, TLLX_LIVE_pub_fold=-1|0|1|2)
+        int lane_sum_new = 0;                                       // (Wave 12, TLLX_LIVE_lane_sum=0|1|2|3)
         bool combine_fp16_new = false;                              // (Wave 10, TLLX_LIVE_combine_fp16=0|1)
         bool pub_fp16_new = false;                                  // (Wave 10, TLLX_LIVE_pub_fp16=0|1)
         int q6r_wide_new = 0;                                       // (Wave 9B, TLLX_LIVE_q6r_wide=0|1)
@@ -3558,7 +3567,7 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_launch_free") == 0) launch_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_read_spin") == 0) read_spin_new = std::max(0, std::min(20000, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_combine_vec") == 0) combine_vec_new = v[0] == '1';
-            else if (std::strcmp(k, "TLLX_LIVE_eg_early") == 0) eg_early_new = std::max(0, std::min(3, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_eg_early") == 0) eg_early_new = std::max(0, std::min(4, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_resp_inline_dma") == 0) resp_inline_dma_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_route_solo_fuse") == 0) route_solo_fuse_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_mk_sample") == 0) mk_sample_new = v[0] == '1';
@@ -3570,6 +3579,9 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_iq_ne2_cap") == 0) iq_ne2_cap_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_iq_act_planar") == 0) iq_act_planar_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_combine_fp16") == 0) combine_fp16_new = std::atoi(v) != 0;
+            else if (std::strcmp(k, "TLLX_LIVE_v7_h2") == 0) v7_h2_new = std::atoi(v) != 0;
+            else if (std::strcmp(k, "TLLX_LIVE_pub_fold") == 0) pub_fold_new = std::max(-1, std::min(2, std::atoi(v)));
+            else if (std::strcmp(k, "TLLX_LIVE_lane_sum") == 0) lane_sum_new = std::max(0, std::min(3, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_pub_fp16") == 0) pub_fp16_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_q6r_wide") == 0) q6r_wide_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_q6r_wmma") == 0) q6r_wmma_new = std::max(0, std::min(3, std::atoi(v)));
@@ -3767,8 +3779,10 @@ struct Model::Impl {
         combine_vec = combine_vec_new;
         gg::combine_vec_set(combine_vec);
         route_vec_set(combine_vec);
-        if (eg_early != eg_early_new)
+        if (eg_early != eg_early_new) {
             std::fprintf(stderr, "ds4: TLLX_LIVE_eg_early=%d\n", eg_early_new);
+            eg_early_end();   // (what the mode before has in flight)
+        }
         eg_early = eg_early_new;
         if (resp_inline_dma != resp_inline_dma_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_resp_inline_dma=%d\n", (int) resp_inline_dma_new);
@@ -3826,6 +3840,11 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: TLLX_LIVE_pp_sparse_fp16=%d\n", (int) pp_sparse_fp16_new);
         pp_sparse_fp16 = pp_sparse_fp16_new;
         set_pp_sparse_fp16(pp_sparse_fp16);
+        if (v7_h2 != v7_h2_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_v7_h2=%d%s\n", (int) v7_h2_new,
+                         v7_h2_new && !pp_sparse_fp16 ? " (without TLLX_LIVE_pp_sparse_fp16=1: no effect)" : "");
+        v7_h2 = v7_h2_new;
+        set_v7_h2(v7_h2);
         if (hc_msn_new > 0) {
             const bool shape_ok = pk.gguf && g.hc == 4 && g.dim % 32 == 0 && g.dim <= 8 * 1024 && g.sinkhorn >= 1 &&
                                   (2 + g.hc) * g.hc <= 32 && !devs.empty() && devs[0].xq8 != nullptr;
@@ -3888,6 +3907,21 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: TLLX_LIVE_iq_act_planar=%d\n", iq_act_planar_new);
         iq_act_planar_live = iq_act_planar_new;
         gg::iq::iq_act_planar_set(iq_act_planar_live);
+        if (pub_fold_new == 2 && !pub_fold_ok && !devs.empty()) {
+            std::string pe;
+            pub_fold_ok = route_group_check(pe);
+            if (!pub_fold_ok) {
+                std::fprintf(stderr, "ds4: TLLX_LIVE_pub_fold=2 refused: %s - the environment's\n", pe.c_str());
+                pub_fold_new = 0;
+            } else
+                std::fprintf(stderr, "ds4: TLLX_LIVE_pub_fold=2: the old launches' request, plan and groups verified on "
+                                     "every GPU\n");
+        }
+        if (pub_fold != pub_fold_new) std::fprintf(stderr, "ds4: TLLX_LIVE_pub_fold=%d\n", pub_fold_new);
+        pub_fold = pub_fold_new;
+        route_pub_fold_set(pub_fold);
+        if (lane_sum.exchange(lane_sum_new) != lane_sum_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_lane_sum=%d\n", lane_sum_new);
         if (combine_fp16.load(std::memory_order_relaxed) != combine_fp16_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_combine_fp16=%d\n", (int) combine_fp16_new);
         combine_fp16.store(combine_fp16_new, std::memory_order_relaxed);
@@ -16949,6 +16983,8 @@ struct Model::Impl {
         const bool mx8 = tw->dtype == "MXFP8";   // (a GGUF: the scales between the codes, one per 32)
         const int bfmt = eg_q6k[(size_t) li];        // (a GGUF's block rows, their scales inside: 1 Q6_K superblocks
                                                      //  of 256, 2 IQ4_NL blocks of 32, 3 Q5_K superblocks of 256)
+        // (TLLX_LIVE_eg_early=4: a decode window's batch takes the rows a read ahead is fetching from there)
+        const bool window = dst == nullptr && submit && !defer_dups && cts == nullptr && eg_early >= 4;
         std::unordered_map<uint64_t, int> first;   // a row this batch reads already -> its read
         if (!defer_dups) first.reserve((size_t) T * cols);
         int64_t hits = 0;
@@ -16990,6 +17026,12 @@ struct Model::Impl {
                             ++hits;
                             continue;
                         }
+                        if (window)
+                            if (const auto* on = eg_fly.find(key)) {
+                                b.shared.push_back({on->first, on->second, rd, sd});
+                                ++hits;
+                                continue;
+                            }
                         if (!defer_dups) {
                             const auto fi = first.find(key);
                             if (fi != first.end()) {
@@ -17028,7 +17070,7 @@ struct Model::Impl {
             eg_hits_n += hits + (int64_t) b.dups.size();
             eg_reads_n += (int64_t) b.reads.size();
         }
-        if (submit) eg_io.submit(b);
+        if (submit) eg_io.submit(b, window && li > 0 ? kEgNext : kEgNow);
     }
     // b's rows all in place (any thread; a group's members may ask at once: one finishes, the others wait for it)
     void eg_finish(EgBatch& b, bool account = true) {
@@ -17038,6 +17080,8 @@ struct Model::Impl {
         int want = 0;
         if (b.post.compare_exchange_strong(want, 1, std::memory_order_acq_rel)) {
             const int hd = pk.eg_hd;
+            if (!b.shared.empty())
+                eg_io.take_shared(b, eg_cache_blk ? eg_cache.row_bytes() : (size_t) hd, eg_cache_blk ? 0 : (size_t) hd / 32);
             for (const auto& d : b.dups) {
                 const EgRead& r = b.reads[(size_t) d.first];
                 if (b.ok[(size_t) d.first] == 1) {
@@ -17185,8 +17229,127 @@ struct Model::Impl {
     }
     void eg_early_end() {
         for (int li = 0; li < (int) eg_early_b.size(); ++li) eg_early_reap(li, true);
+        if (!eg_fly.empty()) eg_fly_reap(true);
+    }
+    // ---- (Wave 12) TLLX_LIVE_eg_early=4: the rows of the tokens a round will verify read as soon as each is known - the
+    // committed token before the drafter runs, the drafts at each of its stages (and a multi draft's, all its
+    // conversations') - and a window that needs a row still on its way shares that read.  =1..3 look only into the
+    // cache: a row in flight was read a second time, =2 / =3 waited for all of layer 1's early rows before the window's
+    // own went out, =3 skipped layer 14's drafts while its token-0 batch was open.  The later layers' reads queue behind
+    // the first one's (kEgNext): since Wave 11A the window's layer-14 rows sat in front of its layer-1 rows, which the
+    // GPUs wait for first.  The rows are the file's bytes whoever reads them: the same bits.
+    EgFlight eg_fly;
+    // the read-ahead batches that are done, into the cache (wait: every one).  No window's batch is open here: one that
+    // failed midway is finished first, its shares point into these
+    void eg_fly_reap(bool wait) {
+        for (auto& b : eg_win)
+            if (b->live) eg_finish(*b);
+        eg_fly.harvest(wait, [&](EgBatch& b) { eg_finish(b, false); });
+    }
+    // a token to come and its look-back: c[s] the compressed id s tokens before it, -1: none there, or a picture's
+    struct EgLook {
+        int32_t c[8];
+    };
+    // the token m places after position p of a conversation whose compressed ids are ct (its first p) and whose tokens
+    // from p on are seq[0 ..]
+    EgLook eg_look(const std::vector<int32_t>& ct, int64_t p, const int* seq, int m) const {
+        EgLook k;
+        for (int s = 0; s < 8; ++s) {
+            const int64_t q = p + m - s;
+            const int tk = s <= m ? seq[m - s] : 0;
+            k.c[s] = s <= m ? (tk >= 0 && tk < pk.eg_vocab ? pk.eg_map[(size_t) tk] : 0)
+                            : q >= 0 && q < (int64_t) ct.size() ? ct[(size_t) q] : -1;
+        }
+        return k;
+    }
+    bool eg_fly_on() const {
+        return eg_early >= 4 && pk.eg_layers > 0 && pk.eg_ngram <= 8 && eg_cache.capacity() != 0 && imgs.empty() &&
+               !part_srv && !part_link();
+    }
+    void eg_fly_issue(const std::vector<EgLook>& toks) {
+        if (toks.empty() || !eg_fly_on()) return;
+        const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
+        for (int li = 0; li < pk.eg_layers; ++li) {
+            if (li < (int) g.eg_layers.size() && away(g.eg_layers[(size_t) li])) continue;
+            const std::string P = "layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.";
+            const Tensor* tw = pk.get(P + "weight");
+            const Tensor* ts = pk.get(P + "scale");
+            const int bfmt = eg_q6k[(size_t) li];
+            const bool mx8 = tw != nullptr && tw->dtype == "MXFP8";
+            if (tw == nullptr || (!mx8 && bfmt == 0 && ts == nullptr)) continue;
+            EgFlight::Fly* f = eg_fly.take();
+            if (f == nullptr) return;
+            std::unordered_set<uint64_t> mine;
+            {
+                std::lock_guard<std::mutex> lk(eg_cache_mu);
+                for (const EgLook& k : toks) {
+                    if (k.c[0] < 0) continue;
+                    int64_t prod[8];
+                    bool blocked = false;
+                    for (int s = 0; s < pk.eg_ngram; ++s) {   // (eg_issue's rows)
+                        blocked = blocked || k.c[s] < 0;
+                        prod[s] = (blocked ? (int64_t) pk.eg_pad : (int64_t) k.c[s]) *
+                                  pk.eg_mult[(size_t) li * pk.eg_ngram + s];
+                    }
+                    int64_t rolling = prod[0];
+                    for (int n = 1; n < pk.eg_ngram; ++n) {
+                        rolling ^= prod[n];
+                        for (int h = 0; h < pk.eg_heads; ++h) {
+                            const int c = (n - 1) * pk.eg_heads + h;
+                            const int64_t id = rolling % pk.eg_primes[(size_t) li * cols + c] +
+                                               pk.eg_off[(size_t) li * cols + c];
+                            const uint64_t key = (uint64_t) id * 8 + (uint64_t) li;
+                            if (eg_cache.find(key) != nullptr || eg_fly.find(key) != nullptr || !mine.insert(key).second)
+                                continue;
+                            EgRead r;
+                            r.file = tw->file;
+                            r.key = key;
+                            if (mx8) {
+                                r.mx8 = true;
+                                r.n = (uint32_t) (hd / 32 * 33);
+                                r.off = tw->off + (uint64_t) id * r.n;
+                            } else if (bfmt != 0) {
+                                r.n = eg_block_row_bytes(bfmt, hd);
+                                r.off = tw->off + (uint64_t) id * r.n;
+                            } else {
+                                r.n = (uint32_t) hd;
+                                r.off = tw->off + (uint64_t) id * hd;
+                                r.file2 = ts->file;
+                                r.n2 = (uint32_t) (hd / 32);
+                                r.off2 = ts->off + (uint64_t) id * (hd / 32);
+                            }
+                            f->b.reads.push_back(r);
+                        }
+                    }
+                }
+            }
+            if (f->b.reads.empty()) continue;
+            f->b.lookups = (int64_t) f->b.reads.size();
+            eg_fly.enter(*f, (size_t) (hd + hd / 32), (size_t) hd);
+            eg_io.submit(f->b, li > 0 ? kEgNext : kEgNow);
+        }
+    }
+    // before a drafter pass: what is done into the cache, the committed tokens' rows asked for (sv null: the bound one's)
+    void eg_fly_start(const int* sv, const int* ys, int n) {
+        if (!eg_fly_on()) return;
+        eg_fly_reap(false);
+        std::vector<EgLook> toks;
+        for (int c = 0; c < n; ++c) {
+            const int64_t p = sv ? sqs[(size_t) sv[c]].pos : pos;
+            const std::vector<int32_t>& ct = sv ? sqs[(size_t) sv[c]].ctoks : ctoks;
+            if (p >= 0 && p <= (int64_t) ct.size()) toks.push_back(eg_look(ct, p, ys + c, 0));
+        }
+        eg_fly_issue(toks);
+    }
+    // a decode window's own batches (rows: a multi step's), the first Engram layer's first
+    void eg_fly_window(int64_t p0, int T, const WinPlan* rows) {
+        eg_fly_reap(false);
+        for (int li = 0; li < pk.eg_layers; ++li)
+            if (li >= (int) g.eg_layers.size() || !away(g.eg_layers[(size_t) li]))
+                eg_issue(p0, T, li, nullptr, *eg_win[(size_t) li], true, true, false, rows);
     }
     void eg_early_start(const int* sv, const int* ys, int n) {
+        if (eg_early >= 4) return eg_fly_start(sv, ys, n);
         if (!eg_early || n < 1 || n > kWin || pk.eg_layers <= 0 || eg_cache.capacity() == 0 ||
             !imgs.empty() || part_srv || part_link())
             return;
@@ -17269,7 +17432,7 @@ struct Model::Impl {
     }
     // (Wave 10, TLLX_LIVE_eg_early=3) prefetch Engram rows for newly drafted tokens [1..n_draft] right after draft_()
     void eg_early_start_draft(const int* toks_seq, int n_draft) {
-        if (eg_early < 3 || n_draft < 1 || n_draft >= kWin || pk.eg_layers <= 0 || eg_cache.capacity() == 0 ||
+        if (eg_early != 3 || n_draft < 1 || n_draft >= kWin || pk.eg_layers <= 0 || eg_cache.capacity() == 0 ||
             !imgs.empty() || part_srv || part_link())
             return;
         // (Wave 10C, Opus R4 P1) never block on Layer 14 (li>0) before forward(): reap li==0 (Layer 1) and only
@@ -17840,6 +18003,35 @@ struct Model::Impl {
         }();
         return on;
     }
+    // (Wave 12, TLLX_LIVE_lane_sum) serve_lane's weighted sum of a request - part[t] = the sum over token t's slots, in
+    // slot order, of w y.  On its one thread (nvcc's host pass has no -march, so its AVX2 form never was in the binary)
+    // it reads every y line out of another core's cache while the GPU waits: post_us 9 / 20 / 48 / 66 us at 1 / 3 / 8 /
+    // 12 slots.  =1: that thread, AVX2 (gg::lane_sum_rows).  =2: the call's last tickets, a band of a node's rows each,
+    // once that node's down tickets are all done.  =3: =2, the parts written past the caches.  The same products and
+    // sums in the same order, each rounded on its own: the same bits.
+    // The calling thread's own (lane_sum_now), set around one cpu_experts call; `done`: the parts are written
+    struct LaneSum {
+        static constexpr int kBand = 256;   // rows a ticket
+        int slots = 0;        // the request's: a call with fewer (the RAM store's split) leaves the sum to the caller
+        bool stream = false, done = false;
+        int nt = 0;           // the tokens with a slot: their part, how many slots, which (rows of c_yd), the weights
+        float* part[kWin];
+        int n[kWin];
+        int sl[kWin][kPicks];
+        float w[kWin][kPicks];
+    };
+    static LaneSum*& lane_sum_now() {
+        static thread_local LaneSum* p = nullptr;
+        return p;
+    }
+    void lane_sum_band(const LaneSum& ls, int e0, int e1) const {
+        for (int k = 0; k < ls.nt; ++k) {
+            const float* y[kPicks];
+            for (int q = 0; q < ls.n[k]; ++q) y[q] = c_yd.data() + (size_t) ls.sl[k][q] * g.dim;
+            gg::lane_sum_rows(ls.part[k], y, ls.w[k], ls.n[k], e0, e1, ls.stream);
+        }
+    }
+
     void cpu_experts_iq(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord, ds4_iq_stats::Sample* sample = nullptr) {
         if (lane_par_layer(l)) return cpu_experts_par(l, x, ents, ldx, ord);
         const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH, ne = (int) ents.size();
@@ -18109,7 +18301,17 @@ struct Model::Impl {
                 if (nf_xq) for (int t = 0; t < kWin; ++t) xq_flag_n[x_i][t].v.store(0, std::memory_order_relaxed);
             }
         }
-        const int tickets = xq_n + J0 + ne + J2;
+        // (TLLX_LIVE_lane_sum=2|3: the sum's tickets last - each waits for its node's down tickets, all claimed before it)
+        LaneSum* ls = lane_sum_now();
+        if (ls != nullptr) {
+            int have = 0;
+            for (const Ent& en : ents) have += en.n;
+            if (have != ls->slots || E % NH != 0) ls = nullptr;
+        }
+        const int J3 = ls != nullptr ? (Eh + LaneSum::kBand - 1) / LaneSum::kBand : 0;
+        struct alignas(64) DownDone { std::atomic<int> v{0}; };
+        DownDone dn_done[kMaxNH];
+        const int tickets = xq_n + J0 + ne + J2 + J3;
         if (sample) sample->reserve_rows(NH, tickets);
         // Compile the ordinary path without per-ticket branches or clock reads.
         auto make_job = [&](int X, auto timed) {
@@ -18211,11 +18413,18 @@ struct Model::Impl {
                     return;
                 }
                 j -= ne;   // (a down job: its entry's h quantized, which took its gate / up jobs all done)
+                if (j >= J2) {   // (the weighted sum of a band of this node's rows)
+                    const int b0 = (j - J2) * LaneSum::kBand;
+                    flow_until(dn_done[X].v, J2);
+                    lane_sum_band(*ls, X * Eh + b0, X * Eh + std::min(Eh, b0 + LaneSum::kBand));
+                    return;
+                }
                 if constexpr (decltype(timed)::value) rec->begin(ds4_iq_stats::DOWN);
                 flow_until(fc[dn_b.job(j).pos].q, need_q);
                 if constexpr (decltype(timed)::value) rec->run();
                 step2(X, j);
                 if constexpr (decltype(timed)::value) rec->done();
+                if (J3 > 0) dn_done[X].v.fetch_add(1, std::memory_order_release);
             };
         };
         for (int X = 0; X < NH; ++X) {
@@ -18224,6 +18433,7 @@ struct Model::Impl {
         }
         if (sample) sample->enter = now_ms();
         run_nodes(tickets, f);
+        if (ls != nullptr) ls->done = true;
         if (sample) sample->leave = now_ms();
         if (flow_check) {   // (the flow's outputs against the steps', bit for bit - twice the time)
             int rows = 0;
@@ -22041,6 +22251,117 @@ struct Model::Impl {
         return true;
     }
 
+    // (TLLX_LIVE_pub_fold=2, before its first use; no window runs) route_pair's launch that publishes and groups against
+    // the three launches it stands for, on every GPU: random windows of 2 .. kWin rows with shared, unheld and no picks -
+    // the picks, weights, plan, the request and every group array byte for byte, the arrival count zero again after
+    bool route_group_check(std::string& err) {
+        const int D = g.dim, n = 256, k = 6;
+        constexpr size_t kEnt = (size_t) kWin * kPicks;
+        enum { kIdx, kW, kPlan, kPtr, kStart, kGrp, kCount, kReq, kRegions };
+        const size_t rb[kRegions] = {kEnt * 4, kEnt * 4, kEnt * 8, kEnt * 8, (kEnt + 1) * 4, kEnt * 4, 4, sizeof(Req)};
+        size_t at[kRegions], set = 0;
+        for (int r = 0; r < kRegions; ++r) at[r] = set, set = (set + rb[r] + 255) / 256 * 256;
+        const size_t n_in = (size_t) kWin * (1024 + D) + 1024 + 2 * 256;   // logits | x | biases | the VRAM table
+        struct Back {   // (the caller's device again on every way out)
+            int id = -1;
+            Back() { if (cudaGetDevice(&id) != cudaSuccess) id = -1; }
+            ~Back() { if (id >= 0) cudaSetDevice(id); }
+        } back_to;
+        for (Dev& d : devs) {
+            float* in = nullptr;
+            uint8_t* out = nullptr;
+            if (cudaSetDevice(d.id) != cudaSuccess || cudaMalloc((void**) &in, n_in * 4) != cudaSuccess ||
+                cudaMalloc((void**) &out, 2 * set) != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (in != nullptr) cudaFree(in);
+                err = "no room for the check on CUDA" + std::to_string(d.id);
+                return false;
+            }
+            float *x = in + (size_t) kWin * 1024, *bias = x + (size_t) kWin * D;
+            unsigned long long* vram = (unsigned long long*) (bias + 1024);
+            std::vector<float> h(n_in);
+            std::vector<uint8_t> back(2 * set);
+            uint32_t st = 0x2545f491u + (uint32_t) d.id;
+            const auto rnd = [&] { return (st = st * 1664525u + 1013904223u) >> 8; };
+            std::string bad;
+            for (int run = 0; run < 12 && bad.empty(); ++run) {
+                const int T = run % 6 == 5 ? kWin : 2 + (int) (rnd() % (unsigned) (kWin - 1));
+                for (size_t i = 0; i < (size_t) kWin * (1024 + D) + 1024; ++i) h[i] = (float) (int) (rnd() % 2001u) / 250.0f - 4.0f;
+                for (int t = 1; t < T; ++t)   // (rows that share picks: another row's logits, some of them moved)
+                    if (rnd() % 3 != 0)
+                        for (int i = 0; i < n; ++i)
+                            if (rnd() % 64 != 0) h[(size_t) t * 1024 + i] = h[(size_t) (t - 1) * 1024 + i];
+                for (int i = 0; i < n; ++i) {
+                    const unsigned long long p = run % 6 == 4 || rnd() % 5 == 0 ? 0ull : 0x100000ull + (unsigned long long) i * 4096;
+                    std::memcpy(h.data() + ((float*) vram - in) + 2 * i, &p, 8);
+                }
+                bool ok = cudaMemcpy(in, h.data(), n_in * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                          cudaMemset(out, 0xA5, 2 * set) == cudaSuccess;
+                for (int b = 0; b < 2 && ok; ++b) {
+                    uint8_t* o = out + (size_t) b * set;
+                    RoutePair a;
+                    a.logits = in;
+                    a.bias = bias;
+                    a.n = n;
+                    a.k = k;
+                    a.route_scale = g.route_scale;
+                    a.vram = vram;
+                    a.x = x;
+                    a.dim = D;
+                    a.idx = (int*) (o + at[kIdx]);
+                    a.w = (float*) (o + at[kW]);
+                    a.plan_ptr = (unsigned long long*) (o + at[kPlan]);
+                    a.req = (Req*) (o + at[kReq]);
+                    a.seq = 77u + (unsigned) run;
+                    a.T = T;
+                    gf::MoeWin mw;
+                    mw.plan_ptr = a.plan_ptr;
+                    mw.T = T;
+                    mw.k = k;
+                    mw.grp_ptr = (unsigned long long*) (o + at[kPtr]);
+                    mw.grp_start = (int*) (o + at[kStart]);
+                    mw.grp_ent = (int*) (o + at[kGrp]);
+                    mw.n_groups = (int*) (o + at[kCount]);
+                    bool grouped = false;
+                    if (b == 1) {
+                        a.pub_cnt = d.pub_cnt;
+                        a.grp_ptr = mw.grp_ptr;
+                        a.grp_start = mw.grp_start;
+                        a.grp_ent = mw.grp_ent;
+                        a.n_groups = mw.n_groups;
+                    }
+                    route_pub_fold_set(b == 1 ? 2 : -1);
+                    ok = route_pair(a, d.st, &grouped) && grouped == (b == 1);
+                    if (b == 0) gf::moe_win_group(mw, d.st, true);
+                }
+                route_pub_fold_set(pub_fold);
+                unsigned left = 1;
+                ok = ok && cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(d.st) == cudaSuccess &&
+                     cudaMemcpy(back.data(), out, 2 * set, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                     cudaMemcpy(&left, d.pub_cnt, 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+                if (!ok) {
+                    (void) cudaGetLastError();
+                    bad = "a launch refused or a CUDA error";
+                } else if (left != 0) bad = "the arrival count is left at " + std::to_string(left);
+                else
+                    for (size_t o = 0; o < set && bad.empty(); ++o)
+                        if (back[o] != back[set + o]) {
+                            int r = kRegions - 1;
+                            while (r > 0 && at[r] > o) --r;
+                            bad = "window " + std::to_string(run) + " (" + std::to_string(T) + " rows): array " +
+                                  std::to_string(r) + ", byte " + std::to_string(o - at[r]);
+                        }
+            }
+            cudaFree(in);
+            cudaFree(out);
+            if (!bad.empty()) {
+                err = "CUDA" + std::to_string(d.id) + ": " + bad;
+                return false;
+            }
+        }
+        return true;
+    }
+
     // DS4_TP_CHECK=1 (DS4_TP_GGUF_UNEVEN, at load, before any request): for each expert format and each rotation of the
     // split layers (which member takes the odd block) - every one they have - one token through every member's parts
     // (tp_check_member: three experts the layer holds in VRAM, weights 0.5 / 0.3 / 0.2, and the shared expert), the
@@ -24000,8 +24321,34 @@ struct Model::Impl {
                             }
                         rx = x_unpack.data();
                     }
+                    // (TLLX_LIVE_lane_sum: not where the picks go up on their own, nor with FP16 parts)
+                    const bool own = lane_par && lane_par_layer(l);
+                    const bool c16 = combine_fp16.load(std::memory_order_relaxed) && !hon;
+                    const int sum_mode = own || c16 ? 0 : lane_sum.load(std::memory_order_relaxed);
+                    static thread_local LaneSum ls;
+                    if (sum_mode > 0) {
+                        ls.slots = nslots;
+                        ls.stream = sum_mode == 3;
+                        ls.done = false;
+                        ls.nt = 0;
+                        int at[kWin];   // token -> its place among the ones with a slot
+                        for (int t = 0; t < T; ++t) at[t] = -1;
+                        for (int sl = 0; sl < nslots; ++sl) {   // (slots ascending: serve_lane's own order)
+                            const int t = tok_of[sl];
+                            if (at[t] < 0) {
+                                at[t] = ls.nt;
+                                ls.part[ls.nt] = rp.part[t];
+                                ls.n[ls.nt++] = 0;
+                            }
+                            const int k = at[t];
+                            ls.sl[k][ls.n[k]] = sl;
+                            ls.w[k][ls.n[k]++] = wv[sl];
+                        }
+                        if (sum_mode >= 2) lane_sum_now() = &ls;
+                    }
                     if (store && store->covers(l.il)) cpu_experts_store(l, rx, ents, (size_t) kMaxDim, po);
                     else cpu_experts(l, rx, ents, (size_t) kMaxDim, po, sample);
+                    lane_sum_now() = nullptr;
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
                     more_ms += 0.02 * (std::max(0.05, std::min(0.6, (lt.c_ms - kCallMs) / (double) ents.size())) - more_ms);
@@ -24015,7 +24362,6 @@ struct Model::Impl {
                     // (DS4_LANE_PARITY: each slot's output as its pick's own part - the device sums it in the pick's
                     //  place, as it would have summed the expert from its VRAM; no weighted sum here.  A tensor-parallel
                     //  layer: a part a member, each member's own row of the picks)
-                    const bool own = lane_par && lane_par_layer(l);
                     if (own) {
                         const int nm = l.nm > 1 ? l.nm : 1;
                         for (int m = 0; m < nm; ++m) {
@@ -24029,8 +24375,11 @@ struct Model::Impl {
                             }
                         }
                     }
-                    const bool c16 = combine_fp16.load(std::memory_order_relaxed) && !hon;
-                    for (int t = 0; !own && t < T; ++t) {
+                    if (sum_mode > 0) {
+                        if (!ls.done) lane_sum_band(ls, 0, D);
+                        for (int sl = 0; sl < nslots; ++sl) rp.cpu[tok_of[sl]] = 1;
+                    }
+                    for (int t = 0; !own && sum_mode == 0 && t < T; ++t) {
                         int sls[kPicks];
                         int nsl = 0;
                         for (int sl = 0; sl < nslots; ++sl)
@@ -26007,6 +26356,13 @@ struct Model::Impl {
             }
         };
         int made = T;   // the drafts made (rows 0 .. made of the block)
+        // (TLLX_LIVE_eg_early=4) seq = [y, draft 1, ..]: the Engram rows of drafts a .. b, which the round will verify
+        const auto draft_ahead = [&](const int* seq, int a, int b) {
+            if (b < a || !eg_fly_on() || pos < 0 || pos > (int64_t) ctoks.size()) return;
+            std::vector<EgLook> toks;
+            for (int m = a; m <= b; ++m) toks.push_back(eg_look(ctoks, pos, seq, m));
+            eg_fly_issue(toks);
+        };
         auto mk_run_steps = [&](int a, int b, unsigned seq) {
             const int nm = (int) hg.size();
             for (int i = a; i < b; ++i) {
@@ -26077,6 +26433,7 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
             }
             int nc = 0, keep = 0;   // confidences made; drafts the cut keeps so far
+            int asked = 0;          // drafts whose Engram rows are asked for
             float cum = 1.0f;
             made = 0;
             for (int b : {0, 2, lim}) {
@@ -26105,6 +26462,10 @@ struct Model::Impl {
                 nc = c1;
                 if (open)
                     while (keep < nc && h_w[keep] >= conf_min && (cum *= h_w[keep]) >= cum_min) ++keep;
+                if (pos_off == 0 && std::min(keep, made) > asked) {
+                    draft_ahead(h_idx, asked + 1, std::min(keep, made));
+                    asked = std::min(keep, made);
+                }
                 if ((keep < nc && made >= min_n) || made >= lim) break;
                 // First block only. Reuse this stage's existing D2H copy and
                 // never skip an argmax needed to compare a lookup proposal.
@@ -26138,7 +26499,13 @@ struct Model::Impl {
         float cf[kWin];
         for (int i = 0; i <= T; ++i) tok[i] = h_idx[i];
         for (int i = 0; i < T; ++i) cf[i] = h_w[i];
-        if (eg_early >= 3 && pos_off == 0 && made > 0) eg_early_start_draft(tok, made);
+        if (eg_early == 3 && pos_off == 0 && made > 0) eg_early_start_draft(tok, made);
+        if (!lazy && pos_off == 0) {   // (TLLX_LIVE_eg_early=4; the lazy stages asked for theirs as they came)
+            int keep = 0;
+            float cum = 1.0f;
+            while (keep < made && (max_n <= 0 || keep < max_n) && cf[keep] >= conf_min && (cum *= cf[keep]) >= cum_min) ++keep;
+            draft_ahead(tok, 1, keep);
+        }
         if (dump_d != nullptr) {   // 'D', the block's position, y, T, then the drafts, their confidences, the hidden
             std::vector<float> xs((size_t) T * D);   // rows before the final norm; then each block's ring and stream
             CK(cudaMemcpy(xs.data(), hd.x, xs.size() * 4, cudaMemcpyDeviceToHost));
@@ -26554,6 +26921,13 @@ struct Model::Impl {
             }
             CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
+            if (eg_fly_on()) {
+                std::vector<EgLook> toks;
+                for (int c = 0; c < n; ++c)
+                    for (int m = 1; m <= full[c].count; ++m)
+                        toks.push_back(eg_look(sqs[(size_t) sv[c]].ctoks, sqs[(size_t) sv[c]].pos, h_idx + (size_t) c * W, m));
+                eg_fly_issue(toks);
+            }
             for (int c = 0; c < n; ++c) {
                 const int* ids = h_idx + (size_t) c * W + 1;
                 out[c].assign(ids, ids + full[c].count);
@@ -32184,7 +32558,8 @@ struct Model::Impl {
         const int64_t eg_w0 = eg_wait_ns.load();
         // (Wave 11A, Opus R7 #1.1) Issue non-blocking Engram layers (L14+) before any blocking eg_early_reap(0, true)
         // so L14 SSD reads overlap any L0 early-read wait (100% bit-exact).
-        for (int pass = 0; pass < 2; ++pass) {
+        if (eg_early >= 4) eg_fly_window(p0, T, nullptr);
+        for (int pass = eg_early >= 4 ? 2 : 0; pass < 2; ++pass) {
             for (int li = 0; li < pk.eg_layers; ++li) {
                 const bool block_reap = eg_early >= 2 && li == 0;
                 if ((pass == 0) == block_reap) continue;
@@ -35448,6 +35823,16 @@ struct Model::Impl {
             // (MAYA_MIXED_HELPER's lead: the request into this GPU's mirror, then copied out by DMA - a GPU's own
             //  stores into host memory crawl over a USB4 link)
             Req* const preq = rh_mir() && publish ? rh_dreq : reqs + slot;
+            // (TLLX_LIVE_pub_fold=2: route_pair groups the plan too, where moe_win_group would below on the plan as
+            //  routed: a window, a group's member - a lone GPU's stream lane adds picks to the plan first)
+            bool grouped = false;
+            const auto group_in = [&](RoutePair& r) {
+                if (pub_fold != 2 || T < 2 || nm < 2 || rh_mir()) return;
+                r.grp_ptr = d.grp_ptr;
+                r.grp_start = d.grp_start;
+                r.grp_ent = d.grp_ent;
+                r.n_groups = d.n_groups;
+            };
             RoutePair rp;
             if (nx1 != nullptr) {
                 rp.logits = d.glog;
@@ -35482,7 +35867,8 @@ struct Model::Impl {
                 const bool gv = gemv_f32_pair(l.gate_w, l.n_exp, d.glog, nx1->gate_w, nx1->n_exp, d.glog_a, d.x, D, s, T,
                                               1024, xe ? &preq->x[0][0] : nullptr, xe ? (size_t) kMaxDim : 0, &xc);
                 rp.x_sent = xc ? 1 : 0;
-                if (!gv || !route_pair(rp, s)) {
+                group_in(rp);
+                if (!gv || !route_pair(rp, s, &grouped)) {
                     err = "the fused router stage: a launch did not go in";
                     return false;
                 }
@@ -35518,7 +35904,8 @@ struct Model::Impl {
                 rps.T = T;
                 rps.x_sent = xc ? 1 : 0;
                 rps.pub_cnt = d.pub_cnt;
-                if (!route_pair(rps, s)) {
+                group_in(rps);
+                if (!route_pair(rps, s, &grouped)) {
                     err = "the fused solo router stage: a launch did not go in";
                     return false;
                 }
@@ -35615,8 +36002,8 @@ struct Model::Impl {
                     pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
                                            d.plan_ptr, T, LD.blocks, s);
                 }
-                gf::MoeWin mw;
-                {
+                if (!grouped) {
+                    gf::MoeWin mw;
                     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: mw carries the answer's ring slot - glmf's hook journals)
                     mw.plan_ptr = d.plan_ptr;
                     mw.T = T;
@@ -36225,7 +36612,8 @@ struct Model::Impl {
         const double te = now_ms();
         const int64_t eg_w0 = eg_wait_ns.load();
         // (Wave 11A, Opus R7 #1.1) Issue non-blocking Engram layers (L14+) before any blocking eg_early_reap(0, true).
-        for (int pass = 0; pass < 2; ++pass) {
+        if (eg_early >= 4) eg_fly_window(0, T, &wp);
+        for (int pass = eg_early >= 4 ? 2 : 0; pass < 2; ++pass) {
             for (int li = 0; li < pk.eg_layers; ++li) {
                 const bool block_reap = eg_early >= 2 && li == 0;
                 if ((pass == 0) == block_reap) continue;
@@ -36429,7 +36817,8 @@ struct Model::Impl {
         const double te = now_ms();
         const int64_t eg_w0 = eg_wait_ns.load();
         // (Wave 11A, Opus R7 #1.1) Issue non-blocking Engram layers (L14+) before any blocking eg_early_reap(0, true).
-        for (int pass = 0; pass < 2; ++pass) {
+        if (eg_early >= 4) eg_fly_window(0, T, &wp);
+        for (int pass = eg_early >= 4 ? 2 : 0; pass < 2; ++pass) {
             for (int li = 0; li < pk.eg_layers; ++li) {
                 const bool block_reap = eg_early >= 2 && li == 0;
                 if ((pass == 0) == block_reap) continue;

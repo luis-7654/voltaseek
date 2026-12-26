@@ -383,6 +383,10 @@ inline __half __float2half_rn(float f) { return __half(__half_raw{::cuda_cpu::f2
 inline __half __ushort_as_half(unsigned short b) { return __half(__half_raw{b}); }
 inline unsigned short __half_as_ushort(__half h) { return h.b; }
 inline __half2 __floats2half2_rn(float a, float b) { return {__float2half_rn(a), __float2half_rn(b)}; }
+inline __half2 __halves2half2(__half a, __half b) { return {a, b}; }
+inline __half2 __hmul2(__half2 a, __half2 b) {   // (a product of two halves is exact in FP32: rounded once)
+    return {__float2half_rn(__half2float(a.x) * __half2float(b.x)), __float2half_rn(__half2float(a.y) * __half2float(b.y))};
+}
 inline float2 __half22float2(__half2 h) { return {__half2float(h.x), __half2float(h.y)}; }
 
 // ---- FP8, E4M3 (cuda_fp8.h): 7 a NaN's mantissa, 448 the largest value, ties to even

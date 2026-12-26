@@ -7,6 +7,10 @@
 //           the ring, against kv_rows and the window buffer - one conversation, several, verify windows, a young ring
 //   ar2     TLLX_LIVE_ar2_one: both members' sums and fused hc_post against ar2_kernel's, on two OS threads; the two
 //           kernels in turns on the same words; small windows for 2^19 all-reduces, then a large one
+//   route   route_pair's launch with the publish and the plan's grouping folded in (TLLX_LIVE_pub_fold=1 / 2) against
+//           the launches they stand for: picks, weights, plan, the whole request, every group array
+//   v7      TLLX_LIVE_v7_h2: every pair of FP4 codes at every scale unpacked in FP16 against the FP32 path, then the
+//           prompt's tensor-core attention with it against without
 //   check   the checks the engine itself makes on its GPUs before it uses these kernels, their host parts included
 // ds4_kernels_cpu.inc: tools/ds4/cpu_test_parts.py's extract of ds4_kernels.cu
 #define DS4_CUDA_CPU 1
@@ -393,6 +397,125 @@ void test_check() {
     pass(g_ar2_one.load() == 0, "ar2_one_check left its switch on");
     std::printf("check: the engine's own checks pass\n");
 }
+void test_v7() {
+    long long pairs = 0;
+    const __half one = __float2half_rn(1024.0f);
+    for (unsigned sc = 0; sc < 256; ++sc) {
+        if ((sc & 0x7fu) == 0x7fu) continue;   // (a NaN: the packer saturates, none is written)
+        const float ks = e4m3_value((uint8_t) sc) * (16384.0f * kV7RowScale);
+        const __half k = __half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) sc, __NV_E4M3));
+        for (unsigned two = 0; two < 256; ++two, ++pairs) {
+            const __half2 a = __floats2half2_rn(e2m1_val14(two) * ks, e2m1_val14(two >> 4) * ks);
+            const __half2 b = v7_fp4_pair(two | (unsigned) (rng() << 8), __halves2half2(one, one), __halves2half2(k, k));
+            expect(std::memcmp(&a, &b, sizeof a) == 0, "v7: codes " + std::to_string(two) + " at scale " + std::to_string(sc));
+        }
+    }
+    const int d = 512, heads = 16, W = 128, stride = 512, rows = 900;
+    const size_t crow = kv_row_bytes(kKvFp4, d);
+    for (int run = 0; run < 4; ++run) {
+        const int T = 3, kcap = run == 0 ? 512 : 100 + 137 * run;
+        Buf<float> q = noise((size_t) T * heads * d, 1.0f), sink = noise(heads, 0.5f), w32 = noise((size_t) (W + T) * d, 3.0f);
+        Buf<uint16_t> win((size_t) (W + T) * d);
+        for (size_t i = 0; i < win.n; ++i) {
+            uint32_t u;
+            std::memcpy(&u, &w32[i], 4);
+            win[i] = (uint16_t) (u >> 16);
+        }
+        Buf<uint8_t> ckv((size_t) rows * crow);
+        for (size_t i = 0; i < ckv.n; ++i) {
+            ckv[i] = (uint8_t) rng();
+            if (i % crow >= 256) ckv[i] = (uint8_t) (rng() % 0x60u);   // (scales of any size, some subnormal)
+        }
+        Buf<int> sel((size_t) T * stride);
+        for (size_t i = 0; i < sel.n; ++i) sel[i] = (int) (rng() % (unsigned) rows);
+        AttnRows ar{};
+        ar.gen = 1, ar.win = W, ar.R = 4, ar.kcap = kcap, ar.p0 = run == 3 ? 900 : 5000;
+        std::vector<Buf<float>> out;
+        for (int b = 0; b < 2; ++b) {
+            out.emplace_back((size_t) T * heads * d);
+            const dim3 grid(1, T);
+            const auto go = [&](auto kern) {
+                pdl_launch(kern, grid, dim3(kV7Threads), kV7Smem, 0, q.p(), win.p(), (const uint8_t*) ckv.p(), sel.p(), stride,
+                           ar, sink.p(), heads, 0.044194173f, out.back().p());
+            };
+            if (b == 0) go(sparse_attn_v7_kernel<true, true>);
+            else go(sparse_attn_v7_kernel<true, true, true>);
+        }
+        bool finite = true, some = false;
+        for (size_t i = 0; i < out[0].n; ++i) finite = finite && std::isfinite(out[0][i]), some = some || out[0][i] != 0.0f;
+        expect(finite && some, "v7: finite, not all zero (run " + std::to_string(run) + ")");
+        expect(same(out[0], out[1]), "v7: the attention's bits (run " + std::to_string(run) + ")");
+    }
+    std::printf("v7: %lld pairs of codes, 4 chunks\n", pairs);
+}
+// moe_win_group_kernel's groups (glm_fast.cu), on the host: by expert in order of first appearance, members in entry order
+void groups_of(const unsigned long long* plan, int T, int k, unsigned long long* gp, int* gs, int* ge, int* ng) {
+    std::vector<std::vector<int>> mem;
+    *ng = 0;
+    for (int e = 0; e < T * kPicks; ++e) {
+        if (e % kPicks >= k || plan[e] == 0ull) continue;
+        int g = 0;
+        while (g < *ng && gp[g] != plan[e]) ++g;
+        if (g == *ng) gp[(*ng)++] = plan[e], mem.emplace_back();
+        mem[(size_t) g].push_back(e);
+    }
+    int at = 0;
+    for (int g = 0; g < *ng; ++g) {
+        gs[g] = at;
+        for (int e : mem[(size_t) g]) ge[at++] = e;
+    }
+    gs[*ng] = at;
+}
+void test_route() {
+    const int n = 256, D = 1024;
+    struct Out {
+        int idx[kWin * kPicks];
+        float w[kWin * kPicks];
+        unsigned long long plan[kWin * kPicks], gp[kWin * kPicks];
+        int gs[kWin * kPicks + 1], ge[kWin * kPicks], ng;
+        Req req;
+    };
+    int most = 0, shared = 0;
+    for (int run = 0; run < 60; ++run) {
+        const int T = run % 10 == 9 ? kWin : 1 + (int) (rng() % (unsigned) kWin), k = run % 7 == 6 ? 8 : 6;
+        const bool pair = run % 3 == 0, warp = run % 2 == 0;
+        Buf<float> lg = noise((size_t) kWin * 1024, 2.0f), la = noise((size_t) kWin * 1024, 2.0f), x = noise((size_t) kWin * D, 1.0f);
+        Buf<float> bias = noise(1024, 0.02f);
+        for (int t = 1; t < T; ++t)   // (rows that share picks)
+            if (rng() % 3 != 0)
+                for (int i = 0; i < n; ++i)
+                    if (rng() % 64 != 0) lg[(size_t) t * 1024 + i] = lg[(size_t) (t - 1) * 1024 + i];
+        std::vector<unsigned long long> vram((size_t) n);
+        for (int i = 0; i < n; ++i) vram[(size_t) i] = run % 12 == 11 || rng() % 5 == 0 ? 0ull : 0x100000ull + (unsigned long long) i * 4096;
+        std::vector<Out> o(3);
+        std::memset(o.data(), 0xA5, sizeof(Out) * 3);
+        unsigned cnt = 0;
+        for (int b = 0; b < 3; ++b) {
+            RoutePair a;
+            a.logits = lg.p(), a.bias = bias.p(), a.n = n, a.k = k, a.route_scale = 1.5f, a.vram = vram.data();
+            a.x = x.p(), a.dim = D, a.idx = o[b].idx, a.w = o[b].w, a.plan_ptr = o[b].plan, a.req = &o[b].req;
+            a.seq = 900u + (unsigned) run, a.T = T, a.warp_topk = warp, a.na0 = pair ? 6 : 0;
+            if (pair) a.a_logits = la.p(), a.a_bias = bias.p(), a.a_n = n, a.m = 6;
+            const dim3 grid(pair ? 2 : 1, T);
+            if (b > 0) a.pub_cnt = &cnt;
+            if (b == 2) a.grp_ptr = o[b].gp, a.grp_start = o[b].gs, a.grp_ent = o[b].ge, a.n_groups = &o[b].ng;
+            if (b == 2) raw_launch(route_pair_group_kernel, grid, dim3(512), 0, 0, a);
+            else raw_launch(route_pair_kernel, grid, dim3(512), 0, 0, a);
+            if (b == 0) raw_launch(publish_kernel, dim3(1), dim3(1), 0, 0, a.req, T, a.seq, a.na0, 0, (Resp*) nullptr, (int*) nullptr,
+                                   (const unsigned*) nullptr, 0);
+            if (b < 2) groups_of(o[b].plan, T, k, o[b].gp, o[b].gs, o[b].ge, &o[b].ng);
+            expect(cnt == 0, "route: the arrival count back at zero");
+            expect(o[b].req.seq == a.seq && o[b].req.T == T, "route: the request published");
+        }
+        const std::string at = " (run " + std::to_string(run) + ", " + std::to_string(T) + " rows)";
+        expect(std::memcmp(&o[0], &o[1], sizeof(Out)) == 0, "route: the publish folded in" + at);
+        expect(std::memcmp(&o[0], &o[2], sizeof(Out)) == 0, "route: the publish and the groups folded in" + at);
+        most = std::max(most, o[0].ng);
+        shared += o[0].gs[o[0].ng] - o[0].ng;
+    }
+    expect(most > 40 && shared > 100, "route: windows with many groups and shared experts");
+    std::printf("route: 60 windows, up to %d groups, %d shared entries\n", most, shared);
+}
 }  // namespace
 }  // namespace maya::ds4
 
@@ -409,6 +532,8 @@ int main(int argc, char** argv) {
         if (want("comp")) test_comp();
         if (want("ring")) test_ring();
         if (want("ar2")) test_ar2();
+        if (want("route")) test_route();
+        if (want("v7")) test_v7();
         if (want("check")) test_check();
     }
     if (g_fail) return std::printf("%d failures\n", g_fail), 1;

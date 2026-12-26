@@ -1554,6 +1554,7 @@ __device__ __forceinline__ float gate_row(const TW* __restrict__ w, const float4
     }
     return warp_sum(acc);
 }
+// [cpu-test: x-half
 __device__ __forceinline__ uint2 x_to_h4(float4 v) {
     constexpr float m = 65504.0f;
     const __half2 lo = __floats2half2_rn(fminf(fmaxf(v.x, -m), m), fminf(fmaxf(v.y, -m), m));
@@ -1563,6 +1564,7 @@ __device__ __forceinline__ uint2 x_to_h4(float4 v) {
     u.y = *reinterpret_cast<const unsigned*>(&hi);
     return u;
 }
+// cpu-test]
 __device__ __forceinline__ void x_copy_block(const float* __restrict__ x, int k, int t, float* xdst, size_t xpitch,
                                              int chunk, int x_fp16 = 0) {
     const int i = chunk * kThreads + (int) threadIdx.x;
@@ -5496,6 +5498,7 @@ __global__ void combine_kernel(const float* __restrict__ ed, const float* __rest
     out[(size_t) t * dim + e] = a;
 }
 
+// [cpu-test: route-keep
 // MAYA_DS4_RESIDENT_SKIP_W / _TOPK (CHANGES THE ANSWERS - Turbo; 0 = off): which of a token's k routed experts the
 // decode keeps, wherever they live (VRAM too).  Rank = the weight order (sc, ties by pick order).  Dropped: a pick whose
 // share of the route's weights is below rs_w, or whose rank is >= rs_k (rs_k > 0); the top-1 is always kept.  The kept
@@ -5520,6 +5523,7 @@ __device__ __forceinline__ unsigned route_keep(const float* sc, const int* pick,
     s_keep = sk;
     return m;
 }
+// cpu-test]
 
 // DS4_ROUTE_PRIOR (CHANGES THE ANSWERS; 0 = off, the kernel as it was): an expert vram[] holds (this GPU's VRAM table,
 // the one plan_ptr is made from) gains `prior` on the biased score its pick is taken from - sqrt(softplus(logit)) +
@@ -5665,6 +5669,7 @@ __global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restric
 // (ahead[0][off ..)): disjoint writes, read the same way; publish_kernel follows in a launch of its own, as
 // route_publish launches it.  (=2, a window's T rows: the pair a row, t = blockIdx.y, both logits rows 1024 apart as
 // the old kernels read them.)  The old kernels stay as they are: route_fuse_check (ds4_model.cu) compares the two
+// [cpu-test: route-pair
 // (DS4_PUB_FOLD) a route_pair block's end: every thread's stores ordered system-wide, then the block counts itself; the
 // launch's last block (2 T of them) publishes as publish_kernel does - na, T, a system fence, then seq - and zeroes the
 // count for the next launch
@@ -5684,7 +5689,82 @@ __device__ __forceinline__ void route_pair_arrive(const RoutePair& a) {
     *(volatile unsigned*) &a.req->seq = a.seq;
     *(volatile unsigned*) a.pub_cnt = 0u;
 }
-__global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
+// (Wave 12, TLLX_LIVE_pub_fold=2) ... and that last block then groups the window's plan by expert, as the launch after
+// it would (glm_fast.cu's moe_win_group_par_kernel, a thread an entry: the same groups in the same order, the same
+// members in entry order), so moe_win_group's launch goes too.  The request is published before: the lane never waits
+// for the grouping.  Every row's plan was stored before its block counted itself, behind a system fence, and is read
+// here behind the count and a fence - past the L1, which may hold nothing of it anyway (no block reads the plan)
+constexpr int kRouteEnt = kWin * kPicks;
+__device__ __forceinline__ void route_pair_arrive_group(const RoutePair& a) {
+    __shared__ int last;
+    __shared__ unsigned long long sp[kRouteEnt];
+    __shared__ int first[kRouteEnt];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned total = gridDim.x * gridDim.y;
+        last = atomicAdd(a.pub_cnt, 1u) == total - 1u ? 1 : 0;
+        if (last) {
+            __threadfence_system();
+            a.req->na[0] = a.na0;
+            a.req->na[1] = a.na1;
+            a.req->x_fmt = a.x_fp16;
+            a.req->T = a.T;
+            __threadfence_system();
+            *(volatile unsigned*) &a.req->seq = a.seq;
+            *(volatile unsigned*) a.pub_cnt = 0u;
+        }
+    }
+    __syncthreads();
+    if (!last) return;
+    const int e = threadIdx.x, ne = a.T * kPicks;
+    const bool in = e < ne;
+    unsigned long long p = 0ull;
+    if (in) {
+        if (e % kPicks < a.k) p = ((const volatile unsigned long long*) a.plan_ptr)[e];
+        sp[e] = p;
+    }
+    __syncthreads();
+    int f = -1;   // the entry's group: its plan's first entry
+    if (in) {
+        if (p != 0ull) {
+            f = e;
+            for (int j = 0; j < e; ++j)
+                if (sp[j] == p) {
+                    f = j;
+                    break;
+                }
+        }
+        first[e] = f;
+    }
+    __syncthreads();
+    if (f >= 0) {
+        int start = 0, pos = 0, g = 0;   // the entries of the groups before this one, its members before e, its number
+        for (int j = 0; j < ne; ++j) start += first[j] >= 0 && first[j] < f;
+        for (int j = 0; j < e; ++j) pos += first[j] == f, g += first[j] == j;
+        a.grp_ent[start + pos] = e;
+        if (f == e) {
+            a.grp_ptr[g] = p;
+            a.grp_start[g] = start;
+        }
+    }
+    if (e == 0) {
+        int ng = 0, tot = 0;
+        for (int j = 0; j < ne; ++j) {
+            ng += first[j] == j;
+            tot += first[j] >= 0;
+        }
+        a.grp_start[ng] = tot;
+        *a.n_groups = ng;
+    }
+}
+template <bool GRP>
+__device__ __forceinline__ void route_pair_end(const RoutePair& a) {
+    if constexpr (GRP) route_pair_arrive_group(a);
+    else route_pair_arrive(a);
+}
+template <bool GRP>
+__device__ __forceinline__ void route_pair_body(const RoutePair& a) {
     if (blockIdx.x == 0) {
         __shared__ float sc[1024], bs[1024];
         __shared__ float bv[32];
@@ -5786,7 +5866,7 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
                 for (int i = threadIdx.x; i < a.dim; i += blockDim.x) a.req->x[t][i] = a.x[(size_t) t * a.dim + i];
             }
         }
-        route_pair_arrive(a);
+        route_pair_end<GRP>(a);
         return;
     }
     __shared__ float bs[1024];
@@ -5821,7 +5901,7 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
                 }
                 __syncwarp();
             }
-        route_pair_arrive(a);
+        route_pair_end<GRP>(a);
         return;
     }
     for (int r = 0; r < m; ++r) {
@@ -5846,8 +5926,10 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
         }
         __syncthreads();
     }
-    route_pair_arrive(a);
+    route_pair_end<GRP>(a);
 }
+__global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) { route_pair_body<false>(a); }
+__global__ void __launch_bounds__(512) route_pair_group_kernel(const RoutePair a) { route_pair_body<true>(a); }
 
 __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, Resp* resp, int* cpu_any,
                                const unsigned* host_done, int x_fmt = 0) {
@@ -5868,6 +5950,7 @@ __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, 
     __threadfence_system();
     *(volatile unsigned*) &resp->seq = seq;
 }
+// cpu-test]
 
 __global__ void wait_seq_kernel(const unsigned* seq_ptr, unsigned seq) {
     pdl_wait();
@@ -7028,10 +7111,12 @@ void set_resident_skip(float w, int k) {
 namespace {
 std::atomic<bool> g_route_vec{false};
 std::atomic<bool> g_route_pub_fp16{false};
+std::atomic<int> g_route_pub_fold{0};   // (Wave 12, TLLX_LIVE_pub_fold)
 }  // namespace
 
 void route_vec_set(bool on) { g_route_vec.store(on, std::memory_order_relaxed); }
 void route_pub_fp16_set(bool on) { g_route_pub_fp16.store(on, std::memory_order_relaxed); }
+void route_pub_fold_set(int mode) { g_route_pub_fold.store(mode, std::memory_order_relaxed); }
 
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
@@ -7053,7 +7138,8 @@ void route_ahead(const float* logits, const float* bias, int n, int m, int T, Re
     if (req != nullptr && m > 0 && T > 0 && n <= 1024 && off + m <= kAhead)
         pdl_launch(route_ahead_kernel, T, 512, 0, s, logits, bias, n, m, req, off);
 }
-bool route_pair(const RoutePair& a, cudaStream_t s) {
+bool route_pair(const RoutePair& a, cudaStream_t s, bool* grouped) {
+    if (grouped != nullptr) *grouped = false;
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the mailbox's ring slot and the request's sequence, both inside)
     const bool single = a.a_logits == nullptr;
     if (a.req == nullptr || a.n < 1 || a.n > 1024 || a.k < 1 || a.k > kPicks ||
@@ -7074,9 +7160,17 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
         const char* e = std::getenv("DS4_PUB_FOLD");
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
     }();
-    if (!pub_env) b.pub_cnt = nullptr;
-    raw_launch(route_pair_kernel, dim3(single ? 1u : 2u, (unsigned) b.T), 512, 0, s, b);
+    // (TLLX_LIVE_pub_fold: -1 off, 0 the environment's, 1 on, 2 on with the grouping; a graph keeps the launches it was
+    //  captured with, so the environment's there)
+    const int fold = graphs::t_mode == graphs::Mode::kEager ? g_route_pub_fold.load(std::memory_order_relaxed) : 0;
+    if (fold < 0 || (fold == 0 && !pub_env)) b.pub_cnt = nullptr;
+    const bool grp = fold == 2 && grouped != nullptr && b.pub_cnt != nullptr && b.grp_ptr != nullptr &&
+                     b.grp_start != nullptr && b.grp_ent != nullptr && b.n_groups != nullptr;
+    const dim3 grid(single ? 1u : 2u, (unsigned) b.T);
+    if (grp) raw_launch(route_pair_group_kernel, grid, 512, 0, s, b);
+    else raw_launch(route_pair_kernel, grid, 512, 0, s, b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
+    if (grp) *grouped = true;
     if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
     raw_launch(publish_kernel, 1, 1, 0, s, a.req, a.T, a.seq, a.na0, a.na1, (Resp*) nullptr, (int*) nullptr,
                (const unsigned*) nullptr, b.x_fp16);
@@ -7935,6 +8029,7 @@ static int sm_count() {
 // probabilities times 2^14; the query and the probabilities as FP16 high + low parts (22 bits each, against the FP32 of
 // the packed kernel and the BF16 high + low of the Ampere one), the rows exact (BF16 / FP4 x E4M3 values: within FP16's
 // 11 bits).  The packed kernel's FP32 per row; here the tensor cores' sums.
+// [cpu-test: v7
 constexpr int kV7Threads = 512;   // 16 warps: one block fills a V100's shared memory, so the warps come from the block
 constexpr int kV7Max = 640, kV7LdQ = 520, kV7LdK = 40, kV7LdS = kV7Max + 8, kV7Rows1 = 256, kV7RowsV = 32;
 constexpr float kV7RowScale = 0.0625f, kV7PScale = 16384.0f;
@@ -7948,7 +8043,22 @@ static_assert(kV7Smem <= 96 * 1024, "a V100's shared memory");
 // (DS4_V7_WSYNC, live: WS - phase 1's steps synchronised by each warp alone. A warp writes and reads only its own 16 key
 //  rows of Ks there, so the two block barriers a step become warp barriers; Q is shared, so one block barrier before
 //  the steps. The same loads, MMAs and stores in the same order: the same bits)
-template <bool WS, bool kSinglePass = false>
+// (Wave 12, TLLX_LIVE_v7_h2 - kH2: a compressed row's values unpacked two at a time in FP16.  CI's sm_70 code took 143
+//  instructions a 16 values, 16 of them F2F.F16.F32 conversions, and phase 1 is bound by issue - about 370 a step and
+//  warp, 16 warps on 4 schedulers.  A code's sign and three magnitude bits at FP16's bits 15 and 11 .. 9 are v 2^-14
+//  (e2m1_val14's bits: FP16's subnormals and exponent rule are E2M1's), so v k 2^-4 = (v 2^-14 x 2^10) x k: v 2^-4 has two
+//  significant bits and lies in {0} or 2^-5 .. 6/16, its product with a scale k (4 bits, 2^-9 .. 448) has six and lies in
+//  2^-14 .. 168 - normal FP16 values both, so neither HMUL2 rounds: the FP32 path's bits.  No register more is kept)
+__device__ __forceinline__ __half2 v7_fp4_pair(uint32_t two, __half2 up, __half2 k) {   // codes 0 and 1 of `two`
+    union {
+        uint32_t u;
+        __half2 h;
+    } c;
+    c.u = (two & 0xfu) | ((two << 12) & 0xf0000u);   // (each masked alone: the codes past these two are in `two` too)
+    c.u = ((c.u << 9) & 0x0e000e00u) | ((c.u << 12) & 0x80008000u);
+    return __hmul2(__hmul2(c.h, up), k);
+}
+template <bool WS, bool kSinglePass = false, bool kH2 = false>
 __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const float* __restrict__ q,
                                                                        const uint16_t* __restrict__ win,
                                                                        const uint8_t* __restrict__ ckv,
@@ -7960,7 +8070,11 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
 #if !defined(MAYA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
     namespace wm = nvcuda::wmma;
     constexpr int d = 512, NW = kV7Threads / 32;
+#if defined(DS4_CUDA_CPU)   // (tests/cuda_cpu: a launch's dynamic shared memory)
+    unsigned char* const v7_smem = cuda_cpu::smem();
+#else
     extern __shared__ __align__(32) unsigned char v7_smem[];
+#endif
     __half* Qh = (__half*) v7_smem;
     __half* Ql = Qh + 16 * kV7LdQ;
     __half* Vs = (__half*) v7_smem;                        // (phase 3: region A)
@@ -8049,6 +8163,19 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
                 for (int i = 0; i < 4; ++i)
                     u.h[i] = __floats2half2_rn(bf16f(bv[g + 2 * i]) * kV7RowScale, bf16f(bv[g + 2 * i + 1]) * kV7RowScale);
                 *(uint4*) (dst + g) = u.v;
+            }
+        } else if (kH2 && r.kind == 2) {
+            const __half up1 = __float2half_rn(1024.0f);
+            const __half ka = __half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (r.sc & 0xffu), __NV_E4M3)),
+                         kb = N == 32 ? __half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (r.sc >> 8), __NV_E4M3)) : ka;
+            const __half2 up = __halves2half2(up1, up1), k0 = __halves2half2(ka, ka), k1 = __halves2half2(kb, kb);
+            const uint32_t wv[4] = {r.a[0].x, r.a[0].y, r.a[0].z, r.a[0].w};
+#pragma unroll
+            for (int g = 0; g < N / 8; ++g) {   // (a word: 8 codes, 8 values)
+                H8 u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) u.h[i] = v7_fp4_pair(wv[g] >> (8 * i), up, g < 2 ? k0 : k1);
+                *(uint4*) (dst + 8 * g) = u.v;
             }
         } else if (r.kind == 2) {   // (unpack32's values: exact in BF16 and in FP16)
             const float k0 = e4m3_value((uint8_t) (r.sc & 0xffu)) * (16384.0f * kV7RowScale),
@@ -8199,6 +8326,9 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
     __trap();
 #endif
 }
+// cpu-test]
+static std::atomic<bool> g_v7_h2{false};
+void set_v7_h2(bool on) { g_v7_h2.store(on, std::memory_order_relaxed); }
 static std::atomic<bool> g_v7_wsync{false};
 void set_v7_wsync(bool on) { g_v7_wsync.store(on, std::memory_order_relaxed); }
 static std::atomic<bool> g_pp_sparse_fp16{false};
@@ -8219,7 +8349,9 @@ static bool attn_v7_now() {
                     cudaFuncSetAttribute(sparse_attn_v7_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          (int) kV7Smem) == cudaSuccess &&
                     cudaFuncSetAttribute(sparse_attn_v7_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         (int) kV7Smem) == cudaSuccess
+                                         (int) kV7Smem) == cudaSuccess &&
+                    cudaFuncSetAttribute(sparse_attn_v7_kernel<true, true, true>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV7Smem) == cudaSuccess
                 ? 2 : 1;
         cudaGetLastError();
         if (v == 2) std::fprintf(stderr, "ds4: CUDA%d prompt attention on the tensor cores (sm_%d%d, FP16)\n", dev, p.major, p.minor);
@@ -8538,7 +8670,10 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 #if !defined(MAYA_USE_HIP)
         if (a.gen && a.kcap + a.win <= kV7Max && heads % 8 == 0 && attn_v7_now()) {
             const dim3 v7grid((heads + 15) / 16, T);
-            if (g_pp_sparse_fp16.load(std::memory_order_relaxed))
+            if (g_pp_sparse_fp16.load(std::memory_order_relaxed) && g_v7_h2.load(std::memory_order_relaxed))
+                pdl_launch(sparse_attn_v7_kernel<true, true, true>, v7grid, kV7Threads, kV7Smem, s, q, win,
+                           (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
+            else if (g_pp_sparse_fp16.load(std::memory_order_relaxed))
                 pdl_launch(sparse_attn_v7_kernel<true, true>, v7grid, kV7Threads, kV7Smem, s, q, win,
                            (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
             else if (g_v7_wsync.load(std::memory_order_relaxed))

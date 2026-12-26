@@ -37,6 +37,12 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
                     float* const* ff, int r0, int r1, float limit);
 /// out[t][r] = down_r . hq[t] for rows [r0, r1).
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1);
+/// The CPU lane's weighted sum of a token's picks (serve_lane): out[e] = w[0] y[0][e] + w[1] y[1][e] + ... for e in
+/// [e0, e1), n >= 1 picks - from 0.0f, in the picks' order, every product and every sum rounded on its own: the bits of
+/// the plain FP32 loop.  AVX2 where the CPU has it, whatever flags the caller's file was built with (nvcc hands a .cu
+/// file's host code no -march: a loop there is SSE2 at best).  stream: `out` written past the caches; the
+/// lines the range covers in part, at its two ends, through them), in order before the return.
+void lane_sum_rows(float* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream);
 /// One matrix's rows alone (maya-mm3: MiniMax's gate and up, of different types or not, then its own swigluoai):
 /// out[t][r] = row_r . act[t] for rows [r0, r1) of a matrix of `type` with k inputs (rb bytes a row), act[t]
 /// iq_cpu_quant(iq_cpu_act_type(type), ...)'s - the arithmetic of iq_cpu_down's rows (ggml-cpu's dot, or the own rows
