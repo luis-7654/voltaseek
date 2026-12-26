@@ -1,0 +1,2 @@
+// Wave 15, the time to the first token.
+// W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with ttft_, 0 is off and the default

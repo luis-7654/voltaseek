@@ -1,0 +1,2 @@
+// Wave 15, the prompt's all-reduce through the copy engines.
+// W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with ar2dup_, 0 is off and the default

@@ -29,6 +29,7 @@
 #include "ds4_step_trace.cuh"
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #if !defined(MAYA_USE_HIP)
+#include "ds4_w15.hpp"      // (Wave 15's switches, w15/*.def)
 #include "ds4_plugin.hpp"   // (TLLX_LIVE_plugin: runtime kernel plugins, live_tune_reload)
 #endif
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
@@ -3298,6 +3299,7 @@ struct Model::Impl {
         ar2_one = one;
         ar2_one_set(one);
     }
+#include "w15/members.inc"
     void live_tune_reload() {
         const char* path = ds4_env("DS4_LIVE_TUNE");
         if (path == nullptr || path[0] == '\0') return;
@@ -3306,6 +3308,7 @@ struct Model::Impl {
         const int64_t mt = (int64_t) fst.st_mtime * 1000000000LL + (int64_t) fst.st_mtim.tv_nsec;
         const int64_t sz = (int64_t) fst.st_size;
         if (mt == live_tune_mtime && sz == live_tune_size) return;
+        w15::Set w15_new;
         FILE* f = std::fopen(path, "r");
         if (f == nullptr) return;
         live_tune_mtime = mt;
@@ -3621,6 +3624,7 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_iq_lean") == 0) iq_lean_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_pp_dec") == 0) pp_dec_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_pp_lane_sum") == 0) pp_lane_sum_new = std::atoi(v) != 0;
+            else if (w15::parse(k, v, w15_new)) {}
             else if (std::strcmp(k, "TLLX_LIVE_combine_fp16") == 0) combine_fp16_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_v7_h2") == 0) v7_h2_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_pub_fold") == 0) pub_fold_new = std::max(-1, std::min(2, std::atoi(v)));
@@ -4244,6 +4248,7 @@ struct Model::Impl {
         n8_hc = hc_new;
         n8_pair = pair_new;
         n8_sign = sign_new;
+        w15_apply(w15_new);
         ++live_tune_gen;
         due_reset_gen.fetch_add(1, std::memory_order_release);
         std::fprintf(stderr, "ds4: live_tune #%u: prior=%g ram_skip=%g keep_min=%d topp=%g from=%d to=%d res_k=%d res_w=%g fly=%d conf=%g"

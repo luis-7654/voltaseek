@@ -1,0 +1,2 @@
+// Wave 15, the room cache, the session swaps and the scratch's sizes.
+// W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with vram_, 0 is off and the default

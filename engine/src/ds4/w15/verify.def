@@ -1,0 +1,2 @@
+// Wave 15, verify lengths, copied suffixes, the sampler and the head.
+// W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with verify_, 0 is off and the default
