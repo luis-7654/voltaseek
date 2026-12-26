@@ -17195,6 +17195,10 @@ struct Model::Impl {
             eg_rows_n += b.lookups;
             eg_hits_n += hits + (int64_t) b.dups.size();
             eg_reads_n += (int64_t) b.reads.size();
+            if (b.time_wait) {
+                st.eg_shares += (int64_t) b.shared.size();
+                for (const auto& h : b.shared) st.eg_row_shares += h.src->by_row;
+            }
         }
         if (submit) eg_io.submit(b, window && li > 0 ? kEgNext : kEgNow);
     }
@@ -17404,6 +17408,7 @@ struct Model::Impl {
     void eg_fly_issue(const std::vector<EgLook>& toks) {
         if (toks.empty() || !eg_fly_on()) return;
         const bool by_row = w15::get(w15::engram_row);
+        const bool measure = w15::get(w15::engram_wait);
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
         for (int li = 0; li < pk.eg_layers; ++li) {
             if (li < (int) g.eg_layers.size() && away(g.eg_layers[(size_t) li])) continue;
@@ -17461,6 +17466,7 @@ struct Model::Impl {
             }
             if (f->b.reads.empty()) continue;
             f->b.lookups = (int64_t) f->b.reads.size();
+            if (measure) st.eg_flight_reads += f->b.lookups;
             eg_fly.enter(*f, (size_t) (hd + hd / 32), (size_t) hd);
             eg_io.submit(f->b, li > 0 ? kEgNext : kEgNow, by_row);
         }
@@ -26984,6 +26990,7 @@ struct Model::Impl {
             if (first_read.ready) {
                 // All remaining steps are queued. Only the first column and the original y are needed here.
                 CK(cudaEventSynchronize(first_read.ready));
+                ++st.eg_first_groups;
                 std::vector<EgLook> toks;
                 for (int c = 0; c < n; ++c) {
                     const auto& q = sqs[(size_t) sv[c]];
@@ -26994,7 +27001,10 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             // The verification window will issue exactly the retained prefix.
-            if (eg_fly_on() && !(full_conf && w15::get(w15::engram_cut))) {
+            const bool read_ahead = eg_fly_on();
+            if (read_ahead && full_conf && w15::get(w15::engram_cut)) {
+                ++st.eg_cut_groups;
+            } else if (read_ahead) {
                 std::vector<EgLook> toks;
                 for (int c = 0; c < n; ++c)
                     for (int m = 1; m <= full[c].count; ++m)

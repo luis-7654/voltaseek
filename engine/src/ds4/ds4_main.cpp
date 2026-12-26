@@ -3448,6 +3448,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                              (se.engram_ms - a.sd.engram_ms) / rounds, (se.eg_io_ms - a.sd.eg_io_ms) / rounds,
                              (double) (se.eg_rows - a.sd.eg_rows) / rounds, (double) (se.eg_reads - a.sd.eg_reads) / rounds,
                              acts.size());
+                if (maya::ds4::w15::get(maya::ds4::w15::engram_wait))
+                    std::fprintf(stderr, "maya ds4 serve: eng_wait rid=%lld flight_reads=%.1f shared=%.1f "
+                                         "row_shared=%.1f (per round) cut_groups=%lld first_groups=%lld\n",
+                                 a.r.rid, (double) (se.eg_flight_reads - a.sd.eg_flight_reads) / rounds,
+                                 (double) (se.eg_shares - a.sd.eg_shares) / rounds,
+                                 (double) (se.eg_row_shares - a.sd.eg_row_shares) / rounds,
+                                 (long long) (se.eg_cut_groups - a.sd.eg_cut_groups),
+                                 (long long) (se.eg_first_groups - a.sd.eg_first_groups));
             }
             a.feedback.report(a.r.rid);
             release(a);
