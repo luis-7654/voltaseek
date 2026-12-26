@@ -251,3 +251,13 @@ bool vram_eg_alloc(std::string& err) {
                  vram_eg_width(), int(vram_sharded));
     return true;
 }
+
+// Both kinds of expert workspace are dead at the end of their call on d.st.
+// Keep the bounds, w16 and row buffers beyond them intact.
+const int vram_arena = [] {
+    const char* v = ds4_env("DS4_VRAM_ARENA");
+    return v ? std::clamp(std::atoi(v), 0, 3) : 0;
+}();
+static size_t vram_arena_bytes(const Chunk& c) {
+    return c.own && c.bounds ? (size_t) ((uint8_t*) c.bounds - c.own) : 0;
+}

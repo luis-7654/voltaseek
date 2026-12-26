@@ -900,6 +900,7 @@ struct XwView {
 };
 struct Chunk {
     XwView xw;
+    bool fat_said = false;
     std::vector<FlUnit> fl_units;
     size_t fl_u = 0;
     int C = 0, A = 0, AI = 0;
@@ -9601,21 +9602,28 @@ struct Model::Impl {
         const int di = (int) (&d - devs.data());   // (c.dev: the flow's chunks only)
         for (const Layer& l0 : L)
             for (int m = 0; m < l0.nm; ++m)
-                if (member(l0, m).dev == di) FF = std::max(FF, member(l0, m).ffn);
+                if (member(l0, m).dev == di && (!(vram_arena & 1) || !l0.mtp)) FF = std::max(FF, member(l0, m).ffn);
         static const int R = std::getenv("DS4_FAT_PIECE") ? std::max(64, std::atoi(std::getenv("DS4_FAT_PIECE"))) : 1024;
-        if (c.xw.piece) {
+        if (c.xw.piece || (vram_arena & 1)) {
             // No lazy VRAM growth on an XW first prompt. The fixed attention slabs preceding
             // bounds are idle during run_set, ordered on d.st. Never overlap the sort's bounds.
             const size_t weights = align256((size_t) 2 * FF * D * 2);
             const size_t inputs = align256((size_t) R * D * 2);
             const size_t outputs = align256((size_t) R * 2 * FF * 4);
-            if (weights + inputs + outputs > (size_t) ((uint8_t*) c.bounds - c.own)) return false;
-            c.fat_w = (uint16_t*) c.own;
-            c.fat_x = (uint16_t*) (c.own + weights);
-            c.fat_gu = (float*) (c.own + weights + inputs);
-            c.fat_r = R;
-            c.fat_ff = FF;
-            return true;
+            if (weights + inputs + outputs <= vram_arena_bytes(c)) {
+                if ((vram_arena & 1) && !c.fat_said) {
+                    c.fat_said = true;
+                    std::fprintf(stderr, "ds4: DS4_VRAM_ARENA: CUDA%d fat %zu bytes in prompt slabs\n",
+                                 d.id, weights + inputs + outputs);
+                }
+                c.fat_w = (uint16_t*) c.own;
+                c.fat_x = (uint16_t*) (c.own + weights);
+                c.fat_gu = (float*) (c.own + weights + inputs);
+                c.fat_r = R;
+                c.fat_ff = FF;
+                return true;
+            }
+            if (c.xw.piece) return false;
         }
         if (cudaSetDevice(d.id) != cudaSuccess || cudaMalloc(&c.fat_w, (size_t) 2 * FF * D * 2) != cudaSuccess ||
             cudaMalloc(&c.fat_x, (size_t) R * D * 2) != cudaSuccess ||
@@ -12136,6 +12144,7 @@ struct Model::Impl {
     bool run_set(Dev& d, Chunk& c, const Layer& l, const uint8_t* wbase, int wb0, size_t stride, const int* d_bounds,
                  const int* b, int i0, int i1, int T, std::string& err, bool slots = false) {
         const int D = g.dim, FF = l.ffn;
+        gg::iq::LightArena light(c.own, (vram_arena & 2) ? vram_arena_bytes(c) : 0, d.st);
         int split = 0;
         while (i0 < i1) {
             int j = i0 + 1;
