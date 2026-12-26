@@ -28,6 +28,23 @@
 
 namespace maya::ds4::place {
 
+// Limit a prompt to one initial profile's worth of observations, preserving small deltas.
+inline float prompt_scale(const uint32_t* after, const uint32_t* before, int n) {
+    uint64_t hits = 0;
+    for (int i = 0; i < n; ++i) hits += uint32_t(after[i] - before[i]);
+    return hits > 512 ? (float) (512.0 / hits) : 1.f;
+}
+
+struct Move {
+    int layer, in, out;
+    double gain;
+    bool operator<(const Move& b) const { return gain != b.gain ? gain > b.gain : layer < b.layer; }
+};
+
+inline double move_gain(float hot, float cold, double cost, double bytes, double mass) {
+    return (hot - cold) * cost / (bytes * std::max(1.0, mass));
+}
+
 // DS4_RECENT_FIT's value: unset, empty, 0, negative or not a number -> 0 (off); 1; 2 and above -> 2
 inline int recent_fit_of(const char* v) {
     if (v == nullptr || *v == 0) return 0;

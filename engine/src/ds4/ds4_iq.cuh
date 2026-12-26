@@ -100,6 +100,20 @@ bool down(const Args& a, int groups, int ne_max, cudaStream_t s);
 /// (F32 rows, ldx); down: y[local] = down(h16[local]) (F16 rows in, ldx; F32 out, ldo).  A set's experts of at most 16
 /// rows take the token kernels' form (each weight read once, the rows' inputs rounded to int8 per 32 as the token path
 /// rounds them; MAYA_DS4_NO_LIGHT=1: never), the others GEMM tiles (tensor cores on CUDA, F16 operands).
+// A prompt set can lend its idle attention slabs to the light kernels on this stream.
+// Never cache this pointer in the per-device allocations: a prompt or model may end.
+struct LightArena {
+    uint8_t* base;
+    size_t bytes;
+    cudaStream_t stream;
+    static inline thread_local const LightArena* active = nullptr;
+    const LightArena* prev;
+    LightArena(uint8_t* p, size_t n, cudaStream_t s) : base(p), bytes(n), stream(s), prev(active) {
+        if (bytes) active = this;
+    }
+    ~LightArena() { if (bytes) active = prev; }
+};
+
 // Scoped to one sorted prompt set. Both roles consume the same mapping
 // on the caller's stream, before the next projection reuses its scratch.
 struct GroupPlan {

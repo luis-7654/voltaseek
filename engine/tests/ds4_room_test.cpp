@@ -47,6 +47,22 @@ static void packing() {
     EXPECT(q.size() == p.size());
     for (size_t i = 0; i < p.size() && i < q.size(); ++i)
         EXPECT(p[i].layer == q[i].layer && p[i].expert == q[i].expert && p[i].at[0] == q[i].at[0] && p[i].at[1] == q[i].at[1]);
+    {
+        const size_t main[2] = {512, 768}, ring[2] = {256, 1024};
+        auto part = [](int l, int m) -> size_t { return l == 1 && m == 0 ? 0 : 256; };
+        std::vector<Want> wants;
+        for (int i = 0; i < 80; ++i) wants.push_back({100.f - i, 0, i});
+        for (int i = 0; i < 5; ++i) wants.push_back({1.f, 1, i});
+        auto plan = pack(wants, main, part, ring);
+        EXPECT(plan.size() == 7);
+        for (size_t i = 0; i < plan.size(); ++i) {
+            EXPECT(plan[i].layer == (i >= 3));
+            EXPECT(plan[i].at[1] == i * 256);
+            if (i < 3) EXPECT(plan[i].at[0] == i * 256);
+        }
+        const size_t tiny[2] = {128, 128};
+        EXPECT(pack(wants, tiny, part, tiny).empty());
+    }
     // DS4_PLACE_COST_W: cost weight prefers higher-cost layer at equal heat and size
     {
         std::vector<Want> cw = {{10.0f, 0, 0, 1.0f}, {10.0f, 1, 0, 1.5f}};

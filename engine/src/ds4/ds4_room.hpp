@@ -30,7 +30,7 @@ struct Put {
 // a multiple of the slots' alignment. A layer can give one GPU twice the other's share, so one room may fill first:
 // smaller parts further down still go in, until 64 in a row find no place.
 template<class Size>
-std::vector<Put> pack(std::vector<Want> want, const size_t (&room)[2], Size size) {
+std::vector<Put> pack(std::vector<Want> want, const size_t (&room)[2], Size size, const size_t* ring = nullptr) {
     std::vector<Put> out;
     const auto worth = [&](const Want& w) {
         return (double) w.heat * (double) w.cost / (double) (size(w.layer, 0) + size(w.layer, 1));
@@ -39,10 +39,25 @@ std::vector<Put> pack(std::vector<Want> want, const size_t (&room)[2], Size size
         const double x = worth(a), y = worth(b);
         return x != y ? x > y : a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert;
     });
-    size_t used[2] = {0, 0};
+    size_t used[2] = {0, 0}, extra[2] = {};
     int misses = 0;
     for (const Want& w : want) {
         const size_t s[2] = {size(w.layer, 0), size(w.layer, 1)};
+        if (ring) {
+            // A part never straddles allocations. Keep looking for one-sided drafter blocks even
+            // when no trunk expert fits. Offsets past the first span name the separate ring.
+            Put p{w.layer, w.expert, {}};
+            bool fits = true;
+            for (int m = 0; m < 2; ++m) {
+                if (s[m] <= room[m] - used[m]) p.at[m] = used[m];
+                else if (s[m] <= ring[m] - extra[m]) p.at[m] = room[m] + extra[m];
+                else fits = false;
+            }
+            if (!fits) continue;
+            out.push_back(p);
+            for (int m = 0; m < 2; ++m) (p.at[m] < room[m] ? used[m] : extra[m]) += s[m];
+            continue;
+        }
         if (used[0] + s[0] > room[0] || used[1] + s[1] > room[1]) {
             if (++misses == 64) break;
             continue;
