@@ -36435,6 +36435,23 @@ struct Model::Impl {
         const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &seq_tokens(r.seq), hd.st, base);
         // All runs together fit kWin. Keep pinned draft IDs disjoint from
         // results and other runs until the single D2H completes.
+#if !defined(MAYA_USE_HIP)
+        if (full && full->batch) {
+            if (i == 0) verify_batch = {};
+            verify_batch.run[i] = {sp, hr, r.q_offset < 0 ? nullptr : d_specq + r.q_offset,
+                                   base, n, r.q_offset < 0 ? 0 : n - r.points, h};
+            std::fill_n(verify_batch.owner + base, r.n, i);
+            std::copy(drafts.begin(), drafts.end(), verify_batch.draft + base);
+            if (i + 1 == (int) mruns.size()) {
+                if (!maya::kernels::sample_verify_multi(hd.logits, base + r.n, g.vocab, verify_batch, d_ints + 16, hd.st)) {
+                    err = "group sampler launch failed";
+                    return false;
+                }
+                if (++verify_grids % 256 == 1)
+                    std::fprintf(stderr, "ds4: verify_multi grids=%lld users=%d rows=%d\n", verify_grids, i + 1, base + r.n);
+            }
+        } else
+#endif
         if (sp.greedy || !n)
             maya::kernels::sample_tokens(lg, r.n, g.vocab, hr, h, sp, d_ints + 16 + base, hd.st);
         else {

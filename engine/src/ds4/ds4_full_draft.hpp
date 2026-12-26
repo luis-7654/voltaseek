@@ -20,6 +20,7 @@ struct FullDraft {
     float qs[kScales] = {};
 
     int points = 0;   // copied suffix, after the complete block and before the bonus
+    bool batch = false;
     int prefix_rows() const { return count - points; }
 
     static int available(bool enabled, int block, int limit, int64_t left, int64_t room) {

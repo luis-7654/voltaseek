@@ -3953,6 +3953,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             ds4_lane_pipe::VerifyOrder order(balance, n, slots, ptr, lengths);
             if (!m.step_multi_spec(slots, ptr, lengths, n, err)) return false;
+            // A cached bias row can be evicted by the next request before the grid launches.
+            if (w15::get(w15::verify_multi) && (n == 2 || n == 3) && !qcal_mode &&
+                std::all_of(group, group + n, [](const Act* a) { return a->r.bias.empty(); }))
+                for (int i = 0; i < n; ++i) run[i].batch = true;
             // Prepare in physical order for one D2H. VerifyOrder is a single
             // swap, so it is also the inverse mapping back to request order.
             for (int j = 0; j < n; ++j) {

@@ -3,3 +3,4 @@
 W15(verify_conf, "TLLX_LIVE_verify_conf", 0, 1, "CHANGES THE ANSWERS with FLy: price confidence prefixes from recent round costs, including solo")
 W15(verify_suffix, "TLLX_LIVE_verify_suffix", 0, 1, "CHANGES THE ANSWERS with FLy: spend spare multi-user rows on strictly verified per-slot continuations")
 W15(verify_adapt, "TLLX_LIVE_verify_adapt", 0, 1, "CHANGES THE ANSWERS with FLy: cap each request's prefix by observed acceptance, with periodic probes")
+W15(verify_multi, "TLLX_LIVE_verify_multi", 0, 1, "Sample and verify all full-group rows in one grid, with per-run histories and counters")
