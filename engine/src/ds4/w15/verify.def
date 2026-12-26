@@ -4,3 +4,4 @@ W15(verify_conf, "TLLX_LIVE_verify_conf", 0, 1, "CHANGES THE ANSWERS with FLy: p
 W15(verify_suffix, "TLLX_LIVE_verify_suffix", 0, 1, "CHANGES THE ANSWERS with FLy: spend spare multi-user rows on strictly verified per-slot continuations")
 W15(verify_adapt, "TLLX_LIVE_verify_adapt", 0, 1, "CHANGES THE ANSWERS with FLy: cap each request's prefix by observed acceptance, with periodic probes")
 W15(verify_multi, "TLLX_LIVE_verify_multi", 0, 1, "Sample and verify all full-group rows in one grid, with per-run histories and counters")
+W15(verify_head, "TLLX_LIVE_verify_head", 0, 1, "Exchange exact per-shard top 64 plus the FLy draft logit in eligible two-GPU verify windows")

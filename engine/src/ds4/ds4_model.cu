@@ -27177,6 +27177,10 @@ struct Model::Impl {
         int tk[kWin];
         tk[0] = y;
         for (int i = 0; i < n; ++i) tk[i + 1] = drafts[(size_t) i];
+#if !defined(MAYA_USE_HIP)
+        verify_short = w15::get(w15::verify_head) && lp_k < 0 && !pen_n && !cur_bias && shortlist_ok();
+        if (verify_short) shortlist_ids(tk, T);
+#endif
         spec_win = true;
         graphs_step = true;   // (MAYA_DS4_GRAPHS: a verify window's shape, its own buckets)
         const double tv = now_ms();
@@ -27187,6 +27191,9 @@ struct Model::Impl {
             PriorScope ps(prior_now, route_prior);
             ok = forward(tk, T, T, err, 0, nosync_verify);   // (a window streams nothing - the lane is a decoded token's)
         }
+#if !defined(MAYA_USE_HIP)
+        verify_short = false;
+#endif
         graphs_step = false;
         st.verify_ms += now_ms() - tv;
         spec_win = false;
@@ -32495,6 +32502,40 @@ struct Model::Impl {
         const int slot = (int) (seq % 2);
         auto stage = [&](int m) { return G.lg_stage + ((size_t) slot * (nm - 1) + (m - 1)) * kWin * Vmax; };
         auto flag = [&](int m) { return G.lg_flag + ((size_t) slot * (nm - 1) + (m - 1)) * 32; };
+#if !defined(MAYA_USE_HIP)
+        if (verify_short) {
+            // The normed activations are dead after mv. One list per row
+            // fits in their storage. The lead receives into its usual scratch.
+            using maya::kernels::HeadList;
+            auto* local = reinterpret_cast<HeadList*>(d.x);
+            auto* peer = reinterpret_cast<HeadList*>(d.logits_part);
+            if (!maya::kernels::head_shortlist(out, rows, (int) ld, v0, vn, verify_ids, local, d.st)) {
+                err = "verify shortlist selection failed";
+                return false;
+            }
+            Xfer x;
+            x.n = 1;
+            x.bytes[0] = (size_t) rows * sizeof(HeadList);
+            if (mi) {
+                if (seq > 2) wait_flags(G.lg_ack + (size_t) slot * 32, 1, 32, seq - 2, d.st);
+                x.src[0] = local;
+                x.dst[0] = stage(1);
+                xfer_put(x, flag(1), seq, d.xcnt, d.st);
+            } else {
+                x.src[0] = stage(1);
+                x.dst[0] = peer;
+                xfer_get(x, flag(1), seq, d.st);
+                set_flag(G.lg_ack + (size_t) slot * 32, seq, d.st);
+                if (!maya::kernels::head_restore(d.logits, rows, V, local, peer, d.st)) {
+                    err = "verify shortlist reconstruction failed";
+                    return false;
+                }
+                if (++verify_lists % 256 == 1)
+                    std::fprintf(stderr, "ds4: verify_head windows=%lld rows=%d bytes=%zu\n", verify_lists, rows, x.bytes[0]);
+            }
+            return true;
+        }
+#endif
         if (mi > 0) {
             if (seq > 2) wait_flags(G.lg_ack + (size_t) slot * 32, 1, 32, seq - 2, d.st);
             Xfer x;
@@ -36789,7 +36830,8 @@ struct Model::Impl {
     // lens[i]) at its next positions, its rows after the runs before it.  A run of one is step_multi's row; with
     // `spec` each run is a verify window (its backups kept, its drafter rings left for verify_multi to seed with the
     // rows it keeps), without it every row seeds its conversation's drafter rings here
-    bool step_runs(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err) {
+    bool step_runs(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err,
+                   bool shortlist = false) {
         // DS4_TRUNK_HOST_TIMING=1 (off by default): the host's time in a step, without a profiler - pre (the plan and the
         // window's setup), launch (the layers' launches), sync (the wait for the step's GPU work), tick (cache_tick), and
         // the gap since the previous step ended (the drafter, the sampler, the host between steps); every 50 steps one line
@@ -36905,6 +36947,10 @@ struct Model::Impl {
         logits_all = false;
         if (host_timing) ht_pre = now_ms() - ht_entry;
         const double tl = now_ms();
+#if !defined(MAYA_USE_HIP)
+        verify_short = shortlist && spec && shortlist_ok();
+        if (verify_short) shortlist_ids(tk.data(), T, wp.rseq);
+#endif
         spec_win = spec;
         struct MultiTraceScope {
             ds4_trace::Trace& trace;
@@ -36924,6 +36970,9 @@ struct Model::Impl {
             taps_local_valid.store(use_local_tap(), std::memory_order_relaxed);
             ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
         }
+#if !defined(MAYA_USE_HIP)
+        verify_short = false;
+#endif
         spec_win = false;
         st.layer_ms += now_ms() - tl;
         if (ok) ht_window(par && wp.lane_cut ? 0 : 2, now_ms() - tl, T);   // (w9host: TLLX_LIVE_host_timing)
@@ -38054,8 +38103,9 @@ bool Model::step_multi(const int* seqs, const int* tokens, int n, std::string& e
 int Model::sample_multi(int row, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->sample_multi(row, t, tp, tk, mp, seed, counter);
 }
-bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
-    return p_->step_runs(seqs, toks, lens, n, true, err);
+bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err,
+                            bool shortlist) {
+    return p_->step_runs(seqs, toks, lens, n, true, err, shortlist);
 }
 bool Model::balance_three() const {
 #if defined(MAYA_USE_HIP)

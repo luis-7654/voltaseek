@@ -189,7 +189,8 @@ template <int MODE, bool TARGET = false, bool BATCH = false>
 __device__ __forceinline__ void sampler_row(int t, const float* __restrict__ logits, int n_vocab, int n_tokens,
                                const int* __restrict__ history, int history_len, const SamplerParams& p,
                                int* __restrict__ out, SpecList* __restrict__ ql, const int* __restrict__ draft,
-                               int q_rows = 0, SpecList* __restrict__ tl = nullptr, double* scratch = nullptr) {
+                               int q_rows = 0, SpecList* __restrict__ tl = nullptr, double* scratch = nullptr,
+                               HeadList* list = nullptr, int first = 0, int guard = -1) {
     if (t >= n_tokens) return;
     const float* l = logits + (size_t) t * n_vocab;
 
@@ -405,6 +406,22 @@ __device__ __forceinline__ void sampler_row(int t, const float* __restrict__ log
         __syncthreads();
     }
 
+    if constexpr (MODE == 4) {
+        if (threadIdx.x < 64) {
+            list->id[threadIdx.x] = first + sel_ids[threadIdx.x];
+            list->score[threadIdx.x] = sel_logit[threadIdx.x];
+        }
+        if (threadIdx.x == 0) {
+            int v = guard - first;
+            if (v >= 0 && v < n_vocab)
+                for (int j = 0; j < 64; ++j) if (sel_ids[j] == v) v = -1;
+            const bool extra = v >= 0 && v < n_vocab;
+            list->id[64] = extra ? guard : -1;
+            list->score[64] = extra ? l[v] : 0.f;
+        }
+        return;
+    }
+
     // ---- top_p over the top_k list (penalised logits, descending as the selection produced them), then min_p,
     // then temperature and one Philox draw - llama.cpp's order (issue #53).  Every thread computes the same chain
     // redundantly over `sel_*` - the arithmetic is the serial kernel's, instruction for instruction - so they
@@ -536,6 +553,23 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
 }
 
 #if !defined(MAYA_USE_HIP)
+__global__ void __launch_bounds__(1024) head_shortlist_kernel(const float* logits, int pitch, int first,
+                                                              int width, HeadDrafts drafts, HeadList* lists) {
+    const int t = blockIdx.x;
+    SamplerParams p;
+    p.top_k = 64;
+    sampler_row<4>(0, logits + (size_t) t * pitch, width, 1, nullptr, 0, p, nullptr, nullptr, nullptr,
+                   0, nullptr, nullptr, lists + t, first, drafts.id[t]);
+}
+
+__global__ void head_restore_kernel(float* logits, int vocab, const HeadList* left, const HeadList* right) {
+    const int t = blockIdx.x, i = threadIdx.x % 65;
+    if (threadIdx.x >= 130) return;
+    const auto& list = threadIdx.x < 65 ? left[t] : right[t];
+    const int v = list.id[i];
+    if (v >= 0 && v < vocab) logits[(size_t) t * vocab + v] = list.score[i];
+}
+
 __global__ void __launch_bounds__(512) verify_multi_kernel(const float* logits, int vocab,
 #if CUDART_VERSION >= 11070 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
                                                            const __grid_constant__ VerifyBatch batch,
@@ -560,6 +594,22 @@ __global__ void __launch_bounds__(512) verify_multi_kernel(const float* logits, 
 }  // namespace
 
 #if !defined(MAYA_USE_HIP)
+bool head_shortlist(const float* logits, int rows, int pitch, int first, int width, HeadDrafts drafts,
+                    HeadList* lists, void* stream) {
+    if (width < 64 || rows < 1 || rows > 16) return false;
+    head_shortlist_kernel<<<rows, 1024, 0, (cudaStream_t) stream>>>(logits, pitch, first, width, drafts, lists);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool head_restore(float* logits, int rows, int vocab, const HeadList* left, const HeadList* right, void* stream) {
+    // NaN sorts below even -inf and never wins a greedy comparison. Keep
+    // original IDs so ties and the residual sampler's q lookup are unchanged.
+    if (cudaMemsetAsync(logits, 0xff, (size_t) rows * vocab * sizeof(float), (cudaStream_t) stream) != cudaSuccess)
+        return false;
+    head_restore_kernel<<<rows, 160, 0, (cudaStream_t) stream>>>(logits, vocab, left, right);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool sample_verify_multi(const float* logits, int rows, int vocab, const VerifyBatch& batch, int* out, void* stream) {
     if (rows < 1 || rows > 16 || vocab < 1) return false;
     unsigned shared = 0;
