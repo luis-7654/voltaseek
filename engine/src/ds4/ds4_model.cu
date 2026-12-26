@@ -2612,6 +2612,7 @@ struct Model::Impl {
         int ram = -1;   // (copy_mode, `in` held in RAM) the spare slot `out` is copied into from VRAM
         bool ready = true;   // failed GGUF copies are retired without publishing the spare
         unsigned win = 0;   // (win_now at the tick that queued it)
+        int pool = -1;   // DS4_VRAM_POOL: a shared staging slot
     };
     static constexpr int kMaxSwaps = 8;
     // the swap rule: a CPU-lane expert in when its heat passes the coldest VRAM one's x margin + bonus; heat x decay
@@ -13023,6 +13024,7 @@ struct Model::Impl {
         for (const Dev& d : devs)
             if (commit_charged(d)) room = commit_room();
         const double room0 = room;
+        vram_pool_init();
         if (!draft_caps(err)) return false;   // (DS4_DRAFT_VRAM: the blocks' caps, before any is placed)
         // per group: what its tightest member has left (each member holds its part of every VRAM expert of the
         // group's layers, its unit bytes a slot - counted at the members' mean: an uneven split's odd blocks go round
@@ -13579,6 +13581,10 @@ struct Model::Impl {
                                                 recent_fit);
                     l.n_vram = l.n_slots - 1 - r;   // (the recent slots: [n_vram, n_vram + r), from the profile's coldest)
                     l.spare_vram = l.n_slots - 1;
+                    if (vram_pool && !l.mtp) {
+                        ++l.n_vram;   // the spare is staged outside the layer, installed into the outgoing slot
+                        l.spare_vram = l.n_slots;
+                    }
                     l.rc_base = l.n_vram;
                     l.rc_n = r;
                     // (an EXL3 lender: the spare first, the recent slots last - the lent tail the recent slots alone, whose
@@ -19695,7 +19701,7 @@ struct Model::Impl {
             if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess) return false;
             cudaStream_t cs = copy_st[(size_t) x.dev];
             if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h), vram_form(l, m, sw_h);
-            return cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(x)), l.nm > 1 ? sw_h : sw_a, unit(x),
+            return cudaMemcpyAsync(vram_target(sw, l, x), l.nm > 1 ? sw_h : sw_a, unit(x),
                                    cudaMemcpyHostToDevice, cs) == cudaSuccess &&
                    cudaStreamSynchronize(cs) == cudaSuccess;
         });
@@ -19743,7 +19749,7 @@ struct Model::Impl {
             for (int m = 0; m < l.nm && ok; ++m) {
                 const Layer& x = member(l, m);
                 ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess;
-                if (ok) ok = cudaMemcpy(l.nm > 1 ? h.data() : dev.data(), sat(l, x, l.spare_vram, unit(x)), unit(x),
+                if (ok) ok = cudaMemcpy(l.nm > 1 ? h.data() : dev.data(), vram_target(sw, l, x), unit(x),
                                         cudaMemcpyDeviceToHost) == cudaSuccess;
                 if (ok && l.nm > 1) vram_form(l, m, h.data(), true), half_to_blob(l, h.data(), m, dev.data());
             }
@@ -20165,7 +20171,10 @@ struct Model::Impl {
     // the swap rule's margin, the swaps under way at most, the heat's decay every 256 tokens: DS4_CACHE_MARGIN /
     // _INFLIGHT / _DECAY's, or DS4_SESSION_SWAP's while it is on
     float cache_margin() const { return ss_on ? ss_ratio : c_margin; }
-    int cache_inflight() const { return ss_on ? ss_inflight : c_inflight; }
+    int cache_inflight() const {
+        const int cap = ss_on ? ss_inflight : c_inflight;
+        return vram_pool ? std::min(cap, 2) : cap;
+    }
     float cache_decay() const { return ss_on ? ss_decay : c_decay; }
     void ss_say() {   // (DS4_SESSION_SWAP: once, its first tick or burst)
         if (ss_said) return;
@@ -20351,6 +20360,7 @@ struct Model::Impl {
         }
         for (const Swap& sw : ready) {
             Layer& l = L[(size_t) sw.layer];
+            vram_retire(sw, l);
             if (discard_failed_cache_swap(sw.ready, l.swap_pending, l.sw_in, sw_inflight)) {
                 std::fprintf(stderr, "ds4 cache: layer %d expert %d: failed move discarded; active experts unchanged\n",
                              l.il, sw.in);
@@ -20470,6 +20480,7 @@ struct Model::Impl {
                     sw.win = win_now.load(std::memory_order_relaxed);
                     if (copy_mode && l.ram[(size_t) best] >= 0) sw.ram = copy_spare[(size_t) l.il];   // (-1: none)
                     std::lock_guard<std::mutex> lk(sw_mu);
+                    vram_claim(sw, l);
                     sw_queue.push_back(sw);
                     queued = true;
                 }
@@ -20542,6 +20553,7 @@ struct Model::Impl {
                 Swap sw{mv.layer, mv.in, mv.out};
                 sw.win = win_now.load(std::memory_order_relaxed);
                 if (!l.ram.empty() && l.ram[mv.in] >= 0) sw.ram = copy_spare[mv.layer];
+                vram_claim(sw, l);
                 sw_queue.push_back(sw);
                 queued = true;
                 if ((vram_ranked++ & 127) == 0)

@@ -70,3 +70,96 @@ void w15_applied_vram(w15::Id id, int) {
         if (room_shut() && !room_spans(why)) room.on = false;
     }
 }
+
+// DS4_VRAM_POOL (load only, CHANGES THE ANSWERS): keep the layer arenas contiguous
+// for prompt GEMMs. The worker stages into a shared slot, never over a live expert.
+bool vram_pool = false, vram_busy[2] = {};
+uint8_t* vram_stage[2] = {};
+size_t vram_stride[2] = {};
+
+void vram_pool_init() {
+    if (!lane_flag("DS4_VRAM_POOL")) return;
+    bool ok = pk.gguf && o.expert_cache && devs.size() == 2 && groups.size() == 1 && groups[0].mem.size() == 2 &&
+              !part_link() && !part_srv && !rh_only() && !helper_n && !recent_n;
+    for (const auto& c : chunks) if (c && (c->borrow || c->tp_lend)) ok = false;
+    for (const Layer& l : L) {
+        if (l.mtp) continue;
+        if (l.nm != 2 || l.lay.fmt != gg::kFmtMXFP4 || l.n_cls != 1) { ok = false; break; }
+        for (int m = 0; m < 2; ++m) {
+            const Layer& x = member(l, m);
+            if (x.dev < 0 || x.dev > 1) { ok = false; break; }
+            vram_stride[x.dev] = std::max(vram_stride[x.dev], align256(unit(x)));
+        }
+    }
+    for (int di = 0; ok && di < 2; ++di) {
+        Dev& d = devs[di];
+        const size_t n = vram_stride[di];
+        size_t fr = 0, total = 0;
+        ok = n && !d.integrated && cudaSetDevice(d.id) == cudaSuccess && mem_info(&fr, &total) == cudaSuccess &&
+             fr >= keep_b(d) + 2 * n && cudaMalloc(&vram_stage[di], 2 * n) == cudaSuccess;
+        if (!ok) break;
+        // Full-width copy through both slots, including the last byte.
+        std::vector<uint8_t> got(n);
+        uint8_t* p = vram_stage[di];
+        ok = cudaMemsetAsync(p, 0x5a, n, d.st) == cudaSuccess &&
+             cudaMemsetAsync(p + n, 0, n, d.st) == cudaSuccess &&
+             cudaMemcpyAsync(p + n, p, n, cudaMemcpyDeviceToDevice, d.st) == cudaSuccess &&
+             cudaMemcpyAsync(got.data(), p + n, n, cudaMemcpyDeviceToHost, d.st) == cudaSuccess &&
+             cudaStreamSynchronize(d.st) == cudaSuccess &&
+             std::all_of(got.begin(), got.end(), [](uint8_t v) { return v == 0x5a; });
+    }
+    for (int di = 0; di < 2; ++di) {
+        if (!vram_stage[di]) continue;
+        Dev& d = devs[di];
+        if (ok) {
+            d.allocs.push_back(vram_stage[di]);
+            d.scratch += 2 * vram_stride[di];   // charged before the placement snapshot
+        } else {
+            cudaSetDevice(d.id);
+            cudaFree(vram_stage[di]);
+            vram_stage[di] = nullptr;
+        }
+    }
+    if (!ok) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "ds4: DS4_VRAM_POOL stays off: layout, room or copy check\n");
+        return;
+    }
+    vram_pool = true;
+    std::fprintf(stderr, "ds4: DS4_VRAM_POOL=1: two trunk spares, %zu + %zu bytes each, checked\n",
+                 vram_stride[0], vram_stride[1]);
+}
+
+void vram_claim(Swap& sw, const Layer& l) {
+    if (!vram_pool || l.mtp) return;
+    sw.pool = vram_busy[0] ? 1 : 0;
+    if (vram_busy[sw.pool]) std::abort();   // cache_inflight() caps the queue at two
+    vram_busy[sw.pool] = true;
+}
+uint8_t* vram_target(const Swap& sw, const Layer& l, const Layer& x) const {
+    return sw.pool < 0 ? sat(l, x, l.spare_vram, unit(x)) : vram_stage[x.dev] + sw.pool * vram_stride[x.dev];
+}
+
+// Only the owner retires a slot. Both streams must finish reading it before a worker can reuse it.
+void vram_retire(const Swap& sw, Layer& l) {
+    if (sw.pool < 0) return;
+    if (sw.ready) {
+        const int slot = l.slot[sw.out];
+        bool ok = slot >= 0 && slot < l.n_slots;
+        for (int m = 0; m < 2 && ok; ++m) {
+            const Layer& x = member(l, m);
+            const Dev& d = devs[x.dev];
+            ok = cudaSetDevice(d.id) == cudaSuccess &&
+                 cudaMemcpyAsync(sat(l, x, slot, unit(x)), vram_target(sw, l, x), unit(x),
+                                 cudaMemcpyDeviceToDevice, d.st) == cudaSuccess;
+        }
+        for (const Dev& d : devs)
+            ok = cudaSetDevice(d.id) == cudaSuccess && cudaStreamSynchronize(d.st) == cudaSuccess && ok;
+        if (!ok) {
+            std::fprintf(stderr, "ds4: shared spare copy failed - the expert tables are unknown\n");
+            std::abort();
+        }
+        l.spare_vram = slot;
+    }
+    vram_busy[sw.pool] = false;
+}
