@@ -8031,7 +8031,7 @@ struct Model::Impl {
             const int host_from = hm != nullptr ? std::atoi(hm) : 5;
             const char* ad = std::getenv("DS4_AR_DMA");
             if (chunk > 0 && (ad == nullptr || std::atoi(ad) != 0) && host_from > 0 && G.arb.nm >= host_from &&
-                G.arb.nm <= 16) {
+                G.arb.nm > 2 && G.arb.nm <= 16) {   // only these groups have bflags and use host sums
                 const char* ht = std::getenv("DS4_AR_HOST_THREADS");
                 std::vector<int> ids;
                 for (int m : G.mem) ids.push_back(devs[(size_t) m].id);
