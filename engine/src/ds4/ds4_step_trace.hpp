@@ -89,6 +89,73 @@ constexpr int sub_detail[SubWidth + 1] = {-1, -1, DetailQaKv, DetailQb, -1, -1, 
 using PartTimes = std::array<double, PartCount>;
 using DetailTimes = std::array<double, DetailCount>;
 
+// A zero slot is a dropped pick or an expert outside this rank's VRAM.
+// Scratch after k may still hold picks from another layer.
+inline int distinct_slots(const unsigned long long* slots, int rows, int k, int stride) {
+    std::array<unsigned long long, 16*8> used;
+    if (rows < 0 || k < 0 || k > stride || rows * k > int(used.size())) return -1;
+    int n = 0;
+    for (int r = 0; r < rows; ++r)
+        for (int i = 0; i < k; ++i)
+            if (auto slot = slots[r*stride+i]) used[n++] = slot;
+    std::sort(used.begin(), used.begin()+n);
+    return int(std::unique(used.begin(), used.begin()+n) - used.begin());
+}
+
+inline bool check_slots() {
+    const unsigned long long p[] = {7, 7, 9, 0, 7, 9, 8, 0, 9};
+    return distinct_slots(p, 3, 2, 3) == 2 && distinct_slots(p, 1, 2, 3) == 1 &&
+           distinct_slots(p, 0, 2, 3) == 0 && distinct_slots(p, 3, 3, 3) == 3;
+}
+
+// Sweep the host clocks together. The highest active category owns each
+// interval. Simultaneous rank submissions have a bucket of their own.
+struct RoundTimes {
+    enum Kind { Rest, Rank0, Rank1, Both, HeadSync, Sample, SampleSync, Draft, Cpu,
+                ArSubmit, Engram, Tick, Rollback, Seed, DeviceAr, LaneWait, Size };
+    struct Edge { double at; Kind kind; int delta; };
+    using Edges = std::vector<Edge>;
+    using Times = std::array<double, Size>;
+    static void add(Edges& v, Kind k, double a, double b) {
+        v.push_back({a,k,1});
+        v.push_back({b,k,-1});
+    }
+    static Times partition(Edges& v, double start, double end) {
+        std::sort(v.begin(), v.end(), [](const Edge& a, const Edge& b) { return a.at < b.at; });
+        Times ms{};
+        int active[Size] = {};
+        double last = start;
+        auto until = [&](double t) {
+            if (t <= last) return;
+            int k = Size-1;
+            while (k && !active[k]) --k;
+            if (k == Rank1 && active[Rank0]) k = Both;
+            ms[k] += t - last;
+            last = t;
+        };
+        for (auto e : v) {
+            if (e.at >= end) break;
+            until(e.at);
+            active[e.kind] += e.delta;
+        }
+        until(end);
+        return ms;
+    }
+    static bool check() {
+        Edges v;
+        add(v, Rank0, 0, 6);
+        add(v, Rank1, 2, 5);
+        add(v, Engram, 3, 5);
+        add(v, Engram, 4, 5);
+        add(v, Cpu, 5, 6);
+        add(v, SampleSync, 7, 10);
+        add(v, LaneWait, 8, 11);
+        auto ms = partition(v, 1, 9);
+        return ms[Rank0] == 1 && ms[Both] == 1 && ms[Engram] == 2 && ms[Cpu] == 1 &&
+               ms[Rest] == 1 && ms[SampleSync] == 1 && ms[LaneWait] == 1;
+    }
+};
+
 struct Timeline {
     Times full{}, sync{};
     PartTimes part_full{}, part_sync{};
@@ -100,7 +167,7 @@ struct Timeline {
     // `sub` (SubWidth a half, laid out like the halves in t) only splits
     // attn further. Disordered sub-marks drop the parts, never the step.
     bool build(const std::vector<double>& t, int layers, double lo, double hi,
-               const std::vector<double>* sub = nullptr) {
+               const std::vector<double>* sub = nullptr, bool single = false) {
         double last = t[0];
         sync[Outside] = hi - lo;
         parts = sub && sub->size() >= size_t(SubWidth * 2 * layers);
@@ -150,8 +217,17 @@ struct Timeline {
             return add(Gap, m[Finish]) && add(Wait, m[Ready]) && add(Combine, m[Combined]) &&
                    add(Tp, m[Reduced]) && add(Residual, m[Done]);
         };
-        return add(Embed, t[1]) && ds4_lane_pipe::run(layers, post, finish) &&
-               add(Gap, t[t.size()-2]) && add(Head, t.back());
+        if (!add(Embed, t[1])) return false;
+        if (single) {
+            // Inline combine (including any inline wait) belongs to experts.
+            // Only a late CPU response has a separate wait after the reduction.
+            for (int il = 0; il < layers; ++il) {
+                const double* m = &t[2 + Width * 2 * il];
+                if (!post(il, 0) || !add(Tp, m[Reduced]) || !add(Wait, m[Ready]) || !add(Residual, m[Done]))
+                    return false;
+            }
+        } else if (!ds4_lane_pipe::run(layers, post, finish)) return false;
+        return add(Gap, t[t.size()-2]) && add(Head, t.back());
     }
 };
 

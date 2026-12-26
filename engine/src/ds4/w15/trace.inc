@@ -1,8 +1,217 @@
-// Wave 15, traces and counters: members of Model::Impl (included in its body, ds4_model.cu).
-// Before a value's first use, no window running: false (and why) keeps the switch off.
-bool w15_check_trace(w15::Id id, int value, std::string& why) {
-    (void) id, (void) value, (void) why;
+using RT = ds4_trace::RoundTimes;
+struct TraceRound {
+    RT::Edges main, rank[2];
+    RT::Times sum{};
+    unsigned first = 0;
+    int n = 0, every = 0, users = 0, samples = 0;
+    double start = 0, elapsed = 0;
+    bool active = false;
+    // The lane may lag after a GPU self-answer. Only consume completed tags.
+    struct Lane { double a, b; std::atomic<unsigned> ready{0}; } lane[kTags];
+    static RT::Edges*& current() {
+        static thread_local RT::Edges* v = nullptr;
+        return v;
+    }
+    struct Worker {
+        RT::Edges* old = current();
+        Worker(TraceRound& r, int di) {
+            if (r.active && di < 2) current() = &r.rank[di];
+        }
+        ~Worker() { current() = old; }
+    };
+    void begin(double t, unsigned issued, int count, int interval) {
+        if (count != users || every != interval) {
+            sum = {};
+            n = samples = 0;
+            elapsed = 0;
+        }
+        users = count;
+        every = interval;
+        start = t;
+        first = issued;
+        main.clear();
+        for (auto& v : rank) v.clear();
+        current() = &main;
+        active = true;
+    }
+    void end(double t, unsigned issued, bool ok) {
+        active = false;
+        current() = nullptr;
+        if (!ok) return;
+        for (auto& v : rank) main.insert(main.end(), v.begin(), v.end());
+        for (unsigned i = 0; i < std::min(issued-first, kTags); ++i) {
+            const unsigned seq = issued-i;
+            auto& e = lane[seq % kTags];
+            if (e.ready.load(std::memory_order_acquire) == seq && seq) RT::add(main, RT::Cpu, e.a, e.b);
+        }
+        const auto ms = RT::partition(main, start, t);
+        elapsed += t - start;
+        for (int k = 0; k < RT::Size; ++k) sum[k] += ms[k];
+        if (++n < every) return;
+        for (auto& x : sum) x /= n;
+        std::fprintf(stderr, "ds4: trace_round users=%d n=%d gpu_samples=%d round_ms=%.6f draft=%.6f engram_wait=%.6f "
+                     "verify0=%.6f verify1=%.6f verify_both=%.6f head_sync=%.6f cpu=%.6f lane_wait=%.6f "
+                     "ar_submit=%.6f ar_gpu=%.6f sampling=%.6f sampler_sync=%.6f tick=%.6f rollback=%.6f seed=%.6f rest=%.6f\n",
+                     users, n, samples, elapsed/n, sum[RT::Draft], sum[RT::Engram], sum[RT::Rank0], sum[RT::Rank1],
+                     sum[RT::Both], sum[RT::HeadSync], sum[RT::Cpu], sum[RT::LaneWait], sum[RT::ArSubmit],
+                     sum[RT::DeviceAr], sum[RT::Sample], sum[RT::SampleSync], sum[RT::Tick], sum[RT::Rollback],
+                     sum[RT::Seed], sum[RT::Rest]);
+        n = samples = 0;
+        elapsed = 0;
+        sum = {};
+    }
+} trace_round;
+struct TracePhase {
+    RT::Edges* v = TraceRound::current();
+    RT::Kind kind;
+    double start;
+    explicit TracePhase(RT::Kind k) : kind(k), start(v ? now_ms() : 0) {}
+    void stop() {
+        if (v) RT::add(*v, kind, start, now_ms());
+        v = nullptr;
+    }
+    ~TracePhase() { stop(); }
+};
+
+// Only the two complete TP ranks have a mark for every layer.
+bool trace_tp2() {
+    if (!par || devs.size() != 2 || groups.size() != 1 || part_srv || part_link() || helper_n || rh_lead)
+        return false;
+    for (auto& l : L)
+        if (!l.mtp && (l.nm != 2 || away(l.il))) return false;
     return true;
 }
-// The switch has its new value (another file's setter, a cache to drop); no window running.
-void w15_applied_trace(w15::Id id, int value) { (void) id, (void) value; }
+
+bool trace_count_windows = false;
+bool w15_check_trace(w15::Id id, int value, std::string& why) {
+    if (id == w15::trace_eg) {
+        Stats a, b;
+        a.eg_pf_wait_ms = 9;
+        b.eg_pf_wait_ms = 10;
+        b.trace_windows = 4;
+        if (b.prefetch_wait_since(a) == 0.25 && a.prefetch_wait_since(a) == 0) return true;
+        why = "Engram prefetch delta";
+        return false;
+    }
+    if (id == w15::trace_denom) {
+        Stats a, b;
+        b.trace_windows = 2;
+        b.drafts_rounds = 5;
+        if (b.rounds_since(a, true) == 2 && b.rounds_since(a, false) == 5 && a.rounds_since(a, true) == 0)
+            return true;
+        why = "grouped window count";
+        return false;
+    }
+    if (id == w15::trace_round) {
+        if (RT::check()) return true;
+        why = "round partition failed";
+        return false;
+    }
+    if (id != w15::trace_unsplit && id != w15::trace_skip_sync && id != w15::trace_experts) return true;
+    if (!trace_tp2()) {
+        why = "requires two complete TP ranks";
+        return false;
+    }
+    if (id == w15::trace_experts) {
+        if (!ds4_trace::check_slots()) {
+            why = "distinct slot count";
+            return false;
+        }
+        if (!trace_experts.data && !halloc(trace_experts.data, 4 * kMaxL * kWin * kPicks, why)) return false;
+    }
+    for (auto& d : devs) {
+        check::OnDevice device(d.id);
+        ds4_trace::Rank r;
+        check::Twins pair(d.st);
+        why = "trace event or byte check on device " + std::to_string(d.id);
+        if (!device.ok || !r.allocate(d.id, 1)) return false;
+        int in = pair.floats(257, 1), out = pair.floats(257, 0, true);
+        auto copy = [&](int side) {
+            return pair.ok() && cudaMemcpyAsync(pair.at<float>(out, side), pair.at<float>(in, side),
+                        257 * sizeof(float), cudaMemcpyDeviceToDevice, d.st) == cudaSuccess;
+        };
+        if (!copy(0)) return false;
+        r.mark(r.events[0], d.st);
+        if (!copy(1)) return false;
+        if (id == w15::trace_experts) {
+            auto* target = trace_experts.plan(int(&d-devs.data()), g.nl-1, true);
+            constexpr size_t bytes = kWin * kPicks * sizeof(*target);
+            static_assert(bytes <= 257 * sizeof(float));
+            if (cudaMemcpyAsync(target, pair.at<float>(out, 1), bytes, cudaMemcpyDeviceToHost, d.st) != cudaSuccess ||
+                cudaStreamSynchronize(d.st) != cudaSuccess) return false;
+            float reference[257];
+            if (cudaMemcpyAsync(reference, pair.at<float>(out, 0), bytes, cudaMemcpyDeviceToHost, d.st) != cudaSuccess ||
+                cudaStreamSynchronize(d.st) != cudaSuccess || std::memcmp(reference, target, bytes)) return false;
+        }
+        r.mark(r.events[1], d.st);
+        for (auto m : {ds4_trace::Post, ds4_trace::ArBegin, ds4_trace::ArEnd, ds4_trace::Route,
+                       ds4_trace::Experts, ds4_trace::Posted, ds4_trace::Reduced, ds4_trace::Ready, ds4_trace::Done})
+            r.mark(r.half(0, 0)[m], d.st);
+        r.mark(r.events[r.events.size()-3], d.st);
+        r.mark(r.events[r.events.size()-2], d.st);
+        r.sub_valid = false;
+        ds4_trace::Timeline t;
+        if (!pair.same() || !r.read(d.st, 1, 0, 0, t, true)) return false;
+    }
+    why.clear();
+    return true;
+}
+void w15_applied_trace(w15::Id id, int value) {
+    if (id == w15::trace_experts) trace_experts.step = 0;
+    if (id == w15::trace_round) trace_round.every = 0;
+    if (id == w15::trace_denom || id == w15::trace_eg)
+        trace_count_windows = w15::get(w15::trace_denom) || w15::get(w15::trace_eg);
+}
+
+// A replay writes the same pinned slices as its capture. Only samples have
+// these copies. Count actual non-null slots independently on each rank.
+struct TraceExperts {
+    using Slot = unsigned long long;
+    Slot* data = nullptr;
+    int rows = 0, users = 0;
+    unsigned step = 0;
+    bool active = false;
+    std::atomic<uint64_t> cpu[kTags]{};
+    Slot* plan(int di, int il, bool second) {
+        return data + ((di * kMaxL + il) * 2 + int(second)) * kWin * kPicks;
+    }
+    void lane(unsigned seq, const std::vector<std::pair<int, int>>& picks) {
+        unsigned n = 0;
+        for (size_t j = 0; j < picks.size(); ++j)
+            n += !j || picks[j-1].first != picks[j].first;
+        cpu[seq % kTags].store((uint64_t(seq) << 32) | n, std::memory_order_release);
+    }
+    int count(unsigned seq) {
+        if (!seq) return 0;
+        auto v = cpu[seq % kTags].load(std::memory_order_acquire);
+        return (v >> 32) == seq ? int(unsigned(v)) : -1;
+    }
+} trace_experts;
+
+void trace_report_experts() {
+    auto& x = trace_experts;
+    if (!x.rows) return;
+    for (auto& d : devs) {
+        check::OnDevice device(d.id);
+        if (!device.ok || cudaStreamSynchronize(d.st) != cudaSuccess) {
+            std::fprintf(stderr, "ds4: trace_experts discarded (stream error)\n");
+            return;
+        }
+    }
+    const int cut = wplan.lane_cut;
+    for (int side = 0; side < (cut ? 2 : 1); ++side) {
+        const int rows = !cut ? x.rows : side ? x.rows - cut : cut;
+        std::string layers;
+        for (int il = 0; il < g.nl; ++il) {
+            auto rank = [&](int di) {
+                return ds4_trace::distinct_slots(x.plan(di, il, side), rows, L[il].k_exp, kPicks);
+            };
+            const unsigned seq = side ? wplan.seq_b[il] : wplan.seq[il];
+            char b[48];
+            std::snprintf(b, sizeof b, "%s%d/%d/%d", il ? "," : "", rank(0), rank(1), x.count(seq));
+            layers += b;
+        }
+        std::fprintf(stderr, "ds4: trace_experts step=%u users=%d half=%d rows=%d layers=%d gpu0/gpu1/cpu=%s\n",
+                     x.step, x.users, side, rows, g.nl, layers.c_str());
+    }
+}
