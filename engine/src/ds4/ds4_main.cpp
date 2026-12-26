@@ -35,6 +35,7 @@
 #include "ds4_fair.hpp"
 #include "ds4_full_suffix.hpp"
 #include "ds4_decode_first.hpp"
+#include "ds4_w15.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_prefix_disk.hpp"
@@ -2563,6 +2564,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // the prompt's next `piece` tokens (or the rest) in windows (PP <read> <total> <ms> <tok/s> <reuse> every 64
     // tokens), its last with a checkpoint before its last token and one after it: the next turn re-renders this one,
     // and shares its start up to one of them
+    namespace w15 = maya::ds4::w15;
     const auto prompt_piece = [&](Req& r, const std::string& tag, const std::function<bool()>& stop_now, Prompt& P,
                                   size_t piece) -> bool {
         const size_t total = r.ids.size();
@@ -2654,6 +2656,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (cancel_keep_on && P.done > from) m.resume_snap();   // DS4_DSTEST_CANCEL_KEEP: der Zustand bei P.done
             size_t took = n;   // (fewer: a yield - the model ended the run early, the rest a later piece's)
             const double f0 = P.tail_at >= 0 ? now_ms() : 0.0;   // (TailCost: the run's wall time)
+            const bool defer = fin && !last_window && w15::get(w15::ttft_settle);
+            if (defer) m.serve_final(true);
             if (!inner.empty()) {
                 ok = m.feed_marks(r.ids.data() + P.done, (int) n, fin ? 1 : 0, fin ? 1 : -1, inner, err);
                 if (ok) {
@@ -2673,6 +2677,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 ok = fin ? m.feed_mark(r.ids.data() + P.done, (int) n, 1, 1, err)
                          : m.feed(r.ids.data() + P.done, (int) n, 0, err, (int) (upto - P.done - n));
                 if (ok) took = (size_t) m.fed();
+            }
+            if (defer) {
+                m.serve_final(false);
+                if (!ok || took != n) m.finish_settle();
             }
             if (ok && P.tail_at >= 0 && !P.tail_batched) {
                 const bool after = P.done >= (size_t) P.tail_at;
@@ -2912,6 +2920,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             else if (in_think && r.soft_check(tok, produced)) r.soft_hit = true;   // (#746: closed like the budget)
             if (produced % 8 == 0) stat_line();
             std::fflush(stdout);
+            if (produced == 1) m.finish_settle();
             bool end = false;
             for (int e : eos) end = end || tok == e;
             if (end) {
@@ -2965,6 +2974,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 got_lp.pop_back();
             }
         }
+        if (!produced) m.finish_settle();   // Stop or sampler fault before T
         m.set_logprobs(-1);
         if (dump_f != nullptr) std::fflush(dump_f);
         // (a stop within accepted drafts leaves the state past it: the next prompt shares less with it, and goes back to
@@ -3446,6 +3456,34 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             a.feedback.report(a.r.rid);
             release(a);
         };
+        const auto emit = [&](Act& a) {
+            if (a.tok < 0) {   // (a sample's CUDA error, printed by the sampler: no T -1 to the client)
+                std::fprintf(stderr, "ds4: the sample failed\n");
+                a.finish = "cancel";
+                a.done = true;
+                return;
+            }
+            std::printf("T %lld %d\n", a.r.rid, a.tok);
+            if (a.r.logprobs >= 0) lp_out(a.r.rid, a.tok, a.tok_lp);
+            beat();
+            ++a.produced;
+            ++busy_n;
+            if (lk && lk_owner == a.r.rid) lk->sfx.append(a.tok);
+            if (a.sfx) a.sfx->append(a.tok);   // (DS4_LOOKUP_PER_SLOT: its own history)
+            if (a.in_think && a.tok == a.r.think_end) a.in_think = false;
+            else if (a.in_think && a.r.soft_check(a.tok, a.produced)) a.r.soft_hit = true;
+            bool eos_tok = false;
+            for (int e : eos) eos_tok = eos_tok || a.tok == e;
+            if (eos_tok) {
+                a.finish = "stop";
+                a.done = true;
+                return;
+            }
+            if (a.produced >= a.limit || m.seq_pos(a.seq) >= m.max_context()) {
+                a.done = true;
+                return;
+            }
+        };
         // its prompt read: its first token picked, and it writes from the next turn on
         const auto start_answer = [&](Act& a) {
             prompt_end(a.P);
@@ -3459,6 +3497,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             m.set_logprobs(a.r.logprobs);
             a.tok = m.sample(a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter++);
             if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
+            if (m.settle_pending()) {
+                maya::ds4::write_ready(a, false, true, [&] { return in.stopped(a.r.rid); }, emit, next_tok);
+                std::fflush(stdout);
+                m.finish_settle();
+            }
         };
         // the next `piece` tokens of its prompt into its conversation (a STOP ends it here, its DONE written); `yield`:
         // the piece ends early at a chunk the model reaches once a line is waiting
@@ -3662,7 +3705,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             seq_rid[(size_t) best] = rid;
             if (acts.empty()) {
                 busy_t1 = now_ms();
-                busy_n = 0;
+                busy_n = a->produced;   // an immediate read may already have published token zero
                 busy_s = m.stats();
                 busy_io = io_read_bytes();
             }
@@ -3972,34 +4015,6 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::vector<Act*> need;
             const long long n0 = busy_n;
             const bool several = acts.size() > 1;
-            const auto emit = [&](Act& a) {
-                if (a.tok < 0) {   // (a sample's CUDA error, printed by the sampler: no T -1 to the client)
-                    std::fprintf(stderr, "ds4: the sample failed\n");
-                    a.finish = "cancel";
-                    a.done = true;
-                    return;
-                }
-                std::printf("T %lld %d\n", a.r.rid, a.tok);
-                if (a.r.logprobs >= 0) lp_out(a.r.rid, a.tok, a.tok_lp);
-                beat();
-                ++a.produced;
-                ++busy_n;
-                if (lk && lk_owner == a.r.rid) lk->sfx.append(a.tok);
-                if (a.sfx) a.sfx->append(a.tok);   // (DS4_LOOKUP_PER_SLOT: its own history)
-                if (a.in_think && a.tok == a.r.think_end) a.in_think = false;
-                else if (a.in_think && a.r.soft_check(a.tok, a.produced)) a.r.soft_hit = true;
-                bool eos_tok = false;
-                for (int e : eos) eos_tok = eos_tok || a.tok == e;
-                if (eos_tok) {
-                    a.finish = "stop";
-                    a.done = true;
-                    return;
-                }
-                if (a.produced >= a.limit || m.seq_pos(a.seq) >= m.max_context()) {
-                    a.done = true;
-                    return;
-                }
-            };
             for (auto& ap : acts) {
                 Act& a = *ap;
                 if (maya::ds4::write_ready(a, several, publish_only, [&] { return in.stopped(a.r.rid); }, emit, next_tok))

@@ -2,6 +2,26 @@
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_ttft(w15::Id id, int value, std::string& why) {
     (void) value;
+    if (id == w15::ttft_settle) {
+        struct State {
+            bool reading = false, inflight = false, held = false, done = false;
+            const char* finish = "";
+            std::vector<int> got, sent;
+        };
+        for (int end = 0; end < 3; ++end) {
+            State ref, early;
+            auto publish = [&](State& a, bool pause) {
+                return write_ready(a, false, pause, [&] { return end == 1; },
+                    [&](State& x) { x.sent.push_back(123); x.done = end == 2; }, [](State&) {});
+            };
+            const bool step = publish(ref, false);
+            if (publish(early, true) || step != publish(early, false) || early.sent != ref.sent ||
+                early.done != ref.done || early.held || std::strcmp(early.finish, ref.finish)) {
+                why = "early publication changed first token, Stop or EOS";
+                return false;
+            }
+        }
+    }
     if (id == w15::ttft_cv) {
         Worker w;
         using Clock = std::chrono::steady_clock;

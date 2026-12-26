@@ -333,6 +333,10 @@ public:
     int pipeline_stages() const;
     /// Called from feed() while a run of chunks goes through the layers, with the tokens done so far.
     void set_prompt_reused(bool reused);
+    // Serve only, for the last chunk. Drain on publication, cancellation or failure, before another feed.
+    void serve_final(bool on);
+    bool settle_pending() const;
+    void finish_settle();
     void set_progress(std::function<void(int64_t)> f);
     /// Asked while a run of chunks goes through the layers: true (a Stop) ends it early - one GPU after the layer it is
     /// on, several at a chunk all of them reach - and feed() returns false with cancelled() true.  The state past the

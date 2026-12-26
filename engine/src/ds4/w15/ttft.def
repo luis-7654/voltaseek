@@ -1,3 +1,4 @@
 // Wave 15, the time to the first token.
 // W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with ttft_, 0 is off and the default
 W15(ttft_cv, "TLLX_LIVE_ttft_cv", 0, 1, "Wake on the last chunk worker, still check progress and Stop at 50 ms")
+W15(ttft_settle, "TLLX_LIVE_ttft_settle", 0, 1, "Publish token zero before settling the expert cache on the serve thread")

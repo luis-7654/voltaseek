@@ -28,8 +28,9 @@
 #include "ds4_full_suffix.hpp"
 #include "ds4_step_trace.cuh"
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
-#if !defined(MAYA_USE_HIP)
+#include "ds4_decode_first.hpp"
 #include "ds4_w15.hpp"      // (Wave 15's switches, w15/*.def)
+#if !defined(MAYA_USE_HIP)
 #include "ds4_plugin.hpp"   // (TLLX_LIVE_plugin: runtime kernel plugins, live_tune_reload)
 #endif
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
@@ -20525,6 +20526,7 @@ struct Model::Impl {
             }
         }
     }
+    bool serve_final = false, settle_pending = false;
     void cache_settle() {
         const double t0 = now_ms();
         const int64_t s0 = st.swaps;
@@ -32300,7 +32302,12 @@ struct Model::Impl {
         //  taps, as one call's; a part before the skip's cut never reaches the layers they are taken at - and settles
         //  the cache once, after the whole prompt)
         if (run_end) {
-            if (settle) cache_settle();
+            // The final head is ready. Leave timing-trained path selection,
+            // remote parts and file warming in their original order.
+            if (settle && serve_final && logits_rows == 1 && took == n && !yielded &&
+                !part_run && !warm_reads() && pm.last < 0)
+                settle_pending = true;
+            else if (settle) cache_settle();
             warm_after(took);
         }
         // the drafter seeded from the run's last rows - when they went through every layer: not after a yield, nor a
@@ -37761,6 +37768,15 @@ bool Model::feed_part_(const FeedPlan& plan, const int* tokens, int k0, int k1, 
 int Model::prompt_chunk() const { return p_->chunk; }
 int Model::pipeline_stages() const { return std::max(1, (int) p_->groups.size()); }
 int Model::reserve_short_mib() const { return p_->reserve_short_mib; }
+void Model::serve_final(bool on) { p_->serve_final = on; }
+bool Model::settle_pending() const { return p_->settle_pending; }
+void Model::finish_settle() {
+    if (!p_->settle_pending) return;
+    p_->settle_pending = false;
+    const double t = now_ms();
+    p_->cache_settle();
+    std::fprintf(stderr, "ds4: ttft_settle ms=%.2f\n", now_ms() - t);
+}
 void Model::set_prompt_reused(bool reused) { p_->prompt_reused = reused; }
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
 void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
