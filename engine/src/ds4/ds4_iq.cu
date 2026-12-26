@@ -3816,6 +3816,21 @@ void q6k_repack_tail_set(int value) {
     q6r_tail_override.store(value, std::memory_order_relaxed);
 #endif
 }
+void gpuexp_count(const int* start, const int* count, cudaStream_t s) {
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+    pdl_launch(gpuexp_hist_kernel, 1, 128, 0, s, start, count);
+#endif
+}
+void gpuexp_report(int dev, cudaStream_t s) {
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+    const check::OnDevice on(dev);
+    unsigned b[17] = {};
+    if (on.ok && gpuexp_drain(s, b))
+        std::fprintf(stderr, "ds4: gpuexp_hist CUDA%d groups[1..16]=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+                     dev, b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16]);
+    else std::fprintf(stderr, "ds4: gpuexp_hist CUDA%d read failed\n", dev);
+#endif
+}
 bool gpuexp_check(int dev, cudaStream_t s, int id, std::string& err) {
 #if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
     const check::OnDevice on(dev);

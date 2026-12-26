@@ -304,7 +304,40 @@ std::string gpuexp_twins_t(cudaStream_t s, int ff, int id) {
     return {};
 }
 
+__device__ unsigned gpuexp_bins[17];
+__global__ void gpuexp_hist_kernel(const int* start, const int* count) {
+    pdl_wait();
+    pdl_trigger();
+    const int g = threadIdx.x;
+    if (g < *count) atomicAdd(gpuexp_bins + min(16, start[g + 1] - start[g]), 1u);
+}
+
+// Only between windows. Drain the histogram at switch-off.
+bool gpuexp_drain(cudaStream_t s, unsigned (&bins)[17]) {
+    const unsigned zero[17] = {};
+    if (cudaMemcpyFromSymbolAsync(bins, gpuexp_bins, sizeof(bins), 0, cudaMemcpyDeviceToHost, s) != cudaSuccess)
+        return false;
+    const auto rc = cudaMemcpyToSymbolAsync(gpuexp_bins, zero, sizeof(zero), 0, cudaMemcpyHostToDevice, s);
+    return cudaStreamSynchronize(s) == cudaSuccess && rc == cudaSuccess;
+}
+bool gpuexp_hist_twins(cudaStream_t s) {
+    check::Twins t(s);
+    unsigned bins[17] = {};
+    int start = t.add<int>(5, false, [i = 0]() mutable { return std::array{0, 1, 4, 7, 23}[i++]; });
+    int count = t.add<int>(1, false, [] { return 4; });
+    if (!t.ok() || !gpuexp_drain(s, bins)) return false;
+    pdl_launch(gpuexp_hist_kernel, 1, 128, 0, s, t.at<int>(start, 1), t.at<int>(count, 1));
+    if (cudaGetLastError() != cudaSuccess || !gpuexp_drain(s, bins)) return false;
+    for (int i = 0; i <= 16; ++i)
+        if (bins[i] != (i == 3 ? 2u : i == 1 || i == 16 ? 1u : 0u)) return false;
+    return true;
+}
+
 bool gpuexp_twins(cudaStream_t s, int id, std::string& err) {
+    if (id == w15::gpuexp_hist) {
+        if (!gpuexp_hist_twins(s)) return err = "group histogram or CUDA call failed", false;
+        return true;
+    }
     const SwitchFor lean(g_iq_lean, 1);
     const auto runs = std::array{gpuexp_twins_t<kIQ1_SR>, gpuexp_twins_t<kIQ2_XXSR>, gpuexp_twins_t<kIQ2_XSR>,
                                  gpuexp_twins_t<kIQ1_SR, kIQ2_XXSR>, gpuexp_twins_t<kIQ2_XXSR, kIQ2_XSR>,

@@ -2619,6 +2619,8 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
     // FF <= 2048. A wider window can overwrite them, so re-arm afterwards.
     if (a.n_ff > 2048) sc->gpuexp_zeroed = false;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL) && !defined(DS4_Q6_BENCH)
+    if (w15::get(w15::gpuexp_hist) && a.grp_start && a.n_groups)
+        iq::gpuexp_count(a.grp_start, a.n_groups, s);
     const bool ticket = w15::get(w15::gpuexp_ticket) != 0;
     if ((ticket || w15::get(w15::gpuexp_q8k)) && !mx_gu && h_sums && a.n_ff <= 2048 && graphs::t_mode == graphs::Mode::kEager) {
         auto* counters = reinterpret_cast<unsigned*>(sc->hs + (size_t) kMaxEnt * 8 * kMaxEmbd / 32) - 1024;
