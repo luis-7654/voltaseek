@@ -29,6 +29,7 @@ static void check_tokens(const FullDraft& run) {
 }
 
 static void check_solo() {
+    assert(VerifyHistory::check_prefix());
     SoloVerify hard, easy;
     for (int i = 0; i < 80; ++i) {
         const int n = hard.choose(5, false);
@@ -55,6 +56,18 @@ static void check_solo() {
 }
 
 static void check_layout() {
+    FullDraft suffix;
+    suffix.offset = 10;
+    suffix.count = 8;
+    suffix.rows = 9;
+    suffix.points = 3;
+    auto valid = [&] { return suffix.matches(-1, suffix.rows, 8, 16, 0, 1, 0, 0, 0, 0); };
+    assert(valid() && suffix.prefix_rows() == 5);
+    --suffix.rows;
+    assert(!valid());
+    ++suffix.rows;
+    --suffix.points;
+    assert(!valid());
     std::array<int, 3> perm{0, 1, 2};
     do {
         for (int code = 0; code < 216; ++code) {

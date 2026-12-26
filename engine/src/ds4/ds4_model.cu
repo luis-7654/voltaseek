@@ -26,6 +26,7 @@
 #include "ds4_fly.hpp"
 #include "ds4_qcal.hpp"
 #include "ds4_full_suffix.hpp"
+#include "ds4_conf_verify.hpp"
 #include "ds4_step_trace.cuh"
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #if !defined(MAYA_USE_HIP)
@@ -27240,6 +27241,10 @@ struct Model::Impl {
         int tk[kWin];
         tk[0] = y;
         for (int i = 0; i < n; ++i) tk[i + 1] = drafts[(size_t) i];
+#if !defined(MAYA_USE_HIP)
+        verify_short = w15::get(w15::verify_head) && lp_k < 0 && !pen_n && !cur_bias && shortlist_ok();
+        if (verify_short) shortlist_ids(tk, T);
+#endif
         spec_win = true;
         graphs_step = true;   // (MAYA_DS4_GRAPHS: a verify window's shape, its own buckets)
         const double tv = now_ms();
@@ -27251,6 +27256,9 @@ struct Model::Impl {
             PriorScope ps(prior_now, route_prior);
             ok = forward(tk, T, T, err, 0, nosync_verify, &deferred_trace);   // (a window streams nothing - the lane is a decoded token's)
         }
+#if !defined(MAYA_USE_HIP)
+        verify_short = false;
+#endif
         graphs_step = false;
         st.verify_ms += now_ms() - tv;
         spec_win = false;
@@ -32570,6 +32578,40 @@ struct Model::Impl {
         const int slot = (int) (seq % 2);
         auto stage = [&](int m) { return G.lg_stage + ((size_t) slot * (nm - 1) + (m - 1)) * kWin * Vmax; };
         auto flag = [&](int m) { return G.lg_flag + ((size_t) slot * (nm - 1) + (m - 1)) * 32; };
+#if !defined(MAYA_USE_HIP)
+        if (verify_short) {
+            // The normed activations are dead after mv. One list per row
+            // fits in their storage. The lead receives into its usual scratch.
+            using maya::kernels::HeadList;
+            auto* local = reinterpret_cast<HeadList*>(d.x);
+            auto* peer = reinterpret_cast<HeadList*>(d.logits_part);
+            if (!maya::kernels::head_shortlist(out, rows, (int) ld, v0, vn, verify_ids, local, d.st)) {
+                err = "verify shortlist selection failed";
+                return false;
+            }
+            Xfer x;
+            x.n = 1;
+            x.bytes[0] = (size_t) rows * sizeof(HeadList);
+            if (mi) {
+                if (seq > 2) wait_flags(G.lg_ack + (size_t) slot * 32, 1, 32, seq - 2, d.st);
+                x.src[0] = local;
+                x.dst[0] = stage(1);
+                xfer_put(x, flag(1), seq, d.xcnt, d.st);
+            } else {
+                x.src[0] = stage(1);
+                x.dst[0] = peer;
+                xfer_get(x, flag(1), seq, d.st);
+                set_flag(G.lg_ack + (size_t) slot * 32, seq, d.st);
+                if (!maya::kernels::head_restore(d.logits, rows, V, local, peer, d.st)) {
+                    err = "verify shortlist reconstruction failed";
+                    return false;
+                }
+                if (++verify_lists % 256 == 1)
+                    std::fprintf(stderr, "ds4: verify_head windows=%lld rows=%d bytes=%zu\n", verify_lists, rows, x.bytes[0]);
+            }
+            return true;
+        }
+#endif
         if (mi > 0) {
             if (seq > 2) wait_flags(G.lg_ack + (size_t) slot * 32, 1, 32, seq - 2, d.st);
             Xfer x;
@@ -36503,6 +36545,7 @@ struct Model::Impl {
         bool prepared = false;
         int q_offset = -1;   // DSpark order, independent of the trunk's physical row
         bool no_bonus = false;
+        int points = 0;
         bool open = false;   // (its verdict not taken yet: verify_multi)
         bool qcal = false;   // (MAYA_DS4_DSPARK_QCAL: its target lists come back with the prepared picks)
         float qs0[kWin] = {};   // (... the scale each proposal row was drawn at)
@@ -36523,6 +36566,7 @@ struct Model::Impl {
         }
         r.q_offset = full && full->sampled() ? full->offset : -1;
         r.no_bonus = full && full->no_bonus();
+        r.points = full ? full->points : 0;
         r.qcal = qcal_on && r.q_offset >= 0 && d_specp != nullptr;
         r.qcal_rows.clear();
         for (int t = 0; t < kWin; ++t)
@@ -36546,6 +36590,27 @@ struct Model::Impl {
         const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &seq_tokens(r.seq), hd.st, base);
         // All runs together fit kWin. Keep pinned draft IDs disjoint from
         // results and other runs until the single D2H completes.
+#if !defined(MAYA_USE_HIP)
+        if (full && full->batch) {
+            if (mruns.size() > 3 || base < 0 || base + r.n > 16 || r.qcal || cur_bias != nullptr) {
+                err = "invalid full-group sampler layout or parameters";
+                return false;
+            }
+            if (i == 0) verify_batch = {};
+            verify_batch.run[i] = {sp, hr, r.q_offset < 0 ? nullptr : d_specq + r.q_offset,
+                                   base, n, r.q_offset < 0 ? 0 : n - r.points, h};
+            std::fill_n(verify_batch.owner + base, r.n, i);
+            std::copy(drafts.begin(), drafts.end(), verify_batch.draft + base);
+            if (i + 1 == (int) mruns.size()) {
+                if (!maya::kernels::sample_verify_multi(hd.logits, base + r.n, g.vocab, verify_batch, d_ints + 16, hd.st)) {
+                    err = "group sampler launch failed";
+                    return false;
+                }
+                if (++verify_grids % 256 == 1)
+                    std::fprintf(stderr, "ds4: verify_multi grids=%lld users=%d rows=%d\n", verify_grids, i + 1, base + r.n);
+            }
+        } else
+#endif
         if (sp.greedy || !n)
             maya::kernels::sample_tokens(lg, r.n, g.vocab, hr, h, sp, d_ints + 16 + base, hd.st);
         else {
@@ -36557,7 +36622,7 @@ struct Model::Impl {
                 maya::kernels::sample_verify(lg, n, g.vocab, sp, q, d_ints + 32 + base, d_ints + 16 + base, hd.st, hr, h,
                                              target);
             else
-                maya::kernels::sample_verify_window(lg, n, g.vocab, sp, q, q ? n : 0, d_ints + 32 + base,
+                maya::kernels::sample_verify_window(lg, n, g.vocab, sp, q, q ? n - r.points : 0, d_ints + 32 + base,
                                                     d_ints + 16 + base, hd.st, hr, h, target);
         }
         if (i + 1 == (int) mruns.size()) {
@@ -36883,7 +36948,8 @@ struct Model::Impl {
     // lens[i]) at its next positions, its rows after the runs before it.  A run of one is step_multi's row; with
     // `spec` each run is a verify window (its backups kept, its drafter rings left for verify_multi to seed with the
     // rows it keeps), without it every row seeds its conversation's drafter rings here
-    bool step_runs(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err) {
+    bool step_runs(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err,
+                   bool shortlist = false) {
         // DS4_TRUNK_HOST_TIMING=1 (off by default): the host's time in a step, without a profiler - pre (the plan and the
         // window's setup), launch (the layers' launches), sync (the wait for the step's GPU work), tick (cache_tick), and
         // the gap since the previous step ended (the drafter, the sampler, the host between steps); every 50 steps one line
@@ -36999,6 +37065,10 @@ struct Model::Impl {
         logits_all = false;
         if (host_timing) ht_pre = now_ms() - ht_entry;
         const double tl = now_ms();
+#if !defined(MAYA_USE_HIP)
+        verify_short = shortlist && spec && shortlist_ok();
+        if (verify_short) shortlist_ids(tk.data(), T, wp.rseq);
+#endif
         spec_win = spec;
         struct MultiTraceScope {
             ds4_trace::Trace& trace;
@@ -37018,6 +37088,9 @@ struct Model::Impl {
             taps_local_valid.store(use_local_tap(), std::memory_order_relaxed);
             ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
         }
+#if !defined(MAYA_USE_HIP)
+        verify_short = false;
+#endif
         spec_win = false;
         st.layer_ms += now_ms() - tl;
         if (ok) ht_window(par && wp.lane_cut ? 0 : 2, now_ms() - tl, T);   // (w9host: TLLX_LIVE_host_timing)
@@ -37134,9 +37207,13 @@ struct Model::Impl {
             if (r.qcal) {
                 int raw = m;
                 while (raw < offered && result[raw] == drafts[(size_t) raw]) ++raw;
-                qcal_collect(raw, offered, r.r0, r.q_offset, r.qs0, r.qcal_rows);
+                qcal_collect(std::min(raw, offered - r.points), offered - r.points, r.r0, r.q_offset, r.qs0, r.qcal_rows);
             }
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, result, drafts.data(), temperature, lg, hd, q.toks, r.p0);
+            if (fly_cfg().window > 0 && m < n - r.points) {
+                m = fly_apply(m, n - r.points, result, drafts.data(), temperature, lg, hd, q.toks, r.p0);
+                if (r.points && m == n - r.points)
+                    while (m < n && result[m] == drafts[m]) ++m;
+            }
             next = result[m];
         } else if (temperature <= 0.0f) {
             maya::kernels::SamplerParams sp;
@@ -38150,8 +38227,9 @@ bool Model::step_multi(const int* seqs, const int* tokens, int n, std::string& e
 int Model::sample_multi(int row, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->sample_multi(row, t, tp, tk, mp, seed, counter);
 }
-bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
-    return p_->step_runs(seqs, toks, lens, n, true, err);
+bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err,
+                            bool shortlist) {
+    return p_->step_runs(seqs, toks, lens, n, true, err, shortlist);
 }
 bool Model::balance_three() const {
 #if defined(MAYA_USE_HIP)

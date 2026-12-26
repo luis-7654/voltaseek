@@ -81,4 +81,18 @@ inline int append_full_suffix(const maya::spec::SuffixDrafter& history, std::vec
     return n;
 }
 
+inline bool check_group_suffix() {
+    maya::spec::SuffixDrafter source(3, 64, 256);
+    for (int i = 1; i <= 30; ++i) source.append(i);
+    for (int i = 1; i <= 12; ++i) source.append(i);
+    for (int free = 0; free <= 8; ++free) {
+        std::vector<int> d{13, 14, 15, 16, 17}, ref = d;
+        SoloCopy limit;
+        const int n = append_full_suffix(source, d, 5, 16, 6 + free, 16, 0, 8, &limit);
+        if (n != free || n != append_full_suffix(source, ref, 5, 6 + free, 16, 16, 0, 8) || d != ref)
+            return false;
+    }
+    return true;
+}
+
 }  // namespace maya::ds4

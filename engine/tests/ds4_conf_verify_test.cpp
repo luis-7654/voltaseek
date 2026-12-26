@@ -113,6 +113,7 @@ static void check_exact() {
 }
 
 int main() {
+    assert(LiveVerify::check());
     check_threshold();
     check_choice();
     check_exact();

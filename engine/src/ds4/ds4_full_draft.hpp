@@ -19,6 +19,10 @@ struct FullDraft {
     static constexpr int kScales = 16;
     float qs[kScales] = {};
 
+    int points = 0;   // copied suffix, after the complete block and before the bonus
+    bool batch = false;
+    int prefix_rows() const { return count - points; }
+
     static int available(bool enabled, int block, int limit, int64_t left, int64_t room) {
         if (!enabled || left < block || room <= 1) return 0;
         return (int) std::min<int64_t>(room - 1, limit);
@@ -37,7 +41,8 @@ struct FullDraft {
     bool matches(int slot, int n, int size, int win, float temp, float tp, int tk, float mp,
                  uint64_t s, uint64_t pos) const {
         return slot == seq && n == rows && size == count && (count == rows || count + 1 == rows) &&
-               offset >= 0 && offset <= win - count && temp == temperature && tp == top_p && tk == top_k &&
+               points >= 0 && points <= count && (!points || (!no_bonus() && prefix_rows() == 5)) &&
+               rows <= win && offset >= 0 && offset <= win - prefix_rows() && temp == temperature && tp == top_p && tk == top_k &&
                mp == min_p && s == seed && pos == counter;
     }
 };
@@ -106,6 +111,26 @@ struct VerifyHistory {
     }
 
     bool probe() const { return rounds < 8 || rounds % 16 == 0 || saturated >= 3; }
+    // A row earns its place when the prefix reaches it often enough to pay
+    // for ~3.7 ms at the group's typical throughput. Keep two for feedback.
+    int prefix(int users) const {
+        if (probe()) return width;
+        const double need = users == 1 ? .33 : users == 2 ? .35 : .42;
+        int n = 2;
+        while (n < width && reach[n] >= need) ++n;
+        return n;
+    }
+    static bool check_prefix() {
+        VerifyHistory hard, easy;
+        for (int i = 0; i < 31; ++i) {
+            hard.observe(hard.prefix(2), 1);
+            easy.observe(5, 5);
+        }
+        if (hard.prefix(2) != 2 || easy.prefix(3) != width) return false;
+        const float unseen = hard.reach[4];
+        hard.observe(2, 2);
+        return hard.prefix(1) == width && hard.reach[4] == unseen;
+    }
     double expected(int rows) const {
         double result = 1;   // first rejection, or the bonus token
         float p = 1;

@@ -402,7 +402,8 @@ public:
     /// verdict as verify()'s (the drafts as points: the drafter's argmax), with the penalties set_penalties() set over
     /// its conversation's tokens; the conversation keeps y and the accepted drafts, and its drafter rings are seeded
     /// with them.  The bound conversation stays bound.
-    bool step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
+    bool step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err,
+                         bool shortlist = false);
     /// Whether the serving loop may balance three speculative windows before step_multi_spec.
     bool balance_three() const;
     /// Pipelined decode (MAYA_DS4_PIPE=1) on a layer split: two of step_multi's steps in flight, each GPU taking them in
