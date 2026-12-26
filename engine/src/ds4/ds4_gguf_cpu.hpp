@@ -51,6 +51,12 @@ void lane_sum_rows(float* out, const float* const* y, const float* w, int n, int
 /// (Wave 13, TLLX_LIVE_combine_fp16) lane_sum_rows' sums held to +-65504 and rounded to FP16, to nearest even
 /// (f16_from_f32's bits); `stream` takes effect where out + e0 is 16-byte aligned
 void lane_sum_rows_f16(uint16_t* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream);
+// The source band starts at zero. Retain the sum's +0 even with one pick.
+inline void lane_single_band(float* part, int first, const float* y, float weight, int n, bool half, bool stream) {
+    if (half) lane_sum_rows_f16(reinterpret_cast<uint16_t*>(part) + first, &y, &weight, 1, 0, n, stream);
+    else lane_sum_rows(part + first, &y, &weight, 1, 0, n, stream);
+}
+bool lane_single_check();
 /// (Wave 13, TLLX_LIVE_pub_fp16) n FP16 values as F32, exact
 void lane_rows_f32(const uint16_t* src, float* dst, int n);
 /// (Wave 13, TLLX_LIVE_pp_lane_sum) out[e] = lane_sum_rows' sum (first), or that sum continued from out[e]

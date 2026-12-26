@@ -18126,6 +18126,8 @@ struct Model::Impl {
         static constexpr int kBand = 256;   // rows a ticket
         int slots = 0;        // the request's: a call with fewer (the RAM store's split) leaves the sum to the caller
         bool stream = false, done = false;
+        bool single = false;
+        int target[kSlots];   // slot -> single-pick token, -1 for a SUM ticket
         bool half = false;    // (Wave 13: TLLX_LIVE_combine_fp16's parts)
         int nt = 0;           // the tokens with a slot: their part, how many slots, which (rows of c_yd), the weights
         float* part[kWin];
@@ -18139,6 +18141,7 @@ struct Model::Impl {
     }
     void lane_sum_band(const LaneSum& ls, int e0, int e1) const {
         for (int k = 0; k < ls.nt; ++k) {
+            if (ls.single && ls.n[k] == 1) continue;
             const float* y[kPicks];
             for (int q = 0; q < ls.n[k]; ++q) y[q] = c_yd.data() + (size_t) ls.sl[k][q] * g.dim;
             if (ls.half) gg::lane_sum_rows_f16(reinterpret_cast<uint16_t*>(ls.part[k]), y, ls.w[k], ls.n[k], e0, e1, ls.stream);
@@ -18327,6 +18330,7 @@ struct Model::Impl {
                 gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF,
                                  aq + (size_t) (kWin + en.slot0 + i) * E * 4);
         };
+        LaneSum* direct = nullptr;
         auto step2 = [&](int X, int j) {
             const LaneBands::Job b = dn_b.job(j);
             const Ent& en = ents[(size_t) (ord != nullptr ? ord[b.pos] : b.pos)];
@@ -18346,6 +18350,19 @@ struct Model::Impl {
             }
             const uint8_t* q4d = q4x_use_dn(q4l, en.n)
                 ? q4l->dn_p[(size_t) en.e * kMaxNH + (size_t) X].load(std::memory_order_acquire) : nullptr;
+            if (direct) {
+                // Shift the weight origin too: never form a pointer before the local band.
+                alignas(64) float tmp[gg::kMxCpuMaxN][256];
+                for (int i = 0; i < en.n; ++i)
+                    yp[i] = direct->target[en.slot0 + i] >= 0 ? tmp[i] : yp[i] + b.r0;
+                gg::iq_cpu_down(fm, ent_part(l, en, 2, X) + (size_t) b.r0 * fm.d_row, hp, en.n, yp, 0, r1 - r0);
+                for (int i = 0; i < en.n; ++i) {
+                    const int k = direct->target[en.slot0 + i];
+                    if (k >= 0) gg::lane_single_band(direct->part[k], r0, tmp[i], direct->w[k][0], r1 - r0,
+                                                     direct->half, direct->stream);
+                }
+                return;
+            }
             if (q4d != nullptr)
                 q4x_kind_down(q4l->dn_kind, fm, q4d, hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
             else
@@ -18443,7 +18460,22 @@ struct Model::Impl {
             for (const Ent& en : ents) have += en.n;
             if (have != ls->slots || E % NH != 0) ls = nullptr;
         }
-        const int J3 = ls != nullptr ? (Eh + LaneSum::kBand - 1) / LaneSum::kBand : 0;
+        int singles = 0;
+        if (ls && ls->single) {
+            // FP16 conversion uses F16C on complete 16-element groups only.
+            ls->single = !flow_check && !q4l && E == 5120;
+            for (int j = 0; ls->single && j < J2; ++j) {
+                const auto band = dn_b.job(j);
+                if (band.r1 - band.r0 > 256 || (ls->half && (band.r1 - band.r0) % 16)) ls->single = false;
+            }
+            if (ls->single) {
+                std::fill_n(ls->target, ls->slots, -1);
+                for (int k = 0; k < ls->nt; ++k)
+                    if (ls->n[k] == 1) ls->target[ls->sl[k][0]] = k, ++singles;
+                if (singles) direct = ls;
+            }
+        }
+        const int J3 = ls != nullptr && singles < ls->nt ? (Eh + LaneSum::kBand - 1) / LaneSum::kBand : 0;
         struct alignas(64) DownDone { std::atomic<int> v{0}; };
         DownDone dn_done[kMaxNH];
         const int tickets = xq_n + J0 + ne + J2 + J3;
@@ -24425,6 +24457,8 @@ struct Model::Impl {
                         ls.stream = sum_mode == 3;
                         ls.half = c16;
                         ls.done = false;
+                        ls.single = sum_mode >= 2 && w15::get(w15::lane_single) && !hon &&
+                                    !(size && (next & 3u) == 0);
                         ls.nt = 0;
                         int at[kWin];   // token -> its place among the ones with a slot
                         for (int t = 0; t < T; ++t) at[t] = -1;
@@ -24471,7 +24505,10 @@ struct Model::Impl {
                         }
                     }
                     if (sum_mode > 0) {
-                        if (!ls.done) lane_sum_band(ls, 0, D);
+                        if (!ls.done) {
+                            ls.single = false;
+                            lane_sum_band(ls, 0, D);
+                        }
                         for (int sl = 0; sl < nslots; ++sl) rp.cpu[tok_of[sl]] = c16 ? 2 : 1;   // (2: FP16 rows)
                     }
                     for (int t = 0; !own && sum_mode == 0 && t < T; ++t) {

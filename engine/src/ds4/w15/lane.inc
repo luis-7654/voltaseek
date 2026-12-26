@@ -10,6 +10,10 @@ bool w15_check_lane(w15::Id id, int value, std::string& why) {
         why = "packed IQ rows differ or AVX2/FMA/F16C unavailable";
         return false;
     }
+    if (id == w15::lane_single && !gg::lane_single_check()) {
+        why = "single-pick Down differs from SUM";
+        return false;
+    }
     return true;
 }
 // The switch has its new value (another file's setter, a cache to drop); no window running.

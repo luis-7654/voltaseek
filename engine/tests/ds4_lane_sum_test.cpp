@@ -48,6 +48,7 @@ struct Rows {   // slots of D floats: values of every size, signed zeros, denorm
 };
 
 void test_rows() {
+    assert(gg::lane_single_check());
     std::mt19937 rng(12);
     Rows y(kPicks, rng);
     std::uniform_real_distribution<float> W(0.0f, 1.5f);

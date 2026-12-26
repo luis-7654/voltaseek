@@ -200,6 +200,26 @@ void lane_sum_rows_f16(uint16_t* out, const float* const* y, const float* w, int
 #endif
     }
 }
+bool lane_single_check() {
+    alignas(64) float src[512], got[512], ref[512];
+    const float* y = src;
+    for (int i = 0; i < 512; ++i)
+        src[i] = i % 5 == 0 ? -0.0f : i % 7 == 0 ? 1e-40f : i % 9 == 0 ? 1e9f : (i - 256) * 1.01f;
+    src[13] = std::numeric_limits<float>::infinity();
+    src[33] = std::numeric_limits<float>::quiet_NaN();
+    for (bool half : {false, true})
+        for (bool stream : {false, true})
+            for (float w : {-0.0f, 0.13f, -2.0f}) {
+                std::memset(ref, 0, sizeof ref);
+                std::memset(got, 0, sizeof got);
+                if (half) lane_sum_rows_f16(reinterpret_cast<uint16_t*>(ref), &y, &w, 1, 0, 512, stream);
+                else lane_sum_rows(ref, &y, &w, 1, 0, 512, stream);
+                for (int i = 0; i < 512; i += half ? 48 : 24)
+                    lane_single_band(got, i, src + i, w, std::min(512 - i, half ? 48 : 24), half, stream);
+                if (std::memcmp(ref, got, sizeof got) != 0) return false;
+            }
+    return true;
+}
 void lane_rows_f32(const uint16_t* src, float* dst, int n) {
     int j = 0;
 #if defined(DS4_LANE_SUM_AVX2)
