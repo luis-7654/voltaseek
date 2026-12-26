@@ -1,6 +1,6 @@
 // The same host bytes feed both ranks. Compare a truncated window read with sharing
 // the prefix of a longer flight. Use scratch destinations and leave counters alone.
-bool engram_check_prefix(std::string& why) {
+bool engram_check_prefix(std::string& why, bool by_row = false) {
     if (!pk.eg_layers || !eg_io.threads() || pk.eg_ngram > 8 || !pk.eg_vocab) {
         why = "no local Engram reader or unsupported geometry";
         return false;
@@ -24,7 +24,7 @@ bool engram_check_prefix(std::string& why) {
             prefix.shared.push_back({&src, (int) i, shared.data() + (r.dst - direct.data()),
                                      shared.data() + (r.scales - direct.data())});
         }
-        eg_io.submit(src);
+        eg_io.submit(src, kEgNow, by_row);
         eg_io.take_shared(prefix, eg_cache_blk ? eg_cache.row_bytes() : hd, eg_cache_blk ? 0 : hd / 32);
         eg_io.wait(src);
         eg_io.submit(dst);
@@ -41,6 +41,7 @@ bool engram_check_prefix(std::string& why) {
 bool w15_check_engram(w15::Id id, int value, std::string& why) {
     (void) value;
     if (id == w15::engram_cut) return engram_check_prefix(why);
+    if (id == w15::engram_row) return engram_check_prefix(why, true);
     if (id == w15::engram_wait) {
         EgBatch b;
         b.t0 = 5;

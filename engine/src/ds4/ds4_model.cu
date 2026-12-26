@@ -17385,6 +17385,7 @@ struct Model::Impl {
     }
     void eg_fly_issue(const std::vector<EgLook>& toks) {
         if (toks.empty() || !eg_fly_on()) return;
+        const bool by_row = w15::get(w15::engram_row);
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
         for (int li = 0; li < pk.eg_layers; ++li) {
             if (li < (int) g.eg_layers.size() && away(g.eg_layers[(size_t) li])) continue;
@@ -17443,7 +17444,7 @@ struct Model::Impl {
             if (f->b.reads.empty()) continue;
             f->b.lookups = (int64_t) f->b.reads.size();
             eg_fly.enter(*f, (size_t) (hd + hd / 32), (size_t) hd);
-            eg_io.submit(f->b, li > 0 ? kEgNext : kEgNow);
+            eg_io.submit(f->b, li > 0 ? kEgNext : kEgNow, by_row);
         }
     }
     // before a drafter pass: what is done into the cache, the committed tokens' rows asked for (sv null: the bound one's)

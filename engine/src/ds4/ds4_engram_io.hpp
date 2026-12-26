@@ -181,6 +181,10 @@ struct EgBatch {
     std::vector<std::pair<int, std::pair<uint8_t*, uint8_t*>>> dups;   // read i -> another (codes, scales)
     std::vector<uint8_t> ok;                                            // 0 pending/failed, 1 read, 2 sorted duplicate
     std::atomic<int> left{0};                                           // reads not yet done
+    // Flights only. A window may need just a prefix, even when the tail stalls.
+    std::unique_ptr<std::atomic<int>[]> ready;
+    size_t ready_cap = 0;
+    bool by_row = false;
     std::atomic<int> post{0};                                           // 0 pending, 1 finishing, 2 finished
     int64_t t0 = 0;                                                     // submitted (now_ns())
     std::atomic<int64_t> t1{0};                                         // the last read done
@@ -197,6 +201,7 @@ struct EgBatch {
         post.store(0);
         live = false;
         time_wait = false;
+        by_row = false;
         lookups = 0;
         io_reads = 0;
     }
@@ -286,7 +291,15 @@ public:
     }
     int threads() const { return (int) th_.size(); }
     bool ram_only() const { return ram_only_; }
-    void submit(EgBatch& b, int prio = kEgNow) {
+    void submit(EgBatch& b, int prio = kEgNow, bool by_row = false) {
+        b.by_row = by_row;
+        if (by_row) {
+            if (b.ready_cap < b.reads.size()) {
+                b.ready.reset(new std::atomic<int>[b.reads.size()]);
+                b.ready_cap = b.reads.size();
+            }
+            for (size_t i = 0; i < b.reads.size(); ++i) b.ready[i].store(0, std::memory_order_relaxed);
+        }
         b.io_reads = (int) b.reads.size();
         b.ok.assign(b.reads.size(), 0);
         b.post.store(0);
@@ -492,7 +505,8 @@ public:
     void take_shared(EgBatch& b, size_t nd, size_t ns) {
         EgBatch again;
         for (const EgBatch::Share& h : b.shared) {
-            wait(*h.src);
+            if (h.src->by_row) h.src->ready[(size_t) h.read].wait(0, std::memory_order_acquire);
+            else wait(*h.src);
             const EgRead& r = h.src->reads[(size_t) h.read];
             if (h.src->ok[(size_t) h.read] == 1) {
                 std::memcpy(h.dst, r.dst, nd);
@@ -544,6 +558,14 @@ private:
             if (job.zone) {
                 read_zone(fds, ufds, buf, b, job);
                 done = (int) job.rows.size();
+            } else if (b.by_row) {
+                for (int i = job.i0; i < job.i1; ++i) {
+                    b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
+                    // Publish failures too. Harvest still waits for left, including this notification.
+                    b.ready[(size_t) i].store(1, std::memory_order_release);
+                    b.ready[(size_t) i].notify_all();
+                }
+                done = job.i1 - job.i0;
             } else {
                 for (int i = job.i0; i < job.i1; ++i) b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
                 done = job.i1 - job.i0;

@@ -268,7 +268,7 @@ int main(int argc, char** argv) {
                         f->b.reads.push_back(read_of(want[(size_t) k], false));
                 if (f->b.reads.empty()) continue;
                 fly.enter(*f, kRow + 8, kRow);
-                rd.submit(f->b, part % 2 ? maya::ds4::kEgNext : maya::ds4::kEgNow);
+                rd.submit(f->b, part % 2 ? maya::ds4::kEgNext : maya::ds4::kEgNow, (round & 1) != 0);
             }
             EgBatch w;
             std::vector<uint8_t> out(want.size() * kRow, 0xee);
@@ -295,7 +295,7 @@ int main(int argc, char** argv) {
         f->b.reads.push_back(read_of(11, true));
         f->b.reads.push_back(read_of(12, true));
         fly.enter(*f, kRow, kRow);
-        rd.submit(f->b);
+        rd.submit(f->b, maya::ds4::kEgNow, true);
         rd.wait(f->b);
         assert(f->b.ok[0] == 0 && f->b.ok[1] == 0);
         f->b.reads[0].file = 0;
