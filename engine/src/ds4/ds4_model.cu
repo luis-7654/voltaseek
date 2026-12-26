@@ -14794,7 +14794,7 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: expert tmpfs: %zu/%zu hits, %zu missing, %llu bytes to read\n",
                          selected - jobs.size(), selected, jobs.size(), (unsigned long long)refill);
             if (!copy_dir.create && refill > refill_limit)
-                return copy_cache::fail(err, "CPU expert refill exceeds DS4_COPY_REFILL_MB");
+                return copy_cache::fail(err, "CPU expert refill of " + std::to_string(refill / 1000000) + " MB exceeds DS4_COPY_REFILL_MB");
         }
 #endif
         std::sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) {   // (file order: the disk reads ahead)
@@ -15495,8 +15495,9 @@ struct Model::Impl {
             if (const char* mb = ds4_env("DS4_COPY_REFILL_MB")) {
                 char* end = nullptr;
                 const long limit = std::strtol(mb, &end, 10);
-                if (end == mb || *end || limit < 0 || limit > 8192)
-                    return copy_cache::fail(err, "DS4_COPY_REFILL_MB must be 0..8192");
+                // (a night of session swaps moves more than 8 GB of experts: such a start has to read them, not refuse)
+                if (end == mb || *end || limit < 0 || limit > 262144)
+                    return copy_cache::fail(err, "DS4_COPY_REFILL_MB must be 0..262144");
                 refill_limit = (size_t)limit * 1000000;
             }
             copy_index.reset(new copy_cache::Layer[L.size()]);
