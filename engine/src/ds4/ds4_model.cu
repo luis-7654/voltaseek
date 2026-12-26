@@ -5650,6 +5650,10 @@ struct Model::Impl {
         p = (T*) v;
         return true;
     }
+    static bool ar_p2p_requested() {
+        const char* p = std::getenv("DS4_AR_P2P");
+        return p != nullptr && std::atoi(p) != 0;
+    }
     // (MAYA_DS4_GPU_NEAR=4) hmap for a pair's rows or progress words, n values a member: member m's lie on the node of
     // the other member's GPU, which reads them - a store across the sockets is posted, a load waits for its answer.
     // false: nothing made, the caller takes hmap's
@@ -5657,7 +5661,7 @@ struct Model::Impl {
     bool near_map(const Group& G, T*& p, size_t n) {
 #if defined(__linux__) && !defined(MAYA_USE_HIP)
         const size_t half = n * sizeof(T);
-        if (G.mem.size() != 2 || half == 0 || half % 4096 != 0 || std::getenv("DS4_AR_P2P") != nullptr) return false;
+        if (G.mem.size() != 2 || half == 0 || half % 4096 != 0 || ar_p2p_requested()) return false;
         const int node[2] = {near_node(ds4_near::Reduce, devs[(size_t) G.mem[1]].id),
                              near_node(ds4_near::Reduce, devs[(size_t) G.mem[0]].id)};
         if (node[0] < 0 || node[1] < 0) return false;
@@ -5734,7 +5738,7 @@ struct Model::Impl {
     }
     template <class T>
     bool gmap(const Group& G, T*& p, size_t n, std::string& err) {
-        static const bool want = std::getenv("DS4_AR_P2P") != nullptr && std::atoi(std::getenv("DS4_AR_P2P")) != 0;
+        static const bool want = ar_p2p_requested();
         if (!want || G.mem.size() > 4) return hmap(p, n, err);
         const int home = devs[(size_t) G.mem[0]].id;
         // (a member with a small BAR1 - 256 MiB, no ReBAR - takes the copy engines' P2P but not the kernels' loads
