@@ -211,3 +211,43 @@ bool vram_pair_check(std::string& why) {
     if (!ok) why = "serial and paired transfers differ";
     return ok;
 }
+
+// DS4_VRAM_SCRATCH at load. Releasing bytes to placement can change the answers.
+const int vram_scratch = [] {
+    const char* v = ds4_env("DS4_VRAM_SCRATCH");
+    return v ? std::clamp(std::atoi(v), 0, 3) : 0;
+}();
+int vram_split_cap = 0;
+bool vram_sharded = false;
+
+int vram_heads(int di, int splits) {
+    if (!(vram_scratch & 1)) return g.heads;
+    int heads = 0;
+    // DSpark goes through sparse_attn's BF16 branch before v2, including multi.
+    for (const Layer& l : L)
+        for (int m = 0; !l.mtp && m < l.nm; ++m)
+            if (member(l, m).dev == di) heads = std::max(heads, member(l, m).ahn);
+    if (!heads || heads >= g.heads) return g.heads;
+    vram_split_cap = splits;
+    std::fprintf(stderr, "ds4: DS4_VRAM_SCRATCH: CUDA%d v2 for %d heads, %d splits at kWin\n",
+                 devs[di].id, heads, splits);
+    return heads;
+}
+size_t vram_eg_width() const {
+    return vram_sharded ? 2 * g.dim + g.dim / 2 : (g.hc + 1) * g.dim;
+}
+// Decide after load_dense: even one unsharded fallback needs all five projections.
+bool vram_eg_alloc(std::string& err) {
+    if (!(vram_scratch & 2) || g.eg_layers.empty()) return true;
+    vram_sharded = eg_tp2 && g.hc == 4 && g.dim % 8 == 0;
+    for (const Layer& l : L)
+        for (int m = 0; m < l.nm; ++m) {
+            const Layer& x = member(l, m);
+            if (x.eg >= 0 && !x.eg_sharded) vram_sharded = false;
+        }
+    for (Dev& d : devs)
+        if (!dalloc(d, d.eg_kv, kWin * vram_eg_width(), err)) return false;
+    std::fprintf(stderr, "ds4: DS4_VRAM_SCRATCH: eg_kv %zu floats per row, sharded=%d\n",
+                 vram_eg_width(), int(vram_sharded));
+    return true;
+}

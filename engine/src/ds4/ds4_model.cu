@@ -3870,6 +3870,11 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: TLLX_LIVE_index_v7=%d\n", index_v7_new);
         index_v7 = index_v7_new;
         index_v7_set(index_v7);
+        if (vram_split_cap && v2_splits_new > vram_split_cap) {
+            std::fprintf(stderr, "ds4: TLLX_LIVE_v2_splits=%d exceeds DS4_VRAM_SCRATCH cap %d, keeping %d\n",
+                         v2_splits_new, vram_split_cap, v2_splits_live);
+            v2_splits_new = v2_splits_live;
+        }
         if (v2_splits_live != v2_splits_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_v2_splits=%d\n", v2_splits_new);
         v2_splits_live = v2_splits_new;
@@ -7907,7 +7912,7 @@ struct Model::Impl {
                 const int S = std::atoi(e);                               //  partials, S splits at kWin queries - the
                 if (S >= 1 && S <= 64) {                                  //  shared scratch holds only ~3 there)
                     const size_t slot = 16 * 512 + 2 * 16;                // (kV2Slot: o[16][512], m[16], l[16])
-                    d.attn_scr.v2_floats = (size_t) S * (size_t) ((g.heads + 15) / 16) * kWin * slot;
+                    d.attn_scr.v2_floats = (size_t) S * (size_t) ((vram_heads((int) di, S) + 15) / 16) * kWin * slot;
                     if (!dalloc(d, d.attn_scr.v2, d.attn_scr.v2_floats, err)) return false;
                 }
             }
@@ -7950,7 +7955,8 @@ struct Model::Impl {
             if (!g.eg_layers.empty()) {
                 const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
                 ok = dalloc(d, d.eg_rows, W * cols * (pk.eg_hd + pk.eg_hd / 32), err) &&
-                     dalloc(d, d.eg_x, W * cols * pk.eg_hd, err) && dalloc(d, d.eg_kv, W * (g.hc + 1) * D, err) &&
+                     dalloc(d, d.eg_x, W * cols * pk.eg_hd, err) &&
+                     ((vram_scratch & 2) || dalloc(d, d.eg_kv, W * (g.hc + 1) * D, err)) &&
                      (!eg_tp2 || dalloc(d, d.eg_cnt, 16, err));
                 if (!ok) return false;
             }
@@ -8158,6 +8164,7 @@ struct Model::Impl {
                     return false;
                 }
         }
+        if (!vram_eg_alloc(err)) return false;
         if (o.verbose)
             std::fprintf(stderr, "ds4: dense weights loaded in %.1f s\n", (now_ms() - t0) / 1000.0);
         // the markov steps over a head group of two or more (DS4_MK_SPLIT=0: the lead's whole rows, as before): E
@@ -9004,7 +9011,7 @@ struct Model::Impl {
             put(c.q, A * HQ), put(c.o, A * HQ), put(c.o16, A * HQ), put(c.oa, A * OG * g.o_lora);
             put(c.oa16, A * OG * g.o_lora), put(c.iq, (size_t) c.AIM * g.ix_heads * g.ix_hd), put(c.scores, AI * ss);
             put(c.bm, (size_t) c.AIM * bm_stride()), put(c.bounds, 2048), put(c.w16, c.w16_elems);
-            if (c.has_eg) put(c.eg_x, ES * cols * ehd), put(c.eg_x16, ES * cols * ehd), put(c.eg_kv, ES * (H + 1) * D);
+            if (c.has_eg) put(c.eg_x, ES * cols * ehd), put(c.eg_x16, ES * cols * ehd), put(c.eg_kv, ES * vram_eg_width());
         }
         if (part & 2) {
             put(c.h, Z * H * D), put(c.x, Z * D), put(c.acc, Z * D), put(c.x16, Z * D), put(c.qr, Z * g.q_lora);
