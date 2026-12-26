@@ -8295,7 +8295,11 @@ struct Model::Impl {
             const uint64_t avail = ram_room();
             uint64_t mb = avail == ~uint64_t{0} ? 64 : std::min<uint64_t>(256, std::max<uint64_t>(16, (avail >> 20) / 64));
             if (const char* e = std::getenv("DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
-            eg_cache.init((size_t) ((mb << 20) / row), row);
+            const bool preindex = lane_flag("DS4_ENGRAM_PREINDEX");
+            eg_cache.init((size_t) ((mb << 20) / row), row, preindex);
+            if (preindex)
+                std::fprintf(stderr, "ds4: Engram preindex: %zu slots for %zu rows\n",
+                             eg_cache.index_slots(), eg_cache.capacity());
             std::vector<std::string> paths;
             for (const std::string& fn : pk.files) paths.push_back(pk.model_dir + "/" + fn);
             // Windows: the Engram tables' files that hold nothing else are unmapped and read unbuffered - an SSD's

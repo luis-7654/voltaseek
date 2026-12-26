@@ -29,6 +29,25 @@ constexpr uint32_t kRow = 64;
 std::vector<uint8_t> data;
 
 void test_row_cache(bool bench) {
+    // Cross the legacy first growth boundary, then evict the same rows in both tables.
+    {
+        const size_t cap = 1500000;
+        EgRowCache a, b;
+        a.init(cap, 1);
+        b.init(cap, 1, true);
+        const size_t slots = b.index_slots();
+        assert(slots > a.index_slots());
+        for (size_t i = 0; i < cap + 128; ++i) {
+            *a.put(i) = *b.put(i) = (uint8_t) i;
+            if (i % 3 == 0) assert(*a.find(i) == *b.find(i));
+        }
+        assert(b.index_slots() == slots);
+        for (size_t i = 0; i < cap + 128; ++i) {
+            const auto* x = a.find(i);
+            const auto* y = b.find(i);
+            assert(x ? y && *x == *y : !y);
+        }
+    }
     // 1. Edge cases: cap=0, cap=1, key=0, duplicate put
     {
         EgRowCache c0;

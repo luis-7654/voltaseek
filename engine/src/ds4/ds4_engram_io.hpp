@@ -44,7 +44,7 @@ inline int64_t now_ns() {
 /// Flat power-of-two open-addressed index table (4 B/slot, zero per-entry heap nodes). Not thread-safe (the caller locks).
 class EgRowCache {
 public:
-    void init(size_t cap, size_t bytes) {
+    void init(size_t cap, size_t bytes, bool preindex = false) {
         cap_ = cap;
         bytes_ = bytes;
         hand_ = 0;
@@ -54,10 +54,16 @@ public:
         tab_.clear();
         if (cap_ == 0 || bytes_ == 0) return;
         size_t want = 1024;
-        const size_t initial_cap = std::min<size_t>(cap_, 1u << 20);
+        const size_t initial_cap = preindex ? cap_ : std::min<size_t>(cap_, 1u << 20);
         while (want * 7 < initial_cap * 10 && want < (size_t{1} << 29)) want <<= 1;
+        if (preindex) {
+            keys_.reserve(cap_);
+            ref_.reserve(cap_);
+            blocks_.reserve((cap_ + kBlock - 1) / kBlock);
+        }
         tab_.assign(want, 0u);
     }
+    size_t index_slots() const { return tab_.size(); }
     size_t capacity() const { return cap_; }
     size_t size() const { return keys_.size(); }
     size_t row_bytes() const { return bytes_; }
