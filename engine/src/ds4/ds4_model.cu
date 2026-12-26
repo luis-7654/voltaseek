@@ -38201,6 +38201,14 @@ void Model::pin() {
     if (p_->part_link()) p_->part_mirror(part::kPin, part::Writer());
 }
 void Model::mark(bool shared) { p_->mark(shared); }
+bool Model::mark_generated() {
+    Impl& p = *p_;
+    if (p.part_link() || p.marks_cap() <= 0 ||
+        ((int) p.mk.size() >= p.marks_cap() &&
+         std::all_of(p.mk.begin(), p.mk.end(), [](const auto& c) { return c.shared; }))) return false;
+    p.mark(false);
+    return true;
+}
 int Model::marks_cap() const { return Impl::marks_cap(); }
 size_t Model::check_bytes() const { return p_->check_bytes(); }
 std::vector<int64_t> Model::check_positions() const { return p_->check_positions(); }

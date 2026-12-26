@@ -458,6 +458,7 @@ public:
     /// besides the three above: restore() and a slot go back to these too.  At most marks_cap() a conversation
     /// (MAYA_DS4_RESTORE_POINTS, 4; 0: none kept), the least recently used giving way; each check_bytes() of host RAM.
     void mark(bool shared = false);
+    bool mark_generated();
     /// DS4_DSTEST_CANCEL_KEEP: the state at the read's piece boundary ahead of the running piece (resume_snap before
     /// a run of chunks); a Stop keeps it as a restore point at that boundary and restores the state there (keep_resume),
     /// so the next prompt a request's piece read so far shares reads on from that point instead of reading it again.

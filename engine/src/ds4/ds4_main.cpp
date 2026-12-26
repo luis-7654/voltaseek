@@ -2565,6 +2565,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // tokens), its last with a checkpoint before its last token and one after it: the next turn re-renders this one,
     // and shares its start up to one of them
     namespace w15 = maya::ds4::w15;
+    const auto mark_decode = [&](int64_t rows, int64_t& last) {
+        last = rows;
+        if (m.mark_generated())
+            std::fprintf(stderr, "ds4: ttft_marks seq=%d pos=%lld bytes=%zu\n",
+                         m.seq_bound(), (long long) m.pos(), m.check_bytes());
+    };
     const auto prompt_piece = [&](Req& r, const std::string& tag, const std::function<bool()>& stop_now, Prompt& P,
                                   size_t piece) -> bool {
         const size_t total = r.ids.size();
@@ -2897,6 +2903,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         // (#363: the budget was the GLM engine's only - DeepSeek reasoned past it to max_tokens.  A round never runs
         //  past the budget, and the round at it is a plain step whose next token, not fed yet, becomes think_end)
+        int64_t last_mark = 0;
         bool in_think = r.think_budget > 0 && r.think_end >= 0;
         for (;;) {
             if (in.stop.load()) {
@@ -2929,6 +2936,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             if (produced >= limit || m.pos() >= m.max_context()) break;
             if (got.empty()) {   // the next round: the drafts (if any) and the token after them
+                const int marks = w15::get(w15::ttft_marks);
+                if (marks && maya::ds4::decode_mark_due(marks, m.pos() - (int64_t) r.ids.size(), last_mark))
+                    mark_decode(m.pos() - (int64_t) r.ids.size(), last_mark);
                 int room = (int) std::min<long long>(limit - produced, m.max_context() - m.pos());
                 const bool close_think = in_think && (produced >= r.think_budget || r.soft_hit);
                 if (close_think) room = 1;
@@ -3114,6 +3124,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             maya::ds4::SoloCopy copy;
             DraftFeedback feedback;
             ds4_fair::Phase phase[2];   // one request, answer and thinking calibrated independently
+            int64_t last_mark = 0;
             long long planned = 0, probes = 0, planned_tokens = 0;
             long long produced = 0, limit = 0, d_off = 0, d_acc = 0;
             long long lk_off = 0, lk_acc = 0, lk_win = 0;   // (the prompt lookup's own rounds/drafts, #590's split)
@@ -4072,6 +4083,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 return;
             }
             pipe_drain();   // (not pipelined: any group in flight first)
+            if (const int marks = w15::get(w15::ttft_marks)) {
+                const int prev = m.seq_bound();
+                for (Act* a : need) {
+                    const int64_t rows = m.seq_pos(a->seq) - (int64_t) a->r.ids.size();
+                    if (maya::ds4::decode_mark_due(marks, rows, a->last_mark)) {
+                        bind(a->seq);
+                        mark_decode(rows, a->last_mark);
+                    }
+                }
+                if (prev != m.seq_bound()) bind(prev);
+            }
             if (need.size() == 1) {   // alone (or the last of several still running): its rounds, as with one conversation
                 Act& a = *need[0];
                 bind(a.seq);

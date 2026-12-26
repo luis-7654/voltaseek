@@ -114,6 +114,20 @@ std::vector<int> cat(std::vector<int> a, const std::vector<int>& b) {
 }  // namespace
 
 int main() {
+    for (int mode : {0, 1, 2})
+        for (int block = 1; block <= 16; ++block) {
+            int last = 0, count = 0;
+            const int stride = mode == 1 ? 64 : 256;
+            for (int rows = 0; rows <= 4096; rows += block) {
+                if (maya::ds4::decode_mark_due(mode, rows, last)) {
+                    last = rows;
+                    ++count;
+                    assert(rows >= count * stride && rows < count * stride + block);
+                    assert(!maya::ds4::decode_mark_due(mode, rows, last));
+                }
+                assert(count == (mode ? rows / stride : 0));
+            }
+        }
     // latest_point: the latest at or before the limit and the state's position; -1 entries and later ones never
     assert(latest_point({}, 100, 100) == -1);
     assert(latest_point({-1, -1, -1}, 100, 100) == -1);

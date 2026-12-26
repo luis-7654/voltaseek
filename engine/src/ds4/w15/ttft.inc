@@ -1,7 +1,26 @@
 // Wave 15, the time to the first token: members of Model::Impl (included in its body, ds4_model.cu).
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_ttft(w15::Id id, int value, std::string& why) {
-    (void) value;
+    if (id == w15::ttft_marks) {
+        const int stride = value == 1 ? 64 : 256;
+        if (decode_mark_due(value, stride - 1, 0) || !decode_mark_due(value, stride, 0) ||
+            decode_mark_due(value, stride + 9, stride + 1) || !decode_mark_due(value, 2 * stride + 7, stride + 1)) {
+            why = "wrong committed block for decode mark";
+            return false;
+        }
+        // Two independent reads of the bound state, never replace a user's checkpoint.
+        Check ref, copy;
+        snap_into(ref);
+        snap_into(copy);
+        bool same = ref.pos == copy.pos && ref.swa == copy.swa && ref.win == copy.win;
+        for (size_t i = 0; i < ref.comp.size(); ++i)
+            if (!ref.comp[i].empty())
+                same = same && !std::memcmp(ref.comp[i].data(), copy.comp[i].data(), ref.comp[i].size() * sizeof(float));
+        if (!same) {
+            why = "decode snapshot differs from the original checkpoint bytes";
+            return false;
+        }
+    }
     if (id == w15::ttft_settle) {
         struct State {
             bool reading = false, inflight = false, held = false, done = false;
