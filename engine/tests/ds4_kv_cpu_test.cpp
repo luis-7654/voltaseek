@@ -370,6 +370,22 @@ void test_ar2() {
         for (bool fuse : {false, true}) {
             ArOut r = ar_run(P, x, res, post, comb, T, ++seq, 0, fuse);
             expect(std::memcmp(r.x[0].p(), const_cast<Buf<float>&>(want).p(), (size_t) T * D * 4) == 0, "ar2_kernel's sums");
+            // Reuse the two FP16 rows ar2_kernel just sent. Split inside a row and update HC in place.
+            for (int m = 0; m < 2; ++m) {
+                Buf<float> sum((size_t) T * D), h = res;
+                HcPost hp;
+                if (fuse) hp = {h.p(), post.p(), comb.p(), D, 4, h.p()};
+                auto row = [&](int rank) {
+                    return (const uint2*) (P.data.p() + (rank * Pair::kSlots + seq % Pair::kSlots) * P.stride);
+                };
+                const int n4 = T * D / 4;
+                for (int q = 0; q < n4; q += 4097) {
+                    const int end = std::min(n4, q + 4097);
+                    auto kernel = fuse ? ar2dup_sum_kernel<true> : ar2dup_sum_kernel<false>;
+                    raw_launch(kernel, 2, kThreads, 0, nullptr, (float4*) sum.p(), row(m), row(1 - m), q, end, m, hp);
+                }
+                expect(same(r.x[m], sum) && (!fuse || same(r.out[m], h)), "ar2dup's sums and in-place hc_post");
+            }
             for (int nx : {1, 2, 4}) {
                 ar2_one_set(nx);
                 const int use = ar2_one_blocks(ag, T * D / 4);
