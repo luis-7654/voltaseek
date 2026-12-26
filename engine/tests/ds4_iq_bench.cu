@@ -3710,6 +3710,29 @@ void iq_ne2_cap_set(int value) {
     (void) value;
 #endif
 }
+void iq_act_planar_set(int value) {
+#if DS4_IQ_PLANES
+    g_iq_act_planar.store(value != 0 ? 1 : 0, std::memory_order_relaxed);
+#else
+    (void) value;
+#endif
+}
+int iq_act_planar_get() {
+#if DS4_IQ_PLANES
+    return g_iq_act_planar.load(std::memory_order_relaxed);
+#else
+    return 0;
+#endif
+}
+bool uses_planes(bool gu, int type, int n_embd, int n_ff) {
+#if DS4_IQ_PLANES
+    if (!iqr::packed(type)) return false;
+    return gu ? iqr::takes(true, n_ff, n_embd) : iqr::takes(false, n_embd, n_ff);
+#else
+    (void) gu; (void) type; (void) n_embd; (void) n_ff;
+    return false;
+#endif
+}
 void tc_rm_set(int value) { g_tc_rm_live.store(value >= 4 ? 4 : value >= 2 ? 2 : value >= 1 ? 1 : 0); }
 void mv_rpw_set(int value) { g_rpw_live.store(value == 1 || value == 2 || value == 4 ? value : 0); }
 

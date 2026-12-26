@@ -112,16 +112,17 @@ template <>
 struct Book<kIQ2_XXSR> {
     static constexpr int kGrids = 16, kSigns = 8, kBlock = 512, kWords = 2 * (256 * kGrids + 128 * kSigns);
     static constexpr bool kSums = false;
-    __device__ __forceinline__ static void load(uint32_t* tab) {   // (a thread its entry's copies)
+    __device__ __forceinline__ static void load(uint32_t* tab) {   // (Wave 10B: linear SMEM stores, 0 bank conflicts)
         uint2* const t = reinterpret_cast<uint2*>(tab);
-        const int e = (int) threadIdx.x & 255, v = (int) threadIdx.x & 127;
-        const uint2 g = reinterpret_cast<const uint2*>(iq2xxs_grid)[e];
+        const uint2* const gsrc = reinterpret_cast<const uint2*>(iq2xxs_grid);
+        const int tid = (int) threadIdx.x;
 #pragma unroll
-        for (int c = 0; c < kGrids; c += kBlock / 256) t[e * kGrids + c + (int) (threadIdx.x >> 8)] = g;
-        const unsigned b = ksigns8((uint32_t) v);
-        const uint2 m = make_uint2(n8::mask(b), n8::mask(b >> 4));
+        for (int i = tid; i < 256 * kGrids; i += kBlock) t[i] = gsrc[i >> 4];
 #pragma unroll
-        for (int c = 0; c < kSigns; c += kBlock / 128) t[256 * kGrids + v * kSigns + c + (int) (threadIdx.x >> 7)] = m;
+        for (int i = tid; i < 128 * kSigns; i += kBlock) {
+            const unsigned b = ksigns8((uint32_t) (i >> 3));
+            t[256 * kGrids + i] = make_uint2(n8::mask(b), n8::mask(b >> 4));
+        }
     }
     __device__ __forceinline__ static void get(const Raw1& r, const uint32_t* tab, int lane, Code& c) {   // (decode<kIQ2_XXS>)
         const char* const grid = (const char*) tab;
@@ -156,16 +157,17 @@ template <>
 struct Book<kIQ2_XSR> {
     static constexpr int kGrids = 8, kSigns = 8, kBlock = 512, kWords = 2 * (512 * kGrids + 128 * kSigns);
     static constexpr bool kSums = false;
-    __device__ __forceinline__ static void load(uint32_t* tab) {
+    __device__ __forceinline__ static void load(uint32_t* tab) {   // (Wave 10B: linear SMEM stores, 0 bank conflicts)
         uint2* const t = reinterpret_cast<uint2*>(tab);
-        const int e = (int) threadIdx.x, v = (int) threadIdx.x & 127;
-        const uint2 g = reinterpret_cast<const uint2*>(iq2xs_grid)[e];
+        const uint2* const gsrc = reinterpret_cast<const uint2*>(iq2xs_grid);
+        const int tid = (int) threadIdx.x;
 #pragma unroll
-        for (int c = 0; c < kGrids; ++c) t[e * kGrids + c] = g;
-        const unsigned b = ksigns8((uint32_t) v);
-        const uint2 m = make_uint2(n8::mask(b), n8::mask(b >> 4));
+        for (int i = tid; i < 512 * kGrids; i += kBlock) t[i] = gsrc[i >> 3];
 #pragma unroll
-        for (int c = 0; c < kSigns; c += kBlock / 128) t[512 * kGrids + v * kSigns + c + (int) (threadIdx.x >> 7)] = m;
+        for (int i = tid; i < 128 * kSigns; i += kBlock) {
+            const unsigned b = ksigns8((uint32_t) (i >> 3));
+            t[512 * kGrids + i] = make_uint2(n8::mask(b), n8::mask(b >> 4));
+        }
     }
     __device__ __forceinline__ static void get(const Raw1& r, const uint32_t* tab, int lane, Code& c) {
         const char* const grid = (const char*) tab;
@@ -203,21 +205,17 @@ template <>
 struct Book<kIQ2_SR> {
     static constexpr int kGrids = 4, kSigns = 4, kBlock = 512, kWords = 2 * (1024 * kGrids + 256 * kSigns);
     static constexpr bool kSums = false;
-    __device__ __forceinline__ static void load(uint32_t* tab) {
+    __device__ __forceinline__ static void load(uint32_t* tab) {   // (Wave 10B: linear SMEM stores, 0 bank conflicts)
         uint2* const t = reinterpret_cast<uint2*>(tab);
+        const uint2* const gsrc = reinterpret_cast<const uint2*>(iq2s_grid);
         const int tid = (int) threadIdx.x;
-        const uint2 g0 = reinterpret_cast<const uint2*>(iq2s_grid)[tid];
-        const uint2 g1 = reinterpret_cast<const uint2*>(iq2s_grid)[tid + 512];
 #pragma unroll
-        for (int c = 0; c < kGrids; ++c) {
-            t[tid * kGrids + c] = g0;
-            t[(tid + 512) * kGrids + c] = g1;
+        for (int i = tid; i < 1024 * kGrids; i += kBlock) t[i] = gsrc[i >> 2];
+#pragma unroll
+        for (int i = tid; i < 256 * kSigns; i += kBlock) {
+            const unsigned v = (unsigned) (i >> 2);
+            t[1024 * kGrids + i] = make_uint2(n8::mask(v), n8::mask(v >> 4));
         }
-        const unsigned v = (unsigned) (tid & 255);
-        const uint2 m = make_uint2(n8::mask(v), n8::mask(v >> 4));
-#pragma unroll
-        for (int c = 0; c < kSigns; c += kBlock / 256)
-            t[1024 * kGrids + v * kSigns + c + (unsigned) (tid >> 8)] = m;
     }
     __device__ __forceinline__ static void get(const Raw1& r, const uint32_t* tab, int lane, Code& c) {
         const char* const grid = (const char*) tab;
@@ -251,9 +249,9 @@ struct Book<kIQ2_SR> {
     }
 };
 // sums (IQ1_S): entry i's sub-block kb has -14 and -18 times the sum of its activations at i SUBS + kb
-__device__ __forceinline__ int2 sums_of(const int4* x) {
+__device__ __forceinline__ int2 sums_of(const int4* x, int x_hi = 1) {
     constexpr int one = 0x01010101;
-    const int4 xa = __ldg(x), xb = __ldg(x + 1);
+    const int4 xa = __ldg(x), xb = __ldg(x + x_hi);
     int v = __dp4a(xa.x, one, 0);
     v = __dp4a(xa.y, one, v);
     v = __dp4a(xa.z, one, v);
@@ -289,6 +287,7 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
     if (!group(a, (int) blockIdx.y, blob, m0, m1)) return;
     constexpr int RW = kRowsWarp<NE>, LPR = 32 / RW;   // (LPR lanes a row, RW chains of its 32 each)
     const int tid = (int) threadIdx.x, lane32 = tid & 31, lane = lane32 & (LPR - 1), nsb = a.n_embd >> 5;
+    const int x_mul = a.xq_planar ? 1 : 2, x_hi = a.xq_planar ? nsb : 1;
     const auto entry = [&](int m) { return a.grp_ptr != nullptr ? a.grp_ent[m] : m; };
     Book<T>::load(tab);
     for (int mm = m0; mm < m1; mm += NE) {
@@ -299,7 +298,7 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
         for (int i = 0; i < NE; ++i) {
             x0[i] = a.grp_ptr != nullptr && (i == 0 || i < ne) ? (entry(mm + i) >> 3) * nsb : 0;
             if (Book<T>::kSums && tid < nsb && (i == 0 || i < ne))
-                sums[i * kGuSubs + tid] = sums_of(reinterpret_cast<const int4*>(a.xq) + 2 * (x0[i] + tid));
+                sums[i * kGuSubs + tid] = sums_of(reinterpret_cast<const int4*>(a.xq) + 2 * x0[i] + tid * x_mul, x_hi);
         }
         __syncthreads();
         for (int p = 0; p < kPass; ++p) {
@@ -329,8 +328,8 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
 #pragma unroll
                     for (int i = 0; i < NE; ++i)
                         if (i == 0 || i < ne) {
-                            const int4* xp = reinterpret_cast<const int4*>(a.xq) + 2 * (x0[i] + kb);
-                            const int4 xa = __ldg(xp), xb = __ldg(xp + 1);
+                            const int4* xp = reinterpret_cast<const int4*>(a.xq) + 2 * x0[i] + kb * x_mul;
+                            const int4 xa = __ldg(xp), xb = __ldg(xp + x_hi);
                             const float dx = __ldg(a.xd + (x0[i] + kb));
                             ag[h][i] = fma_no_contract(dx, Book<T>::dot(cg, xa, xb, sum_at<T, kGuSubs>(sums, i, kb, cg)), ag[h][i]);
                             au[h][i] = fma_no_contract(dx, Book<T>::dot(cu, xa, xb, sum_at<T, kGuSubs>(sums, i, kb, cu)), au[h][i]);
@@ -359,6 +358,7 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
     int m0, m1;
     if (!group(a, (int) blockIdx.y, blob, m0, m1)) return;
     const int tid = (int) threadIdx.x, lane32 = tid & 31, lane = lane32 & 7, nsb = a.n_ff >> 5;
+    const int h_mul = a.hq_planar ? 1 : 2, h_hi = a.hq_planar ? nsb : 1;
     const auto entry = [&](int m) { return a.grp_ptr != nullptr ? a.grp_ent[m] : m; };
     Book<T>::load(tab);
     for (int mm = m0; mm < m1; mm += NE) {
@@ -369,7 +369,7 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
         for (int i = 0; i < NE; ++i) {
             x0[i] = i == 0 || i < ne ? entry(mm + i) * nsb : 0;
             if (Book<T>::kSums && tid < nsb && (i == 0 || i < ne))
-                sums[i * kDnSubs + tid] = sums_of(reinterpret_cast<const int4*>(a.hq) + 2 * (x0[i] + tid));
+                sums[i * kDnSubs + tid] = sums_of(reinterpret_cast<const int4*>(a.hq) + 2 * x0[i] + tid * h_mul, h_hi);
         }
         __syncthreads();
         for (int p = 0; p < kDnP; ++p) {
@@ -399,8 +399,8 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
 #pragma unroll
                     for (int i = 0; i < NE; ++i)
                         if (i == 0 || i < ne) {
-                            const int4* hp = reinterpret_cast<const int4*>(a.hq) + 2 * (x0[i] + kb);
-                            const int4 ha = __ldg(hp), hb = __ldg(hp + 1);
+                            const int4* hp = reinterpret_cast<const int4*>(a.hq) + 2 * x0[i] + kb * h_mul;
+                            const int4 ha = __ldg(hp), hb = __ldg(hp + h_hi);
                             ad[h][i] = fma_no_contract(__ldg(a.hd + (x0[i] + kb)),
                                                        Book<T>::dot(c, ha, hb, sum_at<T, kDnSubs>(sums, i, kb, c)), ad[h][i]);
                         }
@@ -419,6 +419,7 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
 static std::atomic<int> g_iq_gu_pass{0};   // (Wave 9A/10, TLLX_LIVE_iq_gu_pass=0|1|2 -> kPass 1|2|4)
 static std::atomic<int> g_iq_dn_pass{0};   // (Wave 10, TLLX_LIVE_iq_dn_pass=0|1 -> kDnP 2|4)
 static std::atomic<int> g_iq_ne2_cap{0};   // (Wave 9B, TLLX_LIVE_iq_ne2_cap=0|1: cap NE<=2 to keep kPreload & kRowsWarp=2)
+static std::atomic<int> g_iq_act_planar{0};   // (Wave 10B, TLLX_LIVE_iq_act_planar=0|1: planar Q8_K activations)
 
 // the launch for a gate / up (GU) or down of a.tg / a.td; ne_max: a group's most entries.  false: a shape not covered
 template <bool GU, int T, int NE, int kPass = 1>

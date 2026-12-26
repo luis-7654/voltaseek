@@ -1060,54 +1060,96 @@ __global__ void __launch_bounds__(kThreads, 4) hc_msn_wide_kernel(const HcMsn a,
     const int st = (int) threadIdx.x;
     const Tfn* w = fn + (size_t) m * hcdim;
     const float* xh = f.h + t * (size_t) hcdim;
+    // (Wave 10B) only block m == 0 computes sum-of-squares sq (identical across all 24 blocks) and stores inv_n in
+    // mixes[t * 32 + 31]; blocks m = 1..n_mix-1 skip 23/24ths of sq FMAs and reductions (100% bit-identical).
+    const bool single_sq = a.n_mix < 32;
+    const bool do_sq = !single_sq || m == 0;
     float acc = 0.0f, sq = 0.0f;
     constexpr int kB = 10, kStep = kThreads * 4;
     int k = st * 4;
-    for (; k + (kB - 1) * kStep < hcdim; k += kB * kStep) {
-        float4 hv[kB], wv[kB];
+    if (do_sq) {
+        for (; k + (kB - 1) * kStep < hcdim; k += kB * kStep) {
+            float4 hv[kB], wv[kB];
 #pragma unroll
-        for (int b = 0; b < kB; ++b) {
-            hv[b] = *(const float4*) (xh + k + b * kStep);
-            wv[b] = fn_ld(w, k + b * kStep);
-        }
+            for (int b = 0; b < kB; ++b) {
+                hv[b] = *(const float4*) (xh + k + b * kStep);
+                wv[b] = fn_ld(w, k + b * kStep);
+            }
 #pragma unroll
-        for (int b = 0; b < kB; ++b) {
-            acc += hv[b].x * wv[b].x + hv[b].y * wv[b].y + hv[b].z * wv[b].z + hv[b].w * wv[b].w;
-            sq += hv[b].x * hv[b].x + hv[b].y * hv[b].y + hv[b].z * hv[b].z + hv[b].w * hv[b].w;
+            for (int b = 0; b < kB; ++b) {
+                acc += hv[b].x * wv[b].x + hv[b].y * wv[b].y + hv[b].z * wv[b].z + hv[b].w * wv[b].w;
+                sq += hv[b].x * hv[b].x + hv[b].y * hv[b].y + hv[b].z * hv[b].z + hv[b].w * hv[b].w;
+            }
         }
-    }
-    for (; k < hcdim; k += kStep) {
-        const float4 hv = *(const float4*) (xh + k);
-        const float4 wv = fn_ld(w, k);
-        acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
-        sq += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
-    }
-    acc = warp_sum(acc);
-    sq = warp_sum(sq);
-    if (lane == 0) {
-        red[0][wid] = acc;
-        red[1][wid] = sq;
-    }
-    __syncthreads();
-    if (wid == 0) {
-        const float ua = warp_sum(lane < 8 ? red[0][lane] : 0.0f);
-        const float us = warp_sum(lane < 8 ? red[1][lane] : 0.0f);
+        for (; k < hcdim; k += kStep) {
+            const float4 hv = *(const float4*) (xh + k);
+            const float4 wv = fn_ld(w, k);
+            acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
+            sq += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+        }
+        acc = warp_sum(acc);
+        sq = warp_sum(sq);
         if (lane == 0) {
-            tot[0] = ua;
-            tot[1] = us;
+            red[0][wid] = acc;
+            red[1][wid] = sq;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            const float ua = warp_sum(lane < 8 ? red[0][lane] : 0.0f);
+            const float us = warp_sum(lane < 8 ? red[1][lane] : 0.0f);
+            if (lane == 0) {
+                tot[0] = ua;
+                tot[1] = us;
+            }
+        }
+    } else {
+        for (; k + (kB - 1) * kStep < hcdim; k += kB * kStep) {
+            float4 hv[kB], wv[kB];
+#pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                hv[b] = *(const float4*) (xh + k + b * kStep);
+                wv[b] = fn_ld(w, k + b * kStep);
+            }
+#pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                acc += hv[b].x * wv[b].x + hv[b].y * wv[b].y + hv[b].z * wv[b].z + hv[b].w * wv[b].w;
+            }
+        }
+        for (; k < hcdim; k += kStep) {
+            const float4 hv = *(const float4*) (xh + k);
+            const float4 wv = fn_ld(w, k);
+            acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) red[0][wid] = acc;
+        __syncthreads();
+        if (wid == 0) {
+            const float ua = warp_sum(lane < 8 ? red[0][lane] : 0.0f);
+            if (lane == 0) tot[0] = ua;
         }
     }
     __syncthreads();
     float* mixes = (float*) f.mixes;
     if (st == 0) {
-        mixes[t * 32 + m] = tot[0] * rsqrtf(tot[1] / (float) hcdim + a.mix_eps);
+        if (single_sq) {
+            if (m == 0) mixes[t * 32 + 31] = rsqrtf(tot[1] / (float) hcdim + a.mix_eps);
+            mixes[t * 32 + m] = tot[0];
+        } else {
+            mixes[t * 32 + m] = tot[0] * rsqrtf(tot[1] / (float) hcdim + a.mix_eps);
+        }
         __threadfence();
         last_s = atomicAdd(a.cnt + t, 1u) == (unsigned) a.n_mix - 1 ? 1u : 0u;
     }
     __syncthreads();
     if (last_s == 0u || wid != 0) return;
     __threadfence();
-    mx[lane] = lane < a.n_mix ? ld_fresh(mixes + t * 32 + lane) : 0.0f;
+    if (single_sq) {
+        const float inv_n = ld_fresh(mixes + t * 32 + 31);
+        mx[lane] = lane < a.n_mix ? ld_fresh(mixes + t * 32 + lane) * inv_n : 0.0f;
+        if (lane < a.n_mix) mixes[t * 32 + lane] = mx[lane];
+    } else {
+        mx[lane] = lane < a.n_mix ? ld_fresh(mixes + t * 32 + lane) : 0.0f;
+    }
     __syncwarp();
     if (lane == 0) a.cnt[t] = 0u;
     float* pre = f.pre + 8 * t;
@@ -1274,28 +1316,53 @@ __global__ void __launch_bounds__(kThreads, 3) hc_msn_batch_kernel(const HcMsn a
     const int nt = min(kMaxT, T - t0);
     const int st = (int) threadIdx.x;
     const Tfn* w = fn + (size_t) m * hcdim;
-    float acc[kMaxT], sq[kMaxT];
+    const bool single_sq = a.n_mix < 32;
+    const bool do_sq = !single_sq || m == 0;
+    float acc[kMaxT];
 #pragma unroll
-    for (int i = 0; i < kMaxT; ++i) acc[i] = sq[i] = 0.0f;
-    for (int k = st * 4; k < hcdim; k += kThreads * 4) {
-        const float4 wv = fn_ld(w, k);
+    for (int i = 0; i < kMaxT; ++i) acc[i] = 0.0f;
+    if (do_sq) {
+        float sq[kMaxT];
+#pragma unroll
+        for (int i = 0; i < kMaxT; ++i) sq[i] = 0.0f;
+        for (int k = st * 4; k < hcdim; k += kThreads * 4) {
+            const float4 wv = fn_ld(w, k);
+#pragma unroll
+            for (int i = 0; i < kMaxT; ++i) {
+                if (i < nt) {
+                    const float4 hv = *(const float4*) (f.h + (size_t) (t0 + i) * hcdim + k);
+                    acc[i] += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
+                    sq[i] += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+                }
+            }
+        }
 #pragma unroll
         for (int i = 0; i < kMaxT; ++i) {
             if (i < nt) {
-                const float4 hv = *(const float4*) (f.h + (size_t) (t0 + i) * hcdim + k);
-                acc[i] += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
-                sq[i] += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+                const float wa = warp_sum(acc[i]);
+                const float ws = warp_sum(sq[i]);
+                if (lane == 0) {
+                    sm.mix.red[i][0][wid] = wa;
+                    sm.mix.red[i][1][wid] = ws;
+                }
             }
         }
-    }
+    } else {
+        for (int k = st * 4; k < hcdim; k += kThreads * 4) {
+            const float4 wv = fn_ld(w, k);
 #pragma unroll
-    for (int i = 0; i < kMaxT; ++i) {
-        if (i < nt) {
-            const float wa = warp_sum(acc[i]);
-            const float ws = warp_sum(sq[i]);
-            if (lane == 0) {
-                sm.mix.red[i][0][wid] = wa;
-                sm.mix.red[i][1][wid] = ws;
+            for (int i = 0; i < kMaxT; ++i) {
+                if (i < nt) {
+                    const float4 hv = *(const float4*) (f.h + (size_t) (t0 + i) * hcdim + k);
+                    acc[i] += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < kMaxT; ++i) {
+            if (i < nt) {
+                const float wa = warp_sum(acc[i]);
+                if (lane == 0) sm.mix.red[i][0][wid] = wa;
             }
         }
     }
@@ -1303,8 +1370,19 @@ __global__ void __launch_bounds__(kThreads, 3) hc_msn_batch_kernel(const HcMsn a
     float* mixes = (float*) f.mixes;
     if (wid < nt) {
         const float ua = warp_sum(lane < 8 ? sm.mix.red[wid][0][lane] : 0.0f);
-        const float us = warp_sum(lane < 8 ? sm.mix.red[wid][1][lane] : 0.0f);
-        if (lane == 0) mixes[(size_t) (t0 + wid) * 32 + m] = ua * rsqrtf(us / (float) hcdim + a.mix_eps);
+        if (do_sq) {
+            const float us = warp_sum(lane < 8 ? sm.mix.red[wid][1][lane] : 0.0f);
+            if (lane == 0) {
+                if (single_sq) {
+                    mixes[(size_t) (t0 + wid) * 32 + 31] = rsqrtf(us / (float) hcdim + a.mix_eps);
+                    mixes[(size_t) (t0 + wid) * 32 + m] = ua;
+                } else {
+                    mixes[(size_t) (t0 + wid) * 32 + m] = ua * rsqrtf(us / (float) hcdim + a.mix_eps);
+                }
+            }
+        } else {
+            if (lane == 0) mixes[(size_t) (t0 + wid) * 32 + m] = ua;
+        }
     }
     __syncthreads();
     if (st == 0) {
@@ -1315,7 +1393,13 @@ __global__ void __launch_bounds__(kThreads, 3) hc_msn_batch_kernel(const HcMsn a
     if (sm.mix.last == 0u || wid >= nt) return;
     __threadfence();
     const size_t t = (size_t) (t0 + wid);
-    sm.mix.mx[wid][lane] = lane < a.n_mix ? ld_fresh(mixes + t * 32 + lane) : 0.0f;
+    if (single_sq) {
+        const float inv_n = ld_fresh(mixes + t * 32 + 31);
+        sm.mix.mx[wid][lane] = lane < a.n_mix ? ld_fresh(mixes + t * 32 + lane) * inv_n : 0.0f;
+        if (lane < a.n_mix) mixes[t * 32 + lane] = sm.mix.mx[wid][lane];
+    } else {
+        sm.mix.mx[wid][lane] = lane < a.n_mix ? ld_fresh(mixes + t * 32 + lane) : 0.0f;
+    }
     __syncwarp();
     if (wid == 0 && lane == 0) a.cnt[chunk] = 0u;
     float* pre = f.pre + 8 * t;
@@ -8647,10 +8731,15 @@ static std::atomic<int> g_ar2_one{0};
 static std::atomic<bool> g_ar2_backoff{false};
 void ar2_one_set(int blocks) { g_ar2_one.store(std::max(0, std::min(kAr2OneMaxBlocks, blocks)), std::memory_order_relaxed); }
 void ar2_backoff_set(bool on) { g_ar2_backoff.store(on, std::memory_order_relaxed); }
-// the blocks ar2_one_kernel exchanges n4 float4s with (0: ar2_kernel's) - the same answer on both members
+// the blocks ar2_one_kernel exchanges n4 float4s with (0: ar2_kernel's) - the same answer on both members.
+// Wave 10B: each block holds up to kAr2OneMax float4s (M=8 pairs/thread * 512 threads * 2), so T=7..16 rows
+// (n4=8960..20480) use 2..3 blocks instead of falling back to 35..64 CTAs in ar2_kernel.
 static int ar2_one_blocks(const ArGroup& a, int n4) {
     const int nx = g_ar2_one.load(std::memory_order_relaxed);
-    return nx > 0 && a.ar2 == 2 && a.slots >= 2 && n4 % 2 == 0 && n4 <= kAr2OneMax ? nx : 0;
+    if (nx <= 0 || a.ar2 != 2 || a.slots < 2 || n4 <= 0 || n4 % 2 != 0) return 0;
+    const int need = (n4 + kAr2OneMax - 1) / kAr2OneMax;
+    const int use = std::max(nx, need);
+    return use <= kAr2OneMaxBlocks ? use : 0;
 }
 // the words of slot `slot` its fused hc_post's blocks wait for (cnt: kArCntWords)
 static unsigned* ar2_one_sig(const ArGroup& a, unsigned* cnt, int slot) {

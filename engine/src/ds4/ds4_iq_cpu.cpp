@@ -1336,10 +1336,16 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
     thread_local std::vector<int16_t> pbuf;
     pbuf.resize((size_t) 8 * NT * nb);
     int16_t* P = pbuf.data();
+    // (Wave 10B, Astra #2 #3) 64-byte-aligned L1 copy of Q8_K qs blocks for nb <= S (DeepSeek nb=20/9): eliminates 44.4%
+    // Broadwell cacheline splits across r0..r1 rows (100% bit-exact).
+    alignas(64) int8_t q_al[NT][S][256];
+    const bool use_al = nb <= S;
     for (int t = 0; t < NT; ++t)
-        for (int i = 0; i < nb; ++i)
+        for (int i = 0; i < nb; ++i) {
             _mm_storeu_si128((__m128i*) (P + 8 * (t * nb + i)), _mm_hadd_epi16(_mm_loadu_si128((const __m128i*) y[t][i].bsums),
                                                                               _mm_loadu_si128((const __m128i*) (y[t][i].bsums + 8))));
+            if (use_al) std::memcpy(q_al[t][i], y[t][i].qs, 256);
+        }
     for (int r = r0; r < r1; ++r) {
         const block_iq1_s* x = (const block_iq1_s*) (w + (size_t) r * rb);
         __m256 accf[NT];
@@ -1390,7 +1396,7 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
                     const __m256i c1 = (ib & 2) ? _mm256_shuffle_epi32(Lh, 0xAA) : _mm256_shuffle_epi32(Lh, 0x00);
                     const __m256i c2 = (ib & 2) ? _mm256_shuffle_epi32(Lh, 0xFF) : _mm256_shuffle_epi32(Lh, 0x55);
                     for (int t = 0; t < NT; ++t) {
-                        const int8_t* q8 = y[t][i].qs + 32 * ib;
+                        const int8_t* q8 = use_al ? (q_al[t][i] + 32 * ib) : (y[t][i].qs + 32 * ib);
                         const __m256i d1 = _mm256_maddubs_epi16(c1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) q8), g1));
                         const __m256i d2 = _mm256_maddubs_epi16(c2, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 + 32)), g2));
                         sumi[t] = _mm256_add_epi16(sumi[t], _mm256_add_epi16(d1, d2));

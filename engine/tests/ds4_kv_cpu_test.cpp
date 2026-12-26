@@ -332,21 +332,27 @@ void test_ar2() {
     Pair P(D, 64);
     unsigned seq = 0;
     int runs = 0;
-    for (int T : {1, 4, 12, 24, 25}) {   // (25: 8000 float4s, just under kAr2OneMax)
+    for (int T : {1, 4, 12, 24, 25, 32, 48, 64}) {   // (25: 8000 float4s <= kAr2OneMax; 32..64: multi-block ar2_one)
         const Buf<float> x[2] = {noise((size_t) T * D, 30.0f), noise((size_t) T * D, 30.0f)};
         Buf<float> res = noise((size_t) T * 4 * D, 2.0f), post = noise((size_t) T * 8, 1.0f), comb = noise((size_t) T * 64, 1.0f);
         const Buf<float> want = ar_want(x, T * D);
+        ArGroup ag{};
+        ag.ar2 = 2, ag.slots = Pair::kSlots;
         for (bool fuse : {false, true}) {
             ArOut r = ar_run(P, x, res, post, comb, T, ++seq, 0, fuse);
             expect(std::memcmp(r.x[0].p(), const_cast<Buf<float>&>(want).p(), (size_t) T * D * 4) == 0, "ar2_kernel's sums");
             for (int nx : {1, 2, 4}) {
-                ArOut o = ar_run(P, x, res, post, comb, T, ++seq, nx, fuse);
+                ar2_one_set(nx);
+                const int use = ar2_one_blocks(ag, T * D / 4);
+                expect(use >= nx && use <= kAr2OneMaxBlocks, "ar2_one_blocks, " + std::to_string(T) + " rows, cfg " + std::to_string(nx));
+                ArOut o = ar_run(P, x, res, post, comb, T, ++seq, use, fuse);
                 expect(same(r.x[0], o.x[0]) && same(r.x[1], o.x[1]) && same(o.x[0], o.x[1]),
-                       "ar2_one's sums, " + std::to_string(T) + " rows, blocks " + std::to_string(nx));
+                       "ar2_one's sums, " + std::to_string(T) + " rows, blocks " + std::to_string(use));
                 expect(!fuse || (same(r.out[0], o.out[0]) && same(r.out[1], o.out[1])),
-                       "ar2_one's hc_post, " + std::to_string(T) + " rows, blocks " + std::to_string(nx));
+                       "ar2_one's hc_post, " + std::to_string(T) + " rows, blocks " + std::to_string(use));
                 ++runs;
             }
+            ar2_one_set(0);
         }
     }
     // the words of blocks that stood still for more than 2^19 all-reduces: a window of all 64 blocks waits all the same

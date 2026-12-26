@@ -82,10 +82,12 @@ struct Args {
     int act = kActSwiglu;    // the activation (kActOai: MiniMax's)
     int tu = 0;              // the up's type when it is not the gate's (0: tg; any act): gate and up then in two passes,
                              // the gate's sums in h first - each value the same as one pass gives
+    int xq_planar = 0;       // (Wave 10B, TLLX_LIVE_iq_act_planar=1) 1: xq stored per-row as [nsb*16 lo][nsb*16 hi]
+    int hq_planar = 0;       // (Wave 10B, TLLX_LIVE_iq_act_planar=1) 1: hq stored per-row as [nsb*16 lo][nsb*16 hi]
 };
 // Keep Args free of uninitialized interior/trailing padding: MAYA_DS4_GRAPHS audits kernel arguments byte-for-byte,
 // and member-wise copy/assignment (e.g. `ia = iq::Args{}`) does not overwrite padding bytes.
-static_assert(sizeof(Args) == 152, "Args must have no implicit padding bytes");
+static_assert(sizeof(Args) == 160, "Args must have no implicit padding bytes");
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s);
 /// grid (n_embd / 8, groups): part of every entry.
@@ -195,6 +197,11 @@ void iq_gu_pass_set(int value);
 void iq_dn_pass_set(int value);
 /// (Wave 9B, TLLX_LIVE_iq_ne2_cap=0|1) cap ds4_iq_planes at NE<=2 so 2U/3U keep kPreload=true & kRowsWarp=2
 void iq_ne2_cap_set(int value);
+/// (Wave 10B, TLLX_LIVE_iq_act_planar=0|1) store Q8_K xq/hq planar [nsb*16 lo][nsb*16 hi] for 100% sector util in planes
+void iq_act_planar_set(int value);
+int iq_act_planar_get();
+/// Whether gate_up (gu=true) or down (gu=false) for `type` & dims dispatches to ds4_iq_planes kernels.
+bool uses_planes(bool gu, int type, int n_embd, int n_ff);
 /// DS4_LIVE_TUNE: DS4_IQ_TC_RM (the prompt sets' tile rows, 1 / 2 / 4) and MAYA_IQ_MV_ROWS (the Q6_K / Q8_0 GEMVs'
 /// rows a warp, 1 / 2 / 4) between requests - 0: the start's (the environment's, else the device's default)
 void tc_rm_set(int value);

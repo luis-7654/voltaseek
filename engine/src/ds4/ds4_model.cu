@@ -3086,6 +3086,7 @@ struct Model::Impl {
     int iq_gu_pass_live = 0;              // (Wave 9A/10, TLLX_LIVE_iq_gu_pass=0|1|2: kGuPass=1|2|4)
     int iq_dn_pass_live = 0;              // (Wave 10, TLLX_LIVE_iq_dn_pass=0|1: kDnPass=2|4 halves 40 KiB SMEM reloads)
     int iq_ne2_cap_live = 0;              // (Wave 9B, #56, TLLX_LIVE_iq_ne2_cap=0|1: cap planes NE<=2 for 2U/3U kPreload+2rows/warp)
+    int iq_act_planar_live = 0;           // (Wave 10B, TLLX_LIVE_iq_act_planar=0|1: planar Q8_K activations in IQ planes)
     std::atomic<bool> combine_fp16{false};// (Wave 10, TLLX_LIVE_combine_fp16=0|1: FP16 wire on CPU->GPU1 rp.part)
     bool pub_fp16_live = false;           // (Wave 10, TLLX_LIVE_pub_fp16=0|1: FP16 wire on GPU1->CPU req->x)
     int q6r_wide_live = 0;                // (Wave 9B, #65, TLLX_LIVE_q6r_wide=0|1: Q6_K_R staging for NC=4..6 K=6144, NC=7..12 K=5120, QB8 NC=9..16)
@@ -3328,6 +3329,7 @@ struct Model::Impl {
         int iq_gu_pass_new = 0;                                     // (Wave 9A/10, TLLX_LIVE_iq_gu_pass=0|1|2)
         int iq_dn_pass_new = 0;                                     // (Wave 10, TLLX_LIVE_iq_dn_pass=0|1)
         int iq_ne2_cap_new = 0;                                     // (Wave 9B, TLLX_LIVE_iq_ne2_cap=0|1)
+        int iq_act_planar_new = 0;                                  // (Wave 10B, TLLX_LIVE_iq_act_planar=0|1)
         bool combine_fp16_new = false;                              // (Wave 10, TLLX_LIVE_combine_fp16=0|1)
         bool pub_fp16_new = false;                                  // (Wave 10, TLLX_LIVE_pub_fp16=0|1)
         int q6r_wide_new = 0;                                       // (Wave 9B, TLLX_LIVE_q6r_wide=0|1)
@@ -3563,6 +3565,7 @@ struct Model::Impl {
             else if (std::strcmp(k, "TLLX_LIVE_iq_gu_pass") == 0) iq_gu_pass_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "TLLX_LIVE_iq_dn_pass") == 0) iq_dn_pass_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_iq_ne2_cap") == 0) iq_ne2_cap_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_iq_act_planar") == 0) iq_act_planar_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_combine_fp16") == 0) combine_fp16_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_pub_fp16") == 0) pub_fp16_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_q6r_wide") == 0) q6r_wide_new = std::atoi(v) != 0 ? 1 : 0;
@@ -3878,6 +3881,10 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: TLLX_LIVE_iq_ne2_cap=%d\n", iq_ne2_cap_new);
         iq_ne2_cap_live = iq_ne2_cap_new;
         gg::iq::iq_ne2_cap_set(iq_ne2_cap_live);
+        if (iq_act_planar_live != iq_act_planar_new)
+            std::fprintf(stderr, "ds4: TLLX_LIVE_iq_act_planar=%d\n", iq_act_planar_new);
+        iq_act_planar_live = iq_act_planar_new;
+        gg::iq::iq_act_planar_set(iq_act_planar_live);
         if (combine_fp16.load(std::memory_order_relaxed) != combine_fp16_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_combine_fp16=%d\n", (int) combine_fp16_new);
         combine_fp16.store(combine_fp16_new, std::memory_order_relaxed);
@@ -18074,9 +18081,17 @@ struct Model::Impl {
         const int xq_n = xq_tickets ? nq : 0;   // (the rows' own tickets ahead of the wave, DS4_LANE_XQ)
         const int blocks = fm.d_blk > 0 && fm.d_blk_bytes && FF % fm.d_blk == 0 ? FF / fm.d_blk : 0;
         const int writers = numa_hq.load(std::memory_order_relaxed) && NH > 1 && blocks >= NH ? NH : 1;
-        // (Wave 9B, #63, TLLX_LIVE_cpu_numa_fast=1) eliminate cross-NUMA fc[j].gu barrier, QPI x_act reads & QPI c_xhd
+        // (Wave 9B #63 + Wave 10B #6, TLLX_LIVE_cpu_numa_fast=1) eliminate cross-NUMA fc[j].gu barrier, QPI x_act reads
+        // & QPI c_xhd writes.  Handles both even blocks (blocks % NH == 0) and odd blocks on 2 sockets (e.g. DeepSeek-V4.1
+        // FF=2304, d_blk=256 -> blocks=9, NH=2: each socket quantizes its 4 local blocks, and whichever socket finishes
+        // second merges the middle block's 128+128 floats into a local buffer and quantizes block 4 — 100% bit-exact).
+        const bool nf_even = blocks > 0 && blocks % NH == 0;
+        const bool nf_odd = !nf_even && NH == 2 && blocks >= 3 && (blocks & 1) == 1 &&
+                            fm.d_blk > 0 && (fm.d_blk & 1) == 0 && fm.d_blk <= 256 && FF % 2 == 0;
         const bool nf = cpu_numa_fast.load(std::memory_order_relaxed) != 0 && NH > 1 && NH <= kMaxNH && writers == NH &&
-                        blocks > 0 && blocks % NH == 0 && c_aq_n[0] != nullptr && c_xhd_n[0] != nullptr;
+                        (nf_even || nf_odd) && c_aq_n[0] != nullptr && c_xhd_n[0] != nullptr;
+        const bool nf_split_mid = nf && nf_odd;
+        const int need_q = nf_split_mid ? 3 : writers;
         const bool nf_xq = nf && xq_n > 0;
         struct alignas(64) NodeAtom { std::atomic<int> v{0}; };
         alignas(64) NodeAtom fc_gu_n[kMaxNH][kSlots];
@@ -18144,6 +18159,31 @@ struct Model::Impl {
                         if constexpr (decltype(timed)::value) rec->run();
                         if (writers == 1) {
                             step1(j);
+                        } else if (nf_split_mid) {
+                            const int half_b = blocks / 2, half_d = fm.d_blk / 2;
+                            const int b0 = X == 0 ? 0 : (half_b + 1);
+                            const size_t src_off = X == 0 ? 0 : (size_t) half_d;
+                            const Ent& en = ents[(size_t) (ord ? ord[j] : j)];
+                            for (int i = 0; i < en.n; ++i) {
+                                const int slot = en.slot0 + i;
+                                gg::iq_cpu_quant(fm.d_act, c_xhd_n[(size_t) X] + (size_t) slot * FFh + src_off,
+                                                 half_b * fm.d_blk,
+                                                 aq + (size_t) (kWin + slot) * E * 4 + (size_t) b0 * fm.d_blk_bytes);
+                            }
+                            const int prev = fc[j].q.fetch_add(1, std::memory_order_acq_rel);
+                            if (prev == 1) {
+                                alignas(64) float mid[256];
+                                for (int i = 0; i < en.n; ++i) {
+                                    const int slot = en.slot0 + i;
+                                    std::memcpy(mid, c_xhd_n[0] + (size_t) slot * FFh + (size_t) half_b * fm.d_blk,
+                                                (size_t) half_d * sizeof(float));
+                                    std::memcpy(mid + half_d, c_xhd_n[1] + (size_t) slot * FFh,
+                                                (size_t) half_d * sizeof(float));
+                                    gg::iq_cpu_quant(fm.d_act, mid, fm.d_blk,
+                                                     aq + (size_t) (kWin + slot) * E * 4 + (size_t) half_b * fm.d_blk_bytes);
+                                }
+                                fc[j].q.store(3, std::memory_order_release);
+                            }
                         } else {
                             const auto band = quant_band(blocks, writers, X);
                             const Ent& en = ents[(size_t) (ord ? ord[j] : j)];
@@ -18156,14 +18196,16 @@ struct Model::Impl {
                             }
                         }
                         if constexpr (decltype(timed)::value) rec->done();
-                        if (writers == 1) fc[j].q.store(1, std::memory_order_release);
-                        else fc[j].q.fetch_add(1, std::memory_order_acq_rel);
+                        if (!nf_split_mid) {
+                            if (writers == 1) fc[j].q.store(1, std::memory_order_release);
+                            else fc[j].q.fetch_add(1, std::memory_order_acq_rel);
+                        }
                     }
                     return;
                 }
                 j -= ne;   // (a down job: its entry's h quantized, which took its gate / up jobs all done)
                 if constexpr (decltype(timed)::value) rec->begin(ds4_iq_stats::DOWN);
-                flow_until(fc[dn_b.job(j).pos].q, writers);
+                flow_until(fc[dn_b.job(j).pos].q, need_q);
                 if constexpr (decltype(timed)::value) rec->run();
                 step2(X, j);
                 if constexpr (decltype(timed)::value) rec->done();
@@ -22891,7 +22933,7 @@ struct Model::Impl {
                 mw.grp_start = helper_grp_start;
                 mw.grp_ent = helper_grp_ent;
                 mw.n_groups = helper_n_groups;
-                gf::moe_win_group(mw, helper_st);
+                gf::moe_win_group(mw, helper_st, true);
                 x3::WinArgs wa;
                 wa.grp_ptr = helper_grp_ptr;
                 wa.grp_start = helper_grp_start;
@@ -34746,7 +34788,7 @@ struct Model::Impl {
             }
             iota_rows_at(d.topk, T, io, ts, s);
             sparse_attn(d.q, d.mext, d.mext, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, kKvBf16, 0, &d.attn_scr);
-        } else if (half && sparse_v2 && NHL % 16 == 0) {
+        } else if (half && sparse_v2 && (rings || sparse_v2_rows_takes(T, NHL, d.attn_scr))) {
             RingWin rw;   // (TLLX_LIVE_direct_ring: each row's own ring, its window's rows counted from its run's first)
             for (int t = 0; rings && t < T; ++t) {
                 const MaRun& u = mp.run[mp.row_run[t]];
@@ -35511,7 +35553,7 @@ struct Model::Impl {
                     mw.grp_start = d.grp_start;
                     mw.grp_ent = d.grp_ent;
                     mw.n_groups = d.n_groups;
-                    gf::moe_win_group(mw, s);
+                    gf::moe_win_group(mw, s, true);
                 }
                 x3::WinArgs wa;
                 if (pending && T >= 2 && T <= 8 && D == 5120 &&
@@ -35598,7 +35640,23 @@ struct Model::Impl {
                 if (!dry && !fuse) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
                 return true;
             }
-            if (nm > 1) window_allreduce(d, d.moe_out, T * D, mi, ag, s);
+            // (Wave 10B, Opus #6) fuse hc_post into FFN allreduce on the unsplit 6+0 path (same as split reduce()),
+            // saving 40 extra hc_post launches + ~40 MB HBM2/round on Solo (100% bit-exact).
+            bool fused_post = false;
+            if (nm > 1 && !late && !hs && (d.abl_r == nullptr || abl_on.empty()) &&
+                ag.ar2 > 0 && !window_peer(d, T * D)) {
+                HcPost hp;
+                hp.res = d.h;
+                hp.post = d.f_post;
+                hp.comb = d.f_comb;
+                hp.dim = D;
+                hp.hc = H;
+                hp.out = d.h2;
+                dma_add(d.id, 3, (size_t) T * D * sizeof(float) * (ag.nm - 1));
+                fused_post = allreduce_post(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s, hp);
+            } else if (nm > 1) {
+                window_allreduce(d, d.moe_out, T * D, mi, ag, s);
+            }
             if (nm > 1) prof_mark(d, 11);   // (DS4_PROF: the MoE's all-reduce)
             if (late) {   // (DS4_MOE_LATE_PART: every member, the answer's rows onto the group's sums)
                 // (DS4_ATTN_PF: the wait reads the next layer's weights ahead beside it - the same results)
@@ -35626,7 +35684,7 @@ struct Model::Impl {
             if (late && !lp) add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
             ablate(d, d.moe_out, T, wp, s);
-            if (!lp) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            if (!lp && !fused_post) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
             if (acc_dump != nullptr) {
                 std::vector<float> av((size_t) T * (size_t) D);

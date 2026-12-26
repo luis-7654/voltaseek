@@ -115,8 +115,14 @@ FEW_ATTR void iq2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* 
     alignas(32) uint8_t signs[kNb][32], scales[kNb][32];
     alignas(32) uint16_t ix[TY == kXxs ? 1 : kNb][32];
     alignas(32) float d[NT][kPad], yd[NT][kPad] = {};
+    // (Wave 10B, Astra #2 #3) block_q8_K is 292 B so 44.4% of AVX2 qs loads cross a 64 B cacheline on Broadwell;
+    // copy qs once per job into a 64-byte-aligned L1 buffer -> 0 cacheline splits (100% bit-exact).
+    alignas(64) int8_t qs[NT][kNb][256];
     for (int t = 0; t < NT; ++t)
-        for (int i = 0; i < nb; ++i) yd[t][i] = y[t][i].d;
+        for (int i = 0; i < nb; ++i) {
+            yd[t][i] = y[t][i].d;
+            std::memcpy(qs[t][i], y[t][i].qs, 256);
+        }
     const char* const grid = (const char*) (TY == kXxs ? iq2xxs_grid : TY == kXs ? iq2xs_grid : iq2s_grid);
     // IQ2_XXS: a dword's four 7-bit fields to its bytes, in two steps
     const __m256i f0 = _mm256_set1_epi32(0x00003FFF), f1 = _mm256_set1_epi32(0x0FFFC000);
@@ -194,7 +200,7 @@ FEW_ATTR void iq2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* 
                 const __m256i neg = _mm256_add_epi8(_mm256_and_si256(s, K.bitsel), K.k7f);   // (negative where the bit is set)
                 FEW_UNROLL(4)
                 for (int t = 0; t < NT; ++t) {
-                    const __m256i p = _mm256_maddubs_epi16(g, _mm256_sign_epi8(load(y[t][i].qs + 32 * c), neg));
+                    const __m256i p = _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_load_si256((const __m256i*) (qs[t][i] + 32 * c)), neg));
                     sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(p, cv));
                     FEW_CHAIN(NT, sum[t]);
                 }
@@ -218,8 +224,12 @@ FEW_ATTR void iq1s(const uint8_t* w, size_t rb, int nb, const block_q8_K* const*
     alignas(32) uint32_t even[kNb][8], odd[kNb][8];
     alignas(32) uint8_t scales[kNb][32];
     alignas(32) float d[NT][kPad], yd[NT][kPad] = {}, s1[NT][kPad], ds[NT][kPad];
+    alignas(64) int8_t qs[NT][kNb][256];
     for (int t = 0; t < NT; ++t)
-        for (int i = 0; i < nb; ++i) yd[t][i] = y[t][i].d;
+        for (int i = 0; i < nb; ++i) {
+            yd[t][i] = y[t][i].d;
+            std::memcpy(qs[t][i], y[t][i].qs, 256);
+        }
     for (int r = r0; r < r1; ++r) {
         const block_iq1_s* const x = (const block_iq1_s*) (w + (size_t) r * rb);
         for (int i4 = 0; i4 < nb; i4 += 4) {
@@ -273,7 +283,7 @@ FEW_ATTR void iq1s(const uint8_t* w, size_t rb, int nb, const block_q8_K* const*
                                  : (c & 3) == 2 ? _mm256_shuffle_epi32(sv, 0xAA) : _mm256_shuffle_epi32(sv, 0xFF);
                 FEW_UNROLL(4)
                 for (int t = 0; t < NT; ++t) {
-                    sum[t] = _mm256_add_epi16(sum[t], _mm256_maddubs_epi16(sc, _mm256_sign_epi8(load(y[t][i].qs + 32 * c), g)));
+                    sum[t] = _mm256_add_epi16(sum[t], _mm256_maddubs_epi16(sc, _mm256_sign_epi8(_mm256_load_si256((const __m256i*) (qs[t][i] + 32 * c)), g)));
                     FEW_CHAIN(NT, sum[t]);
                 }
             }

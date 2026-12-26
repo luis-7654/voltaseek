@@ -368,7 +368,7 @@ __global__ void __launch_bounds__(128) q6r_qb8_kernel(const Jobs J) {
 // The rows take turns - row 0's step j, row 1's step j, row 0's step j + 1, .. - so one decoded sub-block and the next
 // turn's raw one are all a lane holds of the weights.  Each acc[r][c] still takes sub-blocks lane, lane + 32, .. in
 // order, one fmaf each, and the 2 NC sums go down q6r_kernel's tree: the same bits.
-template <int NC, bool STAGE>
+template <int NC, bool STAGE, int MAX_SB = 192>
 __global__ void __launch_bounds__(kThreads, (STAGE && NC >= 3) ? 2 : 4) q6r_pair_kernel(const Jobs J) {
     static_assert(NC >= 1 && (STAGE ? NC <= 6 : NC <= 2));
     pdl_wait();
@@ -376,7 +376,7 @@ __global__ void __launch_bounds__(kThreads, (STAGE && NC >= 3) ? 2 : 4) q6r_pair
     const MvJob& b = J.j[blockIdx.y];
     if ((int) blockIdx.x * kWarps * 2 >= b.n) return;
     const int lane = threadIdx.x & 31, row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * 2, nsb = b.k / 32;
-    constexpr int entries = STAGE ? q6r::stage_entries(NC) : 1;
+    constexpr int entries = STAGE ? (NC * MAX_SB) : 1;
     __shared__ int4 xq[2 * entries];
     __shared__ float scale[entries];
     if constexpr (STAGE) {
@@ -595,8 +595,14 @@ static bool q6r_mv_at(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t 
         const int v5m = q6r::v5.load(std::memory_order_relaxed);
         if (STEP == 2 && v5m > 0) {
             const dim3 g2((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
+            int max_k = 0;
+            for (int i = 0; i < nj; ++i) max_k = std::max(max_k, J.j[i].k);
+            const bool k4 = max_k <= 4096;
             if (v5m >= 2 && staged && q6r::can_pair(J.j, nj, max_c, true)) {
-#define Q6PAIR_(N) case N: iq_max_shared<q6r_pair_kernel<N, true>>(s); pdl_launch(q6r_pair_kernel<N, true>, g2, kThreads, 0, s, J); break
+#define Q6PAIR_(N) case N:                                                                                        \
+    if (k4) { iq_max_shared<q6r_pair_kernel<N, true, 128>>(s); pdl_launch(q6r_pair_kernel<N, true, 128>, g2, kThreads, 0, s, J); } \
+    else    { iq_max_shared<q6r_pair_kernel<N, true, 192>>(s); pdl_launch(q6r_pair_kernel<N, true, 192>, g2, kThreads, 0, s, J); } \
+    break
                 switch (max_c) {
                     Q6PAIR_(2); Q6PAIR_(3); Q6PAIR_(4); Q6PAIR_(5); Q6PAIR_(6);
                     default: break;
@@ -606,8 +612,8 @@ static bool q6r_mv_at(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t 
             }
             if (q6r::can_pair(J.j, nj, max_c, false)) {
                 if (staged) {
-                    iq_max_shared<q6r_pair_kernel<2, true>>(s);
-                    pdl_launch(q6r_pair_kernel<2, true>, g2, kThreads, 0, s, J);
+                    if (k4) { iq_max_shared<q6r_pair_kernel<2, true, 128>>(s); pdl_launch(q6r_pair_kernel<2, true, 128>, g2, kThreads, 0, s, J); }
+                    else    { iq_max_shared<q6r_pair_kernel<2, true, 192>>(s); pdl_launch(q6r_pair_kernel<2, true, 192>, g2, kThreads, 0, s, J); }
                 } else pdl_launch(q6r_pair_kernel<2, false>, g2, kThreads, 0, s, J);
                 return true;
             }

@@ -142,7 +142,10 @@ int q6_shape(const char* name, std::vector<Q6Job> jobs, int cols, std::mt19937& 
         const void* const ran = cuda_cpu::st().last;
         const bool pair = ran == (const void*) q6r_pair_kernel<2, true> || ran == (const void*) q6r_pair_kernel<2, false> ||
                           ran == (const void*) q6r_pair_kernel<3, true> || ran == (const void*) q6r_pair_kernel<4, true> ||
-                          ran == (const void*) q6r_pair_kernel<5, true> || ran == (const void*) q6r_pair_kernel<6, true>;
+                          ran == (const void*) q6r_pair_kernel<5, true> || ran == (const void*) q6r_pair_kernel<6, true> ||
+                          ran == (const void*) q6r_pair_kernel<2, true, 128> || ran == (const void*) q6r_pair_kernel<3, true, 128> ||
+                          ran == (const void*) q6r_pair_kernel<4, true, 128> || ran == (const void*) q6r_pair_kernel<5, true, 128> ||
+                          ran == (const void*) q6r_pair_kernel<6, true, 128>;
         const bool want_pair = s.v5 >= 2 ? pairs_wide : (s.v5 == 1 && pairs);
         expect(pair == want_pair,
                std::string(name) + " columns " + std::to_string(cols) + ": " + s.what + " ran another kernel");
@@ -344,21 +347,40 @@ int window_case(int E, int FF, int groups, int most, bool plan, std::mt19937& rn
     int runs = 0, real = 0;
     for (float v : h0) real += std::isfinite(v) && v != 7.0f && std::fabs(v) > 1e-6f;
     expect(real > (int) ent.size() * FF / 4, what + ": the reference is hardly a computation (" + std::to_string(real) + " values)");
-    for (int cap2 : {0, 1}) {
-        g_iq_ne2_cap.store(cap2, std::memory_order_relaxed);
-        for (int gp : {0, 1}) {
-            g_iq_gu_pass.store(gp, std::memory_order_relaxed);
-            for (int ne : {1, 2, 4, 10}) {
-                std::fill(h1.begin(), h1.end(), 7.0f), std::fill(y1.begin(), y1.end(), 7.0f);
-                expect(launch_planes<true>(b, groups, ne, nullptr) && launch_planes<false>(b, groups, ne, nullptr), what + ": refused");
-                expect(same(h0, h1), what + ": gate / up in planes (gp=" + std::to_string(gp) + ", cap2=" + std::to_string(cap2) + "), passes of " + std::to_string(std::min(ne, 4)));
-                expect(same(y0, y1), what + ": down in planes (cap2=" + std::to_string(cap2) + "), passes of " + std::to_string(std::min(ne, 4)));
-                runs += 2;
+    auto to_planar = [](const uint8_t* src, int rows, int k) {
+        Bytes out((size_t) rows * k);
+        for (int r = 0; r < rows; ++r)
+            for (int at = 0; at < k; ++at) {
+                const int sb = at >> 5, off = at & 31;
+                const int dst = off < 16 ? (sb * 16 + off) : ((k >> 1) + sb * 16 + (off - 16));
+                out.p()[(size_t) r * k + dst] = src[(size_t) r * k + at];
+            }
+        return out;
+    };
+    Bytes xq_p = to_planar(xq.p(), W, E), hq_p = to_planar(hq.p(), entries, FF);
+    for (int pl : {0, 1}) {
+        b.xq = (const int8_t*) (pl ? xq_p.p() : xq.p());
+        b.hq = (const int8_t*) (pl ? hq_p.p() : hq.p());
+        b.xq_planar = pl;
+        b.hq_planar = pl;
+        for (int cap2 : {0, 1}) {
+            g_iq_ne2_cap.store(cap2, std::memory_order_relaxed);
+            for (int gp : {0, 1, 2}) {
+                g_iq_gu_pass.store(gp, std::memory_order_relaxed);
+                g_iq_dn_pass.store(gp & 1, std::memory_order_relaxed);
+                for (int ne : {1, 2, 4, 10}) {
+                    std::fill(h1.begin(), h1.end(), 7.0f), std::fill(y1.begin(), y1.end(), 7.0f);
+                    expect(launch_planes<true>(b, groups, ne, nullptr) && launch_planes<false>(b, groups, ne, nullptr), what + ": refused");
+                    expect(same(h0, h1), what + ": gate / up in planes (pl=" + std::to_string(pl) + ", gp=" + std::to_string(gp) + ", cap2=" + std::to_string(cap2) + "), passes of " + std::to_string(std::min(ne, 4)));
+                    expect(same(y0, y1), what + ": down in planes (pl=" + std::to_string(pl) + ", dn=" + std::to_string(gp & 1) + ", cap2=" + std::to_string(cap2) + "), passes of " + std::to_string(std::min(ne, 4)));
+                    runs += 2;
+                }
             }
         }
     }
     g_iq_ne2_cap.store(0, std::memory_order_relaxed);
     g_iq_gu_pass.store(0, std::memory_order_relaxed);
+    g_iq_dn_pass.store(0, std::memory_order_relaxed);
     return runs;
 }
 // a prompt's sets: experts of 3, 9 and 70 rows through the light kernels, the FP32 and the tensor-core tiles
