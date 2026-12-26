@@ -406,7 +406,9 @@ std::atomic<unsigned> g_live_set_mask{0};
 constexpr const char* kTllxLive[] = {"iq1_fast", "iq1_pf", "iq1x_pf", "iq1_fast8", "iq2_fast2", "iq1_one", "iq2_one",
                                      "iq1x_direct", "iq1x_pair", "q8k_fast", "rows_few", "rows_wide"};
 constexpr int kLiveCount = sizeof kTllxLive / sizeof kTllxLive[0];
-void tllx_live_poll() {
+std::atomic<bool> service_poll{false};
+void tllx_live_poll(bool service = false) {
+    if (!service && service_poll.load(std::memory_order_relaxed)) return;
     const long long now = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     if (now < g_live_next_ns.load(std::memory_order_relaxed)) return;
@@ -440,6 +442,8 @@ void tllx_live_poll() {
     g_live_busy.store(false, std::memory_order_release);
 }
 }  // namespace
+void lane_poll_mode(bool service) { service_poll.store(service, std::memory_order_relaxed); }
+void lane_poll() { tllx_live_poll(true); }
 bool iq_cpu_iq1_lut_enabled() {
     static const bool env = iq_switch("MAYA_DS4_IQ1_LUT", "DS4_IQ1_LUT");
     const int live = live_iq1_lut.load(std::memory_order_relaxed);
@@ -3744,6 +3748,13 @@ static bool rows_few_use(int type, int n, int nt) {
     const int live = live_rows_few.load(std::memory_order_relaxed);
     return (live < 0 ? env : live != 0) && rows_few_ok(type);
 }
+static bool rows_wide_ok(int type) {
+    const auto check = [](int t) { return iq_few_bits(t, kFewNt, kc::iq_few::kMaxNt); };
+    if (type == GGML_TYPE_IQ2_XXS) { static const bool ok = check(GGML_TYPE_IQ2_XXS); return ok; }
+    if (type == GGML_TYPE_IQ2_XS) { static const bool ok = check(GGML_TYPE_IQ2_XS); return ok; }
+    static const bool ok = check(GGML_TYPE_IQ2_S);
+    return ok;
+}
 // (Wave 14) MAYA_DS4_ROWS_WIDE=1 (DS4_ROWS_WIDE; live TLLX_LIVE_rows_wide), off by default: a call of five tokens or more
 // of an IQ2 type by the same rows, in the fewest passes of up to eight tokens (9 -> 5 + 4), once they gave ggml-cpu's
 // bits here (timings: iq_few.cpp; ds4_rows_few_test --wide).  IQ1_S has its own: MAYA_DS4_IQ1_FAST8 from five tokens on,
@@ -3755,11 +3766,7 @@ static bool rows_wide_use(int type, int n, int nt) {
     static const bool env = iq_switch("MAYA_DS4_ROWS_WIDE", "DS4_ROWS_WIDE");
     const int live = live_rows_wide.load(std::memory_order_relaxed);
     if (!(live < 0 ? env : live != 0) || !isa().avx2 || !isa().f16c || !kc::iq_few::has(type)) return false;
-    const auto check = [](int t) { return iq_few_bits(t, kFewNt, kc::iq_few::kMaxNt); };
-    if (type == GGML_TYPE_IQ2_XXS) { static const bool ok = check(GGML_TYPE_IQ2_XXS); return ok; }
-    if (type == GGML_TYPE_IQ2_XS) { static const bool ok = check(GGML_TYPE_IQ2_XS); return ok; }
-    static const bool ok = check(GGML_TYPE_IQ2_S);
-    return ok;
+    return rows_wide_ok(type);
 }
 // run(t0, c) for nt tokens in the fewest passes of up to iq_few's most, as even as they go
 template <class F>
@@ -3772,6 +3779,16 @@ static void iq_few_passes(int nt, F run) {
     }
 }
 #endif
+
+bool lane_warm_rows() {
+#if defined(IQ_X86)
+    for (int type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S})
+        if (!rows_few_ok(type) || !rows_wide_ok(type)) return false;
+    return true;
+#else
+    return false;
+#endif
+}
 
 void lane_pack_qs(void* row, int nb, int first, int count) {
     static_assert(sizeof(block_q8_K) == 292 && QK_K == 256);
@@ -4404,6 +4421,7 @@ bool iq_cpu_fmt(int, int, int, int, IqCpu&, std::string& err) {
 void iq_cpu_prepare_rows(int) {}
 void lane_pack_qs(void*, int, int, int) {}
 bool lane_rows_check(LaneOptions) { return false; }
+bool lane_warm_rows() { return false; }
 void iq_cpu_quant(int, const float*, int, void*) {}
 void iq_cpu_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const void* const*, int, float* const*, int, int,
                     float) {}

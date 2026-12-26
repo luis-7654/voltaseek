@@ -23,6 +23,9 @@ void mx_cpu_rows(const uint8_t* w, size_t rb, int k, int r0, int r1, const float
 /// scale per 256 values - the device takes one per 32, so the two sides agree to that rounding), each row one dot.
 using LaneOptions = maya::kernels::cpu::iq_few::Options;
 bool lane_rows_check(LaneOptions opt);
+bool lane_warm_rows();
+void lane_poll_mode(bool service);
+void lane_poll();
 void lane_pack_qs(void* row, int nb, int first, int count);
 struct IqCpu {
     LaneOptions lane;

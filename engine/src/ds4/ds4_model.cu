@@ -18279,6 +18279,7 @@ struct Model::Impl {
         const bool xq_tickets = xq_on && xq_flow && ne <= kSlots;
         alignas(64) std::atomic<int> xq_flag[kWin];
         for (int t = 0; t < kWin; ++t) xq_flag[t].store(0, std::memory_order_relaxed);
+        if (w15::get(w15::lane_cold)) gg::lane_poll();
         fm.lane.lines = w15::get(w15::lane_lines) != 0;
         // Each quantizer also publishes the aligned bytes in its row's unused tail. No second
         // activation copy on Down. Leave split NUMA scratch and non-window inputs alone.

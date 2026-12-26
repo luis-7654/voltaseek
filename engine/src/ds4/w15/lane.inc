@@ -60,7 +60,13 @@ bool w15_check_lane(w15::Id id, int value, std::string& why) {
         why = "IQ2 prefetch changed rows or AVX2/FMA/F16C unavailable";
         return false;
     }
+    if (id == w15::lane_cold && !gg::lane_warm_rows()) {
+        why = "IQ2 row checks failed or CPU unsupported";
+        return false;
+    }
     return true;
 }
 // The switch has its new value (another file's setter, a cache to drop); no window running.
-void w15_applied_lane(w15::Id id, int value) { (void) id, (void) value; }
+void w15_applied_lane(w15::Id id, int value) {
+    if (id == w15::lane_cold) gg::lane_poll_mode(value != 0);
+}
