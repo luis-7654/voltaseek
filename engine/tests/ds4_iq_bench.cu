@@ -3168,6 +3168,11 @@ const char* name(int t) {
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (!k_whole(a.n_embd, 0, a.tg, a.tu, 0) || a.n_ff % (kWarps * kGuRW) != 0) return false;
 #if DS4_IQ_PLANES
+#if !defined(DS4_CUDA_CPU)
+    if (a.grp_ptr && a.act == kActSwiglu && (a.tu == 0 || a.tu == a.tg) && a.n_embd == 5120 &&
+        (a.n_ff == 768 || a.n_ff == 1024 || a.n_ff == 1280) &&
+        gpuexp_gate(a, groups, ne_max, s, w15::get(w15::gpuexp_iq1cta))) return true;
+#endif
     if (iqr::packed(a.tg))
         return a.act == kActSwiglu && (a.tu == 0 || a.tu == a.tg) && launch_planes<true>(a, groups, ne_max, s);
 #endif

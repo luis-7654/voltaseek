@@ -191,6 +191,23 @@ int gpuexp_launch(const Args& a, int groups, unsigned* counters, cudaStream_t s,
     return true;
 }
 
+__global__ void __launch_bounds__(256, 3) gpuexp_iq1cta_kernel(const Args a) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ __align__(16) uint32_t tab[Book<kIQ1_SR>::kWords];
+    gate_up_planes_block<kIQ1_SR, 2, 2, false>(a, blockIdx.y, blockIdx.x, tab, true);
+}
+
+bool gpuexp_gate(const Args& a, int groups, int entries, cudaStream_t s, bool iq1) {
+    if (a.tg == kIQ1_SR && entries == 2 && iq1) {
+        const dim3 grid(a.n_ff / (2 * kGuRows<kIQ1_SR, 2>), groups);
+        iq_max_shared<gpuexp_iq1cta_kernel>(s);
+        pdl_launch(gpuexp_iq1cta_kernel, grid, 256, 0, s, a);
+        return true;
+    }
+    return false;
+}
+
 // One expert shared by the test groups. Groups of sizes
 // 1..8, permuted entries, extra empty grid rows and a zero input row.
 template <int T, int TD = T>
@@ -238,6 +255,9 @@ std::string gpuexp_twins_t(cudaStream_t s, int ff, int id) {
             gguf::act_q8k(a.h, N, ff, t.at<int8_t>(hq, side), t.at<float>(hd, side), t.at<int2>(hs, side), s);
             if (ticket) launch_planes_ne<false, TD, 2, 2>(a, G + 3, s);
             ref = a;
+        } else if (id == w15::gpuexp_iq1cta) {
+            if (!gpuexp_gate(a, G + 3, 2, s, true)) return "IQ1_S launch refused";
+            gguf::act_q8k(a.h, N, ff, t.at<int8_t>(hq, side), t.at<float>(hd, side), t.at<int2>(hs, side), s);
         } else if (ticket) {
             unsigned* state = t.at<unsigned>(counters, side);
             const int reps = T == kIQ1_SR && TD == kIQ2_XXSR && ff == 1280 ? 1000 : 2;
@@ -262,7 +282,7 @@ bool gpuexp_twins(cudaStream_t s, int id, std::string& err) {
                                  gpuexp_twins_t<kIQ1_SR, kIQ2_XXSR>, gpuexp_twins_t<kIQ2_XXSR, kIQ2_XSR>,
                                  gpuexp_twins_t<kIQ2_XXSR, kIQ2_SR>};
     for (int ff : {768, 1024, 1280})
-        for (int j = 0; j < (id == w15::gpuexp_ticket ? 6 : 3); ++j) {
+        for (int j = 0; j < (id == w15::gpuexp_ticket ? 6 : id == w15::gpuexp_iq1cta ? 1 : 3); ++j) {
             auto run = runs[j];
             err = run(s, ff, id);
             if (!err.empty()) return err = "FF " + std::to_string(ff) + ": " + err, false;
