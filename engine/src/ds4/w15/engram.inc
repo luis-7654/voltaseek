@@ -38,10 +38,58 @@ bool engram_check_prefix(std::string& why, bool by_row = false) {
     return true;
 }
 
+// A sampled pick is broadcast, a greedy pick isn't. Both are in column one.
+struct EngramFirst {
+    cudaEvent_t ready = nullptr;
+    ~EngramFirst() { if (ready) cudaEventDestroy(ready); }
+    cudaError_t issue(int* host, const int* device, int n, int stride, cudaStream_t stream) {
+        const size_t pitch = (size_t) stride * sizeof(int);
+        auto rc = cudaEventCreateWithFlags(&ready, cudaEventDisableTiming);
+        if (rc == cudaSuccess)
+            rc = cudaMemcpy2DAsync(host + 1, pitch, device + 1, pitch, sizeof(int), (size_t) n,
+                                   cudaMemcpyDeviceToHost, stream);
+        return rc == cudaSuccess ? cudaEventRecord(ready, stream) : rc;
+    }
+};
+bool engram_check_first(std::string& why) {
+    int saved = 0;
+    if (cudaGetDevice(&saved) != cudaSuccess) { why = "no current device"; return false; }
+    bool ok = true;
+    for (Dev& dev : devs) {
+        int *device = nullptr, *host = nullptr;
+        ok = cudaSetDevice(dev.id) == cudaSuccess &&
+             cudaMalloc(&device, 18 * sizeof(int)) == cudaSuccess &&
+             cudaMallocHost(&host, 18 * sizeof(int)) == cudaSuccess;
+        for (int n : {2, 3}) {
+            if (!ok) break;
+            EngramFirst first;
+            int ref[18] = {};
+            for (int i = 0; i < 18; ++i) host[i] = -1, ref[i] = i * 19;
+            ref[1] = 0;
+            ref[13] = g.vocab - 1;
+            ok = cudaMemcpyAsync(device, ref, sizeof ref, cudaMemcpyHostToDevice, dev.st) == cudaSuccess &&
+                 first.issue(host, device, n, 6, dev.st) == cudaSuccess &&
+                 cudaEventSynchronize(first.ready) == cudaSuccess;
+            for (int i = 0; i < 18 && ok; ++i)
+                ok = host[i] == (i < n * 6 && i % 6 == 1 ? ref[i] : -1);
+            if (!ok) (void) cudaStreamSynchronize(dev.st);
+        }
+        if (host) cudaFreeHost(host);
+        if (device) cudaFree(device);
+        if (!ok) break;
+    }
+    if (cudaSetDevice(saved) != cudaSuccess || !ok) {
+        why = "Engram first draft column copy or guard mismatch";
+        return false;
+    }
+    return engram_check_prefix(why);
+}
+
 bool w15_check_engram(w15::Id id, int value, std::string& why) {
     (void) value;
     if (id == w15::engram_cut) return engram_check_prefix(why);
     if (id == w15::engram_row) return engram_check_prefix(why, true);
+    if (id == w15::engram_first) return engram_check_first(why);
     if (id == w15::engram_wait) {
         EgBatch b;
         b.t0 = 5;

@@ -26784,6 +26784,8 @@ struct Model::Impl {
         // The token scratch and logical q rows retain their fixed stride.
         // Only the logits and the temporary sharded argmax rows are packed.
         const int W = T + 1;
+        EngramFirst first_read;
+        const bool early_first = full_conf && w15::get(w15::engram_first) && eg_fly_on();
         for (int c = 0; c < n; ++c) h_idx[(size_t) c * W] = ys[c];
         if (mk) {   // (over the group, as draft_(): each member its rows of the bias, every member the global pick)
             const int nm = (int) hg.size();
@@ -26869,6 +26871,10 @@ struct Model::Impl {
                                             h_mk_embed, e.mk_erow + (size_t) c * R, R, e.st);
                             }
                         }
+                    }
+                    if (i == 0 && early_first) {
+                        cudaSetDevice(hd.id);
+                        CK(first_read.issue(h_idx, d_ints, n, W, hd.st));
                     }
                 }
             } else {
@@ -26960,6 +26966,16 @@ struct Model::Impl {
                     confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R,
                                d_confv + (size_t) c * T, hd.st);
                 CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
+            }
+            if (first_read.ready) {
+                // All remaining steps are queued. Only the first column and the original y are needed here.
+                CK(cudaEventSynchronize(first_read.ready));
+                std::vector<EgLook> toks;
+                for (int c = 0; c < n; ++c) {
+                    const auto& q = sqs[(size_t) sv[c]];
+                    toks.push_back(eg_look(q.ctoks, q.pos, h_idx + (size_t) c * W, 1));
+                }
+                eg_fly_issue(toks);
             }
             CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
