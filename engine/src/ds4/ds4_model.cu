@@ -18284,7 +18284,7 @@ struct Model::Impl {
         }
         static const bool flow = std::getenv("DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("DS4_CPU_FLOW")) != 0;
         static const bool flow_check = flow && std::getenv("DS4_CPU_FLOW_CHECK") != nullptr;
-        const int J0 = gu_b.jobs(), J2 = dn_b.jobs();
+        int J0 = gu_b.jobs(), J2 = dn_b.jobs();
         // step 0: gate / up ticket j (gu_b.job(j): the entry at that place of ord, its rows) over node X's rows (part X's
         // rows of h in c_xhd or NUMA-local c_xhd_n[X]); step 1: entry (ord ? ord[j] : j)'s h quantized; step 2: down ticket j (dn_b)
         auto step0_ex = [&](int X, int j, bool nf_h, bool nf_x) {
@@ -18387,6 +18387,15 @@ struct Model::Impl {
                 std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
                 ord = lpt;
             }
+        }
+        if (w15::get(w15::lane_cost)) {
+            int nt[kSlots];
+            for (int j = 0; j < ne; ++j) nt[j] = ents[ord ? ord[j] : j].n;
+            const int threads = pools[0]->active() + 1;
+            lane_bands_cost(gu_b, fm.tg, E, threads, false, nt);
+            lane_bands_cost(dn_b, fm.td, FF, threads, true, nt);
+            J0 = gu_b.jobs();
+            J2 = dn_b.jobs();
         }
         alignas(64) FlowCnt fc[kSlots];
         for (int j = 0; j < ne; ++j) fc[j].gu.store(0, std::memory_order_relaxed), fc[j].q.store(0, std::memory_order_relaxed);

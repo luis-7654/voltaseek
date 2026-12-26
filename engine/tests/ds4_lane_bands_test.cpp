@@ -79,6 +79,7 @@ static int flow(Pool* const* pools, int nh, int ne, int ffh, int eh, const LaneB
 }
 
 int main() {
+    CHECK(lane_cost_check());
     static LaneBands g, d, g1, d1;
     for (int ne = 1; ne <= 16; ++ne)
         for (int rows : {8, 64, 576, 1024, 1152, 1280, 2304, 2560, 5120}) {
@@ -111,6 +112,11 @@ int main() {
         lane_bands_tail(g1, ne, 1152, 19, false);
         lane_bands_tail(d1, ne, 2560, 19, true);
         if (flow(pools, nh, ne, 1152, 2560, g1, d1, got)) return 1;
+        CHECK(want == got);
+        const int nt[] = {8, 6, 4, 3, 2, 1, 1, 1, 1};
+        lane_bands_cost(g1, 16, 5120, 19, false, nt);
+        lane_bands_cost(d1, 22, 2304, 19, true, nt);
+        if (covers(g1, 4) || covers(d1, 8) || flow(pools, nh, ne, 1152, 2560, g1, d1, got)) return 1;
         CHECK(want == got);
     }
     std::printf("lane bands: ok (one expert on 19 threads: %d gate / up, %d down bands; 64 rows: 18, 40)\n",
