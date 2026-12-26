@@ -358,7 +358,7 @@ int window_case(int E, int FF, int groups, int most, bool plan, std::mt19937& rn
         return out;
     };
     Bytes xq_p = to_planar(xq.p(), W, E), hq_p = to_planar(hq.p(), entries, FF);
-    for (int pl : {0, 1}) {
+    for (int pl : {0}) {   // planar layout removed after Opus R7 revert (0 BW gain)
         b.xq = (const int8_t*) (pl ? xq_p.p() : xq.p());
         b.hq = (const int8_t*) (pl ? hq_p.p() : hq.p());
         b.xq_planar = pl;
