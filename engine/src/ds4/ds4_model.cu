@@ -1041,6 +1041,9 @@ struct Chunk {
     // the older ones each slice), and whether the layer has one yet - kept across runs: an agent's turns route alike
     std::vector<float> pf_hist;
     std::vector<char> pf_hist_on;
+    std::vector<float> pf_gpu, pf_short_hist;
+    uint64_t pf_short_plans = 0;
+    uint64_t pf_scored = 0, pf_lane = 0, pf_empty = 0;
     // (DS4_VA_MB, needs the byte ring's tail like DS4_PF_CACHE) a flow slice's VRAM experts computed ahead: while the
     // host waits for a batch of streamed experts, the VRAM share flow_layer runs after that batch is computed now, its
     // pieces' outputs (y) kept in this stash instead of the scratch, and added into acc (moe_combine) where the share
@@ -1118,6 +1121,8 @@ struct Chunk {
     int bc_n = 0, bc_w = 0;                  // a batch's compacted bounds: bc_n regions of bc_w, by batch count
     int *bc_pin = nullptr, *bc_dev = nullptr;
     uint64_t n_batch = 0;
+    bool io_epoch = false;
+    uint64_t io_advanced = 0, early_runs = 0, early_halves = 0, lane_ahead = 0;
     double wait_ms = 0;                      // the compute waiting for a read
     // (DS4_CHUNK_CPU_MAX) a small chunk slice's streamed experts on the CPU lane instead (chunk_cpu_layer): its
     // inputs read back and its sum sent up through these pinned buffers (cc_cap rows; forward_chunks sizes them),
@@ -1580,7 +1585,7 @@ struct Model::Impl {
         c.at.store("stopping on a Stop: waiting for its expert reads and streams", std::memory_order_relaxed);
         if (c.flow)
             for (size_t i = c.base; i < c.n_read; ++i)
-                while (fit(c, i).left.load(std::memory_order_acquire) != 0) c.io->wait_any(500);
+                c.io->wait_left(fit(c, i).left, c.io_epoch, 500);
         if (c.cs != nullptr) cudaStreamSynchronize(c.cs);
         cudaStreamSynchronize(devs[(size_t) di].st);
         err = kHalted;
@@ -10694,11 +10699,33 @@ struct Model::Impl {
         }
         std::vector<uint8_t> cpu;   // (w4pre: the lane's set, DS4_W4_SPLIT's or the thin ones)
         if (fcl && w4.split > 0) w4_cpu_set(c, l, mi, b, cpu);
+        // A separate history: never change the virtual slots or the CPU mask.
+        const int small = c.pf ? ppexp_short_mode(T, w15::get(w15::ppexp_short)) : 0;
+        const bool learn = c.pf && w15::get(w15::ppexp_gpu) && (small || T >= w4.pf_min_t) && il < g.nl;
+        const bool remember = small && T < w4.pf_min_t && w4.pf_recent > 0 && il < g.nl;
+        if (remember && c.pf_short_hist.empty()) c.pf_short_hist.assign((size_t) g.nl * g.n_exp, -1.0f);
+        const size_t base = (size_t) il * g.n_exp;
+        if (learn && c.pf_gpu.empty()) c.pf_gpu.assign((size_t) g.nl * g.n_exp, -1.0f);
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
             const int v = vs[e];
-            if (v < l.pv_n + c.n_spec) continue;
+            if (remember) {
+                float& h = c.pf_short_hist[base + (size_t) e];
+                const float rate = (float) (b[(size_t) v + 1] - b[(size_t) v]) / (float) T;
+                h = h < 0 ? rate : (h + rate) * 0.5f;
+            }
+            if (v < l.pv_n + c.n_spec && !learn) continue;
             const int cnt = b[(size_t) v + 1] - b[(size_t) v];
             const bool lane = fcl && (cpu.empty() ? cnt <= pp_run.flow_cpu_max_toks : cpu[(size_t) e] != 0);
+            if (learn) {
+                const bool queued = v < l.pv_n + c.n_spec;
+                float& h = c.pf_gpu[base + (size_t) e];
+                h = ppexp_observe(h, cnt, !queued && lane);
+                if (queued) continue;
+                if (c.pf_il == il && c.pf_of[(size_t) e] >= 0) {
+                    c.pf_empty += cnt == 0;
+                    c.pf_lane += cnt > 0 && lane;
+                }
+            }
             if (cnt > 0 && !lane) flow_push(c, l, mi, k, e, v);
         }
     }
@@ -10903,6 +10930,7 @@ struct Model::Impl {
                             j.dst = sb + (size_t) (lo - lo0) * rb;
                             j.left = &it.left;
                             j.bad = &it.bad;
+                            j.source_node = X;
                             j.mem = ram_part[(size_t) cs][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r] +
                                     (size_t) (lo - X * per) * rb;
                             if (cut) {   // (IoQueue::copy_mem: crows rows' [coff, coff + clen) alone, to dst)
@@ -11043,13 +11071,14 @@ struct Model::Impl {
     bool pf_reset(Chunk& c, std::string& err) {
         for (int s = 0; s < Chunk::kPfStage; ++s) {
             if (c.pf_sslot[s] >= 0 && !c.pf_sdma[s])
-                while (c.pf_left[s].load(std::memory_order_acquire) != 0) c.io->wait_any(50);
+                c.io->wait_left(c.pf_left[s], c.io_epoch, 50);
             if (c.pf_sdma[s] && c.pf_sev[s] != nullptr) CK(cudaEventSynchronize(c.pf_sev[s]));
             c.pf_sslot[s] = -1;
             c.pf_sdma[s] = false;
         }
         c.pf_il = -1;
         c.pf_q.clear();
+        c.pf_short_plans = c.pf_scored = c.pf_lane = c.pf_empty = 0;
         c.pf_issued = c.pf_landed = c.pf_hit = c.pf_late = c.pf_unused = 0;
         c.va_shares = c.va_rows = 0;
         c.va_rec = nullptr;
@@ -11093,8 +11122,7 @@ struct Model::Impl {
     void pf_drain(Chunk& c) {
         if (c.io == nullptr) return;
         for (int s = 0; s < Chunk::kPfStage; ++s)
-            while (c.pf_sslot[s] >= 0 && !c.pf_sdma[s] && c.pf_left[s].load(std::memory_order_acquire) != 0)
-                c.io->wait_any(50);
+            if (c.pf_sslot[s] >= 0 && !c.pf_sdma[s]) c.io->wait_left(c.pf_left[s], c.io_epoch, 50);
     }
     // (DS4_PF_CACHE) the likely streamed experts of the device's next flow slice (chunk k, layer il, T rows), queued
     // for the cache: those the profile expects on at least DS4_PF_MIN_ROWS of its rows (the routing's picks a row, by
@@ -11117,7 +11145,8 @@ struct Model::Impl {
         c.pf_il = il;
         if (il < 0) return;   // (no slice after this one)
         Layer& L0 = L[(size_t) il];
-        if (T < w4.pf_min_t || !copy_mode || cp_dma || L0.host_list.empty() || L0.ram.empty()) return;
+        const int small = ppexp_short_mode(T, w15::get(w15::ppexp_short));
+        if ((!small && T < w4.pf_min_t) || !copy_mode || cp_dma || L0.host_list.empty() || L0.ram.empty()) return;
         const int mi = flow_mi(c, L0);
         const int* vs = member(L0, mi).vs_pin;
         const uint32_t* pr = (o.expert_cache ? prof : prof_load).data() + (size_t) il * g.n_exp;
@@ -11127,21 +11156,34 @@ struct Model::Impl {
         const bool reduced = pp_run.prompt_topk > 0 && pp_run.prompt_topk < L0.k_exp && !L0.mtp &&
                              il >= pp_run.prompt_topk_from && il <= pp_run.prompt_topk_to;
         const double picks = (double) (reduced ? pp_run.prompt_topk : L0.k_exp) * T;
-        const double min_rows = w4.pf_min_rows > 0 ? w4.pf_min_rows : 3.0 * std::max(1, pp_run.flow_cpu_max_toks);
+        const double min_rows = small ? (small == 1 ? 12.0 : 8.0) : w4.pf_min_rows > 0 ? w4.pf_min_rows : 3.0 * std::max(1, pp_run.flow_cpu_max_toks);
         // (DS4_PF_RECENT: the last slices' own picks a row, where the layer has them, blended in)
         const size_t ho = (size_t) il * (size_t) g.n_exp;
         const bool recent = w4.pf_recent > 0 && ho + (size_t) L0.n_exp <= c.pf_hist.size() &&
                             (size_t) il < c.pf_hist_on.size() && c.pf_hist_on[(size_t) il];
+        const bool scored = w15::get(w15::ppexp_gpu) && ho + (size_t) L0.n_exp <= c.pf_gpu.size();
         std::vector<std::pair<double, int>> cand;
         for (int e : L0.host_list) {
             if (vs[e] < L0.pv_n || L0.ram[(size_t) e] < 0) continue;   // (in VRAM, or not a RAM copy)
             double rows = picks * pr[e] / sum;
-            if (recent) rows = (1.0 - w4.pf_recent) * rows + w4.pf_recent * (double) T * c.pf_hist[ho + (size_t) e];
-            if (rows >= min_rows) cand.push_back({rows, e});
+            if (small && T < w4.pf_min_t && w4.pf_recent > 0 && ho + (size_t) e < c.pf_short_hist.size() &&
+                c.pf_short_hist[ho + (size_t) e] >= 0)
+                rows = (1.0 - w4.pf_recent) * rows + w4.pf_recent * (double) T * c.pf_short_hist[ho + (size_t) e];
+            else if (recent) rows = (1.0 - w4.pf_recent) * rows + w4.pf_recent * (double) T * c.pf_hist[ho + (size_t) e];
+            if (rows < min_rows) continue;
+            if (scored) {
+                if (vs[e] < L0.pv_n + c.n_spec) continue;   // already in the ring queue
+                const float h = c.pf_gpu[ho + (size_t) e];
+                if (h >= 0) ++c.pf_scored;
+                rows = ppexp_score(rows, h);
+                if (rows < min_rows) continue;
+            }
+            cand.push_back({rows, e});
         }
         std::stable_sort(cand.begin(), cand.end(),
                          [](const std::pair<double, int>& a, const std::pair<double, int>& b) { return a.first > b.first; });
         size_t cap = w4.pf_max > 0 ? (size_t) w4.pf_max : cand.size();
+        if (small) cap = std::min<size_t>(cap, small == 1 ? 8 : 16);
         size_t j = 0;
         for (int q = 0; q < c.pf_n && j < cand.size() && j < cap; ++q) {
             Chunk::PfSlot& ps = c.pf_slot[(size_t) q];
@@ -11153,6 +11195,7 @@ struct Model::Impl {
             ps.stale = false;
             c.pf_of[(size_t) ps.e] = q;
             c.pf_q.push_back(q);
+            if (small) ++c.pf_short_plans;
             ++j;
         }
     }
@@ -11234,6 +11277,7 @@ struct Model::Impl {
                     j.dst = sb + (size_t) (lo - lo0) * rb;
                     j.left = &c.pf_left[s];
                     j.bad = &c.pf_bad[s];
+                    j.source_node = X;
                     j.mem = ram_part[(size_t) cs][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r] +
                             (size_t) (lo - X * per) * rb;
                     if (cut) {
@@ -11356,18 +11400,26 @@ struct Model::Impl {
             }
             return run_vram(d, c, L0, vx, vx, b.data(), v0, v1, T, err);
         };
+        const int requested = w15::get(w15::ppexp_early);
+        const int early = requested && !c.xw.piece && !chunk_par() && vx.nm > 1 && vx.hlay.fmt == gg::kFmtMXFP4 &&
+                          !DS4_OPT15(CHECK) ? requested : 0;
         while (c.n_comp < le) {
             // a batch's bounds are fixed by the stream alone (bmax items, never across the ring's end), never by what
             // has landed: the experts' outputs are summed batch after batch (the VRAM ones' shares between them), so
             // the sums come out the same on every run whatever the reads' timing
             const size_t i0 = c.n_comp, i1 = std::min({le, i0 + bmax, (i0 / R + 1) * R});
+            const uint64_t seen = c.io_epoch ? c.io->completion_epoch() : 0;
             if (!flow_pump(c, err)) return false;
             if (c.n_dma < i1) {   // not all of the batch landed: wait for a read, or for a staging slot's copy
                 if (va && !va_ahead()) return false;   // (DS4_VA_MB: the device works on a later VRAM share meanwhile)
                 const double tw = now_ms();
                 kick(s);
-                if (c.n_read > c.n_dma) c.io->wait_any(500);
-                else {
+                if (c.n_read > c.n_dma) {
+                    if (!c.io_epoch) c.io->wait_any(500);
+                    else if (c.io->completion_epoch() != seen || !fit(c, c.n_dma).left.load(std::memory_order_acquire))
+                        ++c.io_advanced;
+                    else c.io->wait_since(seen, 500);
+                } else {
                     const Chunk::Item& it = fit(c, c.n_read);
                     if (it.stage >= 0) CK(cudaEventSynchronize(c.stage_ev[(size_t) it.stage]));
                 }
@@ -11403,7 +11455,7 @@ struct Model::Impl {
                 m = m1;
             }
             if (rows > 0) {
-                CK(cudaStreamWaitEvent(s, c.ring_fill[(i1 - 1) % (c.rv ? c.rr_ev : R)], 0));
+                if (!early) CK(cudaStreamWaitEvent(s, c.ring_fill[(i1 - 1) % (c.rv ? c.rr_ev : R)], 0));
                 if (w <= 64) {
                     // Write bcd via SM constant-parameter kernel instead of tiny H2D cudaMemcpyAsync on stream s:
                     // avoids WDDM copy-engine head-of-line serialization behind c.cs expert ring DMAs.
@@ -11418,8 +11470,22 @@ struct Model::Impl {
                     while (m1 < n && !gap(m1)) ++m1;
                     uint8_t* const wb = c.rv ? c.rr_base + fit(c, i0 + (size_t) m).roff
                                              : c.ring + ((i0 + (size_t) m) % R) * c.ring_stride;
-                    if (bc[o + (m1 - m)] > bc[o] && !run_set(d, c, vx, wb, 0, s_l, bcd + o, bc + o, 0, m1 - m, T, err))
-                        return false;
+                    if (bc[o + (m1 - m)] > bc[o]) {
+                        const int count = m1 - m;
+                        const int cut = early == 2 && count > 1 && count <= 512 && bc[o + count] - bc[o] <= c.C &&
+                                        bc[o + count / 2] > bc[o] && bc[o + count / 2] < bc[o + count] ? count / 2 : 0;
+                        cudaEvent_t rest = nullptr;
+                        if (early) {
+                            const size_t events = c.rv ? c.rr_ev : R;
+                            const size_t last = i0 + (size_t) m1 - 1;
+                            CK(cudaStreamWaitEvent(s, c.ring_fill[(cut ? i0 + m + cut - 1 : last) % events], 0));
+                            if (cut) rest = c.ring_fill[last % events];
+                            c.early_runs += m1 < n;
+                            c.early_halves += cut != 0;
+                        }
+                        if (!run_set(d, c, vx, wb, 0, s_l, bcd + o, bc + o, 0, count, T, err, false, cut, rest))
+                            return false;
+                    }
                     o += m1 - m + 1;
                     m = m1;
                 }
@@ -11935,7 +12001,7 @@ struct Model::Impl {
     // into acc at their rows: one copy of them and of their row ids, one scatter-add - each row's adds the ones the
     // whole copy made; the rows without picks get + 0.0f on the device, as the whole copy's zero rows gave them (a
     // -0.0f in acc becomes +0.0f there too): bit-identical to the whole copy, without its T x dim floats over the link
-    bool w4_sum_rows(Dev& d, Chunk& c, const std::vector<int>& rows, int T, std::string& err) {
+    bool w4_sum_rows(Dev& d, Chunk& c, const std::vector<int>& rows, int T, std::string& err, int sent = 0) {
         cudaStream_t s = d.st;
         const int D = g.dim, n = (int) rows.size();
         if (n == 0) return true;
@@ -11981,7 +12047,11 @@ struct Model::Impl {
         w4_zero_add_rows<<<dim3((unsigned) ((D + 255) / 256), (unsigned) T), 256, 0, s>>>(c.acc, c.sum_has_dev, D, 0.0f);
         CK(cudaGetLastError());
         const int strip = std::max(1, c.C);
-        for (int r0 = 0; r0 < n; r0 += strip) {
+        if (sent) {
+            w4_add_rows_idx<<<dim3((unsigned) ((D + 255) / 256), (unsigned) sent), 256, 0, s>>>(c.acc, c.xg, c.sum_idx_dev, D);
+            CK(cudaGetLastError());
+        }
+        for (int r0 = sent; r0 < n; r0 += strip) {
             const int nr = std::min(strip, n - r0);
             CK(cudaMemcpyAsync(c.y, c.cc_out + (size_t) r0 * D, (size_t) nr * D * sizeof(float), cudaMemcpyHostToDevice, s));
             dma_add(d.id, 2, (size_t) nr * D * sizeof(float));   // DS4_DSTEST_DMA_TRACE: CPU lane's output, H2D
@@ -12081,7 +12151,10 @@ struct Model::Impl {
         }
         std::vector<int> xmap;   // (DS4_FLOW_X_ROWS: row t's place in cc_x; empty: every row at its own)
         if (xrp && !flow_x_rows(d, c, L0, mask, T, k_pick, xmap, err)) return false;
+        // The input gather is idle after lane_ev. The next gather waits on lane_go after this layer's add.
+        const bool ahead = xrp && c.xg && c.lane_pending && w15::get(w15::ppexp_lane);
         struct Lane {
+            int sent = 0;
             bool ok = false;
             uint64_t picks = 0;
             double ms = 0;
@@ -12095,6 +12168,15 @@ struct Model::Impl {
                     throw std::runtime_error("the CPU lane's inputs did not land");
                 ln.ok = chunk_cpu_moe(c, L0, T, c.cc_x, c.cc_ridx, c.cc_rw, c.cc_out, ln.picks, ln.err, mask.data(),
                                       k_pick, false, sr ? &rows : nullptr, xmap.empty() ? nullptr : xmap.data());
+                if (ahead && ln.ok && ln.picks) {
+                    ln.sent = std::min(kXRows, sr ? (int) rows.size() : T);
+                    if (cudaSetDevice(d.id) != cudaSuccess ||
+                        cudaMemcpyAsync(c.xg, c.cc_out, (size_t) ln.sent * g.dim * sizeof(float),
+                                        cudaMemcpyHostToDevice, c.lane_s) != cudaSuccess ||
+                        cudaEventRecord(c.lane_ev, c.lane_s) != cudaSuccess)
+                        throw std::runtime_error("early prompt lane upload failed");
+                    kick(c.lane_s);
+                }
             } catch (const std::exception& ex) {
                 ln.ok = false;
                 ln.err = std::string("the prompt path's CPU-lane experts: ") + ex.what();
@@ -12141,11 +12223,17 @@ struct Model::Impl {
         c.cc_picks += ln.picks;
         st.cpu_experts += (int64_t) ln.picks;
         if (ln.picks == 0) return true;
-        if (sr) return w4_sum_rows(d, c, rows, T, err);   // (w4pre, DS4_W4_SUM_ROWS: the rows with picks alone)
+        if (ln.sent) {
+            CK(cudaStreamWaitEvent(d.st, c.lane_ev, 0));
+            dma_add(d.id, 2, (size_t) ln.sent * g.dim * sizeof(float));
+            c.lane_ahead += ln.sent;
+        }
+        if (sr) return w4_sum_rows(d, c, rows, T, err, ln.sent);   // (w4pre, DS4_W4_SUM_ROWS: the rows with picks alone)
         // (c.y: flow_layer's sets' scratch before it on the stream, the all-reduce's after; in strips of c.C rows)
         cudaStream_t s = d.st;
         const int D = g.dim, strip = std::max(1, c.C);
-        for (int r0 = 0; r0 < T; r0 += strip) {
+        if (ln.sent) add_rows_into(c.acc, xsum ? c.acc64 : nullptr, c.xg, (size_t) ln.sent * D, s);
+        for (int r0 = ln.sent; r0 < T; r0 += strip) {
             const int nr = std::min(strip, T - r0);
             const size_t off = (size_t) r0 * D;
             CK(cudaMemcpyAsync(c.y, c.cc_out + off, (size_t) nr * D * sizeof(float), cudaMemcpyHostToDevice, s));
@@ -12168,7 +12256,8 @@ struct Model::Impl {
     // over the chunk's rows, in pieces of at most C rows, each added into acc in pick order.  slots: the blobs are the
     // layer's own VRAM slots (vlay), not ones streamed for the chunk (the GGUF's blocks)
     bool run_set(Dev& d, Chunk& c, const Layer& l, const uint8_t* wbase, int wb0, size_t stride, const int* d_bounds,
-                 const int* b, int i0, int i1, int T, std::string& err, bool slots = false) {
+                 const int* b, int i0, int i1, int T, std::string& err, bool slots = false,
+                 int early_cut = 0, cudaEvent_t rest = nullptr) {
         const int D = g.dim, FF = l.ffn;
         gg::iq::LightArena light(c.own, (vram_arena & 2) ? vram_arena_bytes(c) : 0, d.st);
         int split = 0;
@@ -12243,7 +12332,19 @@ struct Model::Impl {
                         sa.max_rows = rest;
                     }
                 }
-                if (sa.lay.fmt == gg::kFmtMXFP4) {
+                if (early_cut) {
+                    // One piece, same row0, max_rows and output offsets. Combine once below.
+                    for (int first : {0, early_cut}) {
+                        if (first) CK(cudaStreamWaitEvent(d.st, rest, 0));
+                        auto part = sa;
+                        part.n_exp = first ? sa.n_exp - first : early_cut;
+                        part.wbase += (size_t) first * stride;
+                        part.bounds += first;
+                        gg::iq::GroupPlan plan(opt15_expert_rows() ? b + first : nullptr, part.n_exp, sa.max_rows, 0, c.w16, d.st);
+                        gg::set_gate_up(part, c.x, D, c.row_tok + a, c.h16, FF, d.st, c.x16);
+                        gg::set_down(part, c.h16, FF, c.y, D, d.st);
+                    }
+                } else if (sa.lay.fmt == gg::kFmtMXFP4) {
                     // w16 follows bounds, outside even the XW fat-expert workspace.
                     gg::iq::GroupPlan plan(opt15_expert_rows() && !hot && !sa.mix.n ? b + i0 : nullptr,
                                            sa.n_exp, sa.max_rows, sa.skip_ge, c.w16, d.st);
@@ -30038,6 +30139,8 @@ struct Model::Impl {
             c.items.clear();
             c.base = c.n_read = c.n_dma = c.n_comp = 0;
             c.n_file = 0;
+            c.io_epoch = w15::get(w15::ppexp_epoch) != 0;
+            c.io_advanced = c.early_runs = c.early_halves = c.lane_ahead = 0;
             if (!w4_ring_start(d, c, err)) return false;
             std::fill(c.stage_item.begin(), c.stage_item.end(), -1);
             c.fl_layers.clear();
@@ -30477,7 +30580,7 @@ struct Model::Impl {
             const double a = now_ms();
             left.store((int) jobs.size());
             c.io->push(jobs.data(), (int) jobs.size());
-            while (left.load(std::memory_order_acquire) != 0) c.io->wait_any(500);
+            c.io->wait_left(left, c.io_epoch, 500);
             return now_ms() - a;
         };
         {
@@ -30850,7 +30953,7 @@ struct Model::Impl {
             cudaStreamSynchronize(devs[di].st);   // (nothing of the run's still reads or writes them: the device's
             cudaStreamSynchronize(c.cs);          // copies done, every read the run issued done - a failed run's too)
             for (size_t i = c.base; i < c.n_read; ++i)
-                while (fit(c, i).left.load(std::memory_order_acquire) != 0) c.io->wait_any(500);
+                c.io->wait_left(fit(c, i).left, c.io_epoch, 500);
             if (c.lm_pinned) cudaFreeHost(c.lm_state);
             else os::anon_free(c.lm_state, c.lm_state_bytes);
             os::anon_free(c.lc, c.lc_bytes);
@@ -32606,6 +32709,22 @@ struct Model::Impl {
                                      for (const auto& ps : c.pf_slot) n += ps.state == 3;
                                      return n;
                                  }()));
+                if (c.lane_ahead)
+                    std::fprintf(stderr, "ds4 ppexp CUDA%d: %llu lane rows sent early\n", devs[di].id,
+                                 (unsigned long long) c.lane_ahead);
+                if (c.early_runs || c.early_halves)
+                    std::fprintf(stderr, "ds4 ppexp CUDA%d: %llu early runs, %llu split runs\n", devs[di].id,
+                                 (unsigned long long) c.early_runs, (unsigned long long) c.early_halves);
+                if (c.io_epoch)
+                    std::fprintf(stderr, "ds4 ppexp CUDA%d: %llu reader waits skipped\n", devs[di].id,
+                                 (unsigned long long) c.io_advanced);
+                if (c.pf_short_plans)
+                    std::fprintf(stderr, "ds4 ppexp CUDA%d: %llu short PF plans\n", devs[di].id,
+                                 (unsigned long long) c.pf_short_plans);
+                if (c.pf && w15::get(w15::ppexp_gpu))
+                    std::fprintf(stderr, "ds4 ppexp CUDA%d: %llu PF candidates scored, %llu CPU, %llu unpicked plans\n",
+                                 devs[di].id, (unsigned long long) c.pf_scored, (unsigned long long) c.pf_lane,
+                                 (unsigned long long) c.pf_empty);
                 if (c.cc_layers > 0)
                     std::fprintf(stderr, "ds4 prompt stream, CUDA%d: %llu slices' streamed experts on the CPU lane "
                                          "instead (DS4_CHUNK_CPU_MAX %d, DS4_FLOW_CPU_MAX_TOKS %d): %llu picks in %.0f ms\n",

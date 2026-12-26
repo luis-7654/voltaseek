@@ -99,12 +99,20 @@ void test_io_queue(bool iocp_direct) {
             j.bad = &bad;
             if (is_mem[i]) j.mem = data.data() + offs[i];
         }
+        const auto seen = io.completion_epoch();
         // Push first half as demand and second half as prefetch.
         io.push(jobs.data(), kJobs / 2);
         io.push_prefetch(jobs.data() + kJobs / 2, kJobs - kJobs / 2);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (left.load(std::memory_order_acquire) > 0 && std::chrono::steady_clock::now() < deadline)
-            io.wait_any(200);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto epoch = io.completion_epoch();
+            if (!left.load(std::memory_order_acquire)) break;
+            io.wait_since(epoch, 200);
+        }
+        // No further work: an epoch captured before push must already be observable.
+        if (io.completion_epoch() == seen) fail("lost completion epoch", kJobs, 0);
+        io.wait_since(seen, 500);
+        if (!left.load()) io.wait_left(left, true, 500);
         if (left.load() != 0 || bad.load()) fail("IoQueue jobs did not complete cleanly", left.load(), bad.load() ? 1 : 0);
         for (int i = 0; i < kJobs; ++i) {
             const uint64_t lead = is_mem[i] ? 0 : (offs[i] % os::kDirectAlign);
