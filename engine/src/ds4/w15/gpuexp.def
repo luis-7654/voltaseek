@@ -1,2 +1,3 @@
 // Wave 15, the decode's VRAM experts (ds4_iq_planes.cuh, win_experts).
 // W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with gpuexp_, 0 is off and the default
+W15(gpuexp_q8xor, "TLLX_LIVE_gpuexp_q8xor", 0, 1, "Scatter Q8_0_R columns along the warp's XOR sum tree")
