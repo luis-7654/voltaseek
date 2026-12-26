@@ -1551,9 +1551,14 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
         for (int m = 0; m < (TWO ? 2 : 1); ++m) {
             float w8[8];
             deq8<T>(row_at<T>(blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2], c0 + tr, rb, K), kb, tq, tab, w8);
-            __half* dst = m == 0 ? &Tl.wg[tr][tq * 8] : &Tl.wu[tr][tq * 8];
+            // (Opus R7 #5) Single 16-byte uint4 SMEM store instead of 8x 2-byte stores (eliminates 4-way bank conflicts, bit-exact).
+            union {
+                uint4 v;
+                uint16_t h[8];
+            } u;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) dst[j] = __float2half_rn(w8[j]);
+            for (int j = 0; j < 8; ++j) u.h[j] = __half_as_ushort(__float2half_rn(w8[j]));
+            *reinterpret_cast<uint4*>(m == 0 ? &Tl.wg[tr][tq * 8] : &Tl.wu[tr][tq * 8]) = u.v;
         }
 #pragma unroll
         for (int q = 0; q < RM; ++q) {
