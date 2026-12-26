@@ -8297,6 +8297,15 @@ struct Model::Impl {
             if (const char* e = std::getenv("DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
             const bool preindex = lane_flag("DS4_ENGRAM_PREINDEX");
             eg_cache.init((size_t) ((mb << 20) / row), row, preindex);
+#if defined(__linux__)
+            if (const char* path = std::getenv("DS4_ENGRAM_TMPFS"); path && *path && std::strcmp(path, "0")) {
+                if (!engram_store(path)) {
+                    err = "DS4_ENGRAM_TMPFS needs a dedicated private, unlocked tmpfs file and a nonempty cache";
+                    return false;
+                }
+                std::fprintf(stderr, "ds4: Engram tmpfs restored %zu rows\n", eg_cache.size());
+            }
+#endif
             if (preindex)
                 std::fprintf(stderr, "ds4: Engram preindex: %zu slots for %zu rows\n",
                              eg_cache.index_slots(), eg_cache.capacity());

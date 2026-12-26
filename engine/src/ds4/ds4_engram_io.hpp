@@ -10,6 +10,11 @@
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/resource.h>
+#if defined(__linux__)
+#include <sys/file.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
+#endif
 #endif
 
 #include "ds4_os.hpp"
@@ -44,7 +49,9 @@ inline int64_t now_ns() {
 /// Flat power-of-two open-addressed index table (4 B/slot, zero per-entry heap nodes). Not thread-safe (the caller locks).
 class EgRowCache {
 public:
+    ~EgRowCache() { close_store(); }
     void init(size_t cap, size_t bytes, bool preindex = false) {
+        close_store();
         cap_ = cap;
         bytes_ = bytes;
         hand_ = 0;
@@ -67,6 +74,59 @@ public:
     size_t capacity() const { return cap_; }
     size_t size() const { return keys_.size(); }
     size_t row_bytes() const { return bytes_; }
+#if defined(__linux__)
+    // The mapping replaces anonymous blocks. Only a clean stop publishes a snapshot.
+    // Keep exclusive ownership until unmap, and never truncate an unrelated file.
+    bool persist(const char* path, uint64_t model) {
+        if (!cap_ || !bytes_ || size() || mapped_ || cap_ > UINT32_MAX ||
+            bytes_ > (INT64_MAX - kPage) / cap_ - sizeof(uint64_t)) return false;
+        const std::string name(path);
+        struct statfs fs{};
+        if (name.empty() || name.front() != '/' ||
+            ::statfs(name.substr(0, name.rfind('/') + 1).c_str(), &fs) || fs.f_type != TMPFS_MAGIC) return false;
+        const int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+        int fd = ::open(path, flags | O_CREAT | O_EXCL, 0600);
+        const bool fresh = fd >= 0;
+        if (!fresh && errno == EEXIST) fd = ::open(path, flags);
+        if (fd < 0) return false;
+        const auto fail = [&] { ::close(fd); return false; };
+        struct stat st{};
+        if (::flock(fd, LOCK_EX | LOCK_NB) || ::fstat(fd, &st) || ::fstatfs(fd, &fs) ||
+            fs.f_type != TMPFS_MAGIC || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
+            st.st_nlink != 1 || (st.st_mode & 0077)) return fail();
+        Snapshot h{};
+        if (!fresh && (::pread(fd, &h, sizeof h, 0) != sizeof h || h.magic != kMagic)) return fail();
+        const size_t span = cap_ * bytes_;
+        const off_t tail = (off_t) (kPage + span);
+        const bool reuse = h.model == model && h.row == bytes_ && h.cap == cap_ && h.count && h.count <= cap_ &&
+                           st.st_size == tail + (off_t) (h.count * sizeof(uint64_t));
+        const Snapshot dirty{kMagic, model, bytes_, cap_, 0, 0};
+        if (::pwrite(fd, &dirty, sizeof dirty, 0) != sizeof dirty) return fail();
+        if (!reuse && (::ftruncate(fd, kPage) || ::ftruncate(fd, tail))) return fail();
+        void* base = ::mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_SHARED, fd, kPage);
+        if (base == MAP_FAILED) return fail();
+        mapped_ = (uint8_t*) base;
+        file_ = fd;
+        model_ = model;
+        if (reuse) {
+            keys_.resize(h.count);
+            const size_t n = keys_.size() * sizeof(uint64_t);
+            if (::pread(fd, keys_.data(), n, tail) != (ssize_t) n || checksum() != h.sum ||
+                !reserve_rows(keys_.size())) {
+                keys_.clear();
+                std::fprintf(stderr, "ds4: Engram snapshot invalid, starting cold\n");
+            } else {
+                size_t want = tab_.size();
+                while (want * 7 < keys_.size() * 10) want <<= 1;
+                tab_.assign(want, 0u);
+                ref_.resize(keys_.size(), 0);
+                for (uint32_t s = 0; s < size(); ++s) tab_insert(keys_[s], s);
+            }
+            (void) ::ftruncate(fd, tail);   // release the on-file copy of the keys
+        }
+        return true;
+    }
+#endif
     /// The row's payload, or nullptr (a hit marks it recently used).
     const uint8_t* find(uint64_t key) {
         const uint32_t s = find_slot(key);
@@ -83,7 +143,9 @@ public:
         if (keys_.size() < cap_) {
             if ((keys_.size() + 1) * 10 > tab_.size() * 7) grow();
             s = (uint32_t) keys_.size();
-            if (s % kBlock == 0) blocks_.emplace_back(new uint8_t[(size_t) kBlock * bytes_]);
+            if (mapped_) {
+                if (reserved_ == SIZE_MAX || (s >= reserved_ && !reserve_rows((size_t) s + 1))) return nullptr;
+            } else if (s % kBlock == 0) blocks_.emplace_back(new uint8_t[(size_t) kBlock * bytes_]);
             keys_.push_back(key);
             ref_.push_back(0);
         } else {
@@ -149,7 +211,67 @@ private:
         tab_.assign(next, 0u);
         for (uint32_t s = 0; s < (uint32_t) keys_.size(); ++s) tab_insert(keys_[s], s);
     }
-    uint8_t* at(uint32_t s) { return blocks_[s / kBlock].get() + (size_t) (s % kBlock) * bytes_; }
+    uint8_t* at(uint32_t s) {
+        if (mapped_) return mapped_ + (size_t) s * bytes_;
+        return blocks_[s / kBlock].get() + (size_t) (s % kBlock) * bytes_;
+    }
+    uint8_t* mapped_ = nullptr;
+    size_t reserved_ = 0;
+#if defined(__linux__)
+    struct Snapshot { uint64_t magic, model, row, cap, count, sum; };
+    static constexpr uint64_t kMagic = 0x4547524f57530001ull;
+    static constexpr size_t kPage = 4096;
+    int file_ = -1;
+    uint64_t model_ = 0;
+    uint64_t checksum() const {
+        uint64_t sum = hash_key(model_ ^ size());
+        const auto fold = [&](const uint8_t* p, size_t n) {
+            while (n >= 8) {
+                uint64_t x;
+                std::memcpy(&x, p, 8);
+                sum = (sum ^ hash_key(x)) * 1099511628211ull;
+                p += 8;
+                n -= 8;
+            }
+            while (n--) sum = (sum ^ *p++) * 1099511628211ull;
+        };
+        fold((const uint8_t*) keys_.data(), size() * sizeof(uint64_t));
+        fold(mapped_, size() * bytes_);
+        return sum;
+    }
+#endif
+    // An unreserved tmpfs page can SIGBUS on a write. Stop growing on ENOSPC.
+    bool reserve_rows(size_t n) {
+#if defined(__linux__)
+        if (reserved_ == SIZE_MAX) return false;
+        const size_t end = std::min(cap_, ((n + kBlock - 1) / kBlock) * kBlock);
+        if (::posix_fallocate(file_, (off_t) (kPage + reserved_ * bytes_), (off_t) ((end - reserved_) * bytes_))) {
+            std::fprintf(stderr, "ds4: Engram tmpfs allocation failed at %zu rows\n", reserved_);
+            reserved_ = SIZE_MAX;
+            return false;
+        }
+        reserved_ = end;
+        return true;
+#else
+        (void) n;
+        return false;
+#endif
+    }
+    void close_store() {
+#if defined(__linux__)
+        if (!mapped_) return;
+        const off_t tail = (off_t) (kPage + cap_ * bytes_);
+        const size_t n = size() * sizeof(uint64_t);
+        const Snapshot h{kMagic, model_, bytes_, cap_, size(), checksum()};
+        if (::pwrite(file_, keys_.data(), n, tail) != (ssize_t) n ||
+            ::pwrite(file_, &h, sizeof h, 0) != sizeof h)
+            std::fprintf(stderr, "ds4: Engram snapshot not saved\n");
+        ::munmap(mapped_, cap_ * bytes_);
+        ::close(file_);
+        mapped_ = nullptr;
+        reserved_ = 0;
+#endif
+    }
     size_t cap_ = 0, bytes_ = 0;
     uint32_t hand_ = 0;
     std::vector<uint32_t> tab_;

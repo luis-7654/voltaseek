@@ -16,6 +16,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/wait.h>
+#endif
 #include <vector>
 
 using maya::ds4::EgBatch;
@@ -29,6 +32,58 @@ constexpr uint32_t kRow = 64;
 std::vector<uint8_t> data;
 
 void test_row_cache(bool bench) {
+#if defined(__linux__)
+    char dir[] = "/dev/shm/ds4-rows-XXXXXX";
+    if (::mkdtemp(dir)) {
+        const std::string path = std::string(dir) + "/cache";
+        const auto open_cache = [&](EgRowCache& c, uint64_t model) {
+            c.init(5000, 210);
+            return c.persist(path.c_str(), model);
+        };
+        {
+            EgRowCache c, other;
+            assert(open_cache(c, 42) && !open_cache(other, 42));
+            for (size_t i = 0; i < 5100; ++i) std::memset(c.put(i), (int) (i & 255), 210);
+        }
+        {
+            EgRowCache c;
+            assert(open_cache(c, 42) && c.size() == 5000 && !c.find(0));
+            for (size_t i = 100; i < 5100; ++i) {
+                uint8_t expected[210];
+                std::memset(expected, (int) (i & 255), 210);
+                assert(std::memcmp(c.find(i), expected, sizeof expected) == 0);
+            }
+        }
+        int f = ::open(path.c_str(), O_WRONLY);
+        assert(f >= 0 && ::pwrite(f, "x", 1, 4096) == 1);
+        ::close(f);
+        {
+            EgRowCache c;
+            assert(open_cache(c, 42) && !c.size());
+            std::memset(c.put(1), 19, 210);
+        }
+        {
+            EgRowCache c;
+            assert(open_cache(c, 43) && !c.size());
+            std::memset(c.put(2), 20, 210);
+        }
+        const pid_t child = ::fork();
+        assert(child >= 0);
+        if (!child) {
+            EgRowCache c;
+            assert(open_cache(c, 43) && c.size() == 1);
+            std::memset(c.put(2), 21, 210);
+            ::_exit(0);   // no clean stop
+        }
+        int status = 0;
+        assert(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        {
+            EgRowCache c;
+            assert(open_cache(c, 43) && !c.size());
+        }
+        assert(::unlink(path.c_str()) == 0 && ::rmdir(dir) == 0);
+    }
+#endif
     // Cross the legacy first growth boundary, then evict the same rows in both tables.
     {
         const size_t cap = 1500000;

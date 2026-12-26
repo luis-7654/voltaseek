@@ -1,3 +1,42 @@
+#if defined(__linux__)
+// Keys identify a physical row and layer. Bind both the data and any separate
+// scales to the opened files and their tensor layout, even on an in-place repack.
+bool engram_store(const char* path) {
+    uint64_t model = 14695981039346656037ull;
+    const auto mix = [&](uint64_t x) {
+        for (int i = 0; i < 8; ++i, x >>= 8) model = (model ^ (x & 255)) * 1099511628211ull;
+    };
+    mix((uint64_t) pk.eg_hd);
+    mix((uint64_t) pk.eg_layers);
+    mix(eg_cache_blk);
+    for (int li = 0; li < pk.eg_layers; ++li) {
+        const std::string p = "layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.";
+        for (const char* part : {"weight", "scale"}) {
+            const Tensor* t = pk.get(p + part);
+            if (!t) {
+                if (*part == 'w') return false;
+                mix(0);
+                continue;
+            }
+            struct stat sb{};
+            if ((size_t) t->file >= pk.fds.size() || ::fstat((int) pk.fds[(size_t) t->file], &sb)) return false;
+            mix(sb.st_dev);
+            mix(sb.st_ino);
+            mix((uint64_t) sb.st_size);
+            mix((uint64_t) sb.st_mtim.tv_sec);
+            mix((uint64_t) sb.st_mtim.tv_nsec);
+            mix((uint64_t) sb.st_ctim.tv_sec);
+            mix((uint64_t) sb.st_ctim.tv_nsec);
+            mix(t->off);
+            mix(t->bytes);
+            mix(t->dtype.size());
+            for (char c : t->dtype) mix((unsigned char) c);
+        }
+    }
+    return eg_cache.persist(path, model);
+}
+#endif
+
 // The same host bytes feed both ranks. Compare a truncated window read with sharing
 // the prefix of a longer flight. Use scratch destinations and leave counters alone.
 bool engram_check_prefix(std::string& why, bool by_row = false, bool join = false) {
