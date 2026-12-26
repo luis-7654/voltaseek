@@ -1,6 +1,6 @@
 // The same host bytes feed both ranks. Compare a truncated window read with sharing
 // the prefix of a longer flight. Use scratch destinations and leave counters alone.
-bool engram_check_prefix(std::string& why, bool by_row = false) {
+bool engram_check_prefix(std::string& why, bool by_row = false, bool join = false) {
     if (!pk.eg_layers || !eg_io.threads() || pk.eg_ngram > 8 || !pk.eg_vocab) {
         why = "no local Engram reader or unsupported geometry";
         return false;
@@ -10,7 +10,11 @@ bool engram_check_prefix(std::string& why, bool by_row = false) {
     for (int li = 0; li < pk.eg_layers; ++li) {
         if (away(g.eg_layers[(size_t) li])) continue;
         std::vector<uint8_t> all(3 * per), direct(2 * per), shared(2 * per);
-        EgBatch src, dst, prefix;
+        std::vector<std::unique_ptr<EgBatch>> tables;
+        for (int i = 0; i < 3; ++i) tables.emplace_back(new EgBatch());
+        EgBatch& src = *tables[0];
+        EgBatch& dst = *tables[2];
+        EgBatch prefix;
         // Keep duplicate destinations separate so we can compare without populating the cache.
         eg_issue(0, 3, li, all.data(), src, false, false, true, nullptr, ids);
         eg_issue(0, 2, li, direct.data(), dst, false, false, true, nullptr, ids);
@@ -25,9 +29,14 @@ bool engram_check_prefix(std::string& why, bool by_row = false) {
                                      shared.data() + (r.scales - direct.data())});
         }
         eg_io.submit(src, kEgNow, by_row);
+        if (join) {
+            eg_io.submit(*tables[1]);
+            eg_io.submit(dst, kEgLow);
+            eg_io.wait_all(tables);
+        }
         eg_io.take_shared(prefix, eg_cache_blk ? eg_cache.row_bytes() : hd, eg_cache_blk ? 0 : hd / 32);
         eg_io.wait(src);
-        eg_io.submit(dst);
+        if (!join) eg_io.submit(dst);
         eg_io.wait(dst);
         if (shared != direct || std::find(dst.ok.begin(), dst.ok.end(), 0) != dst.ok.end() ||
             std::find(src.ok.begin(), src.ok.end(), 0) != src.ok.end()) {
@@ -89,6 +98,7 @@ bool w15_check_engram(w15::Id id, int value, std::string& why) {
     (void) value;
     if (id == w15::engram_cut || id == w15::engram_hint) return engram_check_prefix(why);
     if (id == w15::engram_row) return engram_check_prefix(why, true);
+    if (id == w15::engram_join) return engram_check_prefix(why, false, true);
     if (id == w15::engram_first) return engram_check_first(why);
     if (id == w15::engram_wait) {
         EgBatch b;

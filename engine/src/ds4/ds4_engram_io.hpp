@@ -505,6 +505,16 @@ public:
         std::unique_lock<std::mutex> lk(done_mu_);
         done_cv_.wait(lk, [&] { return b.left.load(std::memory_order_acquire) == 0; });
     }
+    void wait_all(const std::vector<std::unique_ptr<EgBatch>>& batches) {
+        const auto done = [&] {
+            for (const auto& b : batches)
+                if (b->left.load(std::memory_order_acquire)) return false;
+            return true;
+        };
+        if (done()) return;
+        std::unique_lock<std::mutex> lk(done_mu_);
+        done_cv_.wait(lk, done);
+    }
     /// b's shared rows (EgBatch::Share), each waited for and copied: code bytes to dst, scale bytes to scales (ns 0:
     /// none).  One whose read failed is read again here, for b alone, as b's own read would have been; failed again:
     /// zeros, as a window's failed read.

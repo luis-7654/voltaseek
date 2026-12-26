@@ -17329,6 +17329,11 @@ struct Model::Impl {
         const bool trace = eg_pre->submitted >= 0;
         const double join = trace ? now_ms() : 0;
         const bool ready = trace && !eg_hint_pending();
+        if (w15::get(w15::engram_join)) {
+            const auto start = now_ns();
+            eg_io.wait_all(eg_pre->b);
+            eg_pf_wait_ns += now_ns() - start;
+        }
         for (auto& b : eg_pre->b) eg_finish(*b, false);
         if (trace) {
             long long reads = 0;

@@ -244,6 +244,20 @@ int main(int argc, char** argv) {
         assert(bs[3]->t1.load() <= bs[2]->t1.load() && bs[2]->t1.load() <= bs[1]->t1.load());
         rd.stop();
     }
+    {
+        EgReader rd;
+        rd.start({name}, 3);
+        std::vector<std::unique_ptr<EgBatch>> batches;
+        rd.wait_all(batches);
+        std::vector<uint8_t> rows[3];
+        for (int i = 0; i < 3; ++i) {
+            batches.emplace_back(new EgBatch());
+            fill(*batches.back(), rows[i], i * 301, 7);
+            rd.submit(*batches.back(), maya::ds4::kEgLow);
+        }
+        rd.wait_all(batches);
+        for (const auto& b : batches) assert(b->left.load() == 0 && same(*b));
+    }
     // (TLLX_LIVE_eg_early=4) EgFlight: rounds of rows read ahead and windows that share them.  Every window row is the
     // file's bytes, no row is read twice while on its way, a failed shared read is read again, a slot's rows leave the
     // table when it is harvested
