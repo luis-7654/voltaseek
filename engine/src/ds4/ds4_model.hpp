@@ -185,6 +185,10 @@ struct Stats {
     int64_t ahead_picks = 0, ahead_hit_k = 0, ahead_hit = 0, ahead_hit2 = 0;
     int64_t ahead_cold = 0, ahead_cold_hit = 0, ahead_pf = 0;
     int64_t ahead_rank_n[16] = {}, ahead_rank_hit[16] = {};   // the next-layer guesses by rank, and how many were picked
+    int64_t rounds_since(const Stats& before, bool physical) const {
+        return physical ? trace_windows - before.trace_windows : drafts_rounds - before.drafts_rounds;
+    }
+    int64_t trace_windows = 0;   // physical steps, independent of proposal batches and slots
     int64_t drafts_offered = 0, drafts_accepted = 0, drafts_rounds = 0;
     // per draft position (the 1st .. 8th of a round): verified with all the drafts before it accepted, and accepted
     int64_t draft_reached[8] = {}, draft_kept[8] = {};

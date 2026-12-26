@@ -32693,6 +32693,7 @@ struct Model::Impl {
         }
         pos += T;
         st.tokens += T;
+        if (graphs_step && trace_count_windows) ++st.trace_windows;
         if (skip_sync) cache_tick_pending += T;
         else {
             flush_cache_tick();
@@ -37031,6 +37032,7 @@ struct Model::Impl {
             }
         }
 
+        if (ok && trace_count_windows) ++st.trace_windows;
         mrows.assign(wp.rseq, wp.rseq + T);
         wp.nrow = 0;
         seq_unpark();

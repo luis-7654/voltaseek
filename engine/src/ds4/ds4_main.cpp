@@ -2146,7 +2146,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // Existing host timers, over the same interval as this STAT: one request in serial mode, the engine's
         // busy interval with --parallel. These are measured regions, not GPU-only times or a wall-time breakdown.
         std::snprintf(b, sizeof b, " draft_rounds=%lld draft_ms=%.3f verify_ms=%.3f",
-                      (long long) (s.drafts_rounds - s_dec.drafts_rounds), s.draft_ms - s_dec.draft_ms,
+                      (long long) s.rounds_since(s_dec, maya::ds4::w15::get(maya::ds4::w15::trace_denom)),
+                      s.draft_ms - s_dec.draft_ms,
                       s.verify_ms - s_dec.verify_ms);
         out += b;
         if (d_off > 0) {
@@ -3412,7 +3413,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             {   // the decode's anatomy by the host's own timers (always kept, no events): what the windows waited for -
                 // the CPU lane's experts, the routing sync, the drafter, the verify windows - per round, over the
                 // request's decode (the engine's: another conversation decoding beside it counts too)
-                const double rounds = std::max(1.0, (double) (se.drafts_rounds - a.sd.drafts_rounds));
+                const bool physical = maya::ds4::w15::get(maya::ds4::w15::trace_denom);
+                const double rounds = std::max(1.0, (double) se.rounds_since(a.sd, physical));
                 if (se.lane_pipe_solo != a.sd.lane_pipe_solo || se.lane_pipe_pairs != a.sd.lane_pipe_pairs)
                     std::fprintf(stderr, "ds4: split rid=%lld shifted=%lld captures=%lld hits=%lld pair_hits=%lld "
                                  "skips=%lld evictions=%lld invalidations=%lld fallbacks=%lld post_swap=%lld\n",

@@ -82,7 +82,17 @@ bool trace_tp2() {
     return true;
 }
 
+bool trace_count_windows = false;
 bool w15_check_trace(w15::Id id, int value, std::string& why) {
+    if (id == w15::trace_denom) {
+        Stats a, b;
+        b.trace_windows = 2;
+        b.drafts_rounds = 5;
+        if (b.rounds_since(a, true) == 2 && b.rounds_since(a, false) == 5 && a.rounds_since(a, true) == 0)
+            return true;
+        why = "grouped window count";
+        return false;
+    }
     if (id == w15::trace_round) {
         if (RT::check()) return true;
         why = "round partition failed";
@@ -122,4 +132,5 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
 }
 void w15_applied_trace(w15::Id id, int value) {
     if (id == w15::trace_round) trace_round.every = 0;
+    if (id == w15::trace_denom) trace_count_windows = value != 0;
 }
