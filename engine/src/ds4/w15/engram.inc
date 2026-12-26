@@ -87,7 +87,7 @@ bool engram_check_first(std::string& why) {
 
 bool w15_check_engram(w15::Id id, int value, std::string& why) {
     (void) value;
-    if (id == w15::engram_cut) return engram_check_prefix(why);
+    if (id == w15::engram_cut || id == w15::engram_hint) return engram_check_prefix(why);
     if (id == w15::engram_row) return engram_check_prefix(why, true);
     if (id == w15::engram_first) return engram_check_first(why);
     if (id == w15::engram_wait) {

@@ -41,6 +41,7 @@
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
+#include "ds4_w15.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_verify_cost.hpp"
 #include "ds4_conf_verify.hpp"
@@ -2187,7 +2188,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         return v == nullptr || std::atoi(v) != 0;
     }();
     maya::ds4::TailCost tail_cost;
-    const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P) -> bool {
+    const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P, bool solo = true) -> bool {
         const double t0 = now_ms();
         P.t0 = t0;
         P.v0 = maya::core::vram_mark(g_vram_gpus);
@@ -2422,7 +2423,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // feeds, --parallel's between pieces) and goes back to the state before this prompt - kept here first, in
         // checkpoint 1, which the prompt's own end overwrites as before - so the next request still shares the
         // conversation up to it
-        if (from > 0 && from < r.ids.size()) m.checkpoint(1);
+        if (from > 0 && from < r.ids.size()) {
+            // Overlap the first new text rows with the checkpoint and suffix planning.
+            if (solo && pics.empty() && maya::ds4::w15::get(maya::ds4::w15::engram_hint))
+                m.engram_hint((int64_t) from, r.ids.data(), (int) (r.ids.size() - from), true);
+            m.checkpoint(1);
+        }
         P.from = from;
         P.done = from;
         P.next_pp = from + 64;
@@ -3614,7 +3620,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (r.cum < 0 && lc >= 0.0 && lc <= 1.0) r.cum = (float) lc;
             }
             const long long rid = r.rid;
-            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P)) {
+            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P, acts.empty())) {
                 in.forget(rid);
                 end_if_broken();
                 return;
