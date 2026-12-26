@@ -111,14 +111,14 @@ public:
         if (reuse) {
             keys_.resize(h.count);
             const size_t n = keys_.size() * sizeof(uint64_t);
-            if (::pread(fd, keys_.data(), n, tail) != (ssize_t) n || checksum() != h.sum ||
-                !reserve_rows(keys_.size())) {
+            if (::pread(fd, keys_.data(), n, tail) != (ssize_t) n ||
+                !reserve_rows(keys_.size()) || checksum() != h.sum) {
                 keys_.clear();
                 std::fprintf(stderr, "ds4: Engram snapshot invalid, starting cold\n");
             } else {
                 size_t want = tab_.size();
                 while (want * 7 < keys_.size() * 10) want <<= 1;
-                tab_.assign(want, 0u);
+                if (want != tab_.size()) tab_.assign(want, 0u);
                 ref_.resize(keys_.size(), 0);
                 for (uint32_t s = 0; s < size(); ++s) tab_insert(keys_[s], s);
             }

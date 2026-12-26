@@ -106,8 +106,8 @@ bool engram_check_first(std::string& why) {
     for (Dev& dev : devs) {
         int *device = nullptr, *host = nullptr;
         ok = cudaSetDevice(dev.id) == cudaSuccess &&
-             cudaMalloc(&device, 18 * sizeof(int)) == cudaSuccess &&
-             cudaMallocHost(&host, 18 * sizeof(int)) == cudaSuccess;
+             cudaMalloc((void**) &device, 18 * sizeof(int)) == cudaSuccess &&
+             cudaMallocHost((void**) &host, 18 * sizeof(int)) == cudaSuccess;
         for (int n : {2, 3}) {
             if (!ok) break;
             EngramFirst first;
