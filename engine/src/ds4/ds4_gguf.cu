@@ -2515,7 +2515,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
         ia.hq = sc->hq;
         ia.hd = sc->hd;
     }
-    const bool want_pl = iq::iq_act_planar_get() != 0 && iq_q8k();
+    const bool want_pl = false;   // (Opus R7: planar layout had zero bandwidth gain and added runtime overhead; kept interleaved)
     const bool xq_pl = want_pl && !mx_gu && a.n_embd % 256 == 0 && ia.act == iq::kActSwiglu &&
                        (ia.tu == 0 || ia.tu == ia.tg) && iq::uses_planes(true, ia.tg, a.n_embd, a.n_ff);
     const bool hq_pl = want_pl && !mx_d && a.n_ff % 256 == 0 && iq::uses_planes(false, ia.td, a.n_embd, a.n_ff);
@@ -2677,6 +2677,14 @@ bool combine_vec_check(int dev, std::string& err) {
     if (!ok) { err = "combine_vec_check: kernel or D2H failed"; return false; }
     if (r0 != r1) { err = "combine_vec_check: bit mismatch against mx_combine_kernel"; return false; }
     return true;
+}
+
+void wait_late(const unsigned* p, unsigned v, unsigned* late, cudaStream_t s, bool hw_wait) {
+    if (p == nullptr) return;
+    const bool hw = hw_wait && graphs::t_mode == graphs::Mode::kEager;
+    if (hw && late != nullptr) pdl_launch(mx_late_kernel, 1, 32, 0, s, p, v, late);
+    if (!hw || !stream_wait_eq(p, v, s))
+        pdl_launch(mx_wait_kernel, 1, 32, 0, s, p, v, late, nullptr, nullptr, 0);
 }
 
 void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* valid, bool hw_wait) {

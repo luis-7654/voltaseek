@@ -249,9 +249,9 @@ struct Book<kIQ2_SR> {
     }
 };
 // sums (IQ1_S): entry i's sub-block kb has -14 and -18 times the sum of its activations at i SUBS + kb
-__device__ __forceinline__ int2 sums_of(const int4* x, int x_hi = 1) {
+__device__ __forceinline__ int2 sums_of(const int4* x) {
     constexpr int one = 0x01010101;
-    const int4 xa = __ldg(x), xb = __ldg(x + x_hi);
+    const int4 xa = __ldg(x), xb = __ldg(x + 1);
     int v = __dp4a(xa.x, one, 0);
     v = __dp4a(xa.y, one, v);
     v = __dp4a(xa.z, one, v);
@@ -287,7 +287,6 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
     if (!group(a, (int) blockIdx.y, blob, m0, m1)) return;
     constexpr int RW = kRowsWarp<NE>, LPR = 32 / RW;   // (LPR lanes a row, RW chains of its 32 each)
     const int tid = (int) threadIdx.x, lane32 = tid & 31, lane = lane32 & (LPR - 1), nsb = a.n_embd >> 5;
-    const int x_mul = a.xq_planar ? 1 : 2, x_hi = a.xq_planar ? nsb : 1;
     const auto entry = [&](int m) { return a.grp_ptr != nullptr ? a.grp_ent[m] : m; };
     Book<T>::load(tab);
     for (int mm = m0; mm < m1; mm += NE) {
@@ -298,7 +297,7 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
         for (int i = 0; i < NE; ++i) {
             x0[i] = a.grp_ptr != nullptr && (i == 0 || i < ne) ? (entry(mm + i) >> 3) * nsb : 0;
             if (Book<T>::kSums && tid < nsb && (i == 0 || i < ne))
-                sums[i * kGuSubs + tid] = sums_of(reinterpret_cast<const int4*>(a.xq) + 2 * x0[i] + tid * x_mul, x_hi);
+                sums[i * kGuSubs + tid] = sums_of(reinterpret_cast<const int4*>(a.xq) + 2 * (x0[i] + tid));
         }
         __syncthreads();
         for (int p = 0; p < kPass; ++p) {
@@ -328,8 +327,8 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
 #pragma unroll
                     for (int i = 0; i < NE; ++i)
                         if (i == 0 || i < ne) {
-                            const int4* xp = reinterpret_cast<const int4*>(a.xq) + 2 * x0[i] + kb * x_mul;
-                            const int4 xa = __ldg(xp), xb = __ldg(xp + x_hi);
+                            const int4* xp = reinterpret_cast<const int4*>(a.xq) + 2 * (x0[i] + kb);
+                            const int4 xa = __ldg(xp), xb = __ldg(xp + 1);
                             const float dx = __ldg(a.xd + (x0[i] + kb));
                             ag[h][i] = fma_no_contract(dx, Book<T>::dot(cg, xa, xb, sum_at<T, kGuSubs>(sums, i, kb, cg)), ag[h][i]);
                             au[h][i] = fma_no_contract(dx, Book<T>::dot(cu, xa, xb, sum_at<T, kGuSubs>(sums, i, kb, cu)), au[h][i]);
@@ -358,7 +357,6 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
     int m0, m1;
     if (!group(a, (int) blockIdx.y, blob, m0, m1)) return;
     const int tid = (int) threadIdx.x, lane32 = tid & 31, lane = lane32 & 7, nsb = a.n_ff >> 5;
-    const int h_mul = a.hq_planar ? 1 : 2, h_hi = a.hq_planar ? nsb : 1;
     const auto entry = [&](int m) { return a.grp_ptr != nullptr ? a.grp_ent[m] : m; };
     Book<T>::load(tab);
     for (int mm = m0; mm < m1; mm += NE) {
@@ -369,7 +367,7 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
         for (int i = 0; i < NE; ++i) {
             x0[i] = i == 0 || i < ne ? entry(mm + i) * nsb : 0;
             if (Book<T>::kSums && tid < nsb && (i == 0 || i < ne))
-                sums[i * kDnSubs + tid] = sums_of(reinterpret_cast<const int4*>(a.hq) + 2 * x0[i] + tid * h_mul, h_hi);
+                sums[i * kDnSubs + tid] = sums_of(reinterpret_cast<const int4*>(a.hq) + 2 * (x0[i] + tid));
         }
         __syncthreads();
         for (int p = 0; p < kDnP; ++p) {
@@ -399,8 +397,8 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
 #pragma unroll
                     for (int i = 0; i < NE; ++i)
                         if (i == 0 || i < ne) {
-                            const int4* hp = reinterpret_cast<const int4*>(a.hq) + 2 * x0[i] + kb * h_mul;
-                            const int4 ha = __ldg(hp), hb = __ldg(hp + h_hi);
+                            const int4* hp = reinterpret_cast<const int4*>(a.hq) + 2 * (x0[i] + kb);
+                            const int4 ha = __ldg(hp), hb = __ldg(hp + 1);
                             ad[h][i] = fma_no_contract(__ldg(a.hd + (x0[i] + kb)),
                                                        Book<T>::dot(c, ha, hb, sum_at<T, kDnSubs>(sums, i, kb, c)), ad[h][i]);
                         }

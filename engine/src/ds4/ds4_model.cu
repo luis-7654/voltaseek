@@ -2322,13 +2322,14 @@ struct Model::Impl {
     struct LaneTag {
         short layer;
         signed char cut;        // (stats) the second half's first row, or -2 / -1: the first / second half
-        unsigned char second;   // 1: a split window's second half
+        unsigned char second;   // bit 0: split second half; bits 1..2: regime (0=solo unsplit, 1=solo split, 2=2U, 3=3+U)
     };
     static_assert(sizeof(LaneTag) == 4 && kWin <= 127);
     std::atomic<LaneTag> layer_of[kTags];
-    unsigned reserve_lane(int il, int cut = 0, bool second = false) {
+    unsigned reserve_lane(int il, int cut = 0, bool second = false, int regime = 0) {
         const unsigned seq = ++seq_issued;
-        layer_of[seq % kTags].store({(short) il, (signed char) cut, (unsigned char) (second ? 1 : 0)}, std::memory_order_release);
+        const unsigned char flags = (unsigned char) ((second ? 1 : 0) | ((regime & 3) << 1));
+        layer_of[seq % kTags].store({(short) il, (signed char) cut, flags}, std::memory_order_release);
         return seq;
     }
     int lane_pipe = [] {
@@ -3122,6 +3123,7 @@ struct Model::Impl {
     std::vector<std::vector<int>> lane_pinned;   // (w10lane) each lane pool's workers' CPUs (part 0: and svc)
     std::vector<int> reader_free_taken;          // (w10lane) the free CPUs already given to a device's readers
     uint32_t live_tune_gen = 0;
+    std::atomic<uint32_t> due_reset_gen{0};   // (Opus R7: reset skip_auto due_ms cleanly on live_tune changes)
     // (DS4_LIVE_TUNE's other DS4_ / MAYA_ keys, as written: the serve loop's own knobs read them - Model::live_knob)
     mutable std::mutex live_extra_mu;
     std::unordered_map<std::string, std::string> live_extra;
@@ -4128,6 +4130,7 @@ struct Model::Impl {
         n8_pair = pair_new;
         n8_sign = sign_new;
         ++live_tune_gen;
+        due_reset_gen.fetch_add(1, std::memory_order_release);
         std::fprintf(stderr, "ds4: live_tune #%u: prior=%g ram_skip=%g keep_min=%d topp=%g from=%d to=%d res_k=%d res_w=%g fly=%d conf=%g"
                              " p_prior=%g p_light=%g p_keep=%d cc_max=%d fc_toks=%d fc_rows=%d p_sing=%d p_sw=%g"
                              " p_topk=%d p_tk_from=%d p_tk_to=%d d_chain=%d d_ccum=%g\n",
@@ -19447,9 +19450,12 @@ struct Model::Impl {
     }
     void flush_cache_tick() {
         if (cache_tick_pending > 0) {
+            int prev_dev = -1;
+            const bool had_dev = cudaGetDevice(&prev_dev) == cudaSuccess;
             const int n = cache_tick_pending;
             cache_tick_pending = 0;
             cache_tick(n);
+            if (had_dev && prev_dev >= 0) cudaSetDevice(prev_dev);
         }
     }
     void cache_tick(int T) {
@@ -23646,10 +23652,11 @@ struct Model::Impl {
                          sharing.distinct, sharing.shared, sharing.entries, sharing.split_entries);
         };
         auto last = std::chrono::steady_clock::now();
-        // (TLLX_LIVE_skip_auto) by layer, half and whether the request had to queue: how long an answer may take from the
-        // lane's start before the device waits for it (ms), learned from the answers it stamped late; what one more expert
-        // costs, a call's fixed part aside; the last answers
-        std::vector<float> due_ms(4 * L.size(), 0.0f);
+        // (TLLX_LIVE_skip_auto) by layer, regime (solo 6+0 / solo split / 2U / 3+U), half and whether the request had to
+        // queue: how long an answer may take from the lane's start before the device waits for it (ms), learned from the
+        // answers it stamped late; what one more expert costs, a call's fixed part aside; the last answers
+        std::vector<float> due_ms(16 * L.size(), 0.0f);
+        uint32_t due_gen = due_reset_gen.load(std::memory_order_acquire);
         constexpr double kCallMs = 0.10;
         double more_ms = 0.18;
         struct Past {
@@ -23730,6 +23737,12 @@ struct Model::Impl {
             const int li = tag.layer;
             const int margin = skip_auto.load(std::memory_order_relaxed);
             const auto now = std::chrono::steady_clock::now();
+            const uint32_t gnow = due_reset_gen.load(std::memory_order_acquire);
+            if (gnow != due_gen) {
+                due_gen = gnow;
+                std::fill(due_ms.begin(), due_ms.end(), 0.0f);
+                for (auto& p : past) p = {};
+            }
             // (the same half a layer before: the device is past it.  Late: it was needed sooner than it came; in time: it may
             //  take at least that long.  Eight steps up for one down, so about one in nine comes late)
             if (const Past& q = past[(next - 2u) & 3u]; margin > 0 && q.at >= 0 && q.seq == next - 2u) {
@@ -23739,7 +23752,8 @@ struct Model::Impl {
             }
             const bool queued = std::chrono::duration<double, std::milli>(now - last).count() < 0.004;
             began = now;
-            due_at = margin > 0 && li >= 0 && li < g.nl && li < (int) L.size() ? 4 * li + 2 * tag.second + (queued ? 1 : 0) : -1;
+            const int sec = tag.second & 1, reg = (tag.second >> 1) & 3;
+            due_at = margin > 0 && li >= 0 && li < g.nl && li < (int) L.size() ? 16 * li + 4 * reg + 2 * sec + (queued ? 1 : 0) : -1;
             lights.clear();
             Resp& rp = resps[next % kRing];
             const int T = std::max(1, std::min(kWin, r.T));
@@ -31954,7 +31968,8 @@ struct Model::Impl {
             else if (lane_balance) cut = lane_cost[lane_band(p0)][T].choose(T);
         }
         wp.lane_cut = lane_pipe == 1 ? cut : 0;
-        wp.one_stream = one_stream_for(wp.nrow > 0 ? ds4_lane_pipe::runs(T, wp.rseq) : 1);
+        const int runs = wp.nrow > 0 ? ds4_lane_pipe::runs(T, wp.rseq) : 1;
+        wp.one_stream = one_stream_for(runs);
         wp.paired_attn = nullptr;
         // Triple splits are always eager. The two-run side can share launches but
         // never change the v2 reduction tree. Adaptive v2 stays on attn_core.
@@ -31992,8 +32007,9 @@ struct Model::Impl {
             if (wp.async && !host_free(l) && !away(il)) {
                 // (MAYA_DS4_HALF_SHARE_STATS: a split window's requests tagged -2 / -1, first / second half)
                 const bool hs_tag = half_share_stats && wp.lane_cut;
-                wp.seq[il] = reserve_lane(il, hs_tag ? -2 : lane_pipe == 2 ? cut : 0);
-                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il, hs_tag ? -1 : 0, true);
+                const int reg = wp.nrow == 0 ? (wp.lane_cut ? 1 : 0) : (runs <= 2 ? 2 : 3);
+                wp.seq[il] = reserve_lane(il, hs_tag ? -2 : lane_pipe == 2 ? cut : 0, false, reg);
+                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il, hs_tag ? -1 : 0, true, reg);
             }
         }
     }
@@ -33943,7 +33959,7 @@ struct Model::Impl {
             if (tr && wp.multi_finish)
                 tr->waited[2 * il + side] = pa.wait_ptr ? ds4_trace::SplitWait : ds4_trace::SplitLocal;
             if (resp_dma && mapped) {
-                wait_seq(&resps[slot].seq, sq, d.dma_st);
+                gg::wait_late(&resps[slot].seq, sq, pa.wait_late, d.dma_st, wait_hw);
                 const size_t dma_row_bytes = (combine_fp16.load(std::memory_order_relaxed) && helper_n == 0)
                                                  ? (size_t) D * 2 : (size_t) D * 4;
                 CK(cudaMemcpy2DAsync(d.dma_part[side], (size_t) D * 4, &resps[slot].part[0][0], (size_t) kMaxDim * 4,
@@ -33951,6 +33967,7 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(d.dma_flag[side], resps[slot].cpu, (size_t) pa.T * sizeof(int), cudaMemcpyHostToDevice,
                                    d.dma_st));
                 pa.wait_ptr = nullptr;
+                pa.wait_late = nullptr;
                 pa.cpu_part = d.dma_part[side];
                 pa.cpu_stride = (size_t) D;
                 pa.cpu_flag = d.dma_flag[side];
@@ -34029,7 +34046,7 @@ struct Model::Impl {
                                         ca.cpu_part == &resps[slot].part[0][0] && ca.cpu_flag == resps[slot].cpu &&
                                         !ca.cpu_picks && ca.T >= 1 && ca.T <= kWin && ca.n_embd == D;
                 if (inline_dma) {
-                    wait_seq(&resps[slot].seq, sq, s);
+                    gg::wait_late(&resps[slot].seq, sq, ca.wait_late, s);
                     if (tr && waited) tr->mark(m[ds4_trace::Ready], s);
                     const size_t dma_row_bytes = (combine_fp16.load(std::memory_order_relaxed) && helper_n == 0)
                                                      ? (size_t) D * 2 : (size_t) D * 4;
@@ -34038,6 +34055,7 @@ struct Model::Impl {
                     CK(cudaMemcpyAsync(d.dma_flag[side], resps[slot].cpu, (size_t) ca.T * sizeof(int),
                                        cudaMemcpyHostToDevice, s));
                     ca.wait_ptr = nullptr;
+                    ca.wait_late = nullptr;
                     ca.cpu_part = d.dma_part[side];
                     ca.cpu_stride = (size_t) D;
                     ca.cpu_flag = d.dma_flag[side];

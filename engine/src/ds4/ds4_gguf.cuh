@@ -103,6 +103,8 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny = 0);
 // hw_wait: the stream waits for the CPU lane's answer in hardware where the driver takes it (eager launches only).
 void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready = nullptr, bool* valid = nullptr,
                  bool hw_wait = false);
+// Wait for *p == v on stream s and stamp *late = v when *p != v at wait entry (for resp_inline_dma / combine_side).
+void wait_late(const unsigned* p, unsigned v, unsigned* late, cudaStream_t s, bool hw_wait = false);
 // TLLX_LIVE_combine_vec (off by default): float4-vectorized mx_combine (4x fewer blocks and PCIe loads, bit-identical).
 void combine_vec_set(bool on);
 bool combine_vec_on();
