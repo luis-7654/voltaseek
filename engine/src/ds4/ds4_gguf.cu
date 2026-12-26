@@ -1778,6 +1778,7 @@ struct Scratch {
     int8_t *xq = nullptr, *hq = nullptr, *mq = nullptr;   // int8 rows: x [kMaxEnt], h [kMaxEnt * 8], the GEMVs'
     float *xd = nullptr, *hd = nullptr, *md = nullptr;     // [kMaxMvJobs * kMaxMvCols] inputs; their scales
     int2 *xs = nullptr, *hs = nullptr;                     // (Wave 11B) precomputed IQ1_S sub-block sums (-14*s, -18*s)
+    bool gpuexp_zeroed = false;
     int* cpu_flag_d = nullptr;   // [kMaxEnt]: VRAM mirror of host cpu_flag written by mx_wait_kernel
 };
 std::mutex g_mu;
@@ -2614,6 +2615,24 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
     const int entries = skinny == 3 ? std::min(a.T, 2)
                       : skinny == 2 ? (compact ? 1 : std::min(a.T, 2))
                       : (compact ? 1 : a.T);
+    // Window scratch is stream-local. The last 4 KiB of hs are unused for
+    // FF <= 2048. A wider window can overwrite them, so re-arm afterwards.
+    if (a.n_ff > 2048) sc->gpuexp_zeroed = false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL) && !defined(DS4_Q6_BENCH)
+    if (w15::get(w15::gpuexp_q8k) && !mx_gu && h_sums && a.n_ff <= 2048 && graphs::t_mode == graphs::Mode::kEager) {
+        auto* counters = reinterpret_cast<unsigned*>(sc->hs + (size_t) kMaxEnt * 8 * kMaxEmbd / 32) - 1024;
+        if (!sc->gpuexp_zeroed) {
+            if (cudaMemsetAsync(counters, 0, 4096, s) != cudaSuccess) return false;
+            sc->gpuexp_zeroed = true;
+        }
+        if (iq::gpuexp_round(ia, groups, counters, s)) {
+            if (!iq::down(ia, groups, entries, s)) return false;
+            if (a.do_combine) win_combine(a, s);
+            check("win_experts Q8_K");
+            return true;
+        }
+    }
+#endif
     if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
     else iq::gate_up(ia, groups, entries, s);
     // (rows of picks not on the device: unused)

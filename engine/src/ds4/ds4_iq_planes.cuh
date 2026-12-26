@@ -355,22 +355,18 @@ template <int T, int kDnP = 2> constexpr int kDnRows = Book<T>::kBlock / 32 * 4 
 // passes of 1-2 entries load the next sub-block's weights before they decode this one's (Wave 7: also NE=2!)
 template <int NE> constexpr bool kPreload = NE <= 2;
 
-// grid (n_ff / (kGuRows * kPass), groups)
-template <int T, int NE, int kPass = 1, bool LEAN = false>
-__global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book<T>::kBlock) gate_up_planes_kernel(const Args a) {
+template <int T, int NE, int kPass, bool LEAN>
+__device__ __forceinline__ void gate_up_planes_block(const Args& a, int grp, int bx, uint32_t* tab, bool init) {
     using B = typename BookOf<T, LEAN>::type;
-    pdl_wait();
-    pdl_trigger();
-    __shared__ __align__(16) uint32_t tab[B::kWords];
     __shared__ uint32_t lane_at[LEAN ? 32 : 1];   // (LeanGrid: a lane's copy of the grid, in bytes)
     __shared__ int2 sums[Book<T>::kSums ? NE * kGuSubs : 1];
     const uint8_t* blob;
     int m0, m1;
-    if (!group(a, (int) blockIdx.y, blob, m0, m1)) return;
+    if (!group(a, grp, blob, m0, m1)) return;
     constexpr int RW = kRowsWarp<NE>, LPR = 32 / RW;   // (LPR lanes a row, RW chains of its 32 each)
     const int tid = (int) threadIdx.x, lane32 = tid & 31, lane = lane32 & (LPR - 1), nsb = a.n_embd >> 5;
     const auto entry = [&](int m) { return a.grp_ptr != nullptr ? a.grp_ent[m] : m; };
-    B::load(tab);
+    if (init) B::load(tab);
     if constexpr (LEAN)
         if (tid < 32) lane_at[tid] = 8u * (uint32_t) (tid & (B::kGrids - 1));
     for (int mm = m0; mm < m1; mm += NE) {
@@ -388,7 +384,7 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
         __syncthreads();
         const auto lk = lookup_at<LEAN>(lane_at, lane32);
         for (int p = 0; p < kPass; ++p) {
-            const int row = (int) blockIdx.x * (kGuRows<T, NE> * kPass) + p * kGuRows<T, NE> + (tid >> 5) * RW + lane32 / LPR;
+            const int row = bx * (kGuRows<T, NE> * kPass) + p * kGuRows<T, NE> + (tid >> 5) * RW + lane32 / LPR;
             if (row >= a.n_ff) break;   // (a whole warp: n_ff even)
             const Lane<T, 4> at(row, lane, nsb >> 3);
             const uint8_t *const g = rows_at<T>(blob + a.tr[0], row, a.n_embd), *const u = rows_at<T>(blob + a.tr[1], row, a.n_embd);
@@ -431,6 +427,16 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
                 }
         }
     }
+}
+
+// grid (n_ff / (kGuRows * kPass), groups)
+template <int T, int NE, int kPass = 1, bool LEAN = false>
+__global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book<T>::kBlock) gate_up_planes_kernel(const Args a) {
+    using B = typename BookOf<T, LEAN>::type;
+    pdl_wait();
+    pdl_trigger();
+    __shared__ __align__(16) uint32_t tab[B::kWords];
+    gate_up_planes_block<T, NE, kPass, LEAN>(a, blockIdx.y, blockIdx.x, tab, true);
 }
 
 // grid (n_embd / kDnRows, groups)

@@ -5,6 +5,7 @@
 #endif
 #include "ds4_opt15.hpp"
 #include "ds4_iq.cuh"
+#include "ds4_w15.hpp"
 #include "ds4_iq1_codes.hpp"
 #include "ds4_iq_repack.hpp"
 #include "ds4_iq_dn_pair.hpp"
@@ -1740,6 +1741,9 @@ struct Jobs {
 }  // namespace maya::ds4::gguf::iq
 #include "ds4_q6k_repack.hpp"
 #include "ds4_twin_check.cuh"
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+#include "ds4_gguf.cuh"
+#endif
 #include <array>
 namespace maya::ds4::gguf::iq {
 namespace {
@@ -2311,6 +2315,9 @@ bool tc_ok() {
 #endif
 #if DS4_IQ_PLANES
 #include "ds4_iq_planes_check.cuh"
+#if !defined(DS4_CUDA_CPU)
+#include "ds4_gpuexp.cuh"
+#endif
 #endif
 
 #if defined(DS4_PLUGIN_SDK)
@@ -3803,6 +3810,22 @@ void q6k_repack_tail_set(int value) {
 #if !defined(MAYA_USE_HIP)
     q6r_tail_override.store(value, std::memory_order_relaxed);
 #endif
+}
+bool gpuexp_check(int dev, cudaStream_t s, int id, std::string& err) {
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+    const check::OnDevice on(dev);
+    if (!on.ok) return err = "no GPU", false;
+    return gpuexp_twins(s, id, err);
+#else
+    return err = "CUDA only", false;
+#endif
+}
+bool gpuexp_round(const Args& a, int groups, unsigned* counters, cudaStream_t s) {
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+    if (a.grp_ptr && a.hs && a.n_embd == 5120 && (a.n_ff == 768 || a.n_ff == 1024 || a.n_ff == 1280))
+        return gpuexp_launch(a, groups, counters, s);
+#endif
+    return false;
 }
 bool planes_check(int dev, cudaStream_t s, std::string& err) {
 #if DS4_IQ_PLANES
