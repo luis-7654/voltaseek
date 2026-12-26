@@ -8044,13 +8044,20 @@ struct Model::Impl {
             }
             // the members' F32 rows and the sums the copy engines' sums go through: not with the host's, which has rows of
             // its own (FP16) - 1.3 GB of pinned RAM at 8 members and chunks of 4096, more at larger chunks
-            if (chunk > 0 && G.arb.nm > 1 && G.hred == nullptr &&
+            const char* near_pp = std::getenv("DS4_PP_AR2_NEAR");
+            const bool place = chunk > 0 && G.arb.nm == 2 && near_pp && std::atoi(near_pp) != 0;
+            const bool near_data = place && near_map(G, G.arb.data, (size_t) G.arb.slots * G.arb.stride);
+            if (chunk > 0 && G.arb.nm > 1 && G.hred == nullptr && !near_data &&
                 !gmap(G, G.arb.data, (size_t) G.arb.nm * G.arb.slots * G.arb.stride, err))
                 return false;
             if (chunk > 0 && G.arb.nm > 2 && G.hred == nullptr && !gmap(G, G.arb.sums, (size_t) G.arb.slots * G.arb.stride, err))
                 return false;
             if (chunk > 0 && G.arb.nm == 2 && ar2() > 0) {   // DS4_AR2: ar2_kernel's progress words (zeroed)
-                if (!gmap(G, G.arb.pflags, (size_t) G.arb.nm * G.arb.slots * kAr2Blocks * 16, err)) return false;
+                const size_t words = (size_t) G.arb.slots * kAr2Blocks * 16;
+                const bool near_flags = place && near_map(G, G.arb.pflags, words);
+                if (!near_flags && !gmap(G, G.arb.pflags, G.arb.nm * words, err)) return false;
+                if (place) std::fprintf(stderr, "ds4: DS4_PP_AR2_NEAR: near_map rows=%d flags=%d\n",
+                                        (int) near_data, (int) near_flags);
                 G.arb.ar2 = ar2();
             }
             // DS4_AR2_DECODE=1 / 2 (unset: as before): the decode windows' all-reduces of a group of two (G.ar: the
