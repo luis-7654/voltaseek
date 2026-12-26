@@ -214,13 +214,17 @@ void shared_cores(int rounds) {
         for (int r = 0; r < count && !failures.load(); ++r) {
             const int n = 1 + (int) (rng() % 64);
             for (auto& h : hit) h.store(0);
-            pool.run(n, [&](int i) {
+            const int sum = r & 1 ? std::min(n, 10) : 0;
+            const std::function<void(int)> job = [&](int i) {
                 hit[(size_t) i].fetch_add(1);
                 if (us > 0) std::this_thread::sleep_for(std::chrono::microseconds(us));
                 std::lock_guard<std::mutex> lk(mu);
                 any.insert(std::this_thread::get_id());
-                if (i >= n - 5) last.insert(std::this_thread::get_id());
-            });
+                if (i >= n - 5 - sum) last.insert(std::this_thread::get_id());
+            };
+            pool.start(n, job, sum);
+            pool.help();
+            pool.wait();
             for (int i = 0; i < 64; ++i)
                 if (hit[(size_t) i].load() != (i < n ? 1 : 0)) fail("shared cores: a job ran not exactly once", i, hit[(size_t) i].load());
         }

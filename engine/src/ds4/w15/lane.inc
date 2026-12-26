@@ -14,6 +14,22 @@ bool w15_check_lane(w15::Id id, int value, std::string& why) {
         why = "single-pick Down differs from SUM";
         return false;
     }
+    if (id == w15::lane_smt) {
+        Pool pool(2);
+        pool.set_shared({-1, 0}, true);
+        int ref[37], got[37];
+        for (int sum : {0, 10, 36}) {
+            std::function<void(int)> job = [&](int j) { got[j] = j * j; };
+            for (int i = 0; i < 37; ++i) ref[i] = i * i, got[i] = -1;
+            pool.start(37, job, sum);
+            pool.help();
+            pool.wait();
+            if (std::memcmp(ref, got, sizeof got)) {
+                why = "SMT tail lost a ticket";
+                return false;
+            }
+        }
+    }
     return true;
 }
 // The switch has its new value (another file's setter, a cache to drop); no window running.

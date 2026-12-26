@@ -3,3 +3,4 @@
 W15(lane_cost, "TLLX_LIVE_lane_cost", 0, 1, "Size IQ tickets by format, width and phase after LPT")
 W15(lane_pack, "TLLX_LIVE_lane_pack", 0, 1, "Share aligned Q8_K bytes across decode IQ bands and experts")
 W15(lane_single, "TLLX_LIVE_lane_single", 0, 1, "Weight single CPU picks in the Down ticket and omit empty SUM batches")
+W15(lane_smt, "TLLX_LIVE_lane_smt", 0, 1, "Reserve the last Down tickets before SUM for unshared workers with smt_sched")

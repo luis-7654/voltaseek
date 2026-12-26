@@ -17759,7 +17759,7 @@ struct Model::Impl {
         }
     }
 
-    void run_nodes(int n, const std::function<void(int)>* f, int ph = -1) {
+    void run_nodes(int n, const std::function<void(int)>* f, int ph = -1, int sum = 0) {
         // DS4_DSTEST_NUMA_LANE=1 (MAYA_DS4_DSTEST_NUMA_LANE; diagnose only, off by default): the caller helps part 0
         // next to its workers.  Part 0's rows lie in node 0's RAM (node_map(bytes, X, NH)) and its workers are pinned
         // to node 0's cores (ds4_pool.hpp's Pool), but the caller is only pinned on the service thread (the engine's
@@ -17808,12 +17808,12 @@ struct Model::Impl {
                                              std::memory_order_relaxed);
                     cpu_job_n[ph].fetch_add(1, std::memory_order_relaxed);
                 };
-            for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, g[X]);
+            for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, g[X], sum);
             help();
             for (int X = 0; X < NH; ++X) pools[(size_t) X]->wait();
             return;
         }
-        for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, f[X]);
+        for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, f[X], sum);
         help();
         for (int X = 0; X < NH; ++X) pools[(size_t) X]->wait();
     }
@@ -18606,7 +18606,7 @@ struct Model::Impl {
             else f[X] = make_job(X, std::false_type{});
         }
         if (sample) sample->enter = now_ms();
-        run_nodes(tickets, f);
+        run_nodes(tickets, f, -1, w15::get(w15::lane_smt) ? J3 : 0);
         if (ls != nullptr) ls->done = true;
         if (sample) sample->leave = now_ms();
         if (flow_check) {   // (the flow's outputs against the steps', bit for bit - twice the time)
