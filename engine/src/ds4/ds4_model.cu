@@ -24592,6 +24592,8 @@ struct Model::Impl {
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
             *(volatile unsigned*) lane_done = next;
+            const bool shadow = w15::get(w15::lane_took) != 0;
+            const auto published = shadow ? std::chrono::steady_clock::now() : began;
             if (defer_skip_size) {   // (Wave 6: run skip_size stats AFTER publishing rp.seq, off the GPU critical path)
                 const int D = g.dim;
                 for (const Ent& en : ents)
@@ -24612,6 +24614,19 @@ struct Model::Impl {
             }
             last = std::chrono::steady_clock::now();
             past[next & 3u] = {next, due_at, std::chrono::duration<float, std::milli>(last - began).count()};
+            if (shadow) {
+                static thread_local unsigned count = 0, samples = 0;
+                static thread_local double pub = 0, total = 0;
+                pub += lane_elapsed_us(began, published);
+                total += lane_elapsed_us(began, last);
+                samples += defer_skip_size;
+                if (++count == 256) {
+                    std::fprintf(stderr, "ds4: lane_took calls=%u size=%u publish_us=%.3f took_us=%.3f after_us=%.3f\n",
+                                 count, samples, pub / count, total / count, (total - pub) / count);
+                    count = samples = 0;
+                    pub = total = 0;
+                }
+            }
             ++next;
         }
         if (sharing.requests % 1024) report_sharing();

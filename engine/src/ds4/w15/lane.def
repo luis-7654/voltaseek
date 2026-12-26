@@ -5,3 +5,4 @@ W15(lane_pack, "TLLX_LIVE_lane_pack", 0, 1, "Share aligned Q8_K bytes across dec
 W15(lane_single, "TLLX_LIVE_lane_single", 0, 1, "Weight single CPU picks in the Down ticket and omit empty SUM batches")
 W15(lane_smt, "TLLX_LIVE_lane_smt", 0, 1, "Reserve the last Down tickets before SUM for unshared workers with smt_sched")
 W15(lane_stats, "TLLX_LIVE_lane_stats", 0, 1, "Sample SUM wait and token counts per IQ call (DS4_IQ_STATS_EVERY or 64)")
+W15(lane_took, "TLLX_LIVE_lane_took", 0, 1, "Shadow the service time at publication without feeding it back to skip_auto")

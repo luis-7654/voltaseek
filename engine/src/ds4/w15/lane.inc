@@ -1,4 +1,7 @@
 // Wave 15, the CPU lane's bands, packing and epilogue: members of Model::Impl (included in its body, ds4_model.cu).
+static double lane_elapsed_us(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+    return std::chrono::duration<double, std::micro>(b - a).count();
+}
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_lane(w15::Id id, int value, std::string& why) {
     (void) value;
@@ -39,6 +42,13 @@ bool w15_check_lane(w15::Id id, int value, std::string& why) {
         if (s.hist[1] != 1 || s.hist[2] != 1 || s.hist[8] != 2 || t.wait[ds4_iq_stats::SUM] != 4 ||
             t.work[ds4_iq_stats::SUM] != 7) {
             why = "IQ histogram or SUM accounting";
+            return false;
+        }
+    }
+    if (id == w15::lane_took) {
+        const auto start = std::chrono::steady_clock::now();
+        if (lane_elapsed_us(start, start + std::chrono::microseconds(123)) != 123.0) {
+            why = "publication clock scale";
             return false;
         }
     }
