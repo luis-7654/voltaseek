@@ -1,7 +1,7 @@
 // Wave 15, verify lengths, copied suffixes, the sampler and the head.
 // W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with verify_, 0 is off and the default
-W15(verify_conf, "TLLX_LIVE_verify_conf", 0, 1, "CHANGES THE ANSWERS with FLy: price confidence prefixes from recent round costs, including solo")
-W15(verify_suffix, "TLLX_LIVE_verify_suffix", 0, 1, "CHANGES THE ANSWERS with FLy: spend spare multi-user rows on strictly verified per-slot continuations")
-W15(verify_adapt, "TLLX_LIVE_verify_adapt", 0, 1, "CHANGES THE ANSWERS with FLy: cap each request's prefix by observed acceptance, with periodic probes")
+W15(verify_conf, "TLLX_LIVE_verify_conf", 0, 1, "CHANGES THE ANSWERS with FLy or seeded sampling: price confidence prefixes from recent round costs, including solo")
+W15(verify_suffix, "TLLX_LIVE_verify_suffix", 0, 1, "CHANGES THE ANSWERS with FLy or seeded sampling: spend spare multi-user rows on strictly verified per-slot continuations")
+W15(verify_adapt, "TLLX_LIVE_verify_adapt", 0, 1, "CHANGES THE ANSWERS with FLy or seeded sampling: cap each request's prefix by observed acceptance, with periodic probes")
 W15(verify_multi, "TLLX_LIVE_verify_multi", 0, 1, "Sample and verify all full-group rows in one grid, with per-run histories and counters")
 W15(verify_head, "TLLX_LIVE_verify_head", 0, 1, "Exchange exact per-shard top 64 plus the FLy draft logit in eligible two-GPU verify windows")

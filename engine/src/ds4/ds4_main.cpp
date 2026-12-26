@@ -116,6 +116,17 @@ void verify_time(int users, int rows, int tokens, double ms) {
                      users, clock.rounds, clock.trimmed, clock.row_ms(), clock.need(users));
 }
 
+int personal_cap(const maya::ds4::VerifyHistory& history, int users, int available) {
+    const int cap = std::min(available, history.prefix(users));
+    if (cap < available) {
+        static long long cuts[4] = {}, trimmed[4] = {};
+        trimmed[users] += available - cap;
+        if (++cuts[users] % 128 == 1)
+            std::fprintf(stderr, "ds4: verify_adapt users=%d cuts=%lld trimmed=%lld\n",
+                         users, cuts[users], trimmed[users]);
+    }
+    return cap;
+}
 
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -782,7 +793,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
                               room >= 6 && m.verify_max() >= 6 && m.max_context() - m.pos() >= 6;
         int cap = adaptive ? solo_verify->choose(5, temperature <= 0) : m.verify_max() - 1;
         const bool personal = history && w15::get(w15::verify_adapt) && m.draft_limit() == 5 && room >= 6;
-        if (personal) cap = std::min(cap, history->prefix(1));
+        if (personal) cap = personal_cap(*history, 1, std::min(5, cap));
         std::vector<int> drafts;
         std::vector<float> conf;
         const double td = now_ms();
@@ -3875,7 +3886,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (personal) {
                 for (int i = 0; i < n; ++i) {
                     Act& a = *group[i];
-                    run[i].count = std::min(run[i].count, a.personal[a.in_think].prefix(n));
+                    run[i].count = personal_cap(a.personal[a.in_think], n, run[i].count);
                 }
                 if (!maya::ds4::draft_layout(run, n, block, m.verify_max(), turn)) {
                     err = "per-request prefixes exceed verification window";
@@ -3982,6 +3993,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const int kept = d.kept(prefix, next, drafts[i].data());
                 const int ds = d.prefix_rows(), hits = std::min(ds, kept);
                 if (d.points) {
+                    static long long copies[4] = {}, extra[4] = {}, accepted[4] = {};
+                    extra[n] += d.points;
+                    accepted[n] += kept - hits;
+                    if (++copies[n] % 128 == 1)
+                        std::fprintf(stderr, "ds4: verify_suffix users=%d copies=%lld extra=%lld kept=%lld\n",
+                                     n, copies[n], extra[n], accepted[n]);
                     a.copy.observe(ds, d.points, kept);
                     a.lk_off += d.points;
                     a.lk_acc += kept - hits;
