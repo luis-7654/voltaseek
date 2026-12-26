@@ -7593,7 +7593,12 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
     const int r = tiers_on() ? ratio : 0;
     const int rem = ratio > 1 && p0 >= 0 ? (p0 % ratio) : 0;
     const int ng = ratio > 1 && p0 >= 0 && T > 0 ? (rem + T) / ratio : 0;
-    if (ng >= 2 && T >= ratio && d <= 1024 && graphs::t_mode == graphs::Mode::kEager) {
+#if defined(DS4_CUDA_CPU)
+    const bool par_ok = ng >= 2 && T >= ratio && d <= 1024;
+#else
+    const bool par_ok = ng >= 2 && T >= ratio && d <= 1024 && graphs::t_mode == graphs::Mode::kEager;
+#endif
+    if (par_ok) {
         const auto go_par = [&](auto kern) {
             pdl_launch(kern, (unsigned) ng, 512, 0, s, kv, score, kv_state, score_state, ratio, rem, d, w, eps, latent);
         };
