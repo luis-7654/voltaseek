@@ -27182,14 +27182,20 @@ struct Model::Impl {
         bool ok;
         const bool nosync_verify = verify_nosync_live && !gpu_trace.active && !prof_window && !part_link() &&
                                    !(graphs_armed && graphs_on);
+        double deferred_trace = 0;
         {
             PriorScope ps(prior_now, route_prior);
-            ok = forward(tk, T, T, err, 0, nosync_verify);   // (a window streams nothing - the lane is a decoded token's)
+            ok = forward(tk, T, T, err, 0, nosync_verify, &deferred_trace);   // (a window streams nothing - the lane is a decoded token's)
         }
         graphs_step = false;
         st.verify_ms += now_ms() - tv;
         spec_win = false;
         if (!ok) return false;
+        // Keep the sampler queued behind the head. No extra wait before sampling.
+        auto report_deferred = [&] {
+            if (deferred_trace)
+                gpu_trace.report(devs, g.nl, head_dev, T, wplan.lane_cut, deferred_trace, now_ms(), true);
+        };
         pp_mark(2);
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         // (DS4_HIP_PEER_AR_DECODE) a timed-out window peer poisons the sums: it is looked for at the verify's sync point,
@@ -27218,6 +27224,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
+            report_deferred();
             flush_cache_tick();
             m = maya::ds4::verified_prefix(h_idx, drafts.data(), n, fly_n, [&](int first, int end) {
                 return fly_apply(first, end, h_idx, drafts.data(), 0.0f, hd.logits, hd, toks, p0);
@@ -27281,6 +27288,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) rows * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
+            report_deferred();
             flush_cache_tick();
             // Train only on original proposal distributions through the first
             // exact rejection. FLy can defer it and the suffix can add rows.
@@ -32559,7 +32567,8 @@ struct Model::Impl {
         return true;
     }
 
-    bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1, bool skip_sync = false) {
+    bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1, bool skip_sync = false,
+                 double* deferred_trace = nullptr) {
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
             err = "peer all-reduce failed; model reload required";
@@ -32660,6 +32669,8 @@ struct Model::Impl {
             st.head_ms += sync_end - th;
             if (gpu_trace.active) gpu_trace.report(devs, g.nl, head_dev, T, wplan.lane_cut, th, sync_end);
             prof_collect(false);
+        } else if (gpu_trace.active && deferred_trace && w15::get(w15::trace_skip_sync)) {
+            *deferred_trace = now_ms();
         }
         if (wplan.lane_cut) {
             ++st.lane_pipe_solo;

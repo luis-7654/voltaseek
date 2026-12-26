@@ -130,7 +130,8 @@ struct Trace {
         if (!active) std::fprintf(stderr, "ds4: gpu_trace unavailable (events)\n");
     }
     template<class Devices>
-    void report(Devices& devs, int layers, int head, int rows, int cut, double lo, double hi) {
+    void report(Devices& devs, int layers, int head, int rows, int cut, double lo, double hi,
+                bool deferred = false) {
         Timeline t[2];
         const bool single = cut == 0;
         const int parts = (single ? 1 : 2) * layers;
@@ -147,6 +148,7 @@ struct Trace {
                       (std::string(users == 3 ? "triple-" : users == 2 ? "pair-" : "") + mode).c_str(),
                       head, hi-lo, 1000*(rank[0].uncertainty+rank[1].uncertainty), peer_overlap(t[0], t[1]));
         std::string line(buf);
+        if (deferred) line += " skip_sync=1 through_sampler=1";
         for (int k = 0; k < Count; ++k) {
             double ms = t[head].sync[k];
             std::snprintf(buf, sizeof buf, " %s=%.4f/%.2f/%.4f/%.4f", names[k], ms,

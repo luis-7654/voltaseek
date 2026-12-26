@@ -8,7 +8,7 @@ bool trace_tp2() {
 }
 
 bool w15_check_trace(w15::Id id, int value, std::string& why) {
-    if (id != w15::trace_unsplit) return true;
+    if (id != w15::trace_unsplit && id != w15::trace_skip_sync) return true;
     if (!trace_tp2()) {
         why = "requires two complete TP ranks";
         return false;
