@@ -7,3 +7,4 @@ W15(lane_smt, "TLLX_LIVE_lane_smt", 0, 1, "Reserve the last Down tickets before 
 W15(lane_stats, "TLLX_LIVE_lane_stats", 0, 1, "Sample SUM wait and token counts per IQ call (DS4_IQ_STATS_EVERY or 64)")
 W15(lane_took, "TLLX_LIVE_lane_took", 0, 1, "Shadow the service time at publication without feeding it back to skip_auto")
 W15(lane_size, "TLLX_LIVE_lane_size", 0, 1, "Use AVX2 for ordered skip_size norms while the next request is not queued")
+W15(lane_lines, "TLLX_LIVE_lane_lines", 0, 1, "Prefetch each IQ2 cache line once two rows ahead")

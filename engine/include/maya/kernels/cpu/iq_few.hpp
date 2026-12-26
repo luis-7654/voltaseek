@@ -9,7 +9,7 @@ namespace maya::kernels::cpu::iq_few {
 
 constexpr int kMaxN = 5120, kMaxNt = 8;   // values a row, tokens a call at most
 struct Options {
-    bool packed = false;
+    bool packed = false, lines = false;
 };
 // The lane owns 4 * E bytes per row. Keep ggml's blocks intact for fallback kernels.
 inline const int8_t* packed_qs(const void* act, int nb) {

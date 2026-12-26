@@ -172,7 +172,7 @@ int main(int argc, char** argv) {
     if (argc == 6 && std::strcmp(argv[1], "--hold") == 0) return hold(std::atoi(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]), std::atof(argv[5]));
 #if defined(__x86_64__) && defined(__GNUC__)
     if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") &&
-        !gg::lane_rows_check({true})) return std::printf("FAIL: packed IQ rows\n"), 1;
+        (!gg::lane_rows_check({true}) || !gg::lane_rows_check({false, true}) || !gg::lane_rows_check({true, true}))) return std::printf("FAIL: packed IQ rows\n"), 1;
 #endif
     const int types[] = {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S};
     if (!gg::iq_cpu_live_set("rows_few", 0)) return std::printf("FAIL: no rows_few switch\n"), 1;

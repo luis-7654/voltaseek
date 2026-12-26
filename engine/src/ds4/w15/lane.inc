@@ -56,6 +56,10 @@ bool w15_check_lane(w15::Id id, int value, std::string& why) {
         why = "AVX2 unavailable or skip_size norms differ";
         return false;
     }
+    if (id == w15::lane_lines && !gg::lane_rows_check({false, true})) {
+        why = "IQ2 prefetch changed rows or AVX2/FMA/F16C unavailable";
+        return false;
+    }
     return true;
 }
 // The switch has its new value (another file's setter, a cache to drop); no window running.
