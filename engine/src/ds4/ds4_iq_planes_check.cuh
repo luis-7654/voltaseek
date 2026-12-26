@@ -237,7 +237,7 @@ std::string pp_dec_twins_t(cudaStream_t s) {
 }
 
 // Just one output column tile per projection, with the full reduction dimension.
-template <int T>
+template <int T, bool X32 = false>
 bool ppexp_tiles(cudaStream_t s, int ff) {
     constexpr int E = 5120, rows = 131;
     check::Twins t(s);
@@ -246,6 +246,7 @@ bool ppexp_tiles(cudaStream_t s, int ff) {
     int w = t.add<uint8_t>(2 * gb + db, false, [&] {
         const size_t at = i++;
         const uint32_t r = t.bits();
+        if constexpr (iqr::packed(T)) return (uint8_t) ((r & 0x8fu) | 0x10u);
         if (at % Ty<T>::B != 1) return (uint8_t) r;
         // First rows cover subnormals and overflow. Other rows have small finite scales.
         return (uint8_t) (at < gb / 8 ? (r & 0x83u) | (r & 4 ? 0x78u : 0u) : (r & 0x8fu) | 0x10u);
@@ -269,6 +270,12 @@ bool ppexp_tiles(cudaStream_t s, int ff) {
             if (k) pdl_launch(next, dim3(gx), kThreads, 0, s, q);
             else pdl_launch(old, dim3(gx), kThreads, 0, s, q);
         };
+        if constexpr (X32) {
+            run(set_tc_kernel<T, true, 0, 2>, set_tc_kernel<T, true, 0, 2, false, 32>, 2);
+            q.h += rows * BN;
+            run(set_tc_kernel<T, true, 0, 2, true>, set_tc_kernel<T, true, 0, 2, true, 32>, 2);
+            continue;
+        }
         run(set_tc_kernel<T, true>, set_tc_kernel<T, true, 0, 1, true>, 3);
         q.h += rows * BN;
         run(set_tc_kernel<T, true, 0, 2>, set_tc_kernel<T, true, 0, 2, true>, 2);

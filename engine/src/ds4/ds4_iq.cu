@@ -1565,7 +1565,7 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
 // all of them - an expert's weights decoded once per 64 * RM of its rows, not once per 64 (the decode is most of the
 // tile's work); each output's sums in the same order (the same MMAs over the same K steps): the same bits
 constexpr int kLdT = 40;
-template <int T, bool GATE_UP, int EPI = 0, int RM = 1, bool LEAN = false>
+template <int T, bool GATE_UP, int EPI = 0, int RM = 1, bool LEAN = false, int LDX = kLdT>
 __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     pdl_wait();
     pdl_trigger();
@@ -1584,7 +1584,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     constexpr bool TWO = GATE_UP && kBoth<EPI>;   // (gate and up in this pass; EPI 2 / 3: one of them, as wg)
     constexpr int BR = BM * RM;   // (the block's rows)
     struct Tiles {
-        __half x[BR][kLdT], wg[BN][kLdT], wu[TWO ? BN : 1][kLdT];
+        __half x[BR][LDX], wg[BN][kLdT], wu[TWO ? BN : 1][kLdT];
     };
     // the results leave through a 16 x 16 tile a warp in the tiles' room (the gate's and the up's accumulators hold the
     // same elements, so the SwiGLU runs on them in registers): a block's shared memory is its tiles' alone - 15 KB, not
@@ -1689,7 +1689,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
             wm::fragment<wm::matrix_a, 16, 16, 16, wh, wm::row_major> fa[RM];
 #pragma unroll
             for (int q = 0; q < RM; ++q)
-                if (q < nrm) wm::load_matrix_sync(fa[q], (const wh*) &Tl.x[q * BM + wm_ * 16][kk], kLdT);
+                if (q < nrm) wm::load_matrix_sync(fa[q], (const wh*) &Tl.x[q * BM + wm_ * 16][kk], LDX);
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 wm::fragment<wm::matrix_b, 16, 16, 16, wh, wm::col_major> fb;
@@ -2734,6 +2734,18 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
                 pdl_launch(set_tc_kernel<T, GU, EPI, 4>, g2, kThreads, 0, s, b);
             } else {
 #if DS4_IQ_PLANES
+                if constexpr (GU && EPI == 0 && (kValues<T> == kIQ1_S || kValues<T> == kIQ2_S)) {
+                    if (w15::get(w15::ppexp_x32)) {
+                        if (iqr::packed(T) ? g_pp_dec.load(std::memory_order_relaxed) : w15::get(w15::ppexp_native)) {
+                            iq_max_shared<set_tc_kernel<T, true, 0, 2, true, 32>>(s);
+                            pdl_launch(set_tc_kernel<T, true, 0, 2, true, 32>, g2, kThreads, 0, s, b);
+                        } else {
+                            iq_max_shared<set_tc_kernel<T, true, 0, 2, false, 32>>(s);
+                            pdl_launch(set_tc_kernel<T, true, 0, 2, false, 32>, g2, kThreads, 0, s, b);
+                        }
+                        return;
+                    }
+                }
                 if constexpr ((iqr::packed(T) || iqr::packed_of(T)) && EPI == 0)
                     if (iqr::packed(T) ? g_pp_dec.load(std::memory_order_relaxed) : w15::get(w15::ppexp_native)) {
                         iq_max_shared<set_tc_kernel<T, GU, 0, 2, true>>(s);
@@ -3834,6 +3846,19 @@ bool planes_lean_check(int dev, cudaStream_t s, std::string& err) {
     return planes_lean_twins(dev, s, err);
 #else
     (void) dev, (void) s;
+    return err = "CUDA only", false;
+#endif
+}
+bool ppexp_x32_check(int dev, cudaStream_t s, std::string& err) {
+#if DS4_IQ_PLANES
+    const check::OnDevice on(dev);
+    if (!on.ok) return err = "no device", false;
+    for (int ff : {768, 1024, 1280})
+        if (!ppexp_tiles<kIQ1_S, true>(s, ff) || !ppexp_tiles<kIQ2_S, true>(s, ff) ||
+            !ppexp_tiles<kIQ1_SR, true>(s, ff) || !ppexp_tiles<kIQ2_SR, true>(s, ff))
+            return err = "pitch 32 tile mismatch or CUDA failure, FF=" + std::to_string(ff), false;
+    return true;
+#else
     return err = "CUDA only", false;
 #endif
 }
