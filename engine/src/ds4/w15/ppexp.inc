@@ -2,6 +2,11 @@
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_ppexp(w15::Id id, int value, std::string& why) {
     (void) id, (void) value, (void) why;
+    if (id == w15::ppexp_native) {
+        if (devs.empty()) return why = "no prompt devices", false;
+        for (Dev& d : devs)
+            if (!gg::iq::ppexp_check(d.id, d.st, why)) return false;
+    }
     return true;
 }
 // The switch has its new value (another file's setter, a cache to drop); no window running.

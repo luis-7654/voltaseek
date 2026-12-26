@@ -6,6 +6,7 @@
 #endif
 #include "ds4_opt15.hpp"
 #include "ds4_iq.cuh"
+#include "ds4_w15.hpp"
 #include "ds4_iq1_codes.hpp"
 #include "ds4_iq_repack.hpp"
 #include "ds4_iq_dn_pair.hpp"
@@ -1381,7 +1382,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
 // they would double the 8 KB table)
 template <int T>
 __device__ __forceinline__ void load_sel(uint32_t* tab) {
-    if constexpr (T == kIQ1_SR) load_tab<T>(tab);
+    if constexpr (kValues<T> == kIQ1_S) load_tab<T>(tab);
     else {
         const uint32_t* src = kValues<T> == kIQ2_XXS  ? (const uint32_t*) iq2xxs_grid
                               : kValues<T> == kIQ2_XS ? (const uint32_t*) iq2xs_grid
@@ -1390,27 +1391,44 @@ __device__ __forceinline__ void load_sel(uint32_t* tab) {
             tab[i] = ((src[i] >> 4) & 0x0f0f0f0fu) * 0x22u + 0x10101010u;
     }
 }
-template <int T>
-__device__ __forceinline__ uint4 deq8h(const PRow& row, int kb, int p, const uint32_t* tab) {
+template <int T, class Row>
+__device__ __forceinline__ uint4 deq8h(const Row& row, int kb, int p, const uint32_t* tab) {
     Raw1 r;
-    iq1_load<T>(row, kb, r);
+    if constexpr (iqr::packed(T) || T == kIQ1_S) iq1_load<T>(row, kb, r);
+    else {   // Native ring blocks: the same index, sign and scale words, no repack.
+        const uint8_t* b = row + (size_t) (kb >> 3) * Ty<T>::B;
+        const int i = kb & 7;
+        r.s01 = *(const uint16_t*) b;
+        if constexpr (T == kIQ2_S) {
+            r.q4 = ld2(b + 2 + 4 * i);
+            r.h = ld2(b + 34 + 4 * i);
+            r.s23 = b[66 + i] | ((uint32_t) b[74 + i] << 8);
+        } else {
+            r.q4 = ld2(b + 2 + 8 * i);
+            r.h = ld2(b + 6 + 8 * i);
+            r.s23 = T == kIQ2_XS ? b[66 + i] : 0;
+        }
+    }
     const float d = __half2float(__ushort_as_half((unsigned short) r.s01));
     uint2 sel;
     uint32_t sg = 0u, odd = 0u;   // (bit j: value j negative; IQ2_XXS and IQ2_XS: bit 7 is the others' parity, in odd)
     float v0, v1, v2;
-    if constexpr (T == kIQ1_SR) {
-        const uint32_t g = tab[iqr::iq1_index(r.q4, r.h, p)];
-        const float dl = d * (float) (int) iqr::iq1_scale(r.h), dt = iqr::iq1_neg(r.h) ? -IQ1S_DELTA : IQ1S_DELTA;
+    if constexpr (kValues<T> == kIQ1_S) {
+        const uint32_t idx = T == kIQ1_SR ? iqr::iq1_index(r.q4, r.h, p)
+            : ((r.q4 >> (8 * p)) & 255u) | (((r.h >> (3 * p)) & 7u) << 8);
+        const uint32_t g = tab[idx];
+        const float dl = d * (float) (int) (T == kIQ1_SR ? iqr::iq1_scale(r.h) : 2 * ((r.h >> 12) & 7u) + 1);
+        const float dt = (T == kIQ1_SR ? iqr::iq1_neg(r.h) : r.h & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
         v0 = dl * (dt - 1.0f), v1 = dl * dt, v2 = dl * (dt + 1.0f);
         sel.x = (g & 0x0f0f0f0fu) * 0x22u + 0x10101010u;
         sel.y = ((g >> 4) & 0x0f0f0f0fu) * 0x22u + 0x10101010u;
     } else {
         uint32_t idx, k;
-        if constexpr (T == kIQ2_XSR) {
+        if constexpr (kValues<T> == kIQ2_XS) {
             const uint32_t v = ((p < 2 ? r.q4 : r.h) >> (16 * (p & 1))) & 0xffffu;
             idx = v & 511u, sg = v >> 9, odd = (uint32_t) __popc(sg) << 31;
             k = (r.s23 >> (p < 2 ? 0 : 4)) & 15u;
-        } else if constexpr (T == kIQ2_SR) {
+        } else if constexpr (kValues<T> == kIQ2_S) {
             idx = ((r.q4 >> (8 * p)) & 255u) | ((r.s23 << (8 - 2 * p)) & 0x300u);
             sg = (r.h >> (8 * p)) & 255u;
             k = (r.s23 >> (p < 2 ? 8 : 12)) & 15u;
@@ -1430,7 +1448,7 @@ __device__ __forceinline__ uint4 deq8h(const PRow& row, int kb, int p, const uin
     o.y = __byte_perm(lo, hi, sel.x >> 16);
     o.z = __byte_perm(lo, hi, sel.y);
     o.w = __byte_perm(lo, hi, sel.y >> 16);
-    if constexpr (T != kIQ1_SR) {   // (bits 2 i and 2 i + 1 at the two words' tops: one product, its two terms apart)
+    if constexpr (kValues<T> != kIQ1_S) {   // (bits 2 i and 2 i + 1 at the two words' tops: one product, its two terms apart)
         o.x ^= (sg * (1u << 15 | 1u << 30)) & 0x80008000u;
         o.y ^= (sg * (1u << 13 | 1u << 28)) & 0x80008000u;
         o.z ^= (sg * (1u << 11 | 1u << 26)) & 0x80008000u;
@@ -2691,8 +2709,8 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
                 pdl_launch(set_tc_kernel<T, GU, EPI, 4>, g2, kThreads, 0, s, b);
             } else {
 #if DS4_IQ_PLANES
-                if constexpr (iqr::packed(T) && EPI == 0)
-                    if (g_pp_dec.load(std::memory_order_relaxed) != 0) {
+                if constexpr ((iqr::packed(T) || iqr::packed_of(T)) && EPI == 0)
+                    if (iqr::packed(T) ? g_pp_dec.load(std::memory_order_relaxed) : w15::get(w15::ppexp_native)) {
                         iq_max_shared<set_tc_kernel<T, GU, 0, 2, true>>(s);
                         pdl_launch(set_tc_kernel<T, GU, 0, 2, true>, g2, kThreads, 0, s, b);
                         return;
@@ -2704,8 +2722,8 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
             return;
         }
 #if DS4_IQ_PLANES
-        if constexpr (iqr::packed(T) && EPI == 0)
-            if (g_pp_dec.load(std::memory_order_relaxed) != 0) {
+        if constexpr ((iqr::packed(T) || iqr::packed_of(T)) && EPI == 0)
+            if (iqr::packed(T) ? g_pp_dec.load(std::memory_order_relaxed) : w15::get(w15::ppexp_native)) {
                 iq_max_shared<set_tc_kernel<T, GU, 0, 1, true>>(s);
                 pdl_launch(set_tc_kernel<T, GU, 0, 1, true>, grid, kThreads, 0, s, b);
                 return;
@@ -3791,6 +3809,19 @@ bool planes_lean_check(int dev, cudaStream_t s, std::string& err) {
     return planes_lean_twins(dev, s, err);
 #else
     (void) dev, (void) s;
+    return err = "CUDA only", false;
+#endif
+}
+bool ppexp_check(int dev, cudaStream_t s, std::string& err) {
+#if DS4_IQ_PLANES
+    const check::OnDevice on(dev);
+    if (!on.ok) return err = "no device", false;
+    for (int ff : {768, 1024, 1280})
+        if (!ppexp_tiles<kIQ1_S>(s, ff) || !ppexp_tiles<kIQ2_XXS>(s, ff) ||
+            !ppexp_tiles<kIQ2_XS>(s, ff) || !ppexp_tiles<kIQ2_S>(s, ff))
+            return err = "native IQ tile mismatch or CUDA failure, FF=" + std::to_string(ff), false;
+    return true;
+#else
     return err = "CUDA only", false;
 #endif
 }

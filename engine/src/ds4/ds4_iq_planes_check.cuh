@@ -235,3 +235,47 @@ std::string pp_dec_twins_t(cudaStream_t s) {
     }
     return true;
 }
+
+// Just one output column tile per projection, with the full reduction dimension.
+template <int T>
+bool ppexp_tiles(cudaStream_t s, int ff) {
+    constexpr int E = 5120, rows = 131;
+    check::Twins t(s);
+    const size_t gb = row_bytes_t<T>(E) * BN, db = row_bytes_t<T>(ff) * BN;
+    size_t i = 0;
+    int w = t.add<uint8_t>(2 * gb + db, false, [&] {
+        const size_t at = i++;
+        const uint32_t r = t.bits();
+        if (at % Ty<T>::B != 1) return (uint8_t) r;
+        // First rows cover subnormals and overflow. Other rows have small finite scales.
+        return (uint8_t) (at < gb / 8 ? (r & 0x83u) | (r & 4 ? 0x78u : 0u) : (r & 0x8fu) | 0x10u);
+    });
+    int bounds = t.add<int>(2, false, [j = 0]() mutable { return j++ ? rows : 0; });
+    int idx = t.add<int>(rows, false, [&] { return (int) (t.bits() % 17); });
+    int x = t.add<uint16_t>(std::max(17 * E, rows * ff), false, [&] { return (uint16_t) ((t.bits() & 0x87ffu) | 0x3000u); });
+    const auto zero = [] { return (uint16_t) 0; };
+    int weights = t.add<uint16_t>(BN * E, true, zero), h = t.add<uint16_t>(2 * rows * BN, true, zero);
+    int y = t.floats(2 * rows * BN, 0, true);
+    if (!t.ok()) return false;
+    for (int k = 0; k < 2; ++k) {
+        SetArgs q;
+        q.wbase = t.at<uint8_t>(w, k), q.tr[1] = gb, q.tr[2] = 2 * gb;
+        q.bounds = t.at<int>(bounds, k), q.idx = t.at<int>(idx, k), q.n_exp = 1;
+        q.n_embd = E, q.n_ff = ff, q.limit = 10.0f, q.xh_vec = 1, q.ldo = BN;
+        q.xh = t.at<uint16_t>(x, k), q.ldx = E, q.h = t.at<uint16_t>(h, k);
+        if (k) launch_rows_lean<T>(q.wbase, nullptr, E, BN, t.at<uint16_t>(weights, k), E, s);
+        else pdl_launch(f16_rows_kernel<T>, grid_for(BN * (E / 8)), kThreads, 0, s, q.wbase, E, BN, t.at<uint16_t>(weights, k), E);
+        const auto run = [&](auto old, auto next, int gx) {
+            if (k) pdl_launch(next, dim3(gx), kThreads, 0, s, q);
+            else pdl_launch(old, dim3(gx), kThreads, 0, s, q);
+        };
+        run(set_tc_kernel<T, true>, set_tc_kernel<T, true, 0, 1, true>, 3);
+        q.h += rows * BN;
+        run(set_tc_kernel<T, true, 0, 2>, set_tc_kernel<T, true, 0, 2, true>, 2);
+        q.ldx = ff, q.y = t.at<float>(y, k);
+        run(set_tc_kernel<T, false>, set_tc_kernel<T, false, 0, 1, true>, 3);
+        q.y += rows * BN;
+        run(set_tc_kernel<T, false, 0, 2>, set_tc_kernel<T, false, 0, 2, true>, 2);
+    }
+    return t.same();
+}

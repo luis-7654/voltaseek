@@ -1,2 +1,3 @@
 // Wave 15, the prompt's experts, their stream and its readers.
 // W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with ppexp_, 0 is off and the default
+W15(ppexp_native, "TLLX_LIVE_ppexp_native", 0, 1, "Round three products per eight native IQ weights in prompt tiles")
