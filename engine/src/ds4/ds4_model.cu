@@ -26953,7 +26953,8 @@ struct Model::Impl {
             }
             CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
-            if (eg_fly_on()) {
+            // The verification window will issue exactly the retained prefix.
+            if (eg_fly_on() && !(full_conf && w15::get(w15::engram_cut))) {
                 std::vector<EgLook> toks;
                 for (int c = 0; c < n; ++c)
                     for (int m = 1; m <= full[c].count; ++m)
