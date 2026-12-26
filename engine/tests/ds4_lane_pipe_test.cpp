@@ -412,6 +412,23 @@ static void trace_test() {
     using namespace ds4_trace;
     REQUIRE(interval(nullptr) == 0 && interval("0") == 0 && interval("-1") == 0);
     REQUIRE(interval("64\n") == 64 && interval("12x") == 0 && interval("1000001") == 0);
+    {   // No second half. Ignore unused marks, even after a split trace.
+        std::vector<double> one(4 + 4*Width, -1);
+        int tick = 0;
+        one[0] = tick++;
+        one[1] = tick++;
+        for (int l = 0; l < 2; ++l)
+            for (auto k : {Post, ArBegin, ArEnd, Route, Experts, Posted, Reduced, Ready, Done})
+                one[2 + 2*l*Width + k] = tick++;
+        one[one.size()-2] = tick++;
+        one.back() = tick;
+        Timeline solo;
+        REQUIRE(solo.build(one, 2, 0, tick, nullptr, true));
+        REQUIRE(solo.sync[Wait] == 2 && solo.sync[Combine] == 0 && solo.sync[Tp] == 4);
+        REQUIRE(solo.sync[Attention] == 4 && solo.sync[Vram] == 2 && solo.sync[Outside] == 0);
+        one[2 + Ready] = 0;
+        REQUIRE(!Timeline{}.build(one, 2, 0, tick, nullptr, true));
+    }
     // One unit per interval, recorded in execution order but stored by half.
     std::vector<double> t(4 + 80*Width);
     int tick = 0;

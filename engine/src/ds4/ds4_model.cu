@@ -32620,12 +32620,13 @@ struct Model::Impl {
         prof_T = T;   // (DS4_PROF: the window's rows: Stats::prof_rows)
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
-        // Only solo split forwards own a matching host head timer.
+        // Keep event recording scoped to this forward, even on failure.
         struct TraceScope {
             ds4_trace::Trace& trace;
             ~TraceScope() { trace.active = false; }
         } trace_scope{gpu_trace};
-        if (wplan.lane_cut && gpu_trace.every && ++gpu_trace.step % gpu_trace.every == 0)
+        if (gpu_trace.every && (wplan.lane_cut || (graphs_step && !wplan.vl && w15::get(w15::trace_unsplit) &&
+                                                  trace_tp2())) && ++gpu_trace.step % gpu_trace.every == 0)
             gpu_trace.start(devs, g.nl);
         int ht_kind = 2;   // (w9host: TLLX_LIVE_host_timing's window kind)
         if (!wplan.lane_cut && graphs_want(p0, T)) {   // (MAYA_DS4_GRAPHS: a decode step's window as one replayed graph - one GPU or,
@@ -32774,7 +32775,7 @@ struct Model::Impl {
     };
     struct GraphWin {
         unsigned seq = 0, T = 0;
-        bool spec = false;
+        bool spec = false, traced = false;
         uint64_t phase = 0;
         // Unsplit: one graph per device. Split: [device][layer][side],
         // with each combine's current pointers rebuilt on every fill.
@@ -33507,7 +33508,7 @@ struct Model::Impl {
         int bent_ix = -1;   // (the fuse hook's bent entry, for its un-bend's trace)
         for (GraphWin& b : gwins)
             if (!b.mem.empty() && !b.key.split && b.seq == (unsigned) sq_bound && b.T == (unsigned) T && b.spec == spec_win &&
-                b.phase == ph)
+                b.phase == ph && b.traced == gpu_trace.active)
                 w = &b;
         // the window's host bookkeeping as it starts: the fill below advances it once, as any window's one traversal
         // does, and a recap's capture - the only other traversal a window ever runs - restores it first and advances
@@ -33636,6 +33637,7 @@ struct Model::Impl {
                 }
             if (held) {
                 w->used = ++graph_clock;
+                if (gpu_trace.active) gpu_trace.mode = "replay";
                 graphs_recaps = 0;   // (a bucket that held: the re-captures before it were phases, not a bug - the
                                      //  disarm budget counts re-captures in a row only)
                 for (int di : members) {   // (the fill's journals spent - the window re-fed, the old bucket's execs
@@ -33781,6 +33783,8 @@ struct Model::Impl {
         w->T = (unsigned) T;
         w->spec = spec_win;
         w->phase = ph;
+        w->traced = gpu_trace.active;
+        if (gpu_trace.active) gpu_trace.mode = "capture";
         // the capture's own window: the graphs run what the traversals recorded, the values they journaled
         if (graphs_debug())
             for (int di : members)
@@ -34545,6 +34549,9 @@ struct Model::Impl {
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
         if (wp.lane_cut) return run_lane_pipe(d, di, p0, T, wp, err);
+        auto* tr = gpu_trace.active && graphs::t_mode != graphs::Mode::kFill ? &gpu_trace.rank[di] : nullptr;
+        const bool capture = graphs::t_mode == graphs::Mode::kCapture;
+        if (tr && !tr->inside(tr->events[0], s, capture)) return false;
         bool started = false;
         std::vector<char> got(srcs.size(), 0);
         for (int il = 0; il < g.nl; ++il) {
@@ -34604,6 +34611,8 @@ struct Model::Impl {
             if (taps_local_valid.load(std::memory_order_relaxed)) {
                 if (block_dev(di)) tap_local(d, il, T, 0);
             } else if (mi == 0 && !tap(d, il, T, err)) return false;
+            if (tr && il == 0 && !tr->inside(tr->events[1], s, capture)) return false;
+            if (tr && !tr->inside(tr->half(il, 0)[ds4_trace::Post], s, capture)) return false;
             if (!layer(L0, mi, p0, T, wp, err)) return false;
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
@@ -34613,7 +34622,9 @@ struct Model::Impl {
                 idle_win[(size_t) di].store(wp.win, std::memory_order_release);
             }
         }
+        if (tr && !tr->inside(tr->events[tr->events.size()-3], s, capture)) return false;
         if (d.grp == devs[(size_t) head_dev].grp && !away(g.nl - 1) && !head_rows_dev(di, T, err)) return false;
+        if (tr && !tr->inside(tr->events[tr->events.size()-2], s, capture)) return false;
         if (!idle_ev.empty() && d.grp != back_grp) {   // (its turn over: the expert cache's copies from here, copy_open)
             CK(cudaEventRecord(idle_ev[(size_t) di], s));
             idle_win[(size_t) di].store(wp.win, std::memory_order_release);
@@ -34682,13 +34693,13 @@ struct Model::Impl {
     // GPU trace: a split half's attention sub-marks up to `upto` on its stream (ds4_step_trace.hpp SubMark). Only
     // with the trace on: no events, no graph nodes otherwise; a fill keeps the nodes its capture recorded.
     bool trace_sub(const Layer& l, const ds4_lane_pipe::Half* half, int upto, cudaStream_t s, bool begin = false) {
-        if (!half || !gpu_trace.active || graphs::t_mode == graphs::Mode::kFill) return true;
+        if (!gpu_trace.active || graphs::t_mode == graphs::Mode::kFill) return true;
         // A parallel KV chain has no ordered sub-interval on st. Its join closes SubWin
         // and backfills the remaining marks through SubKv together on the main stream.
         if (s != devs[(size_t) l.dev].st) return true;
         auto& tr = gpu_trace.rank[l.dev];
         if (begin) tr.sub_next = 0;
-        return tr.sub_marks(l.il, half->row != 0, upto, s, graphs::t_mode == graphs::Mode::kCapture);
+        return tr.sub_marks(l.il, half && half->row != 0, upto, s, graphs::t_mode == graphs::Mode::kCapture);
     }
     bool attn_sel(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
                   std::string& err, int snap, int* nsel, const void*& ckv, cudaStream_t s_ = nullptr,
@@ -35724,9 +35735,9 @@ struct Model::Impl {
         } else if (!dry) CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         if (!trace_sub(l, half, ds4_trace::SubOa, s)) return false;   // (every sub-mark once before ArBegin)
         auto trace_post = [&](ds4_trace::Mark mark) {
-            if (!half || dry || !gpu_trace.active) return true;
+            if (!gpu_trace.active || graphs::t_mode == graphs::Mode::kFill) return true;
             auto& tr = gpu_trace.rank[l.dev];
-            return tr.inside(tr.half(L0.il, half->row != 0)[mark], s, graphs::t_mode == graphs::Mode::kCapture);
+            return tr.inside(tr.half(L0.il, half && half->row != 0)[mark], s, graphs::t_mode == graphs::Mode::kCapture);
         };
         if (!trace_post(ds4_trace::ArBegin)) return false;
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
@@ -36143,6 +36154,7 @@ struct Model::Impl {
                 if (!dry && !fuse) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
                 return true;
             }
+            if (!trace_post(ds4_trace::Posted)) return false;
             // (Wave 10B, Opus #6) fuse hc_post into FFN allreduce on the unsplit 6+0 path (same as split reduce()),
             // saving 40 extra hc_post launches + ~40 MB HBM2/round on Solo (100% bit-exact).
             bool fused_post = false;
@@ -36160,6 +36172,7 @@ struct Model::Impl {
             } else if (nm > 1) {
                 window_allreduce(d, d.moe_out, T * D, mi, ag, s);
             }
+            if (!trace_post(ds4_trace::Reduced)) return false;
             if (nm > 1) prof_mark(d, 11);   // (DS4_PROF: the MoE's all-reduce)
             if (late) {   // (DS4_MOE_LATE_PART: every member, the answer's rows onto the group's sums)
                 // (DS4_ATTN_PF: the wait reads the next layer's weights ahead beside it - the same results)
@@ -36172,6 +36185,7 @@ struct Model::Impl {
                 else wait_seq(&resps[slot].seq, sq, s);
                 prof_mark(d, 4);   // (DS4_PROF: the late answer's wait)
             }
+            if (!trace_post(ds4_trace::Ready)) return false;
             // (DS4_LATE_POST: the add and hc_post in one launch - no hc_side, no ablation)
             bool lp = false;
             if (late && late_post_on && !hs && (d.abl_r == nullptr || abl_on.empty())) {
@@ -36201,7 +36215,7 @@ struct Model::Impl {
             }
             if (!fuse) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 5);
-            return true;
+            return trace_post(ds4_trace::Done);
         }
         if (nm > 1) {
             err = "a tensor-parallel layer on the host-routed path";

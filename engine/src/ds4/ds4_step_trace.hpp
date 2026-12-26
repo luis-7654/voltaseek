@@ -100,7 +100,7 @@ struct Timeline {
     // `sub` (SubWidth a half, laid out like the halves in t) only splits
     // attn further. Disordered sub-marks drop the parts, never the step.
     bool build(const std::vector<double>& t, int layers, double lo, double hi,
-               const std::vector<double>* sub = nullptr) {
+               const std::vector<double>* sub = nullptr, bool single = false) {
         double last = t[0];
         sync[Outside] = hi - lo;
         parts = sub && sub->size() >= size_t(SubWidth * 2 * layers);
@@ -150,8 +150,17 @@ struct Timeline {
             return add(Gap, m[Finish]) && add(Wait, m[Ready]) && add(Combine, m[Combined]) &&
                    add(Tp, m[Reduced]) && add(Residual, m[Done]);
         };
-        return add(Embed, t[1]) && ds4_lane_pipe::run(layers, post, finish) &&
-               add(Gap, t[t.size()-2]) && add(Head, t.back());
+        if (!add(Embed, t[1])) return false;
+        if (single) {
+            // Inline combine (including any inline wait) belongs to experts.
+            // Only a late CPU response has a separate wait after the reduction.
+            for (int il = 0; il < layers; ++il) {
+                const double* m = &t[2 + Width * 2 * il];
+                if (!post(il, 0) || !add(Tp, m[Reduced]) || !add(Wait, m[Ready]) || !add(Residual, m[Done]))
+                    return false;
+            }
+        } else if (!ds4_lane_pipe::run(layers, post, finish)) return false;
+        return add(Gap, t[t.size()-2]) && add(Head, t.back());
     }
 };
 
