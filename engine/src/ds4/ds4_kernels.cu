@@ -6722,6 +6722,93 @@ __global__ void moe_combine_kernel(float* acc, const float* __restrict__ y, cons
     acc[(size_t) t * dim + e] = a;
 }
 
+// (Wave 11A, Opus R6) Vectorized float4 + row_tok-driven moe_combine: launches only (r1 - r0) active rows instead of
+// T tokens (eliminates 96-98% empty blocks on streamed prefill batches). For tokens with multiple picks inside [r0, r1),
+// only the minimum row r_me processes all picks in exact i = 0..k-1 order -> 100% race-free and bit-identical.
+__global__ void moe_combine_rowtok_kernel(float* __restrict__ acc, const float* __restrict__ y,
+                                          const int* __restrict__ pos, const float* __restrict__ w,
+                                          const int* __restrict__ row_tok, int k, int r0, int r1, int dim) {
+    pdl_wait();
+    pdl_trigger();
+    const int r_me = r0 + (int) blockIdx.y;
+    const int q = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    __shared__ int s_tok, s_cnt, s_off[kPicks];
+    __shared__ float s_w[kPicks];
+    if (threadIdx.x == 0) {
+        const int t = row_tok[r_me];
+        s_tok = t;
+        int cnt = 0;
+        bool earlier = false;
+        for (int i = 0; i < k; ++i) {
+            const int r = pos[(size_t) t * kPicks + i];
+            if (r >= r0 && r < r_me) {
+                earlier = true;
+                break;
+            }
+            if (r >= r0 && r < r1) {
+                s_off[cnt] = r - r0;
+                s_w[cnt] = w[(size_t) t * kPicks + i];
+                ++cnt;
+            }
+        }
+        s_cnt = earlier ? 0 : cnt;
+    }
+    __syncthreads();
+    const int cnt = s_cnt;
+    if (cnt == 0 || q * 4 >= dim) return;
+    const int t = s_tok;
+    const size_t dim4 = (size_t) (dim >> 2);
+    float4* const dst = reinterpret_cast<float4*>(acc) + (size_t) t * dim4 + q;
+    float4 a = *dst;
+    for (int c = 0; c < cnt; ++c) {
+        const float wi = s_w[c];
+        const float4 yv = (reinterpret_cast<const float4*>(y) + (size_t) s_off[c] * dim4)[q];
+        a.x = __fmaf_rn(wi, yv.x, a.x);
+        a.y = __fmaf_rn(wi, yv.y, a.y);
+        a.z = __fmaf_rn(wi, yv.z, a.z);
+        a.w = __fmaf_rn(wi, yv.w, a.w);
+    }
+    *dst = a;
+}
+
+__global__ void moe_combine_vec_kernel(float* __restrict__ acc, const float* __restrict__ y,
+                                       const int* __restrict__ pos, const float* __restrict__ w,
+                                       int k, int r0, int r1, int dim) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = (int) blockIdx.y;
+    const int q = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    __shared__ int s_cnt, s_off[kPicks];
+    __shared__ float s_w[kPicks];
+    if (threadIdx.x == 0) {
+        int cnt = 0;
+        for (int i = 0; i < k; ++i) {
+            const int r = pos[(size_t) t * kPicks + i];
+            if (r >= r0 && r < r1) {
+                s_off[cnt] = r - r0;
+                s_w[cnt] = w[(size_t) t * kPicks + i];
+                ++cnt;
+            }
+        }
+        s_cnt = cnt;
+    }
+    __syncthreads();
+    const int cnt = s_cnt;
+    if (cnt == 0 || q * 4 >= dim) return;
+    const size_t dim4 = (size_t) (dim >> 2);
+    float4* const dst = reinterpret_cast<float4*>(acc) + (size_t) t * dim4 + q;
+    float4 a = *dst;
+    for (int c = 0; c < cnt; ++c) {
+        const float wi = s_w[c];
+        const float4 yv = (reinterpret_cast<const float4*>(y) + (size_t) s_off[c] * dim4)[q];
+        a.x = __fmaf_rn(wi, yv.x, a.x);
+        a.y = __fmaf_rn(wi, yv.y, a.y);
+        a.z = __fmaf_rn(wi, yv.z, a.z);
+        a.w = __fmaf_rn(wi, yv.w, a.w);
+    }
+    *dst = a;
+}
+
 // logprob_rows: one block a row.  A value is the row's logit after the penalties (the window's ids marked in a shared
 // bitmap, as the sampler marks them; only a marked id counts its window).  Each thread keeps its stride's running
 // log-sum-exp and its k best in order (LpStride, ds4_logprobs.hpp); the block merges the sums, then takes the k best of
@@ -7202,8 +7289,20 @@ void add_rows_into(float* acc, long long* acc64, const float* y, size_t n, cudaS
     if (n > 0) pdl_launch(add_rows_into_kernel, (unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, s, acc, acc64, y, n);
 }
 void moe_combine(float* acc, const float* y, const int* pos, const float* w, int T, int k, int r0, int r1, int dim,
-                 cudaStream_t s) {
-    if (r1 > r0 && T > 0) pdl_launch(moe_combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, acc, y, pos, w, k, r0, r1, dim);
+                 cudaStream_t s, const int* row_tok) {
+    if (r1 <= r0 || T <= 0) return;
+    const bool vec4 = (dim & 3) == 0 && k <= kPicks &&
+                      (((uintptr_t) acc & 15u) == 0) && (((uintptr_t) y & 15u) == 0);
+    if (vec4 && row_tok != nullptr && (r1 - r0) < T) {
+        pdl_launch(moe_combine_rowtok_kernel, dim3(cdiv(dim >> 2, kThreads), r1 - r0), kThreads, 0, s,
+                   acc, y, pos, w, row_tok, k, r0, r1, dim);
+    } else if (vec4) {
+        pdl_launch(moe_combine_vec_kernel, dim3(cdiv(dim >> 2, kThreads), T), kThreads, 0, s,
+                   acc, y, pos, w, k, r0, r1, dim);
+    } else {
+        pdl_launch(moe_combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s,
+                   acc, y, pos, w, k, r0, r1, dim);
+    }
 }
 
 void gemv_f16(const uint16_t* W, const float* x, int n, int k, int T, float alpha, float* y, cudaStream_t s) {
@@ -7877,45 +7976,73 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
     {
         constexpr int P1 = d / 32;
         const int steps = (total + kV7Rows1 - 1) / kV7Rows1 * P1;
-        Raw rw;
-        if (steps > 0) fetch(tid >> 1, (tid & 1) * 16, 16, rw);
         wm::fragment<wm::accumulator, 16, 16, 16, float> acc, accl;   // (the low parts' own chain)
         wm::fill_fragment(acc, 0.0f);
         if constexpr (!kSinglePass) wm::fill_fragment(accl, 0.0f);
         if (WS) __syncthreads();   // (every warp's Q row written before any warp reads Q)
-        for (int st = 0; st < steps; ++st) {
-            const int r0 = st / P1 * kV7Rows1, kc = st % P1 * 32;
-            if (WS) __syncwarp();
-            else __syncthreads();   // (the step before's MMAs done with Ks)
-            put(rw, 16, Ks + (tid >> 1) * kV7LdK + (tid & 1) * 16);
-            if (WS) __syncwarp();
-            else __syncthreads();
-            if (st + 1 < steps) fetch((st + 1) / P1 * kV7Rows1 + (tid >> 1), (st + 1) % P1 * 32 + (tid & 1) * 16, 16, rw);
-            if (r0 + warp * 16 < total) {
+        if constexpr (kSinglePass) {
+            // (Wave 11A, Opus R7 #2) 2-stage register prefetch (st + 2) hides global KV latency at 1 blk/SM (bit-exact).
+            Raw rw[2];
+            if (steps > 0) fetch(tid >> 1, (tid & 1) * 16, 16, rw[0]);
+            if (steps > 1) fetch((1 / P1) * kV7Rows1 + (tid >> 1), (1 % P1) * 32 + (tid & 1) * 16, 16, rw[1]);
+            for (int st = 0; st < steps; ++st) {
+                const int r0 = st / P1 * kV7Rows1, kc = st % P1 * 32;
+                if (WS) __syncwarp();
+                else __syncthreads();
+                put(rw[st & 1], 16, Ks + (tid >> 1) * kV7LdK + (tid & 1) * 16);
+                if (WS) __syncwarp();
+                else __syncthreads();
+                if (st + 2 < steps)
+                    fetch((st + 2) / P1 * kV7Rows1 + (tid >> 1), (st + 2) % P1 * 32 + (tid & 1) * 16, 16, rw[st & 1]);
+                if (r0 + warp * 16 < total) {
 #pragma unroll
-                for (int kk = 0; kk < 32; kk += 16) {
-                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
-                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
-                    wm::load_matrix_sync(ah, Qh + kc + kk, kV7LdQ);
-                    wm::load_matrix_sync(b, Ks + warp * 16 * kV7LdK + kk, kV7LdK);
-                    wm::mma_sync(acc, ah, b, acc);
-                    if constexpr (!kSinglePass) {
+                    for (int kk = 0; kk < 32; kk += 16) {
+                        wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
+                        wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
+                        wm::load_matrix_sync(ah, Qh + kc + kk, kV7LdQ);
+                        wm::load_matrix_sync(b, Ks + warp * 16 * kV7LdK + kk, kV7LdK);
+                        wm::mma_sync(acc, ah, b, acc);
+                    }
+                }
+                if (kc == d - 32) {
+                    if (r0 + warp * 16 < total)
+                        wm::store_matrix_sync(S + r0 + warp * 16, acc, kV7LdS, wm::mem_row_major);
+                    wm::fill_fragment(acc, 0.0f);
+                }
+            }
+        } else {
+            Raw rw;
+            if (steps > 0) fetch(tid >> 1, (tid & 1) * 16, 16, rw);
+            for (int st = 0; st < steps; ++st) {
+                const int r0 = st / P1 * kV7Rows1, kc = st % P1 * 32;
+                if (WS) __syncwarp();
+                else __syncthreads();   // (the step before's MMAs done with Ks)
+                put(rw, 16, Ks + (tid >> 1) * kV7LdK + (tid & 1) * 16);
+                if (WS) __syncwarp();
+                else __syncthreads();
+                if (st + 1 < steps) fetch((st + 1) / P1 * kV7Rows1 + (tid >> 1), (st + 1) % P1 * 32 + (tid & 1) * 16, 16, rw);
+                if (r0 + warp * 16 < total) {
+#pragma unroll
+                    for (int kk = 0; kk < 32; kk += 16) {
+                        wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
+                        wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
+                        wm::load_matrix_sync(ah, Qh + kc + kk, kV7LdQ);
+                        wm::load_matrix_sync(b, Ks + warp * 16 * kV7LdK + kk, kV7LdK);
+                        wm::mma_sync(acc, ah, b, acc);
                         wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> al;
                         wm::load_matrix_sync(al, Ql + kc + kk, kV7LdQ);
                         wm::mma_sync(accl, al, b, accl);
                     }
                 }
-            }
-            if (kc == d - 32) {
-                if (r0 + warp * 16 < total) {
-                    if constexpr (!kSinglePass) {
+                if (kc == d - 32) {
+                    if (r0 + warp * 16 < total) {
 #pragma unroll
                         for (int i = 0; i < acc.num_elements; ++i) acc.x[i] += accl.x[i];
+                        wm::store_matrix_sync(S + r0 + warp * 16, acc, kV7LdS, wm::mem_row_major);
                     }
-                    wm::store_matrix_sync(S + r0 + warp * 16, acc, kV7LdS, wm::mem_row_major);
+                    wm::fill_fragment(acc, 0.0f);
+                    wm::fill_fragment(accl, 0.0f);
                 }
-                wm::fill_fragment(acc, 0.0f);
-                if constexpr (!kSinglePass) wm::fill_fragment(accl, 0.0f);
             }
         }
     }
@@ -7962,26 +8089,51 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
     }
     {
         const int r = tid >> 4, v0 = (tid & 15) * 32;
-        Raw rv;
-        if (total > 0) fetch(r, v0, 32, rv);
-        for (int r0 = 0; r0 < total; r0 += kV7RowsV) {
-            __syncthreads();   // (the V rows' room free: the last round's MMAs / phase 2's writes done)
-            put(rv, 32, Vs + r * kV7LdQ + v0);
-            __syncthreads();
-            if (r0 + kV7RowsV < total) fetch(r0 + kV7RowsV + r, v0, 32, rv);
+        if constexpr (kSinglePass) {
+            // (Wave 11A, Opus R7 #2) 2-stage register prefetch in Phase 3 for single-pass FP16 (bit-exact).
+            Raw rv[2];
+            if (total > 0) fetch(r, v0, 32, rv[0]);
+            if (kV7RowsV < total) fetch(kV7RowsV + r, v0, 32, rv[1]);
+            for (int r0 = 0, idx = 0; r0 < total; r0 += kV7RowsV, idx ^= 1) {
+                __syncthreads();
+                put(rv[idx], 32, Vs + r * kV7LdQ + v0);
+                __syncthreads();
+                if (r0 + 2 * kV7RowsV < total) fetch(r0 + 2 * kV7RowsV + r, v0, 32, rv[idx]);
 #pragma unroll
-            for (int rt = 0; rt < kV7RowsV; rt += 16) {
-                if (r0 + rt >= total) break;
-                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
-                wm::load_matrix_sync(ah, Ph + r0 + rt, kV7LdS);
-                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> al;
-                if constexpr (!kSinglePass) wm::load_matrix_sync(al, Pl + r0 + rt, kV7LdS);
+                for (int rt = 0; rt < kV7RowsV; rt += 16) {
+                    if (r0 + rt >= total) break;
+                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
+                    wm::load_matrix_sync(ah, Ph + r0 + rt, kV7LdS);
 #pragma unroll
-                for (int f = 0; f < 2; ++f) {
-                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::row_major> b;
-                    wm::load_matrix_sync(b, Vs + rt * kV7LdQ + warp * 32 + f * 16, kV7LdQ);
-                    wm::mma_sync(o[f], ah, b, o[f]);
-                    if constexpr (!kSinglePass) wm::mma_sync(ol[f], al, b, ol[f]);
+                    for (int f = 0; f < 2; ++f) {
+                        wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::row_major> b;
+                        wm::load_matrix_sync(b, Vs + rt * kV7LdQ + warp * 32 + f * 16, kV7LdQ);
+                        wm::mma_sync(o[f], ah, b, o[f]);
+                    }
+                }
+            }
+        } else {
+            Raw rv;
+            if (total > 0) fetch(r, v0, 32, rv);
+            for (int r0 = 0; r0 < total; r0 += kV7RowsV) {
+                __syncthreads();   // (the V rows' room free: the last round's MMAs / phase 2's writes done)
+                put(rv, 32, Vs + r * kV7LdQ + v0);
+                __syncthreads();
+                if (r0 + kV7RowsV < total) fetch(r0 + kV7RowsV + r, v0, 32, rv);
+#pragma unroll
+                for (int rt = 0; rt < kV7RowsV; rt += 16) {
+                    if (r0 + rt >= total) break;
+                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
+                    wm::load_matrix_sync(ah, Ph + r0 + rt, kV7LdS);
+                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> al;
+                    wm::load_matrix_sync(al, Pl + r0 + rt, kV7LdS);
+#pragma unroll
+                    for (int f = 0; f < 2; ++f) {
+                        wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::row_major> b;
+                        wm::load_matrix_sync(b, Vs + rt * kV7LdQ + warp * 32 + f * 16, kV7LdQ);
+                        wm::mma_sync(o[f], ah, b, o[f]);
+                        wm::mma_sync(ol[f], al, b, ol[f]);
+                    }
                 }
             }
         }

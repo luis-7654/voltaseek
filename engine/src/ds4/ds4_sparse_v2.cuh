@@ -380,19 +380,39 @@ __global__ void __launch_bounds__(kThreads, 4) sparse_v2_combine_kernel(const fl
     const int total = n_win + n_sel, chunk = v2_chunk(total, S);
     const int nu = total > 0 ? (total + chunk - 1) / chunk : 0;
     const float* base = part + (size_t) (t * gN + g) * S * kV2Slot;
-    float m_all = -1e30f;
-    for (int s = 0; s < nu; ++s) m_all = fmaxf(m_all, base[(size_t) s * kV2Slot + kV2Heads * 512 + hh]);
-    const int c = threadIdx.x * 2;
-    float den = 0.0f, o0 = 0.0f, o1 = 0.0f;
+    // (Wave 11A) Compute m_all, expf(m_s - m_all) and den once per block in SMEM instead of 256x redundantly (bit-exact).
+    __shared__ float s_m[kV2MaxSplits], s_l[kV2MaxSplits], s_e[kV2MaxSplits];
+    __shared__ float s_m_all, s_den;
+    const int tid = (int) threadIdx.x;
+    if (tid < nu) {
+        const float* ps = base + (size_t) tid * kV2Slot;
+        s_m[tid] = ps[kV2Heads * 512 + hh];
+        s_l[tid] = ps[kV2Heads * 512 + kV2Heads + hh];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float m_all = -1e30f;
+        for (int s = 0; s < nu; ++s) m_all = fmaxf(m_all, s_m[s]);
+        s_m_all = m_all;
+    }
+    __syncthreads();
+    if (tid < nu) s_e[tid] = expf(s_m[tid] - s_m_all);
+    __syncthreads();
+    if (tid == 0) {
+        float den = 0.0f;
+        for (int s = 0; s < nu; ++s) den = fmaf(s_l[s], s_e[s], den);
+        s_den = den + expf(sink[h] - s_m_all);
+    }
+    __syncthreads();
+    const int c = tid * 2;
+    float o0 = 0.0f, o1 = 0.0f;
     for (int s = 0; s < nu; ++s) {
-        const float* ps = base + (size_t) s * kV2Slot;
-        const float e = expf(ps[kV2Heads * 512 + hh] - m_all);
-        den = fmaf(ps[kV2Heads * 512 + kV2Heads + hh], e, den);
-        const float2 v = *(const float2*) (ps + hh * 512 + c);
+        const float e = s_e[s];
+        const float2 v = *(const float2*) (base + (size_t) s * kV2Slot + hh * 512 + c);
         o0 = fmaf(v.x, e, o0);
         o1 = fmaf(v.y, e, o1);
     }
-    den += expf(sink[h] - m_all);
+    const float den = s_den;
     float* ov = out + ((size_t) t * heads + h) * 512;
     ov[c] = o0 / den;
     ov[c + 1] = o1 / den;

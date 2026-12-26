@@ -625,7 +625,7 @@ void moe_x_finish(float* acc, const long long* acc64, size_t n, cudaStream_t s);
 /// (DS4_CHUNK_CPU_MAX) acc[i] += y[i]; with acc64 (DS4_LANE_PARITY's exact sum) acc64[i] += round(y[i] 2^32) instead
 void add_rows_into(float* acc, long long* acc64, const float* y, size_t n, cudaStream_t s);
 void moe_combine(float* acc, const float* y, const int* pos, const float* w, int T, int k, int r0, int r1, int dim,
-                 cudaStream_t s);
+                 cudaStream_t s, const int* row_tok = nullptr);
 /// rows[t][0] = 1, the rest 0 (the first layer's pre-mix: stream 0).
 void init_pre(float* pre, int T, cudaStream_t s);
 

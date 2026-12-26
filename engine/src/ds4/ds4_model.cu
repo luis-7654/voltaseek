@@ -11177,7 +11177,7 @@ struct Model::Impl {
                         if (c.acc64 != nullptr && chunk_par())
                             moe_combine_x(c.acc64, r.y, c.pos, c.rw, T, vx.k_exp, r.a, r.a + r.nrows, g.dim, s);
                         else
-                            moe_combine(c.acc, r.y, c.pos, c.rw, T, vx.k_exp, r.a, r.a + r.nrows, g.dim, s);
+                            moe_combine(c.acc, r.y, c.pos, c.rw, T, vx.k_exp, r.a, r.a + r.nrows, g.dim, s, c.row_tok);
                     }
                     return true;
                 }
@@ -12132,7 +12132,7 @@ struct Model::Impl {
                 else if (c.acc64 != nullptr && chunk_par())
                     moe_combine_x(c.acc64, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
                 else
-                    moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
+                    moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st, c.row_tok);
             }
             if (a + nrows < b[j]) split += nrows;
             else i0 = j, split = 0;
@@ -24071,18 +24071,33 @@ struct Model::Impl {
                             rp.cpu[t] = 2;
                             continue;
                         }
-                        // Single-pass accumulate + single linear write to host-mapped rp.part[t] (exact FP32 add order)
+                        // Single-pass accumulate + single linear write to host-mapped rp.part[t] (exact FP32 add order).
+                        // (Wave 11A) Use non-temporal _mm256_stream_ps when 32B-aligned: rp.part is write-only for CPU
+                        // (read by GPU over PCIe), avoiding RFO DDR4 reads and L1/L2 eviction (100% bit-exact).
                         float* o = rp.part[t];
                         int e = 0;
 #if defined(__AVX2__)
-                        for (; e + 8 <= D; e += 8) {
-                            __m256 acc = _mm256_setzero_ps();
-                            for (int q = 0; q < nsl; ++q) {
-                                const int sl = sls[q];
-                                const float* y = c_yd.data() + (size_t) sl * D;
-                                acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_set1_ps(wv[sl]), _mm256_loadu_ps(y + e)));
+                        const bool nt_ok = (((uintptr_t) o) & 31u) == 0;
+                        if (nt_ok) {
+                            for (; e + 8 <= D; e += 8) {
+                                __m256 acc = _mm256_setzero_ps();
+                                for (int q = 0; q < nsl; ++q) {
+                                    const int sl = sls[q];
+                                    const float* y = c_yd.data() + (size_t) sl * D;
+                                    acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_set1_ps(wv[sl]), _mm256_loadu_ps(y + e)));
+                                }
+                                _mm256_stream_ps(o + e, acc);
                             }
-                            _mm256_storeu_ps(o + e, acc);
+                        } else {
+                            for (; e + 8 <= D; e += 8) {
+                                __m256 acc = _mm256_setzero_ps();
+                                for (int q = 0; q < nsl; ++q) {
+                                    const int sl = sls[q];
+                                    const float* y = c_yd.data() + (size_t) sl * D;
+                                    acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_set1_ps(wv[sl]), _mm256_loadu_ps(y + e)));
+                                }
+                                _mm256_storeu_ps(o + e, acc);
+                            }
                         }
 #endif
                         for (; e < D; ++e) {
@@ -24095,6 +24110,9 @@ struct Model::Impl {
                         }
                         rp.cpu[t] = 1;
                     }
+#if defined(__AVX2__)
+                    if (!own) _mm_sfence();   // order non-temporal stores before rp.seq release
+#endif
                     if (size != nullptr && (next & 3u) == 0 && !own) defer_skip_size = true;
                     const double stop = now_ms();
                     st.cpu_ms += stop - tc;
@@ -32164,12 +32182,18 @@ struct Model::Impl {
         // left of their reads by then is the window's Engram time
         const double te = now_ms();
         const int64_t eg_w0 = eg_wait_ns.load();
-        for (int li = 0; li < pk.eg_layers; ++li) {
-            EgBatch& b = *eg_win[(size_t) li];
-            if (b.live) eg_finish(b);   // (a window that failed midway: its reads end before h_eg is reused)
-            if (li < (int) g.eg_layers.size() && away(g.eg_layers[(size_t) li])) continue;   // (the pool: not here)
-            eg_early_reap(li, eg_early >= 2 && li == 0);
-            eg_issue(p0, T, li, nullptr, b);
+        // (Wave 11A, Opus R7 #1.1) Issue non-blocking Engram layers (L14+) before any blocking eg_early_reap(0, true)
+        // so L14 SSD reads overlap any L0 early-read wait (100% bit-exact).
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int li = 0; li < pk.eg_layers; ++li) {
+                const bool block_reap = eg_early >= 2 && li == 0;
+                if ((pass == 0) == block_reap) continue;
+                EgBatch& b = *eg_win[(size_t) li];
+                if (b.live) eg_finish(b);   // (a window that failed midway: its reads end before h_eg is reused)
+                if (li < (int) g.eg_layers.size() && away(g.eg_layers[(size_t) li])) continue;   // (the pool: not here)
+                eg_early_reap(li, block_reap);
+                eg_issue(p0, T, li, nullptr, b);
+            }
         }
         st.engram_ms += now_ms() - te;
         const int D = g.dim;
@@ -36200,11 +36224,16 @@ struct Model::Impl {
         pipe_point(s);
         const double te = now_ms();
         const int64_t eg_w0 = eg_wait_ns.load();
-        for (int li = 0; li < pk.eg_layers; ++li) {
-            EgBatch& b = *eg_win[(size_t) li];
-            if (b.live) eg_finish(b);
-            eg_early_reap(li, eg_early >= 2 && li == 0);
-            eg_issue(0, T, li, nullptr, b, true, true, false, &wp);
+        // (Wave 11A, Opus R7 #1.1) Issue non-blocking Engram layers (L14+) before any blocking eg_early_reap(0, true).
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int li = 0; li < pk.eg_layers; ++li) {
+                const bool block_reap = eg_early >= 2 && li == 0;
+                if ((pass == 0) == block_reap) continue;
+                EgBatch& b = *eg_win[(size_t) li];
+                if (b.live) eg_finish(b);
+                eg_early_reap(li, block_reap);
+                eg_issue(0, T, li, nullptr, b, true, true, false, &wp);
+            }
         }
         st.engram_ms += now_ms() - te;
         for (int t = 0; t < T; ++t)
@@ -36399,11 +36428,16 @@ struct Model::Impl {
         bool ok = true;
         const double te = now_ms();
         const int64_t eg_w0 = eg_wait_ns.load();
-        for (int li = 0; li < pk.eg_layers; ++li) {
-            EgBatch& b = *eg_win[(size_t) li];
-            if (b.live) eg_finish(b);
-            eg_early_reap(li, eg_early >= 2 && li == 0);
-            eg_issue(0, T, li, nullptr, b, true, true, false, &wp);
+        // (Wave 11A, Opus R7 #1.1) Issue non-blocking Engram layers (L14+) before any blocking eg_early_reap(0, true).
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int li = 0; li < pk.eg_layers; ++li) {
+                const bool block_reap = eg_early >= 2 && li == 0;
+                if ((pass == 0) == block_reap) continue;
+                EgBatch& b = *eg_win[(size_t) li];
+                if (b.live) eg_finish(b);
+                eg_early_reap(li, block_reap);
+                eg_issue(0, T, li, nullptr, b, true, true, false, &wp);
+            }
         }
         st.engram_ms += now_ms() - te;
         const int D = g.dim;
