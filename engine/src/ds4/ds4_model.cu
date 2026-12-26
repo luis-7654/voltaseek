@@ -26,6 +26,7 @@
 #include "ds4_fly.hpp"
 #include "ds4_qcal.hpp"
 #include "ds4_full_suffix.hpp"
+#include "ds4_conf_verify.hpp"
 #include "ds4_step_trace.cuh"
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #if !defined(MAYA_USE_HIP)

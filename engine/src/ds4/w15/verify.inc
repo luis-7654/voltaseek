@@ -1,7 +1,11 @@
 // Wave 15, verify lengths, copied suffixes, the sampler and the head: members of Model::Impl (included in its body, ds4_model.cu).
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_verify(w15::Id id, int value, std::string& why) {
-    (void) id, (void) value, (void) why;
+    (void) value;
+    if (id == w15::verify_conf && !LiveVerify::check()) {
+        why = "confidence prefix or delayed row cost mismatch";
+        return false;
+    }
     return true;
 }
 // The switch has its new value (another file's setter, a cache to drop); no window running.
