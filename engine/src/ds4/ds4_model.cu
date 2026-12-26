@@ -8296,7 +8296,20 @@ struct Model::Impl {
             const uint64_t avail = ram_room();
             uint64_t mb = avail == ~uint64_t{0} ? 64 : std::min<uint64_t>(256, std::max<uint64_t>(16, (avail >> 20) / 64));
             if (const char* e = std::getenv("DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
-            eg_cache.init((size_t) ((mb << 20) / row), row);
+            const bool preindex = lane_flag("DS4_ENGRAM_PREINDEX");
+            eg_cache.init((size_t) ((mb << 20) / row), row, preindex);
+#if defined(__linux__)
+            if (const char* path = std::getenv("DS4_ENGRAM_TMPFS"); path && *path && std::strcmp(path, "0")) {
+                if (!engram_store(path)) {
+                    err = "DS4_ENGRAM_TMPFS needs a dedicated private, unlocked tmpfs file and a nonempty cache";
+                    return false;
+                }
+                std::fprintf(stderr, "ds4: Engram tmpfs restored %zu rows\n", eg_cache.size());
+            }
+#endif
+            if (preindex)
+                std::fprintf(stderr, "ds4: Engram preindex: %zu slots for %zu rows\n",
+                             eg_cache.index_slots(), eg_cache.capacity());
             std::vector<std::string> paths;
             for (const std::string& fn : pk.files) paths.push_back(pk.model_dir + "/" + fn);
             // Windows: the Engram tables' files that hold nothing else are unmapped and read unbuffered - an SSD's
@@ -17098,6 +17111,7 @@ struct Model::Impl {
                                                      //  of 256, 2 IQ4_NL blocks of 32, 3 Q5_K superblocks of 256)
         // (TLLX_LIVE_eg_early=4: a decode window's batch takes the rows a read ahead is fetching from there)
         const bool window = dst == nullptr && submit && !defer_dups && cts == nullptr && eg_early >= 4;
+        b.time_wait = !dst && account && w15::get(w15::engram_wait);
         std::unordered_map<uint64_t, int> first;   // a row this batch reads already -> its read
         if (!defer_dups) first.reserve((size_t) T * cols);
         int64_t hits = 0;
@@ -17182,6 +17196,10 @@ struct Model::Impl {
             eg_rows_n += b.lookups;
             eg_hits_n += hits + (int64_t) b.dups.size();
             eg_reads_n += (int64_t) b.reads.size();
+            if (b.time_wait) {
+                st.eg_shares += (int64_t) b.shared.size();
+                for (const auto& h : b.shared) st.eg_row_shares += h.src->by_row;
+            }
         }
         if (submit) eg_io.submit(b, window && li > 0 ? kEgNext : kEgNow);
     }
@@ -17190,12 +17208,15 @@ struct Model::Impl {
         TracePhase phase_trace(RT::Engram);
         if (b.post.load(std::memory_order_acquire) == 2) return;
         const int64_t t0 = now_ns();
-        eg_io.wait(b);
+        // When measuring wait, elect the consumer before waiting. Both ranks can arrive here.
+        if (!b.time_wait) eg_io.wait(b);
         int want = 0;
         if (b.post.compare_exchange_strong(want, 1, std::memory_order_acq_rel)) {
+            if (b.time_wait) eg_io.wait(b);
             const int hd = pk.eg_hd;
             if (!b.shared.empty())
                 eg_io.take_shared(b, eg_cache_blk ? eg_cache.row_bytes() : (size_t) hd, eg_cache_blk ? 0 : (size_t) hd / 32);
+            const int64_t ready = b.time_wait ? now_ns() : 0;
             for (const auto& d : b.dups) {
                 const EgRead& r = b.reads[(size_t) d.first];
                 if (b.ok[(size_t) d.first] == 1) {
@@ -17237,11 +17258,12 @@ struct Model::Impl {
                 eg_pf_hits_n += b.lookups - b.io_reads;
                 eg_pf_reads_n += b.io_reads;
             }
-            if (account) eg_io_ns += b.t1.load() - b.t0;
+            if (account) eg_io_ns += b.io_ns(t0, ready);
             else eg_pf_io_ns += b.t1.load() - b.t0;
             b.live = false;
             b.post.store(2, std::memory_order_release);
         } else {
+            if (b.time_wait) eg_io.wait(b);
             while (b.post.load(std::memory_order_acquire) != 2) std::this_thread::yield();
         }
         if (account) eg_wait_ns += now_ns() - t0;
@@ -17322,6 +17344,11 @@ struct Model::Impl {
         const bool trace = eg_pre->submitted >= 0;
         const double join = trace ? now_ms() : 0;
         const bool ready = trace && !eg_hint_pending();
+        if (w15::get(w15::engram_join)) {
+            const auto start = now_ns();
+            eg_io.wait_all(eg_pre->b);
+            eg_pf_wait_ns += now_ns() - start;
+        }
         for (auto& b : eg_pre->b) eg_finish(*b, false);
         if (trace) {
             long long reads = 0;
@@ -17382,6 +17409,8 @@ struct Model::Impl {
     }
     void eg_fly_issue(const std::vector<EgLook>& toks) {
         if (toks.empty() || !eg_fly_on()) return;
+        const bool by_row = w15::get(w15::engram_row);
+        const bool measure = w15::get(w15::engram_wait);
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
         for (int li = 0; li < pk.eg_layers; ++li) {
             if (li < (int) g.eg_layers.size() && away(g.eg_layers[(size_t) li])) continue;
@@ -17439,8 +17468,9 @@ struct Model::Impl {
             }
             if (f->b.reads.empty()) continue;
             f->b.lookups = (int64_t) f->b.reads.size();
+            if (measure) st.eg_flight_reads += f->b.lookups;
             eg_fly.enter(*f, (size_t) (hd + hd / 32), (size_t) hd);
-            eg_io.submit(f->b, li > 0 ? kEgNext : kEgNow);
+            eg_io.submit(f->b, li > 0 ? kEgNext : kEgNow, by_row);
         }
     }
     // before a drafter pass: what is done into the cache, the committed tokens' rows asked for (sv null: the bound one's)
@@ -26787,6 +26817,8 @@ struct Model::Impl {
         // The token scratch and logical q rows retain their fixed stride.
         // Only the logits and the temporary sharded argmax rows are packed.
         const int W = T + 1;
+        EngramFirst first_read;
+        const bool early_first = full_conf && w15::get(w15::engram_first) && eg_fly_on();
         for (int c = 0; c < n; ++c) h_idx[(size_t) c * W] = ys[c];
         if (mk) {   // (over the group, as draft_(): each member its rows of the bias, every member the global pick)
             const int nm = (int) hg.size();
@@ -26872,6 +26904,10 @@ struct Model::Impl {
                                             h_mk_embed, e.mk_erow + (size_t) c * R, R, e.st);
                             }
                         }
+                    }
+                    if (i == 0 && early_first) {
+                        cudaSetDevice(hd.id);
+                        CK(first_read.issue(h_idx, d_ints, n, W, hd.st));
                     }
                 }
             } else {
@@ -26964,9 +27000,24 @@ struct Model::Impl {
                                d_confv + (size_t) c * T, hd.st);
                 CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
             }
+            if (first_read.ready) {
+                // All remaining steps are queued. Only the first column and the original y are needed here.
+                CK(cudaEventSynchronize(first_read.ready));
+                ++st.eg_first_groups;
+                std::vector<EgLook> toks;
+                for (int c = 0; c < n; ++c) {
+                    const auto& q = sqs[(size_t) sv[c]];
+                    toks.push_back(eg_look(q.ctoks, q.pos, h_idx + (size_t) c * W, 1));
+                }
+                eg_fly_issue(toks);
+            }
             CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
-            if (eg_fly_on()) {
+            // The verification window will issue exactly the retained prefix.
+            const bool read_ahead = eg_fly_on();
+            if (read_ahead && full_conf && w15::get(w15::engram_cut)) {
+                ++st.eg_cut_groups;
+            } else if (read_ahead) {
                 std::vector<EgLook> toks;
                 for (int c = 0; c < n; ++c)
                     for (int m = 1; m <= full[c].count; ++m)

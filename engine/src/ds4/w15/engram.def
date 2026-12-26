@@ -1,2 +1,8 @@
 // Wave 15, the decode's Engram reads, row cache and hints.
 // W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with engram_, 0 is off and the default
+W15(engram_cut, "TLLX_LIVE_engram_cut", 0, 1, "Fetch multi drafts in the verification window after the confidence cut")
+W15(engram_wait, "TLLX_LIVE_engram_wait", 0, 1, "Decode eg_io_ms counts exposed wait including flight shares once per table")
+W15(engram_row, "TLLX_LIVE_engram_row", 0, 1, "Release each shared Engram row as soon as its own read finishes")
+W15(engram_first, "TLLX_LIVE_engram_first", 0, 1, "Start draft one's reads during the step-major multi Markov chain")
+W15(engram_hint, "TLLX_LIVE_engram_hint", 0, 1, "Hint a solo text continuation before its checkpoint (DS4_ENGRAM_HINT)")
+W15(engram_join, "TLLX_LIVE_engram_join", 0, 1, "Join all hint tables once before publishing their rows in order")

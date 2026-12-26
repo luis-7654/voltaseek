@@ -16,6 +16,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/wait.h>
+#endif
 #include <vector>
 
 using maya::ds4::EgBatch;
@@ -29,6 +32,77 @@ constexpr uint32_t kRow = 64;
 std::vector<uint8_t> data;
 
 void test_row_cache(bool bench) {
+#if defined(__linux__)
+    char dir[] = "/dev/shm/ds4-rows-XXXXXX";
+    if (::mkdtemp(dir)) {
+        const std::string path = std::string(dir) + "/cache";
+        const auto open_cache = [&](EgRowCache& c, uint64_t model) {
+            c.init(5000, 210);
+            return c.persist(path.c_str(), model);
+        };
+        {
+            EgRowCache c, other;
+            assert(open_cache(c, 42) && !open_cache(other, 42));
+            for (size_t i = 0; i < 5100; ++i) std::memset(c.put(i), (int) (i & 255), 210);
+        }
+        {
+            EgRowCache c;
+            assert(open_cache(c, 42) && c.size() == 5000 && !c.find(0));
+            for (size_t i = 100; i < 5100; ++i) {
+                uint8_t expected[210];
+                std::memset(expected, (int) (i & 255), 210);
+                assert(std::memcmp(c.find(i), expected, sizeof expected) == 0);
+            }
+        }
+        int f = ::open(path.c_str(), O_WRONLY);
+        assert(f >= 0 && ::pwrite(f, "x", 1, 4096) == 1);
+        ::close(f);
+        {
+            EgRowCache c;
+            assert(open_cache(c, 42) && !c.size());
+            std::memset(c.put(1), 19, 210);
+        }
+        {
+            EgRowCache c;
+            assert(open_cache(c, 43) && !c.size());
+            std::memset(c.put(2), 20, 210);
+        }
+        const pid_t child = ::fork();
+        assert(child >= 0);
+        if (!child) {
+            EgRowCache c;
+            assert(open_cache(c, 43) && c.size() == 1);
+            std::memset(c.put(2), 21, 210);
+            ::_exit(0);   // no clean stop
+        }
+        int status = 0;
+        assert(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        {
+            EgRowCache c;
+            assert(open_cache(c, 43) && !c.size());
+        }
+        assert(::unlink(path.c_str()) == 0 && ::rmdir(dir) == 0);
+    }
+#endif
+    // Cross the legacy first growth boundary, then evict the same rows in both tables.
+    {
+        const size_t cap = 1500000;
+        EgRowCache a, b;
+        a.init(cap, 1);
+        b.init(cap, 1, true);
+        const size_t slots = b.index_slots();
+        assert(slots > a.index_slots());
+        for (size_t i = 0; i < cap + 128; ++i) {
+            *a.put(i) = *b.put(i) = (uint8_t) i;
+            if (i % 3 == 0) assert(*a.find(i) == *b.find(i));
+        }
+        assert(b.index_slots() == slots);
+        for (size_t i = 0; i < cap + 128; ++i) {
+            const auto* x = a.find(i);
+            const auto* y = b.find(i);
+            assert(x ? y && *x == *y : !y);
+        }
+    }
     // 1. Edge cases: cap=0, cap=1, key=0, duplicate put
     {
         EgRowCache c0;
@@ -225,6 +299,20 @@ int main(int argc, char** argv) {
         assert(bs[3]->t1.load() <= bs[2]->t1.load() && bs[2]->t1.load() <= bs[1]->t1.load());
         rd.stop();
     }
+    {
+        EgReader rd;
+        rd.start({name}, 3);
+        std::vector<std::unique_ptr<EgBatch>> batches;
+        rd.wait_all(batches);
+        std::vector<uint8_t> rows[3];
+        for (int i = 0; i < 3; ++i) {
+            batches.emplace_back(new EgBatch());
+            fill(*batches.back(), rows[i], i * 301, 7);
+            rd.submit(*batches.back(), maya::ds4::kEgLow);
+        }
+        rd.wait_all(batches);
+        for (const auto& b : batches) assert(b->left.load() == 0 && same(*b));
+    }
     // (TLLX_LIVE_eg_early=4) EgFlight: rounds of rows read ahead and windows that share them.  Every window row is the
     // file's bytes, no row is read twice while on its way, a failed shared read is read again, a slot's rows leave the
     // table when it is harvested
@@ -268,7 +356,7 @@ int main(int argc, char** argv) {
                         f->b.reads.push_back(read_of(want[(size_t) k], false));
                 if (f->b.reads.empty()) continue;
                 fly.enter(*f, kRow + 8, kRow);
-                rd.submit(f->b, part % 2 ? maya::ds4::kEgNext : maya::ds4::kEgNow);
+                rd.submit(f->b, part % 2 ? maya::ds4::kEgNext : maya::ds4::kEgNow, (round & 1) != 0);
             }
             EgBatch w;
             std::vector<uint8_t> out(want.size() * kRow, 0xee);
@@ -295,7 +383,7 @@ int main(int argc, char** argv) {
         f->b.reads.push_back(read_of(11, true));
         f->b.reads.push_back(read_of(12, true));
         fly.enter(*f, kRow, kRow);
-        rd.submit(f->b);
+        rd.submit(f->b, maya::ds4::kEgNow, true);
         rd.wait(f->b);
         assert(f->b.ok[0] == 0 && f->b.ok[1] == 0);
         f->b.reads[0].file = 0;
