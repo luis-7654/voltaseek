@@ -82,12 +82,14 @@ struct Args {
     int act = kActSwiglu;    // the activation (kActOai: MiniMax's)
     int tu = 0;              // the up's type when it is not the gate's (0: tg; any act): gate and up then in two passes,
                              // the gate's sums in h first - each value the same as one pass gives
-    int xq_planar = 0;       // (Wave 10B, TLLX_LIVE_iq_act_planar=1) 1: xq stored per-row as [nsb*16 lo][nsb*16 hi]
-    int hq_planar = 0;       // (Wave 10B, TLLX_LIVE_iq_act_planar=1) 1: hq stored per-row as [nsb*16 lo][nsb*16 hi]
+    int xq_planar = 0;       // (Wave 10B, unused after Opus R7 revert)
+    int hq_planar = 0;       // (Wave 10B, unused after Opus R7 revert)
+    const int2* xs = nullptr;   // (Wave 11B) precomputed IQ1_S sub-block sums (-14*sum, -18*sum) from q8k_quant
+    const int2* hs = nullptr;   // (Wave 11B) precomputed IQ1_S sub-block sums (-14*sum, -18*sum) for down hq
 };
 // Keep Args free of uninitialized interior/trailing padding: MAYA_DS4_GRAPHS audits kernel arguments byte-for-byte,
 // and member-wise copy/assignment (e.g. `ia = iq::Args{}`) does not overwrite padding bytes.
-static_assert(sizeof(Args) == 160, "Args must have no implicit padding bytes");
+static_assert(sizeof(Args) == 176, "Args must have no implicit padding bytes");
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s);
 /// grid (n_embd / 8, groups): part of every entry.

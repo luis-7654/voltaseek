@@ -2151,6 +2151,84 @@ __global__ void __launch_bounds__(512) compress_kernel(const float* __restrict__
     }
 }
 
+// (Wave 11B) Multi-SM parallel prefill compressor: 1 block per output group g (uses all 80 SMs instead of 1/80 SM)
+// followed by a tiny ratio-block tail copy into kv_state/score_state. Exact slot order s = 0..ratio-1 -> 100% bit-exact.
+template <int R>
+__global__ void __launch_bounds__(512) compress_groups_kernel(const float* __restrict__ kv,
+                                                              const float* __restrict__ score,
+                                                              const float* __restrict__ kv_state,
+                                                              const float* __restrict__ score_state, int ratio, int rem,
+                                                              int d, const float* __restrict__ w, float eps,
+                                                              float* __restrict__ latent) {
+    pdl_wait();
+    pdl_trigger();
+    const int g = (int) blockIdx.x;
+    const int base_t = g * ratio - rem;
+    float val[2] = {0.0f, 0.0f};   // d <= 2 * blockDim
+    float ss = 0.0f;
+    int n = 0;
+    for (int e = (int) threadIdx.x; e < d; e += (int) blockDim.x, ++n) {
+        float m = -FLT_MAX, den = 0.0f, acc = 0.0f;
+        if constexpr (R > 0) {
+            float x[R];
+#pragma unroll
+            for (int s = 0; s < R; ++s) {
+                const int ti = base_t + s;
+                x[s] = ti < 0 ? score_state[(size_t) s * d + e] : score[(size_t) ti * d + e];
+            }
+#pragma unroll
+            for (int s = 0; s < R; ++s) m = fmaxf(m, x[s]);
+#pragma unroll
+            for (int s = 0; s < R; ++s) {
+                x[s] = expf(x[s] - m);
+                den += x[s];
+            }
+#pragma unroll
+            for (int s = 0; s < R; ++s) {
+                const int ti = base_t + s;
+                const float kv_v = ti < 0 ? kv_state[(size_t) s * d + e] : kv[(size_t) ti * d + e];
+                acc += kv_v * (x[s] / den);
+            }
+        } else {
+            for (int s = 0; s < ratio; ++s) {
+                const int ti = base_t + s;
+                m = fmaxf(m, ti < 0 ? score_state[(size_t) s * d + e] : score[(size_t) ti * d + e]);
+            }
+            for (int s = 0; s < ratio; ++s) {
+                const int ti = base_t + s;
+                const float sv = ti < 0 ? score_state[(size_t) s * d + e] : score[(size_t) ti * d + e];
+                den += expf(sv - m);
+            }
+            for (int s = 0; s < ratio; ++s) {
+                const int ti = base_t + s;
+                const float sv = ti < 0 ? score_state[(size_t) s * d + e] : score[(size_t) ti * d + e];
+                const float kv_v = ti < 0 ? kv_state[(size_t) s * d + e] : kv[(size_t) ti * d + e];
+                acc += kv_v * (expf(sv - m) / den);
+            }
+        }
+        val[n] = acc;
+        ss += acc * acc;
+    }
+    const float inv = rsqrtf(block_sum(ss) / (float) d + eps);
+    n = 0;
+    for (int e = (int) threadIdx.x; e < d; e += (int) blockDim.x, ++n) latent[(size_t) g * d + e] = val[n] * inv * w[e];
+}
+
+__global__ void __launch_bounds__(512) compress_state_tail_kernel(const float* __restrict__ kv,
+                                                                  const float* __restrict__ score,
+                                                                  float* __restrict__ kv_state,
+                                                                  float* __restrict__ score_state, int ratio, int p0,
+                                                                  int T, int d) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = T - ratio + (int) blockIdx.x;
+    const int slot = (p0 + t) % ratio;
+    for (int e = (int) threadIdx.x; e < d; e += (int) blockDim.x) {
+        kv_state[(size_t) slot * d + e] = kv[(size_t) t * d + e];
+        score_state[(size_t) slot * d + e] = score[(size_t) t * d + e];
+    }
+}
+
 // cpu-test]
 // ---------------------------------------------------------------- per-query sizes
 __device__ __forceinline__ void rows_at(const Rows& r, int t, int& n, int& k) {
@@ -7512,10 +7590,24 @@ bool copy_regions(const CopyRegions& r, cudaStream_t s) {
 void compress_win(const float* kv, const float* score, float* kv_state, float* score_state, int ratio, int p0, int T,
                   int d, const float* w, float eps, float* latent, cudaStream_t s) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p0 - the compressor's window position)
+    const int r = tiers_on() ? ratio : 0;
+    const int rem = ratio > 1 && p0 >= 0 ? (p0 % ratio) : 0;
+    const int ng = ratio > 1 && p0 >= 0 && T > 0 ? (rem + T) / ratio : 0;
+    if (ng >= 2 && T >= ratio && graphs::t_mode == graphs::Mode::kEager) {
+        const auto go_par = [&](auto kern) {
+            pdl_launch(kern, (unsigned) ng, 512, 0, s, kv, score, kv_state, score_state, ratio, rem, d, w, eps, latent);
+        };
+        if (r == 2) go_par(compress_groups_kernel<2>);
+        else if (r == 4) go_par(compress_groups_kernel<4>);
+        else if (r == 8) go_par(compress_groups_kernel<8>);
+        else if (r == 16) go_par(compress_groups_kernel<16>);
+        else go_par(compress_groups_kernel<0>);
+        pdl_launch(compress_state_tail_kernel, (unsigned) ratio, 512, 0, s, kv, score, kv_state, score_state, ratio, p0, T, d);
+        return;
+    }
     const auto go = [&](auto kern) {
         pdl_launch(kern, 1, 512, 0, s, kv, score, kv_state, score_state, ratio, p0, T, d, w, eps, latent);
     };
-    const int r = tiers_on() ? ratio : 0;
     if (r == 2) go(compress_kernel<2>);
     else if (r == 4) go(compress_kernel<4>);
     else if (r == 8) go(compress_kernel<8>);

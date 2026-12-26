@@ -1333,13 +1333,17 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
     const __m128i k14 = _mm_set1_epi16(14), k1 = _mm_set1_epi16(1);
     constexpr int S = 20;   // blocks a segment (1 pass for DeepSeek nb=20)
     // the tokens' bsums pair sums (chunk c: bsums[2c] + bsums[2c + 1], as ggml adds them), 8 int16 a block, once a call
-    thread_local std::vector<int16_t> pbuf;
-    pbuf.resize((size_t) 8 * NT * nb);
-    int16_t* P = pbuf.data();
-    // (Wave 10B, Astra #2 #3) 64-byte-aligned L1 copy of Q8_K qs blocks for nb <= S (DeepSeek nb=20/9): eliminates 44.4%
-    // Broadwell cacheline splits across r0..r1 rows (100% bit-exact).
+    alignas(32) int16_t pstack[8 * NT * S];
+    int16_t* P = pstack;
+    if (nb > S) {
+        thread_local std::vector<int16_t> pbuf;
+        pbuf.resize((size_t) 8 * NT * nb);
+        P = pbuf.data();
+    }
+    // (Wave 10B + Wave 11B L1D cap) 64-byte-aligned L1 copy of Q8_K qs blocks only when <= 20 KB (fits Broadwell 32 KB L1D
+    // alongside P/ix without thrashing at NT=6..8) and enough rows amortize the copy (100% bit-exact).
     alignas(64) int8_t q_al[NT][S][256];
-    const bool use_al = nb <= S;
+    const bool use_al = nb <= S && NT * nb <= 80 && (r1 - r0) >= 16;
     for (int t = 0; t < NT; ++t)
         for (int i = 0; i < nb; ++i) {
             _mm_storeu_si128((__m128i*) (P + 8 * (t * nb + i)), _mm_hadd_epi16(_mm_loadu_si128((const __m128i*) y[t][i].bsums),

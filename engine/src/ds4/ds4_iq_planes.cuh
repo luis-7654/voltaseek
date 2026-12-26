@@ -297,7 +297,9 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
         for (int i = 0; i < NE; ++i) {
             x0[i] = a.grp_ptr != nullptr && (i == 0 || i < ne) ? (entry(mm + i) >> 3) * nsb : 0;
             if (Book<T>::kSums && tid < nsb && (i == 0 || i < ne))
-                sums[i * kGuSubs + tid] = sums_of(reinterpret_cast<const int4*>(a.xq) + 2 * (x0[i] + tid));
+                sums[i * kGuSubs + tid] = a.xs != nullptr
+                                              ? __ldg(a.xs + (x0[i] + tid))
+                                              : sums_of(reinterpret_cast<const int4*>(a.xq) + 2 * (x0[i] + tid));
         }
         __syncthreads();
         for (int p = 0; p < kPass; ++p) {
@@ -367,7 +369,9 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
         for (int i = 0; i < NE; ++i) {
             x0[i] = i == 0 || i < ne ? entry(mm + i) * nsb : 0;
             if (Book<T>::kSums && tid < nsb && (i == 0 || i < ne))
-                sums[i * kDnSubs + tid] = sums_of(reinterpret_cast<const int4*>(a.hq) + 2 * (x0[i] + tid));
+                sums[i * kDnSubs + tid] = a.hs != nullptr
+                                              ? __ldg(a.hs + (x0[i] + tid))
+                                              : sums_of(reinterpret_cast<const int4*>(a.hq) + 2 * (x0[i] + tid));
         }
         __syncthreads();
         for (int p = 0; p < kDnP; ++p) {
