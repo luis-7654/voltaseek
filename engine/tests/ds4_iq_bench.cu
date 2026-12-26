@@ -2769,6 +2769,19 @@ struct LightBuf {
 std::mutex g_lmu;
 std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;
 LightBuf* light_buf(cudaStream_t s, int k) {
+    if (const LightArena* a = LightArena::active; a && a->stream == s) {
+        const size_t q = (size_t) kLightMaxExp * kLightRows * k;
+        if (q + q / 32 * sizeof(float) <= a->bytes) {
+            static thread_local LightBuf view;
+            view = {(int8_t*) a->base, (float*) (a->base + q), q};
+            static thread_local bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr, "ds4: DS4_VRAM_ARENA: light %zu bytes in prompt slabs\n", q + q / 32 * sizeof(float));
+            }
+            return &view;
+        }
+    }
     std::lock_guard<std::mutex> lk(g_lmu);
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
