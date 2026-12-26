@@ -1120,7 +1120,7 @@ struct Chunk {
     int *bc_pin = nullptr, *bc_dev = nullptr;
     uint64_t n_batch = 0;
     bool io_epoch = false;
-    uint64_t io_advanced = 0, early_runs = 0, early_halves = 0;
+    uint64_t io_advanced = 0, early_runs = 0, early_halves = 0, lane_ahead = 0;
     double wait_ms = 0;                      // the compute waiting for a read
     // (DS4_CHUNK_CPU_MAX) a small chunk slice's streamed experts on the CPU lane instead (chunk_cpu_layer): its
     // inputs read back and its sum sent up through these pinned buffers (cc_cap rows; forward_chunks sizes them),
@@ -11959,7 +11959,7 @@ struct Model::Impl {
     // into acc at their rows: one copy of them and of their row ids, one scatter-add - each row's adds the ones the
     // whole copy made; the rows without picks get + 0.0f on the device, as the whole copy's zero rows gave them (a
     // -0.0f in acc becomes +0.0f there too): bit-identical to the whole copy, without its T x dim floats over the link
-    bool w4_sum_rows(Dev& d, Chunk& c, const std::vector<int>& rows, int T, std::string& err) {
+    bool w4_sum_rows(Dev& d, Chunk& c, const std::vector<int>& rows, int T, std::string& err, int sent = 0) {
         cudaStream_t s = d.st;
         const int D = g.dim, n = (int) rows.size();
         if (n == 0) return true;
@@ -12005,7 +12005,11 @@ struct Model::Impl {
         w4_zero_add_rows<<<dim3((unsigned) ((D + 255) / 256), (unsigned) T), 256, 0, s>>>(c.acc, c.sum_has_dev, D, 0.0f);
         CK(cudaGetLastError());
         const int strip = std::max(1, c.C);
-        for (int r0 = 0; r0 < n; r0 += strip) {
+        if (sent) {
+            w4_add_rows_idx<<<dim3((unsigned) ((D + 255) / 256), (unsigned) sent), 256, 0, s>>>(c.acc, c.xg, c.sum_idx_dev, D);
+            CK(cudaGetLastError());
+        }
+        for (int r0 = sent; r0 < n; r0 += strip) {
             const int nr = std::min(strip, n - r0);
             CK(cudaMemcpyAsync(c.y, c.cc_out + (size_t) r0 * D, (size_t) nr * D * sizeof(float), cudaMemcpyHostToDevice, s));
             dma_add(d.id, 2, (size_t) nr * D * sizeof(float));   // DS4_DSTEST_DMA_TRACE: CPU lane's output, H2D
@@ -12105,7 +12109,10 @@ struct Model::Impl {
         }
         std::vector<int> xmap;   // (DS4_FLOW_X_ROWS: row t's place in cc_x; empty: every row at its own)
         if (xrp && !flow_x_rows(d, c, L0, mask, T, k_pick, xmap, err)) return false;
+        // The input gather is idle after lane_ev. The next gather waits on lane_go after this layer's add.
+        const bool ahead = xrp && c.xg && c.lane_pending && w15::get(w15::ppexp_lane);
         struct Lane {
+            int sent = 0;
             bool ok = false;
             uint64_t picks = 0;
             double ms = 0;
@@ -12119,6 +12126,15 @@ struct Model::Impl {
                     throw std::runtime_error("the CPU lane's inputs did not land");
                 ln.ok = chunk_cpu_moe(c, L0, T, c.cc_x, c.cc_ridx, c.cc_rw, c.cc_out, ln.picks, ln.err, mask.data(),
                                       k_pick, false, sr ? &rows : nullptr, xmap.empty() ? nullptr : xmap.data());
+                if (ahead && ln.ok && ln.picks) {
+                    ln.sent = std::min(kXRows, sr ? (int) rows.size() : T);
+                    if (cudaSetDevice(d.id) != cudaSuccess ||
+                        cudaMemcpyAsync(c.xg, c.cc_out, (size_t) ln.sent * g.dim * sizeof(float),
+                                        cudaMemcpyHostToDevice, c.lane_s) != cudaSuccess ||
+                        cudaEventRecord(c.lane_ev, c.lane_s) != cudaSuccess)
+                        throw std::runtime_error("early prompt lane upload failed");
+                    kick(c.lane_s);
+                }
             } catch (const std::exception& ex) {
                 ln.ok = false;
                 ln.err = std::string("the prompt path's CPU-lane experts: ") + ex.what();
@@ -12165,11 +12181,17 @@ struct Model::Impl {
         c.cc_picks += ln.picks;
         st.cpu_experts += (int64_t) ln.picks;
         if (ln.picks == 0) return true;
-        if (sr) return w4_sum_rows(d, c, rows, T, err);   // (w4pre, DS4_W4_SUM_ROWS: the rows with picks alone)
+        if (ln.sent) {
+            CK(cudaStreamWaitEvent(d.st, c.lane_ev, 0));
+            dma_add(d.id, 2, (size_t) ln.sent * g.dim * sizeof(float));
+            c.lane_ahead += ln.sent;
+        }
+        if (sr) return w4_sum_rows(d, c, rows, T, err, ln.sent);   // (w4pre, DS4_W4_SUM_ROWS: the rows with picks alone)
         // (c.y: flow_layer's sets' scratch before it on the stream, the all-reduce's after; in strips of c.C rows)
         cudaStream_t s = d.st;
         const int D = g.dim, strip = std::max(1, c.C);
-        for (int r0 = 0; r0 < T; r0 += strip) {
+        if (ln.sent) add_rows_into(c.acc, xsum ? c.acc64 : nullptr, c.xg, (size_t) ln.sent * D, s);
+        for (int r0 = ln.sent; r0 < T; r0 += strip) {
             const int nr = std::min(strip, T - r0);
             const size_t off = (size_t) r0 * D;
             CK(cudaMemcpyAsync(c.y, c.cc_out + off, (size_t) nr * D * sizeof(float), cudaMemcpyHostToDevice, s));
@@ -29757,7 +29779,7 @@ struct Model::Impl {
             c.base = c.n_read = c.n_dma = c.n_comp = 0;
             c.n_file = 0;
             c.io_epoch = w15::get(w15::ppexp_epoch) != 0;
-            c.io_advanced = c.early_runs = c.early_halves = 0;
+            c.io_advanced = c.early_runs = c.early_halves = c.lane_ahead = 0;
             if (!w4_ring_start(d, c, err)) return false;
             std::fill(c.stage_item.begin(), c.stage_item.end(), -1);
             c.fl_layers.clear();
@@ -32319,6 +32341,9 @@ struct Model::Impl {
                                      for (const auto& ps : c.pf_slot) n += ps.state == 3;
                                      return n;
                                  }()));
+                if (c.lane_ahead)
+                    std::fprintf(stderr, "ds4 ppexp CUDA%d: %llu lane rows sent early\n", devs[di].id,
+                                 (unsigned long long) c.lane_ahead);
                 if (c.early_runs || c.early_halves)
                     std::fprintf(stderr, "ds4 ppexp CUDA%d: %llu early runs, %llu split runs\n", devs[di].id,
                                  (unsigned long long) c.early_runs, (unsigned long long) c.early_halves);

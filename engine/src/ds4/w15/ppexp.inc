@@ -31,8 +31,43 @@ bool ppexp_cache_check(std::string& why) {
     }
     return true;
 }
+bool ppexp_lane_check(std::string& why) {
+    if (devs.empty()) return why = "no prompt devices", false;
+    for (Dev& d : devs) {
+        const check::OnDevice on(d.id);
+        if (!on.ok) return why = "no device", false;
+        constexpr int D = 256, n = (kXRows + 1) * D, head = kXRows * D;
+        std::vector<float> src(n);
+        check::Twins t(d.st);
+        for (float& x : src) x = t.noise(1);
+        int x = t.floats(n, 0), acc = t.floats(n, 1, true);
+        struct Side {
+            cudaStream_t s = nullptr;
+            cudaEvent_t ev = nullptr;
+            ~Side() {
+                if (s) cudaStreamSynchronize(s);
+                if (ev) cudaEventDestroy(ev);
+                if (s) cudaStreamDestroy(s);
+            }
+        } side;
+        if (!t.ok() || cudaStreamCreateWithFlags(&side.s, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&side.ev, cudaEventDisableTiming) != cudaSuccess ||
+            cudaStreamSynchronize(d.st) != cudaSuccess ||
+            cudaMemcpyAsync(t.at<float>(x, 0), src.data(), n * 4, cudaMemcpyHostToDevice, d.st) != cudaSuccess ||
+            cudaMemcpyAsync(t.at<float>(x, 1), src.data(), head * 4, cudaMemcpyHostToDevice, side.s) != cudaSuccess ||
+            cudaEventRecord(side.ev, side.s) != cudaSuccess || cudaStreamWaitEvent(d.st, side.ev, 0) != cudaSuccess ||
+            cudaMemcpyAsync(t.at<float>(x, 1) + head, src.data() + head, D * 4, cudaMemcpyHostToDevice, d.st) != cudaSuccess)
+            return why = "lane upload test failed", false;
+        add_rows_into(t.at<float>(acc, 0), nullptr, t.at<float>(x, 0), n, d.st);
+        add_rows_into(t.at<float>(acc, 1), nullptr, t.at<float>(x, 1), head, d.st);
+        add_rows_into(t.at<float>(acc, 1) + head, nullptr, t.at<float>(x, 1) + head, D, d.st);
+        if (!t.same()) return why = "early lane add differs or CUDA error", false;
+    }
+    return true;
+}
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_ppexp(w15::Id id, int value, std::string& why) {
+    if (id == w15::ppexp_lane) return ppexp_lane_check(why);
     if (id == w15::ppexp_numa) {
         if (!copy_mode || NH < 2) return why = "no split RAM copies", false;
         bool tested = false;
