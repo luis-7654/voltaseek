@@ -24596,11 +24596,24 @@ struct Model::Impl {
             const auto published = shadow ? std::chrono::steady_clock::now() : began;
             if (defer_skip_size) {   // (Wave 6: run skip_size stats AFTER publishing rp.seq, off the GPU critical path)
                 const int D = g.dim;
+                float norms[kSlots];
+                int ready = 0;
+                if (w15::get(w15::lane_size)) {
+                    // A queued request gets the old path. Dropping an observation would
+                    // change size_by and hence subsequent routing.
+                    const int rows = ents.back().slot0 + ents.back().n;
+                    while (ready < rows && *(volatile unsigned*) &reqs[(next + 1u) % kRing].seq != next + 1u) {
+                        const int count = std::min(8, rows - ready);
+                        gg::lane_size_rows(c_yd.data() + (size_t) ready * D, D, count, norms + ready);
+                        ready += count;
+                    }
+                }
                 for (const Ent& en : ents)
                     for (int i = 0; i < en.n; ++i) {
                         const float* y = c_yd.data() + (size_t) (en.slot0 + i) * D;
                         float yy = 0;
-                        for (int e = 0; e < D; ++e) yy += y[e] * y[e];
+                        if (en.slot0 + i < ready) yy = norms[en.slot0 + i];
+                        else for (int e = 0; e < D; ++e) yy += y[e] * y[e];
                         float& usual = size_l[(size_t) li];   // (a step of 5 % towards each row)
                         if (!(usual > 0)) usual = yy;
                         else usual *= yy > usual ? 1.05f : 0.95f;

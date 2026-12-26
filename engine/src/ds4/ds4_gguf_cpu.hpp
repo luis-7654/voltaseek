@@ -57,6 +57,8 @@ inline void lane_single_band(float* part, int first, const float* y, float weigh
     else lane_sum_rows(part + first, &y, &weight, 1, 0, n, stream);
 }
 bool lane_single_check();
+void lane_size_rows(const float* y, int width, int rows, float* out);
+bool lane_size_check();
 /// (Wave 13, TLLX_LIVE_pub_fp16) n FP16 values as F32, exact
 void lane_rows_f32(const uint16_t* src, float* dst, int n);
 /// (Wave 13, TLLX_LIVE_pp_lane_sum) out[e] = lane_sum_rows' sum (first), or that sum continued from out[e]

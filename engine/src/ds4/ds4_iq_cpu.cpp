@@ -200,6 +200,89 @@ void lane_sum_rows_f16(uint16_t* out, const float* const* y, const float* w, int
 #endif
     }
 }
+// Vectorize across slots, never across the running sum. Each lane sees the original
+// e = 0 .. width-1 sequence, each product rounded before the addition.
+#if defined(DS4_LANE_SUM_AVX2)
+DS4_LANE_SUM_TGT
+#endif
+void lane_size_rows(const float* y, int width, int rows, float* out) {
+    int t = 0;
+#if defined(DS4_LANE_SUM_AVX2)
+    for (; t + 8 <= rows; t += 8) {
+        __m256 sum = _mm256_setzero_ps();
+        int e = 0;
+        for (; e + 8 <= width; e += 8) {
+            __m256 v[8];
+            for (int j = 0; j < 8; ++j) v[j] = _mm256_loadu_ps(y + (t + j) * width + e);
+            for (int j = 0; j < 8; j += 4) {
+                const auto a = _mm256_unpacklo_ps(v[j], v[j+1]), b = _mm256_unpackhi_ps(v[j], v[j+1]);
+                const auto c = _mm256_unpacklo_ps(v[j+2], v[j+3]), d = _mm256_unpackhi_ps(v[j+2], v[j+3]);
+                v[j] = _mm256_shuffle_ps(a, c, 0x44);
+                v[j+1] = _mm256_shuffle_ps(a, c, 0xee);
+                v[j+2] = _mm256_shuffle_ps(b, d, 0x44);
+                v[j+3] = _mm256_shuffle_ps(b, d, 0xee);
+            }
+            for (int j = 0; j < 8; ++j) {
+                const auto x = j < 4 ? _mm256_permute2f128_ps(v[j], v[j+4], 0x20)
+                                     : _mm256_permute2f128_ps(v[j-4], v[j], 0x31);
+                __m256 p = _mm256_mul_ps(x, x);
+                __asm__("" : "+x"(p));
+                sum = _mm256_add_ps(sum, p);
+            }
+        }
+        _mm256_storeu_ps(out + t, sum);
+        for (; e < width; ++e)
+            for (int j = t; j < t + 8; ++j) {
+                const float v = y[j * width + e];
+                const volatile float p = v * v;
+                out[j] += p;
+            }
+    }
+#endif
+    for (; t < rows; ++t) {
+        const float* row = y + t * width;
+        float sum = 0;
+        int e = 0;
+#if defined(DS4_LANE_SUM_AVX2)
+        for (; e + 8 <= width; e += 8) {
+            alignas(32) float p[8];
+            _mm256_store_ps(p, lane_mul(_mm256_loadu_ps(row + e), row + e));
+            for (float v : p) sum += v;
+        }
+#endif
+        for (; e < width; ++e) {
+            const volatile float p = row[e] * row[e];
+            sum += p;
+        }
+        out[t] = sum;
+    }
+}
+bool lane_size_check() {
+#if defined(DS4_LANE_SUM_AVX2)
+    if (!__builtin_cpu_supports("avx2")) return false;
+    for (int n : {1, 7, 8, 17, 5120}) {
+        std::vector<float> y(19 * n);
+        for (size_t j = 0; j < y.size(); ++j)
+            y[j] = j % 59 == 0 ? 1e-21f : ((int) (j % 47) - 23) * 0.01234f;
+        y[n] = -0.0f;
+        y[2*n] = std::numeric_limits<float>::infinity();
+        y[8*n] = std::numeric_limits<float>::quiet_NaN();
+        y[18*n] = 1e30f;
+        float ref[19]{}, got[19];
+        for (int t = 0; t < 19; ++t)
+            for (int j = 0; j < n; ++j) {
+                const float v = y[t * n + j];
+                const volatile float p = v * v;
+                ref[t] += p;
+            }
+        lane_size_rows(y.data(), n, 19, got);
+        if (std::memcmp(ref, got, sizeof ref)) return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
 bool lane_single_check() {
     alignas(64) float src[512], got[512], ref[512];
     const float* y = src;

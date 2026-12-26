@@ -52,6 +52,10 @@ bool w15_check_lane(w15::Id id, int value, std::string& why) {
             return false;
         }
     }
+    if (id == w15::lane_size && !gg::lane_size_check()) {
+        why = "AVX2 unavailable or skip_size norms differ";
+        return false;
+    }
     return true;
 }
 // The switch has its new value (another file's setter, a cache to drop); no window running.
