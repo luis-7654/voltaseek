@@ -23,14 +23,16 @@ def cubin(path, rows):
     sec = [struct.unpack_from("<IIQQQQIIQQ", d, shoff + i * size) for i in range(n)]
     text = lambda off: d[off:d.index(b"\0", off)].decode()
     name = [text(sec[names][4] + s[0]) for s in sec]
+    if ".nv.info" not in name:   # (a file without a kernel)
+        return
     code = {nm[6:]: s[5] for nm, s in zip(name, sec) if nm.startswith(".text.")}
     shared = {nm[11:]: s[5] for nm, s in zip(name, sec) if nm.startswith(".nv.shared.")}
     symtab = name.index(".symtab")
     strings = sec[sec[symtab][6]][4]
     symbol = lambda i: text(strings + struct.unpack_from("<I", d, sec[symtab][4] + 24 * i)[0])
     value = collections.defaultdict(dict)
-    at, end = sec[name.index(".nv.info")][4], 0
-    end = at + sec[name.index(".nv.info")][5]
+    info = sec[name.index(".nv.info")]
+    at, end = info[4], info[4] + info[5]
     while at + 4 <= end:
         fmt, attr, arg = struct.unpack_from("<BBH", d, at)
         at += 4
