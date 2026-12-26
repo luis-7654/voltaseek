@@ -48,6 +48,7 @@ bool vram_room_check(int mode, std::string& why) {
 }
 
 bool w15_check_vram(w15::Id id, int value, std::string& why) {
+    if (id == w15::vram_copy) return vram_pair_check(why);
     if (id == w15::vram_rank || id == w15::vram_heat) {
         if (!o.expert_cache || !pk.gguf || !copy_mode || copy_swap || !ram_slots.empty())
             return why = "needs the GGUF copy cache without copy swaps or RAM tier", false;
@@ -162,4 +163,51 @@ void vram_retire(const Swap& sw, Layer& l) {
         l.spare_vram = slot;
     }
     vram_busy[sw.pool] = false;
+}
+
+// Drain every submitted stream, including when the other rank could not start.
+template<class Submit>
+bool vram_pair(const int (&di)[2], const cudaStream_t (&st)[2], Submit submit) {
+    int started = 0;
+    bool ok = true;
+    for (int m = 0; m < 2 && ok; ++m) {
+        if (cudaSetDevice(devs[di[m]].id) != cudaSuccess) { ok = false; break; }
+        ++started;
+        ok = submit(m);
+    }
+    for (int m = 0; m < started; ++m)
+        ok = cudaSetDevice(devs[di[m]].id) == cudaSuccess && cudaStreamSynchronize(st[m]) == cudaSuccess && ok;
+    return ok;
+}
+std::atomic<unsigned> vram_pairs{0};
+bool vram_pair_check(std::string& why) {
+    if (devs.size() != 2 || !pk.gguf || !copy_mode || cache_ths.empty()) return why = "needs two GPUs and GGUF swaps", false;
+    const int di[2] = {0, 1};
+    const cudaStream_t st[2] = {devs[0].st, devs[1].st};
+    const size_t n[2] = {257, 1024};
+    uint8_t* mem[2] = {};
+    uint8_t* pin = nullptr;
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess || cudaHostAlloc((void**) &pin, 4096, cudaHostAllocPortable) != cudaSuccess)
+        return why = "swap staging", false;
+    std::memset(pin, 0, 4096);
+    uint8_t ref[2048] = {};
+    bool ok = true;
+    for (int m = 0; m < 2 && ok; ++m) {
+        uint8_t* src = pin + m * 1024;
+        for (size_t j = 0; j < n[m]; ++j) src[j] = (uint8_t) (j + 17 * m);
+        ok = cudaSetDevice(devs[m].id) == cudaSuccess && cudaMalloc(&mem[m], n[m]) == cudaSuccess &&
+             cudaMemcpyAsync(mem[m], src, n[m], cudaMemcpyHostToDevice, st[m]) == cudaSuccess &&
+             cudaMemcpyAsync(ref + m * 1024, mem[m], n[m], cudaMemcpyDeviceToHost, st[m]) == cudaSuccess &&
+             cudaMemsetAsync(mem[m], 0, n[m], st[m]) == cudaSuccess && cudaStreamSynchronize(st[m]) == cudaSuccess;
+    }
+    ok = ok && vram_pair(di, st, [&](int m) {
+        return cudaMemcpyAsync(mem[m], pin + m * 1024, n[m], cudaMemcpyHostToDevice, st[m]) == cudaSuccess &&
+               cudaMemcpyAsync(pin + 2048 + m * 1024, mem[m], n[m], cudaMemcpyDeviceToHost, st[m]) == cudaSuccess;
+    }) && std::memcmp(ref, pin + 2048, sizeof(ref)) == 0;
+    for (int m = 0; m < 2; ++m)
+        if (mem[m]) ok = cudaSetDevice(devs[m].id) == cudaSuccess && cudaFree(mem[m]) == cudaSuccess && ok;
+    ok = cudaFreeHost(pin) == cudaSuccess && cudaSetDevice(prev) == cudaSuccess && ok;
+    if (!ok) why = "serial and paired transfers differ";
+    return ok;
 }

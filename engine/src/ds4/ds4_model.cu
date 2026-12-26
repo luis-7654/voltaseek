@@ -19692,11 +19692,38 @@ struct Model::Impl {
         uint8_t *sw_a = B.a, *sw_b = B.b, *sw_h = B.h;   // (this thread's)
         const std::vector<cudaStream_t>& copy_st = B.st;
         // (a copy holds its slot till this swap's switch; an in-place one the RAM store holds: from its slot)
-        const bool prepared = prepare_cache_swap(l.nm, [&] {
+        auto read = [&] {
             return copy_mode && !l.ram.empty() && l.ram[(size_t) sw.in] >= 0
                        ? read_mx(l, sw.in, sw_a)
                        : store_blob(l, sw.in, sw_a) || read_mx_file(l, sw.in, sw_a);
-        }, [&](int m) {
+        };
+        const bool pair = l.nm == 2 && sw.ram >= 0 && w15::get(w15::vram_copy);
+        bool paired = false;
+        if (pair && read()) {
+            const int di[2] = {l.dev, member(l, 1).dev};
+            const cudaStream_t st[2] = {copy_st[di[0]], copy_st[di[1]]};
+            // Each rank reads back into its own pinned half, ordered after H2D. The original blob
+            // stays intact until both halves are formed. Reassemble into it after both copies land.
+            uint8_t* half[2] = {B.h, B.b};
+            paired = vram_pair(di, st, [&](int m) {
+                const Layer& x = member(l, m);
+                blob_to_half(l, sw_a, m, half[m]);
+                vram_form(l, m, half[m]);
+                return cudaMemcpyAsync(vram_target(sw, l, x), half[m], unit(x), cudaMemcpyHostToDevice, st[m]) == cudaSuccess &&
+                       cudaMemcpyAsync(half[m], sat(l, x, l.slot[sw.out], unit(x)), unit(x),
+                                       cudaMemcpyDeviceToHost, st[m]) == cudaSuccess;
+            });
+            if (paired) {
+                for (int m = 0; m < 2; ++m) {
+                    vram_form(l, m, half[m], true);
+                    half_to_blob(l, half[m], m, sw_a);
+                }
+                sw_b = sw_a;
+                const unsigned n = vram_pairs.fetch_add(1, std::memory_order_relaxed);
+                if (!(n & 127)) std::fprintf(stderr, "ds4: vram_copy: %u paired swaps\n", n + 1);
+            }
+        }
+        const bool prepared = pair ? paired : prepare_cache_swap(l.nm, read, [&](int m) {
             const Layer& x = member(l, m);
             if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess) return false;
             cudaStream_t cs = copy_st[(size_t) x.dev];
@@ -19708,7 +19735,7 @@ struct Model::Impl {
         bool ok = prepared;
         if (sw.ram >= 0) {   // `out` from its VRAM slot (each member its part) into the spare RAM slot
             bool got = ok;
-            for (int m = 0; m < l.nm && got; ++m) {
+            for (int m = 0; !pair && m < l.nm && got; ++m) {
                 const Layer& x = member(l, m);
                 got = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess;
                 cudaStream_t cs = copy_st[(size_t) x.dev];
