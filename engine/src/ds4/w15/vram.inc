@@ -1,3 +1,6 @@
+std::vector<int> vram_wait;
+long long vram_ranked = 0;
+
 // The plan is immutable until the last filler has stopped. A slot lies wholly in one span.
 static uint8_t* vram_addr(uint8_t* base, size_t bytes, uint8_t* ring, size_t at) {
     return at < bytes ? base + at : ring + (at - bytes);
@@ -45,10 +48,23 @@ bool vram_room_check(int mode, std::string& why) {
 }
 
 bool w15_check_vram(w15::Id id, int value, std::string& why) {
+    if (id == w15::vram_rank || id == w15::vram_heat) {
+        if (!o.expert_cache || !pk.gguf || !copy_mode || copy_swap || !ram_slots.empty())
+            return why = "needs the GGUF copy cache without copy swaps or RAM tier", false;
+        uint32_t a[] = {0, 1024}, b[] = {0, 0}, c[] = {0xffffffffu, 1023};
+        if (place::prompt_scale(a,b,2) != .5f || place::prompt_scale(a,c,2) != 1.f ||
+            place::prompt_scale(a,a,2) != 1.f) return why = "prompt scale", false;
+        std::vector<place::Move> moves{{0,1,2,place::move_gain(12,4,1,8,2)}, {2,1,2,1.}, {1,1,2,1.}};
+        std::sort(moves.begin(), moves.end());
+        const int expected[] = {1,2,0}, got[] = {moves[0].layer,moves[1].layer,moves[2].layer};
+        if (std::memcmp(expected, got, sizeof(got))) return why = "swap priority", false;
+    }
     if (id == w15::vram_room) return vram_room_check(value, why);
     return true;
 }
 void w15_applied_vram(w15::Id id, int) {
+    if (id == w15::vram_rank) vram_wait.clear();
+    if (id == w15::vram_heat) (void) room_shut();
     if (id == w15::vram_room) {
         const char* why = nullptr;
         if (room_shut() && !room_spans(why)) room.on = false;

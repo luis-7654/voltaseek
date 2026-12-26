@@ -19861,37 +19861,39 @@ struct Model::Impl {
             if (line.rfind("TLLX_LIVE_room_cache=", 0) == 0) on = line.compare(21, 1, "1") == 0;
         return on;
     }
-    // the experts the room could take now, by their heat: the CPU lane's, with a copy in RAM
-    std::vector<ds4_room::Want> room_wants() const {
+    static float vram_cost(const Layer& l) {
         static const bool cost_w_on = [] {
             const char* v = ds4_env("DS4_PLACE_COST_W");
             return v != nullptr && std::atoi(v) != 0;
         }();
-        auto layer_cost = [](const Layer& l) -> float {
-            if (!cost_w_on) return 1.0f;
-            const int tg = gg::expert_type(l.lay, 0), td = gg::expert_type(l.lay, 2);
-            auto tw = [](int ty) -> float {
-                switch (ty) {
-                    case 22: return 1.65f;
-                    case 17: return 1.40f;
-                    case 16: return 1.20f;
-                    case 19: return 1.00f;
-                    case 29: return 1.05f;
-                    default: return 1.00f;
-                }
-            };
-            return 0.55f * tw(tg) + 0.45f * tw(td);
+        if (!cost_w_on) return 1.0f;
+        const int tg = gg::expert_type(l.lay, 0), td = gg::expert_type(l.lay, 2);
+        auto tw = [](int ty) -> float {
+            switch (ty) {
+                case 22: return 1.65f;
+                case 17: return 1.40f;
+                case 16: return 1.20f;
+                case 19: return 1.00f;
+                case 29: return 1.05f;
+                default: return 1.00f;
+            }
         };
+        return 0.55f * tw(tg) + 0.45f * tw(td);
+    }
+    // the experts the room could take now, by their heat: the CPU lane's, with a copy in RAM
+    std::vector<ds4_room::Want> room_wants() const {
+        const bool norm = w15::get(w15::vram_heat) != 0;
         std::vector<ds4_room::Want> want;
         for (const Layer& l : L) {
             if (!room_takes(l)) continue;
             const bool hot = l.heat.size() >= (size_t) l.n_exp;   // (no expert cache: the profile's counts)
             const uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
-            const float cw = layer_cost(l);
+            const float cw = vram_cost(l);
+            const double mass = norm && hot ? std::max(1., std::accumulate(l.heat.begin(), l.heat.end(), 0.)) : 1.;
             for (int e = 0; e < l.n_exp; ++e) {
                 const float h = hot ? l.heat[(size_t) e] : (float) pr[e];
                 if (h > 0.0f && l.slot[(size_t) e] < 0 && l.ram[(size_t) e] >= 0 && e != l.sw_in)
-                    want.push_back({l.mtp ? 2.0f * h : h, l.il, e, cw});
+                    want.push_back({l.mtp ? 2.0f * h : h, l.il, e, norm ? (float) (cw / mass) : cw});
             }
         }
         return want;
@@ -20307,7 +20309,7 @@ struct Model::Impl {
             for (Layer& l : L) l.cpu_hits.clear();                  //  to a run still: no move starts - the spare slot
             return;                                                 //  and the slots under the buffers are its)
         }
-        cache_queue();
+        cache_queue(true);
     }
     // the swaps under way waited for and switched in: before a run of chunks lends the tail its slots (a swap's copy
     // into the spare slot, or out of the slot it frees, must not meet the run's buffers there)
@@ -20410,7 +20412,7 @@ struct Model::Impl {
     }
     // the next moves: per layer the hottest CPU-lane expert the windows used, in place of the coldest VRAM one (and of
     // the RAM tier's coldest)
-    void cache_queue() {
+    void cache_queue(bool decode = false) {
         // Keep the worker pool and its allocations. Freeze new moves at the
         // request boundary without reverting already published placements.
         if (lane_session && !lane_move) {
@@ -20418,7 +20420,19 @@ struct Model::Impl {
             return;
         }
         bool queued = false, rqueued = false;
+        const bool rank = w15::get(w15::vram_rank) != 0;
+        const bool norm = rank && w15::get(w15::vram_heat);
+        std::vector<place::Move> moves;
+        if (rank) {
+            if (!decode) vram_wait.clear();
+            vram_wait.resize(L.size(), -1);
+            moves.reserve(L.size());
+        }
         for (Layer& l : L) {
+            if (rank && decode && vram_wait[l.il] >= 0) {
+                l.cpu_hits.push_back(vram_wait[l.il]);
+                vram_wait[l.il] = -1;
+            }
             if (l.cpu_hits.empty()) continue;
             std::vector<int> hits;
             hits.swap(l.cpu_hits);
@@ -20433,7 +20447,7 @@ struct Model::Impl {
                     (best < 0 || l.heat[(size_t) e] > l.heat[(size_t) best]))
                     best = e;
             }
-            if (best >= 0 && l.spare_vram >= 0 && !l.swap_pending && sw_inflight < cache_inflight()) {   // VRAM: the hottest in
+            if (best >= 0 && l.spare_vram >= 0 && !l.swap_pending && (rank || sw_inflight < cache_inflight())) {   // VRAM: the hottest in
                 int cold = -1;   // (of the layer's own slots: a recent slot's expert stays)
                 for (int e = 0; e < l.n_exp; ++e) {
                     const int sl = l.slot[(size_t) e];
@@ -20442,6 +20456,12 @@ struct Model::Impl {
                         cold = e;
                 }
                 if (cold >= 0 && l.heat[(size_t) best] > l.heat[(size_t) cold] * cache_margin() + c_bonus) {
+                    if (rank) {
+                        const double mass = norm ? std::accumulate(l.heat.begin(), l.heat.end(), 0.) : 1.;
+                        const double gain = place::move_gain(l.heat[best], l.heat[cold], vram_cost(l), l.blob, mass);
+                        if (std::isfinite(gain)) moves.push_back({l.il, best, cold, gain});
+                        continue;
+                    }
                     l.swap_pending = true;
                     l.sw_in = best;
                     ++sw_inflight;
@@ -20506,6 +20526,29 @@ struct Model::Impl {
             ram_queue.push_back(rs);
             rqueued = true;
         }
+        if (rank && !moves.empty()) {
+            std::sort(moves.begin(), moves.end());
+            std::lock_guard<std::mutex> lk(sw_mu);
+            for (const auto& mv : moves) {
+                if (sw_inflight >= cache_inflight()) {
+                    // Retry at the next decode tick, rechecking ownership, heat and any room fill.
+                    if (decode) vram_wait[mv.layer] = mv.in;
+                    continue;
+                }
+                Layer& l = L[mv.layer];
+                l.swap_pending = true;
+                l.sw_in = mv.in;
+                ++sw_inflight;
+                Swap sw{mv.layer, mv.in, mv.out};
+                sw.win = win_now.load(std::memory_order_relaxed);
+                if (!l.ram.empty() && l.ram[mv.in] >= 0) sw.ram = copy_spare[mv.layer];
+                sw_queue.push_back(sw);
+                queued = true;
+                if ((vram_ranked++ & 127) == 0)
+                    std::fprintf(stderr, "ds4: vram_rank: %lld ranked, layer %d of %zu candidates\n",
+                                 vram_ranked, mv.layer, moves.size());
+            }
+        }
         if (queued) sw_cv.notify_all();
         if (rqueued) ram_cv.notify_one();
     }
@@ -20532,17 +20575,20 @@ struct Model::Impl {
     std::vector<uint32_t> prof_run0;   // (the profile before the run)
     void settle_learn(float seed_scale = 0.0f) {
         if (prof_run0.size() != prof.size()) return;
+        const bool norm = w15::get(w15::vram_heat) != 0;
         for (Layer& l : L) {
             if (l.mtp || l.heat.size() < (size_t) l.n_exp || l.slot.size() < (size_t) l.n_exp) continue;
             const size_t o0 = (size_t) l.il * g.n_exp;
+            const float scale = norm ? place::prompt_scale(prof.data() + o0, prof_run0.data() + o0, l.n_exp) : 1.f;
+            if (norm && l.il == 0) std::fprintf(stderr, "ds4: vram_heat: layer 0 prompt scale %.6g\n", scale);
             for (int e = 0; e < l.n_exp; ++e) {
                 const uint32_t dn = prof[o0 + (size_t) e] - prof_run0[o0 + (size_t) e];
                 if (dn == 0) continue;
                 if (seed_scale > 0.0f) {
-                    l.heat[(size_t) e] += std::min(32.0f, (float) dn * seed_scale);
+                    l.heat[(size_t) e] += std::min(32.0f, (float) dn * (norm ? std::min(scale, seed_scale) : seed_scale));
                     continue;   // no cpu_hits or swaps from this seed
                 }
-                l.heat[(size_t) e] += (float) dn;
+                l.heat[(size_t) e] += norm ? (float) dn * scale : (float) dn;
                 if (l.slot[(size_t) e] < 0 && !held_out(l, e)) l.cpu_hits.push_back(e);
             }
         }

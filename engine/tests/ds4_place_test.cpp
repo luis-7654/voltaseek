@@ -466,6 +466,16 @@ int main(int argc, char** argv) {
                      path.c_str(), n, prof.size());
         return 2;
     }
+    {
+        const uint32_t base[] = {0xffffffffu, 3}, after[] = {0, 1026};
+        expect(place::prompt_scale(after, base, 2) == .5f, "wrapped layer counts");
+        expect(place::prompt_scale(base, base, 2) == 1.f, "empty prompt");
+        std::vector<place::Move> moves{{0,0,1,place::move_gain(12,4,1,8,2)},
+                                       {2,0,1,place::move_gain(4,2,2,4,1)},
+                                       {1,0,1,place::move_gain(16,0,1,4,4)}};
+        std::sort(moves.begin(), moves.end());
+        expect(moves[0].layer == 1 && moves[1].layer == 2 && moves[2].layer == 0, "gain, ties and layer mass");
+    }
     test_edges();
     test_split();
     test_engine_parity();
