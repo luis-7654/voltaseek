@@ -80,11 +80,13 @@ bool w15_check_ppexp(w15::Id id, int value, std::string& why) {
             return why = "GPU assignment history", false;
         return ppexp_cache_check(why);
     }
-    if (id == w15::ppexp_native || id == w15::ppexp_x32) {
-        const auto test = id == w15::ppexp_native ? gg::iq::ppexp_check : gg::iq::ppexp_x32_check;
+    if (id == w15::ppexp_native || id == w15::ppexp_x32 || id == w15::ppexp_early) {
         if (devs.empty()) return why = "no prompt devices", false;
-        for (Dev& d : devs)
-            if (!test(d.id, d.st, why)) return false;
+        for (Dev& d : devs) {
+            const bool ok = id == w15::ppexp_x32 ? gg::iq::ppexp_x32_check(d.id, d.st, why)
+                                                : gg::iq::ppexp_check(d.id, d.st, why, id == w15::ppexp_early);
+            if (!ok) return false;
+        }
     }
     return true;
 }

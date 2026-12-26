@@ -196,7 +196,7 @@ bool planes_check(int dev, cudaStream_t s, std::string& err);
 /// stream), bit for bit; the switches are left as they were
 bool planes_lean_check(int dev, cudaStream_t s, std::string& err);
 bool ppexp_x32_check(int dev, cudaStream_t s, std::string& err);
-bool ppexp_check(int dev, cudaStream_t s, std::string& err);
+bool ppexp_check(int dev, cudaStream_t s, std::string& err, bool split);
 bool pp_dec_check(int dev, cudaStream_t s, std::string& err);
 /// (Wave 13, TLLX_LIVE_iq_lean=0|1) the token / window experts' IQ2 types without the sign table
 void iq_lean_set(int value);

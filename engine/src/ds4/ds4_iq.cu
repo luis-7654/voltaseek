@@ -3862,13 +3862,13 @@ bool ppexp_x32_check(int dev, cudaStream_t s, std::string& err) {
     return err = "CUDA only", false;
 #endif
 }
-bool ppexp_check(int dev, cudaStream_t s, std::string& err) {
+bool ppexp_check(int dev, cudaStream_t s, std::string& err, bool split) {
 #if DS4_IQ_PLANES
     const check::OnDevice on(dev);
     if (!on.ok) return err = "no device", false;
     for (int ff : {768, 1024, 1280})
-        if (!ppexp_tiles<kIQ1_S>(s, ff) || !ppexp_tiles<kIQ2_XXS>(s, ff) ||
-            !ppexp_tiles<kIQ2_XS>(s, ff) || !ppexp_tiles<kIQ2_S>(s, ff))
+        if (!ppexp_tiles<kIQ1_S>(s, ff, split) || !ppexp_tiles<kIQ2_XXS>(s, ff, split) ||
+            !ppexp_tiles<kIQ2_XS>(s, ff, split) || !ppexp_tiles<kIQ2_S>(s, ff, split))
             return err = "native IQ tile mismatch or CUDA failure, FF=" + std::to_string(ff), false;
     return true;
 #else
