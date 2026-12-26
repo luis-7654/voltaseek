@@ -410,6 +410,7 @@ static void slot_rates() {
 
 static void trace_test() {
     using namespace ds4_trace;
+    REQUIRE(RoundTimes::check());
     REQUIRE(interval(nullptr) == 0 && interval("0") == 0 && interval("-1") == 0);
     REQUIRE(interval("64\n") == 64 && interval("12x") == 0 && interval("1000001") == 0);
     {   // No second half. Ignore unused marks, even after a split trace.

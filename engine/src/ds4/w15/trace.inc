@@ -1,3 +1,78 @@
+using RT = ds4_trace::RoundTimes;
+struct TraceRound {
+    RT::Edges main, rank[2];
+    RT::Times sum{};
+    unsigned first = 0;
+    int n = 0, every = 0, users = 0, samples = 0;
+    double start = 0, elapsed = 0;
+    bool active = false;
+    // The lane may lag after a GPU self-answer. Only consume completed tags.
+    struct Lane { double a, b; std::atomic<unsigned> ready{0}; } lane[kTags];
+    static RT::Edges*& current() {
+        static thread_local RT::Edges* v = nullptr;
+        return v;
+    }
+    struct Worker {
+        RT::Edges* old = current();
+        Worker(TraceRound& r, int di) {
+            if (r.active && di < 2) current() = &r.rank[di];
+        }
+        ~Worker() { current() = old; }
+    };
+    void begin(double t, unsigned issued, int count, int interval) {
+        if (count != users || every != interval) {
+            sum = {};
+            n = samples = 0;
+            elapsed = 0;
+        }
+        users = count;
+        every = interval;
+        start = t;
+        first = issued;
+        main.clear();
+        for (auto& v : rank) v.clear();
+        current() = &main;
+        active = true;
+    }
+    void end(double t, unsigned issued, bool ok) {
+        active = false;
+        current() = nullptr;
+        if (!ok) return;
+        for (auto& v : rank) main.insert(main.end(), v.begin(), v.end());
+        for (unsigned i = 0; i < std::min(issued-first, kTags); ++i) {
+            const unsigned seq = issued-i;
+            auto& e = lane[seq % kTags];
+            if (e.ready.load(std::memory_order_acquire) == seq && seq) RT::add(main, RT::Cpu, e.a, e.b);
+        }
+        const auto ms = RT::partition(main, start, t);
+        elapsed += t - start;
+        for (int k = 0; k < RT::Size; ++k) sum[k] += ms[k];
+        if (++n < every) return;
+        for (auto& x : sum) x /= n;
+        std::fprintf(stderr, "ds4: trace_round users=%d n=%d gpu_samples=%d round_ms=%.6f draft=%.6f engram_wait=%.6f "
+                     "verify0=%.6f verify1=%.6f verify_both=%.6f head_sync=%.6f cpu=%.6f lane_wait=%.6f "
+                     "ar_submit=%.6f ar_gpu=%.6f sampling=%.6f sampler_sync=%.6f tick=%.6f rollback=%.6f seed=%.6f rest=%.6f\n",
+                     users, n, samples, elapsed/n, sum[RT::Draft], sum[RT::Engram], sum[RT::Rank0], sum[RT::Rank1],
+                     sum[RT::Both], sum[RT::HeadSync], sum[RT::Cpu], sum[RT::LaneWait], sum[RT::ArSubmit],
+                     sum[RT::DeviceAr], sum[RT::Sample], sum[RT::SampleSync], sum[RT::Tick], sum[RT::Rollback],
+                     sum[RT::Seed], sum[RT::Rest]);
+        n = samples = 0;
+        elapsed = 0;
+        sum = {};
+    }
+} trace_round;
+struct TracePhase {
+    RT::Edges* v = TraceRound::current();
+    RT::Kind kind;
+    double start;
+    explicit TracePhase(RT::Kind k) : kind(k), start(v ? now_ms() : 0) {}
+    void stop() {
+        if (v) RT::add(*v, kind, start, now_ms());
+        v = nullptr;
+    }
+    ~TracePhase() { stop(); }
+};
+
 // Only the two complete TP ranks have a mark for every layer.
 bool trace_tp2() {
     if (!par || devs.size() != 2 || groups.size() != 1 || part_srv || part_link() || helper_n || rh_lead)
@@ -8,6 +83,11 @@ bool trace_tp2() {
 }
 
 bool w15_check_trace(w15::Id id, int value, std::string& why) {
+    if (id == w15::trace_round) {
+        if (RT::check()) return true;
+        why = "round partition failed";
+        return false;
+    }
     if (id != w15::trace_unsplit && id != w15::trace_skip_sync) return true;
     if (!trace_tp2()) {
         why = "requires two complete TP ranks";
@@ -40,4 +120,6 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
     why.clear();
     return true;
 }
-void w15_applied_trace(w15::Id id, int value) { (void) id, (void) value; }
+void w15_applied_trace(w15::Id id, int value) {
+    if (id == w15::trace_round) trace_round.every = 0;
+}

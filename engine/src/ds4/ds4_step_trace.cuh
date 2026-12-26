@@ -110,6 +110,8 @@ struct Rank {
 
 struct Trace {
     Rank rank[2];
+    RoundTimes::Edges* host = nullptr;
+    int* samples = nullptr;
     unsigned every = 0, step = 0;
     bool active = false;
     const char* mode = "eager";
@@ -141,6 +143,12 @@ struct Trace {
         if (!ok) {
             std::fprintf(stderr, "ds4: gpu_trace discarded (event order or CUDA error)\n");
             return;
+        }
+        if (host) {
+            ++*samples;
+            for (auto x : t[head].spans)
+                if (x.kind == Wait || x.kind == Tp)
+                    RoundTimes::add(*host, x.kind == Wait ? RoundTimes::LaneWait : RoundTimes::DeviceAr, x.start, x.end);
         }
         char buf[256];
         std::snprintf(buf, sizeof buf, "ds4: gpu_trace step=%u n=%u rows=%d+%d layers=%d mode=%s head_rank=%d "

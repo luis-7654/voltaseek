@@ -89,6 +89,54 @@ constexpr int sub_detail[SubWidth + 1] = {-1, -1, DetailQaKv, DetailQb, -1, -1, 
 using PartTimes = std::array<double, PartCount>;
 using DetailTimes = std::array<double, DetailCount>;
 
+// Sweep the host clocks together. The highest active category owns each
+// interval. Simultaneous rank submissions have a bucket of their own.
+struct RoundTimes {
+    enum Kind { Rest, Rank0, Rank1, Both, HeadSync, Sample, SampleSync, Draft, Cpu,
+                ArSubmit, Engram, Tick, Rollback, Seed, DeviceAr, LaneWait, Size };
+    struct Edge { double at; Kind kind; int delta; };
+    using Edges = std::vector<Edge>;
+    using Times = std::array<double, Size>;
+    static void add(Edges& v, Kind k, double a, double b) {
+        v.push_back({a,k,1});
+        v.push_back({b,k,-1});
+    }
+    static Times partition(Edges& v, double start, double end) {
+        std::sort(v.begin(), v.end(), [](const Edge& a, const Edge& b) { return a.at < b.at; });
+        Times ms{};
+        int active[Size] = {};
+        double last = start;
+        auto until = [&](double t) {
+            if (t <= last) return;
+            int k = Size-1;
+            while (k && !active[k]) --k;
+            if (k == Rank1 && active[Rank0]) k = Both;
+            ms[k] += t - last;
+            last = t;
+        };
+        for (auto e : v) {
+            if (e.at >= end) break;
+            until(e.at);
+            active[e.kind] += e.delta;
+        }
+        until(end);
+        return ms;
+    }
+    static bool check() {
+        Edges v;
+        add(v, Rank0, 0, 6);
+        add(v, Rank1, 2, 5);
+        add(v, Engram, 3, 5);
+        add(v, Engram, 4, 5);
+        add(v, Cpu, 5, 6);
+        add(v, SampleSync, 7, 10);
+        add(v, LaneWait, 8, 11);
+        auto ms = partition(v, 1, 9);
+        return ms[Rank0] == 1 && ms[Both] == 1 && ms[Engram] == 2 && ms[Cpu] == 1 &&
+               ms[Rest] == 1 && ms[SampleSync] == 1 && ms[LaneWait] == 1;
+    }
+};
+
 struct Timeline {
     Times full{}, sync{};
     PartTimes part_full{}, part_sync{};

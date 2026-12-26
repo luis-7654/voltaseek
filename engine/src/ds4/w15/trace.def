@@ -2,3 +2,4 @@
 // W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with trace_, 0 is off and the default
 W15(trace_unsplit, "TLLX_LIVE_trace_unsplit", 0, 1, "Include unsplit TP2 solo steps in gpu_trace")
 W15(trace_skip_sync, "TLLX_LIVE_trace_skip_sync", 0, 1, "Read gpu_trace after the existing solo sampler sync when verify skips its head wait")
+W15(trace_round, "TLLX_LIVE_trace_round", 0, 63, "Mean exclusive host times every N decode rounds, with device waits inside sampled head syncs")

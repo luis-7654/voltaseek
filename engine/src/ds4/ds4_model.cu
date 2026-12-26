@@ -2338,7 +2338,7 @@ struct Model::Impl {
     std::atomic<LaneTag> layer_of[kTags];
     unsigned reserve_lane(int il, int cut = 0, bool second = false, int regime = 0) {
         const unsigned seq = ++seq_issued;
-        const unsigned char flags = (unsigned char) ((second ? 1 : 0) | ((regime & 3) << 1));
+        const unsigned char flags = (unsigned char) ((second ? 1 : 0) | ((regime & 3) << 1) | (trace_round.active ? 8 : 0));
         layer_of[seq % kTags].store({(short) il, (signed char) cut, flags}, std::memory_order_release);
         return seq;
     }
@@ -17186,6 +17186,7 @@ struct Model::Impl {
     }
     // b's rows all in place (any thread; a group's members may ask at once: one finishes, the others wait for it)
     void eg_finish(EgBatch& b, bool account = true) {
+        TracePhase phase_trace(RT::Engram);
         if (b.post.load(std::memory_order_acquire) == 2) return;
         const int64_t t0 = now_ns();
         eg_io.wait(b);
@@ -19783,6 +19784,7 @@ struct Model::Impl {
         }
     }
     void cache_tick(int T) {
+        TracePhase phase_trace(RT::Tick);
         tick_begin();
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
@@ -24496,6 +24498,12 @@ struct Model::Impl {
 #endif
                     if (size != nullptr && (next & 3u) == 0 && !own) defer_skip_size = true;
                     const double stop = now_ms();
+                    if (tag.second & 8) {
+                        auto& stamp = trace_round.lane[next % kTags];
+                        stamp.a = tc;
+                        stamp.b = stop;
+                        stamp.ready.store(next, std::memory_order_release);
+                    }
                     st.cpu_ms += stop - tc;
                     if (sample) sample->report(l.il, nslots, (int) ents.size(), tc, stop);
                     st.cpu_experts += nslots;
@@ -25927,6 +25935,7 @@ struct Model::Impl {
     // (block - 1)] at positions pos .. through the blocks (each query attending to the ring and to the whole block),
     // the trunk's head, the markov bias token by token (greedy) and the confidence head.
     bool seed_drafter(int64_t p0, int n, int row0, std::string& err) {
+        TracePhase phase_trace(RT::Seed);
         if (g.n_mtp == 0 || n <= 0) return true;
         if (n > kWin * kPicks) {
             err = "seeding the drafter with " + std::to_string(n) + " rows";
@@ -25997,6 +26006,7 @@ struct Model::Impl {
     bool draft(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, float temperature, float top_p,
                int top_k, float min_p, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min,
                int min_n, const DraftTail& need_more = {}, bool full = false) {
+        TracePhase phase_trace(RT::Draft);
         if (part_link())
             return part_draft(y, out, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, conf_min,
                               cum_min, min_n);
@@ -26586,6 +26596,7 @@ struct Model::Impl {
     bool draft_multi(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                      std::vector<std::vector<float>>& conf, std::string& err, const FullDraft* full = nullptr,
                      const TripleHead* packed = nullptr) {
+        TracePhase phase_trace(RT::Draft);
         out.assign((size_t) std::max(0, n), {});
         conf.assign((size_t) std::max(0, n), {});
         if (!can_draft_multi(sv, n, full != nullptr)) {
@@ -27192,6 +27203,7 @@ struct Model::Impl {
         spec_win = false;
         if (!ok) return false;
         // Keep the sampler queued behind the head. No extra wait before sampling.
+        TracePhase sampling_trace(RT::Sample);
         auto report_deferred = [&] {
             if (deferred_trace)
                 gpu_trace.report(devs, g.nl, head_dev, T, wplan.lane_cut, deferred_trace, now_ms(), true);
@@ -27223,7 +27235,7 @@ struct Model::Impl {
             maya::kernels::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);   // (the T rows at once)
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
-            CK(cudaStreamSynchronize(hd.st));
+            { TracePhase sync_trace(RT::SampleSync); CK(cudaStreamSynchronize(hd.st)); }
             report_deferred();
             flush_cache_tick();
             m = maya::ds4::verified_prefix(h_idx, drafts.data(), n, fly_n, [&](int first, int end) {
@@ -27287,7 +27299,7 @@ struct Model::Impl {
             }
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) rows * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
-            CK(cudaStreamSynchronize(hd.st));
+            { TracePhase sync_trace(RT::SampleSync); CK(cudaStreamSynchronize(hd.st)); }
             report_deferred();
             flush_cache_tick();
             // Train only on original proposal distributions through the first
@@ -27307,6 +27319,7 @@ struct Model::Impl {
             tk[m] = next;
             lp_pick(hd.logits, m + 1, tk, p0 + 1);
         }
+        sampling_trace.stop();
         pp_mark(3);
         drafts_q = false;
         rollback(p0, T, m + 1);
@@ -27398,6 +27411,7 @@ struct Model::Impl {
     // a verified window keeps its first `keep` positions: the ring rows and the compressors' state of the rest undone
     // (the compressed KV and the index keys past them are written again when those positions come)
     void rollback(int64_t p0, int T, int keep) {
+        TracePhase phase_trace(RT::Rollback);
         if (keep >= T) return;
         // the ring rows: one launch a device for all its layers (a launch a layer and member was ~300 on 8-way tensor
         // parallel, a millisecond of the host's before the next draft)
@@ -32666,6 +32680,7 @@ struct Model::Impl {
             const double th = now_ms();
             CK(head_wait(d.st));   // (w9host: TLLX_LIVE_head_poll_us, else cudaStreamSynchronize)
             const double sync_end = now_ms();
+            if (trace_round.active) RT::add(trace_round.main, RT::HeadSync, th, sync_end);
             st.head_ms += sync_end - th;
             if (gpu_trace.active) gpu_trace.report(devs, g.nl, head_dev, T, wplan.lane_cut, th, sync_end);
             prof_collect(false);
@@ -33630,6 +33645,8 @@ struct Model::Impl {
                             return;   //  either, or the shape moved and the window recaps)
                         }
                         cudaSetDevice(devs[(size_t) di].id);
+                        TraceRound::Worker trace_worker(trace_round, di);
+                        TracePhase rank_trace(di ? RT::Rank1 : RT::Rank0);
                         if (gfill.mem[(size_t) di].jr.bad || !graphs_refill(m, gfill.mem[(size_t) di].jr))
                             okd[(size_t) di] = 0;
                     });
@@ -34067,6 +34084,8 @@ struct Model::Impl {
                !(lane_test_cut && lane_flag("DS4_LANE_GRAPH_HOT"));
     }
     bool lane_graph_member(GraphWin& w, bool hit, int di, int64_t p0, int T, std::string& err) {
+        TraceRound::Worker trace_worker(trace_round, di);
+        TracePhase rank_trace(di ? RT::Rank1 : RT::Rank0);
         Dev& d = devs[(size_t) di];
         const bool hton = ht_every != 0 && di < 2;   // (w9host: TLLX_LIVE_host_timing)
         double ht_a = hton ? now_ms() : 0;
@@ -34444,6 +34463,7 @@ struct Model::Impl {
             // collective generation even when allreduce_post falls back.
             const auto& ag = groups[0].ar;
             bool fused = false;
+            TracePhase reduce_trace(RT::ArSubmit);
             if ((wp.multi_finish || (wp.one_stream && graphs::t_mode == graphs::Mode::kEager)) && multi_moe_post &&
                 ag.ar2 > 0 && !window_peer(d, part.n * D)) {
                 HcPost hp;
@@ -34458,6 +34478,7 @@ struct Model::Impl {
             } else {
                 window_allreduce(d, out, part.n * D, mi, ag, stream);
             }
+            reduce_trace.stop();
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Reduced], stream);
             if (!fused)
                 hc_post(out, d.h2 + r * H * D, d.f_post + r * 8, d.f_comb + r * 64,
@@ -34555,6 +34576,8 @@ struct Model::Impl {
     }
 
     bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+        TraceRound::Worker trace_worker(trace_round, di);
+        TracePhase rank_trace(di ? RT::Rank1 : RT::Rank0);
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
@@ -35752,6 +35775,7 @@ struct Model::Impl {
         };
         if (!trace_post(ds4_trace::ArBegin)) return false;
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
+        TracePhase attn_ar_trace(RT::ArSubmit);
         if (nm > 1) {
             // (DS4_HIP_PEER_AR_DECODE: a window the peer pool takes goes there - its kernel sums alone, hc_post below)
             if (ar_post && !hs && (d.abl_r == nullptr || abl_on.empty()) && !window_peer(d, T * D)) {
@@ -35766,6 +35790,7 @@ struct Model::Impl {
             } else
                 window_allreduce(d, d.ao, T * D, mi, ag, s);
         }
+        attn_ar_trace.stop();
         if (!trace_post(ds4_trace::ArEnd)) return false;
         if (after_attention_ar) CK(cudaEventRecord(after_attention_ar, s));
         if (hs && !dry) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
@@ -36166,6 +36191,7 @@ struct Model::Impl {
                 return true;
             }
             if (!trace_post(ds4_trace::Posted)) return false;
+            TracePhase ffn_ar_trace(RT::ArSubmit);
             // (Wave 10B, Opus #6) fuse hc_post into FFN allreduce on the unsplit 6+0 path (same as split reduce()),
             // saving 40 extra hc_post launches + ~40 MB HBM2/round on Solo (100% bit-exact).
             bool fused_post = false;
@@ -36183,6 +36209,7 @@ struct Model::Impl {
             } else if (nm > 1) {
                 window_allreduce(d, d.moe_out, T * D, mi, ag, s);
             }
+            ffn_ar_trace.stop();
             if (!trace_post(ds4_trace::Reduced)) return false;
             if (nm > 1) prof_mark(d, 11);   // (DS4_PROF: the MoE's all-reduce)
             if (late) {   // (DS4_MOE_LATE_PART: every member, the answer's rows onto the group's sums)
@@ -36367,6 +36394,7 @@ struct Model::Impl {
 #include "ds4_rhelper.inc"
 
     int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
+        TracePhase phase_trace(RT::Sample);
         if (part_link()) return part_sample(temperature, top_p, top_k, min_p, seed, counter);
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
@@ -36425,6 +36453,7 @@ struct Model::Impl {
 
     bool prepare_verify_multi(int i, const std::vector<int>& drafts, float temp, float top_p, int top_k,
                               float min_p, uint64_t seed, uint64_t counter, std::string& err, const FullDraft* full) {
+        TracePhase phase_trace(RT::Sample);
         if (i < 0 || i >= (int) mruns.size() || !mruns[i].open) { err = "invalid paired verify run"; return false; }
         MRun& r = mruns[i];
         if (full ? !full->matches(r.seq, r.n, (int) drafts.size(), kWin, temp, top_p, top_k, min_p, seed, counter)
@@ -36481,7 +36510,7 @@ struct Model::Impl {
                                    cudaMemcpyDeviceToHost, hd.st));
             }
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, rows * sizeof(int), cudaMemcpyDeviceToHost, hd.st));
-            CK(cudaStreamSynchronize(hd.st));
+            { TracePhase sync_trace(RT::SampleSync); CK(cudaStreamSynchronize(hd.st)); }
             flush_cache_tick();
             std::copy_n(h_idx, rows, pair_picks);
             for (auto& run : mruns) run.prepared = true;
@@ -36945,6 +36974,7 @@ struct Model::Impl {
             const double ht_sync_start = host_timing ? now_ms() : 0;
             const bool skip_multi_sync = verify_nosync_live && spec && !gpu_trace.active && !prof_window && !host_timing;
             const cudaError_t se = skip_multi_sync ? cudaSuccess : head_wait(d.st);   // (Wave 9C #49: verify_multi syncs)
+            if (!skip_multi_sync && trace_round.active) RT::add(trace_round.main, RT::HeadSync, th, now_ms());
             if (host_timing) ht_sync += now_ms() - ht_sync_start;
             st.head_ms += now_ms() - th;
             if (gpu_trace.active && se == cudaSuccess)
@@ -37013,6 +37043,7 @@ struct Model::Impl {
     // seeded with the kept rows' taps.  drafts: run i's tokens after y (its rows - 1 of them)
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, bool alternate = false) {
+        TracePhase phase_trace(RT::Sample);
         if (i < 0 || i >= (int) mruns.size() || !mruns[(size_t) i].open) {
             err = "verify_multi: no verify window " + std::to_string(i);
             return false;
@@ -37055,7 +37086,7 @@ struct Model::Impl {
             const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &q.toks);
             maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
-            CK(cudaStreamSynchronize(hd.st));
+            { TracePhase sync_trace(RT::SampleSync); CK(cudaStreamSynchronize(hd.st)); }
             flush_cache_tick();
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             if (!alternate && fly_cfg().window > 0 && m < n)
@@ -37088,7 +37119,7 @@ struct Model::Impl {
                 maya::kernels::sample_verify(lg, offered, V, sp, d_specq + std::max(0, r.q_offset),
                                              d_ints + 32, d_ints + 16, hd.st, hr, h);
                 CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) offered * 4, cudaMemcpyDeviceToHost, hd.st));
-                CK(cudaStreamSynchronize(hd.st));
+                { TracePhase sync_trace(RT::SampleSync); CK(cudaStreamSynchronize(hd.st)); }
                 flush_cache_tick();
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
                 if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd, q.toks, r.p0);
@@ -37100,7 +37131,7 @@ struct Model::Impl {
                 const int* hr = pen_rows(r.p0 + 1 + n, 1, sp, h, &q.toks);
                 maya::kernels::sample_tokens(lg + (size_t) n * V, 1, V, hr, h, sp, hd.tok, hd.st);
                 CK(cudaMemcpyAsync(&next, hd.tok, 4, cudaMemcpyDeviceToHost, hd.st));
-                CK(cudaStreamSynchronize(hd.st));
+                { TracePhase sync_trace(RT::SampleSync); CK(cudaStreamSynchronize(hd.st)); }
                 flush_cache_tick();
             }
         }
@@ -37127,6 +37158,7 @@ struct Model::Impl {
             tk[m] = next;
             lp_pick(lg, m + 1, tk, r.p0 + 1, &q.toks);
         }
+        phase_trace.stop();
         rollback_run(i, m + 1);
         bool ok = true;
         if (g.n_mtp > 0) {
@@ -37246,6 +37278,7 @@ struct Model::Impl {
 
     // rollback() for a multi step's verify window (parked: its conversation's state in sqs): its first `keep` rows kept
     void rollback_run(int i, int keep) {
+        TracePhase phase_trace(RT::Rollback);
         const MRun& r = mruns[(size_t) i];
         SeqState& q = sqs[(size_t) r.seq];
         if (keep < r.n) {
@@ -37298,6 +37331,7 @@ struct Model::Impl {
         q.slot_held = false;
     }
     int sample_multi(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
+        TracePhase phase_trace(RT::Sample);
         if (row < 0 || row >= (int) mrows.size() || row >= n_logits) return -1;
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
@@ -38249,6 +38283,18 @@ void Model::lane_bench_mode(int min_rows, bool eager) {
     p_->lane_pipe = min_rows > 0 ? 1 : 0;
 }
 
+void Model::trace_begin(double t, int users, int every) {
+    auto& p = *p_;
+    p.trace_round.begin(t, p.seq_issued, users, every);
+    p.gpu_trace.host = &p.trace_round.main;
+    p.gpu_trace.samples = &p.trace_round.samples;
+}
+void Model::trace_end(bool ok) {
+    auto& p = *p_;
+    p.gpu_trace.host = nullptr;
+    p.gpu_trace.samples = nullptr;
+    p.trace_round.end(now_ms(), p.seq_issued, ok);
+}
 const Stats& Model::stats() const { return p_->st; }
 std::string Model::describe() const { return p_->describe(); }
 std::vector<std::string> Model::info_lines() const { return p_->info_lines(); }

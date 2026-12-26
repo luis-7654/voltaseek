@@ -31,6 +31,7 @@
 #include "ds4_lane_bench.hpp"
 #include "ds4_multi_graphs.hpp"
 #include "ds4_step_trace.hpp"
+#include "ds4_w15.hpp"
 #include "ds4_adaptive.hpp"
 #include "ds4_fair.hpp"
 #include "ds4_full_suffix.hpp"
@@ -719,6 +720,17 @@ struct SoloStats {
 // confidence holds (at most `room` - 1 of them) - or the lookup's (lk, above) - verified together; else a plain step.
 // `out` gets the tokens that follow tok (the accepted drafts, then the trunk's next), the last of them the next round's
 // tok.  dc (DS4_DRAFT_COST, above): how many of the drafts by their cost
+struct RoundTrace {
+    maya::ds4::Model& model;
+    bool on, ok = false;
+    RoundTrace(maya::ds4::Model& m, double start, int users) : model(m) {
+        const int every = maya::ds4::w15::get(maya::ds4::w15::trace_round);
+        on = every != 0;
+        if (on) model.trace_begin(start, users, every);
+    }
+    ~RoundTrace() { if (on) model.trace_end(ok); }
+};
+
 bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
            int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr,
@@ -728,6 +740,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     out.clear();
     offered = accepted = 0;
     const double t0 = now_ms();
+    RoundTrace trace(m, t0, 1);
     int made_count = -1;
     bool routed = false;
     double draft_ms = 0.0;
@@ -736,6 +749,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         bool head = false, chain = false;
     } prune;
     const auto done = [&](int ds_off = 0, int ds_acc = 0) {
+        trace.ok = true;
         if (feedback) feedback->observe(ds_off, ds_acc);
         if (stats) {
             stats->round_ms += now_ms() - t0;
@@ -3800,6 +3814,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const auto full_group = [&](Act* const* group, int n) -> bool {
             using maya::ds4::FullDraft;
             const auto timer = step_clock();
+            RoundTrace trace(m, timer.start, n);
             const int block = m.draft_block();
             FullDraft run[8], active[8];
             int slots[8], lengths[8], ys[8];
@@ -3935,6 +3950,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 stats.sampled += d.sampled();
                 stats.compact += d.no_bonus();
             }
+            trace.ok = true;
             timer.finish(group, n, m.stats());
             // The whole round (draws, trunk, verification) at the layout it ran with.
             if (conf_verify) {
@@ -4163,6 +4179,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const int nn = (int) need.size(), share = m.verify_max() / nn;
                 const auto timer = multi_stats ? step_clock() : StepClock{};
                 const double t_step = now_ms();   // (DS4_DRAFT_COST: the step's time, its drafting included)
+                RoundTrace trace(m, t_step, nn);
                 const auto cancel_all = [&] {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err;
@@ -4504,6 +4521,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             next_tok(a);
                         }
                 }
+                trace.ok = stepped;
                 if (multi_stats && stepped) timer.finish(need.data(), nn, m.stats());
                 if (sp != nullptr && stepped) {   // (DS4_DRAFT_COST: the step's time by its rows in all)
                     int rows_all = 0;
