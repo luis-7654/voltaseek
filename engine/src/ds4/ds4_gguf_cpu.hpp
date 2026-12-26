@@ -3,7 +3,7 @@
 // call (mx_rows: int8 dots, the CPU's best vector tier at run time; a scalar loop otherwise).
 #pragma once
 
-#include "maya/kernels/cpu/iq_few.hpp"
+#include "../../include/maya/kernels/cpu/iq_few.hpp"   // (some tests take this header without include/)
 #include <cstddef>
 #include <cstdint>
 #include <string>

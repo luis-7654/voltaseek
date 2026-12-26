@@ -679,7 +679,6 @@ endif()
 # with "A single input file is required for a non-link phase" - it parses them as inputs rather than host
 # flags.  Host flags for CUDA must go through -Xcompiler, which is what COMPILE_LANGUAGE:CUDA does below.
 add_library(maya_warnings INTERFACE)
-target_include_directories(maya_warnings INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)   # (src/ds4 headers include maya/...)
 target_compile_options(maya_warnings INTERFACE
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
