@@ -185,6 +185,10 @@ struct Stats {
     int64_t ahead_picks = 0, ahead_hit_k = 0, ahead_hit = 0, ahead_hit2 = 0;
     int64_t ahead_cold = 0, ahead_cold_hit = 0, ahead_pf = 0;
     int64_t ahead_rank_n[16] = {}, ahead_rank_hit[16] = {};   // the next-layer guesses by rank, and how many were picked
+    double prefetch_wait_since(const Stats& before) const {
+        const auto n = trace_windows - before.trace_windows;
+        return n > 0 ? (eg_pf_wait_ms - before.eg_pf_wait_ms) / n : 0;
+    }
     int64_t rounds_since(const Stats& before, bool physical) const {
         return physical ? trace_windows - before.trace_windows : drafts_rounds - before.drafts_rounds;
     }

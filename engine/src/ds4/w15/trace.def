@@ -4,3 +4,4 @@ W15(trace_unsplit, "TLLX_LIVE_trace_unsplit", 0, 1, "Include unsplit TP2 solo st
 W15(trace_skip_sync, "TLLX_LIVE_trace_skip_sync", 0, 1, "Read gpu_trace after the existing solo sampler sync when verify skips its head wait")
 W15(trace_round, "TLLX_LIVE_trace_round", 0, 63, "Mean exclusive host times every N decode rounds, with device waits inside sampled head syncs")
 W15(trace_denom, "TLLX_LIVE_trace_denom", 0, 1, "Use completed trunk windows for STAT and anatomy, including undrafted rounds")
+W15(trace_eg, "TLLX_LIVE_trace_eg", 0, 1, "Report the Engram prefetch wait delta per physical decode window")

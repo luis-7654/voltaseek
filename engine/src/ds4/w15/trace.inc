@@ -84,6 +84,15 @@ bool trace_tp2() {
 
 bool trace_count_windows = false;
 bool w15_check_trace(w15::Id id, int value, std::string& why) {
+    if (id == w15::trace_eg) {
+        Stats a, b;
+        a.eg_pf_wait_ms = 9;
+        b.eg_pf_wait_ms = 10;
+        b.trace_windows = 4;
+        if (b.prefetch_wait_since(a) == 0.25 && a.prefetch_wait_since(a) == 0) return true;
+        why = "Engram prefetch delta";
+        return false;
+    }
     if (id == w15::trace_denom) {
         Stats a, b;
         b.trace_windows = 2;
@@ -132,5 +141,6 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
 }
 void w15_applied_trace(w15::Id id, int value) {
     if (id == w15::trace_round) trace_round.every = 0;
-    if (id == w15::trace_denom) trace_count_windows = value != 0;
+    if (id == w15::trace_denom || id == w15::trace_eg)
+        trace_count_windows = w15::get(w15::trace_denom) || w15::get(w15::trace_eg);
 }

@@ -2127,6 +2127,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                           slot_disk, (unsigned long long) slot_ram_bytes(), (unsigned long long) slot_ram_budget);
             out += b;
         }
+        if (maya::ds4::w15::get(maya::ds4::w15::trace_eg)) {
+            std::snprintf(b, sizeof b, " eg_pf_wait_ms=%.6f eg_pf_windows=%lld",
+                          s.prefetch_wait_since(s_dec), (long long) s.rounds_since(s_dec, true));
+            out += b;
+        }
         if (s.eg_pf_rows > 0) {
             std::snprintf(b, sizeof b,
                           " eg_prefetch_rows=%lld eg_prefetch_hits=%lld eg_prefetch_reads=%lld "
@@ -3413,6 +3418,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             {   // the decode's anatomy by the host's own timers (always kept, no events): what the windows waited for -
                 // the CPU lane's experts, the routing sync, the drafter, the verify windows - per round, over the
                 // request's decode (the engine's: another conversation decoding beside it counts too)
+                if (maya::ds4::w15::get(maya::ds4::w15::trace_eg))
+                    std::fprintf(stderr, "ds4: trace_eg rid=%lld windows=%lld eg_pf_wait_ms=%.6f\n",
+                                 a.r.rid, (long long) se.rounds_since(a.sd, true), se.prefetch_wait_since(a.sd));
                 const bool physical = maya::ds4::w15::get(maya::ds4::w15::trace_denom);
                 const double rounds = std::max(1.0, (double) se.rounds_since(a.sd, physical));
                 if (se.lane_pipe_solo != a.sd.lane_pipe_solo || se.lane_pipe_pairs != a.sd.lane_pipe_pairs)
