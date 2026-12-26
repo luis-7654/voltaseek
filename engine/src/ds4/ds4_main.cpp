@@ -2609,6 +2609,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         m.set_cancel(stop_now);
         std::string err;
         bool ok = true, stopped = false;
+        const bool group_cuts = !last_window && w15::get(w15::ttft_cuts);
         while (ok && P.done < total) {
             if (stop_now()) {
                 // (the state is whole at the boundary P.done: the snapshot for the kept restore point, if it moves)
@@ -2663,6 +2664,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             size_t took = n;   // (fewer: a yield - the model ended the run early, the rest a later piece's)
             const double f0 = P.tail_at >= 0 ? now_ms() : 0.0;   // (TailCost: the run's wall time)
             const bool defer = fin && !last_window && w15::get(w15::ttft_settle);
+            const bool cut = group_cuts && !fin && P.next_cut < P.cuts.size() &&
+                maya::ds4::shared_run_continues(P.cuts[P.next_cut].shared, upto - P.done, n, piece - (P.done - start));
+            if (cut) m.serve_cut(true);
             if (defer) m.serve_final(true);
             if (!inner.empty()) {
                 ok = m.feed_marks(r.ids.data() + P.done, (int) n, fin ? 1 : 0, fin ? 1 : -1, inner, err);
@@ -2684,6 +2688,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                          : m.feed(r.ids.data() + P.done, (int) n, 0, err, (int) (upto - P.done - n));
                 if (ok) took = (size_t) m.fed();
             }
+            if (cut) m.serve_cut(false);
             if (defer) {
                 m.serve_final(false);
                 if (!ok || took != n) m.finish_settle();
@@ -2723,6 +2728,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             if (took < n) break;
         }
+        if (group_cuts) m.finish_cuts(ok && !stopped && P.done == total && w15::get(w15::ttft_settle));
         m.set_cancel(nullptr);
         m.set_prompt_reused(false);
         m.set_progress(nullptr);

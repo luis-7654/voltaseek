@@ -334,6 +334,8 @@ public:
     /// Called from feed() while a run of chunks goes through the layers, with the tokens done so far.
     void set_prompt_reused(bool reused);
     // Serve only, for the last chunk. Drain on publication, cancellation or failure, before another feed.
+    void serve_cut(bool on);
+    void finish_cuts(bool defer);
     void serve_final(bool on);
     bool settle_pending() const;
     void finish_settle();

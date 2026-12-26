@@ -5,6 +5,12 @@
 
 namespace maya::ds4 {
 
+// Only group cuts within one uninterrupted piece. A different
+// conversation may own the very next piece.
+inline bool shared_run_continues(bool shared, size_t to_cut, size_t taken, size_t room) {
+    return shared && taken == to_cut && taken < room;
+}
+
 // Only choose within the active read turn. A new short prompt cannot
 // jump a reader that has already given way three times.
 struct ReadChoice {

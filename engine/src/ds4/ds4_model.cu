@@ -20527,6 +20527,7 @@ struct Model::Impl {
         }
     }
     bool serve_final = false, settle_pending = false;
+    bool serve_cut = false, cut_pending = false;
     void cache_settle() {
         const double t0 = now_ms();
         const int64_t s0 = st.swaps;
@@ -32301,7 +32302,13 @@ struct Model::Impl {
         // (a part with more to come: the next part reads on, and the last one seeds the drafter - its last chunk's
         //  taps, as one call's; a part before the skip's cut never reaches the layers they are taken at - and settles
         //  the cache once, after the whole prompt)
-        if (run_end) {
+        const bool more_cuts = run_end && serve_cut && !part_run && !warm_reads() &&
+                               took == n && !yielded && pm.last < 0;
+        if (more_cuts) {
+            cut_pending |= settle;
+            std::fprintf(stderr, "ds4: ttft_cuts rows=%d settle=%d keep_seed=%d\n", took, int(settle), int(g.n_mtp > 0));
+        } else if (run_end) {
+            cut_pending = false;
             // The final head is ready. Leave timing-trained path selection,
             // remote parts and file warming in their original order.
             if (settle && serve_final && logits_rows == 1 && took == n && !yielded &&
@@ -32317,7 +32324,10 @@ struct Model::Impl {
         const bool kv_only = fp.skip >= 0 && cut_kl >= k1;
         const int nr = std::min(T_last, tap_cap);
         const double trc_warm = now_ms();
-        if (run_end && took == n && !kv_only && !part_run && !seed_drafter(pos - nr, nr, 0, err)) return false;
+        // A shared start is saved immediately, including live DSpark rings.
+        // A short continuation after restore cannot reconstruct those rows.
+        if (run_end && (!more_cuts || g.n_mtp > 0) && took == n && !kv_only && !part_run &&
+            !seed_drafter(pos - nr, nr, 0, err)) return false;
         const double trc_seed = now_ms();
         // feed_marks' restore points the run went past (a yield's: those before where it stopped), in order, as mark()
         // keeps them; then feed_mark's checkpoint `snap_slot` - each from what the layers kept of it
@@ -37768,6 +37778,14 @@ bool Model::feed_part_(const FeedPlan& plan, const int* tokens, int k0, int k1, 
 int Model::prompt_chunk() const { return p_->chunk; }
 int Model::pipeline_stages() const { return std::max(1, (int) p_->groups.size()); }
 int Model::reserve_short_mib() const { return p_->reserve_short_mib; }
+void Model::serve_cut(bool on) { p_->serve_cut = on; }
+void Model::finish_cuts(bool defer) {
+    // A window tail, Stop or yield has no final chunk to do the settle.
+    if (!p_->cut_pending) return;
+    p_->cut_pending = false;
+    if (defer) p_->settle_pending = true;
+    else p_->cache_settle();
+}
 void Model::serve_final(bool on) { p_->serve_final = on; }
 bool Model::settle_pending() const { return p_->settle_pending; }
 void Model::finish_settle() {

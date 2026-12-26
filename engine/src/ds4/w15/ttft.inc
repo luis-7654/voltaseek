@@ -1,6 +1,13 @@
 // Wave 15, the time to the first token: members of Model::Impl (included in its body, ds4_model.cu).
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_ttft(w15::Id id, int value, std::string& why) {
+    if (id == w15::ttft_cuts) {
+        if (!shared_run_continues(true, 125, 125, 260) || shared_run_continues(true, 125, 125, 125) ||
+            shared_run_continues(false, 125, 125, 260) || shared_run_continues(true, 125, 124, 260)) {
+            why = "shared run crossed a read piece or a partial cut";
+            return false;
+        }
+    }
     if (id == w15::ttft_share) {
         ShareClock clock;
         clock.begin(value, .5, true);
