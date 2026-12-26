@@ -2,3 +2,4 @@
 // W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with verify_, 0 is off and the default
 W15(verify_conf, "TLLX_LIVE_verify_conf", 0, 1, "CHANGES THE ANSWERS with FLy: price confidence prefixes from recent round costs, including solo")
 W15(verify_suffix, "TLLX_LIVE_verify_suffix", 0, 1, "CHANGES THE ANSWERS with FLy: spend spare multi-user rows on strictly verified per-slot continuations")
+W15(verify_adapt, "TLLX_LIVE_verify_adapt", 0, 1, "CHANGES THE ANSWERS with FLy: cap each request's prefix by observed acceptance, with periodic probes")

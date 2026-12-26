@@ -29,6 +29,7 @@ static void check_tokens(const FullDraft& run) {
 }
 
 static void check_solo() {
+    assert(VerifyHistory::check_prefix());
     SoloVerify hard, easy;
     for (int i = 0; i < 80; ++i) {
         const int n = hard.choose(5, false);

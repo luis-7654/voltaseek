@@ -736,7 +736,8 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
            int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr,
            SoloStats::Phase* stats = nullptr, ds4_adaptive::Horizon* feedback = nullptr, bool full = false,
            maya::ds4::QcalUse qcal = {}, maya::ds4::SoloVerify* solo_verify = nullptr,
-           maya::ds4::SoloCopy* copy = nullptr, int spare = -1, bool allow_suffix = true, bool thinking = false) {
+           maya::ds4::SoloCopy* copy = nullptr, int spare = -1, bool allow_suffix = true, bool thinking = false,
+           maya::ds4::VerifyHistory* history = nullptr) {
     out.clear();
     offered = accepted = 0;
     const double t0 = now_ms();
@@ -779,7 +780,9 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         // its full block. Short request tails cannot train this policy.
         const bool adaptive = solo_verify && m.draft_limit() == 5 && m.draft_block() == 5 &&
                               room >= 6 && m.verify_max() >= 6 && m.max_context() - m.pos() >= 6;
-        const int cap = adaptive ? solo_verify->choose(5, temperature <= 0) : m.verify_max() - 1;
+        int cap = adaptive ? solo_verify->choose(5, temperature <= 0) : m.verify_max() - 1;
+        const bool personal = history && w15::get(w15::verify_adapt) && m.draft_limit() == 5 && room >= 6;
+        if (personal) cap = std::min(cap, history->prefix(1));
         std::vector<int> drafts;
         std::vector<float> conf;
         const double td = now_ms();
@@ -794,7 +797,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         draft_ms = now_ms() - td;
         made_count = (int) drafts.size();
         offered = std::min({made_count, room - 1, cap});
-        const bool cut = w15::get(w15::verify_conf) && made_count == 5 && conf.size() == 5 && offered == 5;
+        const bool cut = w15::get(w15::verify_conf) && made_count == 5 && conf.size() == 5 && room >= 6;
         if (cut) offered = live_verify[1].choose(1, thinking, conf.data(), offered);
         if (offered > 0) {
             drafts.resize(offered);
@@ -835,6 +838,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
                     qcal.cal->print(qcal.apply ? "solo_apply" : "solo_measure");
             }
             const int ds_acc = alternate.empty() ? std::min(accepted, ds_keep) : primary;
+            if (personal && made_count == 5) history->observe(ds_keep, ds_acc);
             if (cut) {
                 live_verify[1].confidence.observe(thinking, conf.data(), ds_keep, ds_acc);
                 if (alternate.empty()) verify_time(1, offered + 1, accepted + 1, now_ms() - t0);
@@ -2844,6 +2848,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const double trial_min = trial ? qcal_minimum() : 64;
         const bool solo_adapt = full && m.can_extend_full() && enabled("DS4_SOLO_VERIFY");
         maya::ds4::SoloVerify verify_phase[2];
+        maya::ds4::VerifyHistory history[2];
         if (dma_trace_on) m.dma_trace_reset();   // DS4_DSTEST_DMA_TRACE: the turn's counters start here
         if (dc != nullptr) {
             dc->sync(m.live_tune_gen());
@@ -2958,7 +2963,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                            off, acc, err, r.cum, r.lookup == 0 || (full && (!full_suffix || in_think)) ? nullptr : lk,
                            full ? nullptr : dc,
                            solo.phase(in_think), full ? nullptr : feedback.get(in_think), full, qcal,
-                           solo_adapt ? &verify_phase[in_think] : nullptr, solo_copy ? &copy : nullptr, -1, true, in_think)) {
+                           solo_adapt ? &verify_phase[in_think] : nullptr, solo_copy ? &copy : nullptr, -1, true,
+                           in_think, &history[in_think])) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err + " - after " + std::to_string(produced) + " tokens, at position " +
                                 std::to_string(m.pos()) + " of a " + std::to_string(m.max_context()) +
@@ -3117,7 +3123,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             maya::ds4::Stats sd;
             SoloStats solo;
             StepStats steps[9];   // --parallel 1..8
-            maya::ds4::VerifyHistory verification[2];
+            maya::ds4::VerifyHistory verification[2], personal[2];
             maya::ds4::SoloVerify solo_verify[2];
             maya::ds4::SoloCopy copy;
             DraftFeedback feedback;
@@ -3865,6 +3871,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 } else
                     maya::ds4::plan_verify(run, history, n, block, m.verify_max(), turn);
             }
+            const bool personal = w15::get(w15::verify_adapt) && block == 5 && (n == 2 || n == 3);
+            if (personal) {
+                for (int i = 0; i < n; ++i) {
+                    Act& a = *group[i];
+                    run[i].count = std::min(run[i].count, a.personal[a.in_think].prefix(n));
+                }
+                if (!maya::ds4::draft_layout(run, n, block, m.verify_max(), turn)) {
+                    err = "per-request prefixes exceed verification window";
+                    return false;
+                }
+            }
             maya::ds4::VerifySplit split = maya::ds4::verify_split(run, n, balance);
             // Only trim the head for a planned triple, never for a tail
             // or when a request skipped drafting. Keep all q offsets.
@@ -3883,8 +3900,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         return false;
                     }
                     thinks[i] = group[i]->in_think;
-                    run[i].count = live_conf_cut ? live_verify[n].choose(n, thinks[i], sure[i].data(), block, verify_need)
-                                                 : conf_book.choose(n, thinks[i], sure[i].data(), block, verify_need);
+                    run[i].count = live_conf_cut ? live_verify[n].choose(n, thinks[i], sure[i].data(), run[i].count, verify_need)
+                                                 : conf_book.choose(n, thinks[i], sure[i].data(), run[i].count, verify_need);
                 }
                 if (!maya::ds4::draft_layout(run, n, block, m.verify_max(), turn)) {
                     err = "full DSpark group exceeds verification window";
@@ -3965,6 +3982,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     a.lkt.ext_accepted += kept - hits;
                     a.lkt.ext_reached += kept >= ds;
                 }
+                if (personal && rooms[i] >= 6) a.personal[a.in_think].observe(ds, hits);
                 if (adapt_verify) a.verification[a.in_think].observe(ds, hits);
                 if (by_conf && live_conf_cut) live_verify[n].confidence.observe(thinks[i], sure[i].data(), ds, hits);
                 if (by_conf && conf_verify) conf_book.observe(thinks[i], sure[i].data(), ds, hits);
@@ -4172,7 +4190,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                             a.r.cum, L, full ? nullptr : dc, a.solo.phase(a.in_think),
                                             full ? nullptr : a.feedback.get(a.in_think), full, qcal,
                                             solo_adapt && acts.size() == 1 ? &a.solo_verify[a.in_think] : nullptr,
-                                            solo_copy ? &a.copy : nullptr, spare, full_suffix, a.in_think);
+                                            solo_copy ? &a.copy : nullptr, spare, full_suffix, a.in_think,
+                                            &a.personal[a.in_think]);
                 if (mode && !qcal_mode) m.set_qcal(false);
                 if (L != nullptr) {
                     a.lkt += L->tally() - lkt0;

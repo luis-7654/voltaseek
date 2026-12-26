@@ -110,6 +110,26 @@ struct VerifyHistory {
     }
 
     bool probe() const { return rounds < 8 || rounds % 16 == 0 || saturated >= 3; }
+    // A row earns its place when the prefix reaches it often enough to pay
+    // for ~3.7 ms at the group's typical throughput. Keep two for feedback.
+    int prefix(int users) const {
+        if (probe()) return width;
+        const double need = users == 1 ? .33 : users == 2 ? .35 : .42;
+        int n = 2;
+        while (n < width && reach[n] >= need) ++n;
+        return n;
+    }
+    static bool check_prefix() {
+        VerifyHistory hard, easy;
+        for (int i = 0; i < 31; ++i) {
+            hard.observe(hard.prefix(2), 1);
+            easy.observe(5, 5);
+        }
+        if (hard.prefix(2) != 2 || easy.prefix(3) != width) return false;
+        const float unseen = hard.reach[4];
+        hard.observe(2, 2);
+        return hard.prefix(1) == width && hard.reach[4] == unseen;
+    }
     double expected(int rows) const {
         double result = 1;   // first rejection, or the bonus token
         float p = 1;

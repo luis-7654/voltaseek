@@ -2,6 +2,10 @@
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_verify(w15::Id id, int value, std::string& why) {
     (void) value;
+    if (id == w15::verify_adapt && !VerifyHistory::check_prefix()) {
+        why = "per-request prefix, probe or censored acceptance mismatch";
+        return false;
+    }
     if (id == w15::verify_suffix && !check_group_suffix()) {
         why = "group continuation differs from solo lookup";
         return false;
