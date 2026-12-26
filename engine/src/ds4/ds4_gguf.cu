@@ -2455,7 +2455,8 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     m.hq = sc->hq;
     m.hd = sc->hd;
     const bool mx = mx_role(a.lay, false);
-    (mx ? q8_quant : iq_act_quant)(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
+    if (mx) q8_quant(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
+    else iq_act_quant(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
     if (!mx) {   // a low-bit down: ds4_iq's, then the same combine
         iq::Args ia;
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_down", false)) return;

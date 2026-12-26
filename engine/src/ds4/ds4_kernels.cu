@@ -7593,7 +7593,7 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
     const int r = tiers_on() ? ratio : 0;
     const int rem = ratio > 1 && p0 >= 0 ? (p0 % ratio) : 0;
     const int ng = ratio > 1 && p0 >= 0 && T > 0 ? (rem + T) / ratio : 0;
-    if (ng >= 2 && T >= ratio && graphs::t_mode == graphs::Mode::kEager) {
+    if (ng >= 2 && T >= ratio && d <= 1024 && graphs::t_mode == graphs::Mode::kEager) {
         const auto go_par = [&](auto kern) {
             pdl_launch(kern, (unsigned) ng, 512, 0, s, kv, score, kv_state, score_state, ratio, rem, d, w, eps, latent);
         };
@@ -8072,69 +8072,41 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
         wm::fill_fragment(acc, 0.0f);
         if constexpr (!kSinglePass) wm::fill_fragment(accl, 0.0f);
         if (WS) __syncthreads();   // (every warp's Q row written before any warp reads Q)
-        if constexpr (kSinglePass) {
-            // (Wave 11A, Opus R7 #2) 2-stage register prefetch (st + 2) hides global KV latency at 1 blk/SM (bit-exact).
-            Raw rw[2];
-            if (steps > 0) fetch(tid >> 1, (tid & 1) * 16, 16, rw[0]);
-            if (steps > 1) fetch((1 / P1) * kV7Rows1 + (tid >> 1), (1 % P1) * 32 + (tid & 1) * 16, 16, rw[1]);
-            for (int st = 0; st < steps; ++st) {
-                const int r0 = st / P1 * kV7Rows1, kc = st % P1 * 32;
-                if (WS) __syncwarp();
-                else __syncthreads();
-                put(rw[st & 1], 16, Ks + (tid >> 1) * kV7LdK + (tid & 1) * 16);
-                if (WS) __syncwarp();
-                else __syncthreads();
-                if (st + 2 < steps)
-                    fetch((st + 2) / P1 * kV7Rows1 + (tid >> 1), (st + 2) % P1 * 32 + (tid & 1) * 16, 16, rw[st & 1]);
-                if (r0 + warp * 16 < total) {
+        Raw rw;
+        if (steps > 0) fetch(tid >> 1, (tid & 1) * 16, 16, rw);
+        for (int st = 0; st < steps; ++st) {
+            const int r0 = st / P1 * kV7Rows1, kc = st % P1 * 32;
+            if (WS) __syncwarp();
+            else __syncthreads();   // (the step before's MMAs done with Ks)
+            put(rw, 16, Ks + (tid >> 1) * kV7LdK + (tid & 1) * 16);
+            if (WS) __syncwarp();
+            else __syncthreads();
+            if (st + 1 < steps) fetch((st + 1) / P1 * kV7Rows1 + (tid >> 1), (st + 1) % P1 * 32 + (tid & 1) * 16, 16, rw);
+            if (r0 + warp * 16 < total) {
 #pragma unroll
-                    for (int kk = 0; kk < 32; kk += 16) {
-                        wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
-                        wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
-                        wm::load_matrix_sync(ah, Qh + kc + kk, kV7LdQ);
-                        wm::load_matrix_sync(b, Ks + warp * 16 * kV7LdK + kk, kV7LdK);
-                        wm::mma_sync(acc, ah, b, acc);
-                    }
-                }
-                if (kc == d - 32) {
-                    if (r0 + warp * 16 < total)
-                        wm::store_matrix_sync(S + r0 + warp * 16, acc, kV7LdS, wm::mem_row_major);
-                    wm::fill_fragment(acc, 0.0f);
-                }
-            }
-        } else {
-            Raw rw;
-            if (steps > 0) fetch(tid >> 1, (tid & 1) * 16, 16, rw);
-            for (int st = 0; st < steps; ++st) {
-                const int r0 = st / P1 * kV7Rows1, kc = st % P1 * 32;
-                if (WS) __syncwarp();
-                else __syncthreads();   // (the step before's MMAs done with Ks)
-                put(rw, 16, Ks + (tid >> 1) * kV7LdK + (tid & 1) * 16);
-                if (WS) __syncwarp();
-                else __syncthreads();
-                if (st + 1 < steps) fetch((st + 1) / P1 * kV7Rows1 + (tid >> 1), (st + 1) % P1 * 32 + (tid & 1) * 16, 16, rw);
-                if (r0 + warp * 16 < total) {
-#pragma unroll
-                    for (int kk = 0; kk < 32; kk += 16) {
-                        wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
-                        wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
-                        wm::load_matrix_sync(ah, Qh + kc + kk, kV7LdQ);
-                        wm::load_matrix_sync(b, Ks + warp * 16 * kV7LdK + kk, kV7LdK);
-                        wm::mma_sync(acc, ah, b, acc);
+                for (int kk = 0; kk < 32; kk += 16) {
+                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
+                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
+                    wm::load_matrix_sync(ah, Qh + kc + kk, kV7LdQ);
+                    wm::load_matrix_sync(b, Ks + warp * 16 * kV7LdK + kk, kV7LdK);
+                    wm::mma_sync(acc, ah, b, acc);
+                    if constexpr (!kSinglePass) {
                         wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> al;
                         wm::load_matrix_sync(al, Ql + kc + kk, kV7LdQ);
                         wm::mma_sync(accl, al, b, accl);
                     }
                 }
-                if (kc == d - 32) {
-                    if (r0 + warp * 16 < total) {
+            }
+            if (kc == d - 32) {
+                if (r0 + warp * 16 < total) {
+                    if constexpr (!kSinglePass) {
 #pragma unroll
                         for (int i = 0; i < acc.num_elements; ++i) acc.x[i] += accl.x[i];
-                        wm::store_matrix_sync(S + r0 + warp * 16, acc, kV7LdS, wm::mem_row_major);
                     }
-                    wm::fill_fragment(acc, 0.0f);
-                    wm::fill_fragment(accl, 0.0f);
+                    wm::store_matrix_sync(S + r0 + warp * 16, acc, kV7LdS, wm::mem_row_major);
                 }
+                wm::fill_fragment(acc, 0.0f);
+                if constexpr (!kSinglePass) wm::fill_fragment(accl, 0.0f);
             }
         }
     }
@@ -8181,51 +8153,26 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
     }
     {
         const int r = tid >> 4, v0 = (tid & 15) * 32;
-        if constexpr (kSinglePass) {
-            // (Wave 11A, Opus R7 #2) 2-stage register prefetch in Phase 3 for single-pass FP16 (bit-exact).
-            Raw rv[2];
-            if (total > 0) fetch(r, v0, 32, rv[0]);
-            if (kV7RowsV < total) fetch(kV7RowsV + r, v0, 32, rv[1]);
-            for (int r0 = 0, idx = 0; r0 < total; r0 += kV7RowsV, idx ^= 1) {
-                __syncthreads();
-                put(rv[idx], 32, Vs + r * kV7LdQ + v0);
-                __syncthreads();
-                if (r0 + 2 * kV7RowsV < total) fetch(r0 + 2 * kV7RowsV + r, v0, 32, rv[idx]);
+        Raw rv;
+        if (total > 0) fetch(r, v0, 32, rv);
+        for (int r0 = 0; r0 < total; r0 += kV7RowsV) {
+            __syncthreads();   // (the V rows' room free: the last round's MMAs / phase 2's writes done)
+            put(rv, 32, Vs + r * kV7LdQ + v0);
+            __syncthreads();
+            if (r0 + kV7RowsV < total) fetch(r0 + kV7RowsV + r, v0, 32, rv);
 #pragma unroll
-                for (int rt = 0; rt < kV7RowsV; rt += 16) {
-                    if (r0 + rt >= total) break;
-                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
-                    wm::load_matrix_sync(ah, Ph + r0 + rt, kV7LdS);
+            for (int rt = 0; rt < kV7RowsV; rt += 16) {
+                if (r0 + rt >= total) break;
+                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
+                wm::load_matrix_sync(ah, Ph + r0 + rt, kV7LdS);
+                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> al;
+                if constexpr (!kSinglePass) wm::load_matrix_sync(al, Pl + r0 + rt, kV7LdS);
 #pragma unroll
-                    for (int f = 0; f < 2; ++f) {
-                        wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::row_major> b;
-                        wm::load_matrix_sync(b, Vs + rt * kV7LdQ + warp * 32 + f * 16, kV7LdQ);
-                        wm::mma_sync(o[f], ah, b, o[f]);
-                    }
-                }
-            }
-        } else {
-            Raw rv;
-            if (total > 0) fetch(r, v0, 32, rv);
-            for (int r0 = 0; r0 < total; r0 += kV7RowsV) {
-                __syncthreads();   // (the V rows' room free: the last round's MMAs / phase 2's writes done)
-                put(rv, 32, Vs + r * kV7LdQ + v0);
-                __syncthreads();
-                if (r0 + kV7RowsV < total) fetch(r0 + kV7RowsV + r, v0, 32, rv);
-#pragma unroll
-                for (int rt = 0; rt < kV7RowsV; rt += 16) {
-                    if (r0 + rt >= total) break;
-                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
-                    wm::load_matrix_sync(ah, Ph + r0 + rt, kV7LdS);
-                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> al;
-                    wm::load_matrix_sync(al, Pl + r0 + rt, kV7LdS);
-#pragma unroll
-                    for (int f = 0; f < 2; ++f) {
-                        wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::row_major> b;
-                        wm::load_matrix_sync(b, Vs + rt * kV7LdQ + warp * 32 + f * 16, kV7LdQ);
-                        wm::mma_sync(o[f], ah, b, o[f]);
-                        wm::mma_sync(ol[f], al, b, ol[f]);
-                    }
+                for (int f = 0; f < 2; ++f) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::row_major> b;
+                    wm::load_matrix_sync(b, Vs + rt * kV7LdQ + warp * 32 + f * 16, kV7LdQ);
+                    wm::mma_sync(o[f], ah, b, o[f]);
+                    if constexpr (!kSinglePass) wm::mma_sync(ol[f], al, b, ol[f]);
                 }
             }
         }
