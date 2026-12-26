@@ -1,4 +1,5 @@
 // Wave 15, the prompt's experts, their stream and its readers: members of Model::Impl (included in its body, ds4_model.cu).
+static int ppexp_short_mode(int rows, int mode) { return rows >= 256 && rows < 768 ? mode : 0; }
 static float ppexp_observe(float old, int rows, bool lane) {
     const float gpu = rows > 0 && !lane ? 1.f : 0.f;
     return old < 0 ? gpu : 0.5f * (old + gpu);
@@ -32,7 +33,12 @@ bool ppexp_cache_check(std::string& why) {
 }
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_ppexp(w15::Id id, int value, std::string& why) {
-    (void) value;
+    if (id == w15::ppexp_short) {
+        if (ppexp_short_mode(255, value) || ppexp_short_mode(768, value) ||
+            ppexp_short_mode(256, value) != value || ppexp_short_mode(767, value) != value)
+            return why = "short PF range", false;
+        return ppexp_cache_check(why);
+    }
     if (id == w15::ppexp_gpu) {
         const float h = ppexp_observe(-1, 8, false);
         if (ppexp_score(32, h) != 32 || ppexp_score(32, -1) != 32 ||
@@ -50,6 +56,9 @@ bool w15_check_ppexp(w15::Id id, int value, std::string& why) {
 // The switch has its new value (another file's setter, a cache to drop); no window running.
 void w15_applied_ppexp(w15::Id id, int value) {
     (void) value;
-    if (id == w15::ppexp_gpu)
-        for (auto& c : chunks) if (c) c->pf_gpu.clear();
+    if (id == w15::ppexp_gpu || id == w15::ppexp_short)
+        for (auto& c : chunks) if (c) {
+            c->pf_gpu.clear();
+            c->pf_short_hist.clear();
+        }
 }

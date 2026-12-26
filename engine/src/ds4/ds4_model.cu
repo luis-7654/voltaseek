@@ -1039,7 +1039,8 @@ struct Chunk {
     // the older ones each slice), and whether the layer has one yet - kept across runs: an agent's turns route alike
     std::vector<float> pf_hist;
     std::vector<char> pf_hist_on;
-    std::vector<float> pf_gpu;
+    std::vector<float> pf_gpu, pf_short_hist;
+    uint64_t pf_short_plans = 0;
     uint64_t pf_scored = 0, pf_lane = 0, pf_empty = 0;
     // (DS4_VA_MB, needs the byte ring's tail like DS4_PF_CACHE) a flow slice's VRAM experts computed ahead: while the
     // host waits for a batch of streamed experts, the VRAM share flow_layer runs after that batch is computed now, its
@@ -10655,11 +10656,19 @@ struct Model::Impl {
         std::vector<uint8_t> cpu;   // (w4pre: the lane's set, DS4_W4_SPLIT's or the thin ones)
         if (fcl && w4.split > 0) w4_cpu_set(c, l, mi, b, cpu);
         // A separate history: never change the virtual slots or the CPU mask.
-        const bool learn = c.pf && w15::get(w15::ppexp_gpu) && T >= w4.pf_min_t && il < g.nl;
+        const int small = c.pf ? ppexp_short_mode(T, w15::get(w15::ppexp_short)) : 0;
+        const bool learn = c.pf && w15::get(w15::ppexp_gpu) && (small || T >= w4.pf_min_t) && il < g.nl;
+        const bool remember = small && T < w4.pf_min_t && w4.pf_recent > 0 && il < g.nl;
+        if (remember && c.pf_short_hist.empty()) c.pf_short_hist.assign((size_t) g.nl * g.n_exp, -1.0f);
         const size_t base = (size_t) il * g.n_exp;
         if (learn && c.pf_gpu.empty()) c.pf_gpu.assign((size_t) g.nl * g.n_exp, -1.0f);
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
             const int v = vs[e];
+            if (remember) {
+                float& h = c.pf_short_hist[base + (size_t) e];
+                const float rate = (float) (b[(size_t) v + 1] - b[(size_t) v]) / (float) T;
+                h = h < 0 ? rate : (h + rate) * 0.5f;
+            }
             if (v < l.pv_n + c.n_spec && !learn) continue;
             const int cnt = b[(size_t) v + 1] - b[(size_t) v];
             const bool lane = fcl && (cpu.empty() ? cnt <= pp_run.flow_cpu_max_toks : cpu[(size_t) e] != 0);
@@ -11024,7 +11033,7 @@ struct Model::Impl {
         }
         c.pf_il = -1;
         c.pf_q.clear();
-        c.pf_scored = c.pf_lane = c.pf_empty = 0;
+        c.pf_short_plans = c.pf_scored = c.pf_lane = c.pf_empty = 0;
         c.pf_issued = c.pf_landed = c.pf_hit = c.pf_late = c.pf_unused = 0;
         c.va_shares = c.va_rows = 0;
         c.va_rec = nullptr;
@@ -11092,7 +11101,8 @@ struct Model::Impl {
         c.pf_il = il;
         if (il < 0) return;   // (no slice after this one)
         Layer& L0 = L[(size_t) il];
-        if (T < w4.pf_min_t || !copy_mode || cp_dma || L0.host_list.empty() || L0.ram.empty()) return;
+        const int small = ppexp_short_mode(T, w15::get(w15::ppexp_short));
+        if ((!small && T < w4.pf_min_t) || !copy_mode || cp_dma || L0.host_list.empty() || L0.ram.empty()) return;
         const int mi = flow_mi(c, L0);
         const int* vs = member(L0, mi).vs_pin;
         const uint32_t* pr = (o.expert_cache ? prof : prof_load).data() + (size_t) il * g.n_exp;
@@ -11102,7 +11112,7 @@ struct Model::Impl {
         const bool reduced = pp_run.prompt_topk > 0 && pp_run.prompt_topk < L0.k_exp && !L0.mtp &&
                              il >= pp_run.prompt_topk_from && il <= pp_run.prompt_topk_to;
         const double picks = (double) (reduced ? pp_run.prompt_topk : L0.k_exp) * T;
-        const double min_rows = w4.pf_min_rows > 0 ? w4.pf_min_rows : 3.0 * std::max(1, pp_run.flow_cpu_max_toks);
+        const double min_rows = small ? (small == 1 ? 12.0 : 8.0) : w4.pf_min_rows > 0 ? w4.pf_min_rows : 3.0 * std::max(1, pp_run.flow_cpu_max_toks);
         // (DS4_PF_RECENT: the last slices' own picks a row, where the layer has them, blended in)
         const size_t ho = (size_t) il * (size_t) g.n_exp;
         const bool recent = w4.pf_recent > 0 && ho + (size_t) L0.n_exp <= c.pf_hist.size() &&
@@ -11112,7 +11122,10 @@ struct Model::Impl {
         for (int e : L0.host_list) {
             if (vs[e] < L0.pv_n || L0.ram[(size_t) e] < 0) continue;   // (in VRAM, or not a RAM copy)
             double rows = picks * pr[e] / sum;
-            if (recent) rows = (1.0 - w4.pf_recent) * rows + w4.pf_recent * (double) T * c.pf_hist[ho + (size_t) e];
+            if (small && T < w4.pf_min_t && w4.pf_recent > 0 && ho + (size_t) e < c.pf_short_hist.size() &&
+                c.pf_short_hist[ho + (size_t) e] >= 0)
+                rows = (1.0 - w4.pf_recent) * rows + w4.pf_recent * (double) T * c.pf_short_hist[ho + (size_t) e];
+            else if (recent) rows = (1.0 - w4.pf_recent) * rows + w4.pf_recent * (double) T * c.pf_hist[ho + (size_t) e];
             if (rows < min_rows) continue;
             if (scored) {
                 if (vs[e] < L0.pv_n + c.n_spec) continue;   // already in the ring queue
@@ -11126,6 +11139,7 @@ struct Model::Impl {
         std::stable_sort(cand.begin(), cand.end(),
                          [](const std::pair<double, int>& a, const std::pair<double, int>& b) { return a.first > b.first; });
         size_t cap = w4.pf_max > 0 ? (size_t) w4.pf_max : cand.size();
+        if (small) cap = std::min<size_t>(cap, small == 1 ? 8 : 16);
         size_t j = 0;
         for (int q = 0; q < c.pf_n && j < cand.size() && j < cap; ++q) {
             Chunk::PfSlot& ps = c.pf_slot[(size_t) q];
@@ -11137,6 +11151,7 @@ struct Model::Impl {
             ps.stale = false;
             c.pf_of[(size_t) ps.e] = q;
             c.pf_q.push_back(q);
+            if (small) ++c.pf_short_plans;
             ++j;
         }
     }
@@ -32264,6 +32279,9 @@ struct Model::Impl {
                                      for (const auto& ps : c.pf_slot) n += ps.state == 3;
                                      return n;
                                  }()));
+                if (c.pf_short_plans)
+                    std::fprintf(stderr, "ds4 ppexp CUDA%d: %llu short PF plans\n", devs[di].id,
+                                 (unsigned long long) c.pf_short_plans);
                 if (c.pf && w15::get(w15::ppexp_gpu))
                     std::fprintf(stderr, "ds4 ppexp CUDA%d: %llu PF candidates scored, %llu CPU, %llu unpicked plans\n",
                                  devs[di].id, (unsigned long long) c.pf_scored, (unsigned long long) c.pf_lane,
