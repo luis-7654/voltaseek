@@ -679,6 +679,7 @@ endif()
 # with "A single input file is required for a non-link phase" - it parses them as inputs rather than host
 # flags.  Host flags for CUDA must go through -Xcompiler, which is what COMPILE_LANGUAGE:CUDA does below.
 add_library(maya_warnings INTERFACE)
+target_include_directories(maya_warnings INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)   # (src/ds4 headers include maya/...)
 target_compile_options(maya_warnings INTERFACE
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
@@ -893,12 +894,10 @@ endif()
 # DeepSeek CPU-row startup selection policy and native-experts OFF symbol (no GPU or ggml dependency).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_cpu_prepare_rows_test.cpp")
   add_executable(ds4_cpu_prepare_rows_test EXCLUDE_FROM_ALL tests/ds4_cpu_prepare_rows_test.cpp)
-  target_include_directories(ds4_cpu_prepare_rows_test PRIVATE include)
   target_link_libraries(ds4_cpu_prepare_rows_test PRIVATE maya_warnings)
   add_test(NAME ds4_cpu_prepare_rows_test COMMAND ds4_cpu_prepare_rows_test)
   add_executable(ds4_cpu_prepare_stub_test EXCLUDE_FROM_ALL tests/ds4_cpu_prepare_rows_test.cpp src/ds4/ds4_iq_cpu.cpp)
   target_compile_definitions(ds4_cpu_prepare_stub_test PRIVATE DS4_CPU_PREPARE_STUB_TEST=1)
-  target_include_directories(ds4_cpu_prepare_stub_test PRIVATE include)
   target_link_libraries(ds4_cpu_prepare_stub_test PRIVATE maya_warnings)
   add_test(NAME ds4_cpu_prepare_stub_test COMMAND ds4_cpu_prepare_stub_test)
 endif()
