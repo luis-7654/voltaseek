@@ -450,14 +450,14 @@ public:
         if (!parts && original_.empty()) return true;
         if (parts < 0 || (size_t) parts > std::min(nodes.size(), th_.size())) return false;
         if (original_.empty()) {
-            std::vector<cpu_set_t> masks(th_.size());
+            std::vector<Mask> masks(th_.size());
             for (size_t i = 0; i < th_.size(); ++i)
-                if (pthread_getaffinity_np(th_[i].native_handle(), sizeof(cpu_set_t), &masks[i])) return false;
+                if (pthread_getaffinity_np(th_[i].native_handle(), sizeof(cpu_set_t), &masks[i].set)) return false;
             original_ = std::move(masks);
         }
         bool ok = true;
         for (size_t i = 0; i < th_.size(); ++i) {
-            cpu_set_t mask = original_[i];
+            cpu_set_t mask = original_[i].set;
             if (parts) {
                 CPU_ZERO(&mask);
                 for (const auto& core : nodes[i % parts])
@@ -468,7 +468,7 @@ public:
         }
         if (!ok && parts)
             for (size_t i = 0; i < th_.size(); ++i)
-                pthread_setaffinity_np(th_[i].native_handle(), sizeof(cpu_set_t), &original_[i]);
+                pthread_setaffinity_np(th_[i].native_handle(), sizeof(cpu_set_t), &original_[i].set);
         reader_parts_ = ok ? parts : 0;
         if (ok && !parts) original_.clear();
         return ok;
@@ -610,7 +610,10 @@ private:
     }
     int reader_parts_ = 0;
 #if defined(__linux__)
-    std::vector<cpu_set_t> original_;
+    struct Mask {   // (named: nvcc's front end crashes on a vector of the C typedef)
+        cpu_set_t set;
+    };
+    std::vector<Mask> original_;
 #endif
     void loop(int worker) {
         for (;;) {
