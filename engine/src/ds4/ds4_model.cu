@@ -3092,6 +3092,7 @@ struct Model::Impl {
     int q6r_wide_live = 0;                // (Wave 9B, #65, TLLX_LIVE_q6r_wide=0|1: Q6_K_R staging for NC=4..6 K=6144, NC=7..12 K=5120, QB8 NC=9..16)
     int q6r_wmma_live = 0;                // (Wave 9C, #13, TLLX_LIVE_q6r_wmma=0|1|2|3: Volta FP16 Tensor Core WMMA for Q6_K_R)
     bool verify_nosync_live = false;      // (Wave 9C, #49, TLLX_LIVE_verify_nosync=0|1: eliminate double sync between head_share and verify)
+    int cache_tick_pending = 0;           // (Wave 10B, Opus R3 #2: defer cache_tick until after verify's stream sync!)
     bool topk_fast_live = false;          // (Wave 9C, #22, TLLX_LIVE_topk_fast=0|1: 16-SM 2-stage topk_share)
     int pipe_min_t_live = 0;              // (Wave 9B, TLLX_LIVE_pipe_min_t: 0=default, -1=solo 6+0 unsplit, N=unsplit if T<N)
     std::atomic<int> cpu_numa_fast{0};    // (Wave 9B, #63, TLLX_LIVE_cpu_numa_fast=0|1: NUMA-local XQ/GU/HQ & kill cross-socket gu barrier)
@@ -19441,6 +19442,13 @@ struct Model::Impl {
         for (auto& u : tick_upd) u.clear();
         tick_jobs.clear();
     }
+    void flush_cache_tick() {
+        if (cache_tick_pending > 0) {
+            const int n = cache_tick_pending;
+            cache_tick_pending = 0;
+            cache_tick(n);
+        }
+    }
     void cache_tick(int T) {
         tick_begin();
         rc_tick();
@@ -26761,6 +26769,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
+            flush_cache_tick();
             m = maya::ds4::verified_prefix(h_idx, drafts.data(), n, fly_n, [&](int first, int end) {
                 return fly_apply(first, end, h_idx, drafts.data(), 0.0f, hd.logits, hd, toks, p0);
             });
@@ -26823,6 +26832,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) rows * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
+            flush_cache_tick();
             // Train only on original proposal distributions through the first
             // exact rejection. FLy can defer it and the suffix can add rows.
             int exact = 0;
@@ -32193,7 +32203,11 @@ struct Model::Impl {
         }
         pos += T;
         st.tokens += T;
-        cache_tick(T);
+        if (skip_sync) cache_tick_pending += T;
+        else {
+            flush_cache_tick();
+            cache_tick(T);
+        }
         if (seed_rows != 0 && !part_link() && !seed_drafter(p0, seed_rows < 0 ? T : seed_rows, 0, err)) return false;
         if (graphs_armed && graphs_on && !part_link()) {
             // (the graphs' windows cannot wait the seeding's events - a captured window waits no uncaptured record,
@@ -35148,8 +35162,9 @@ struct Model::Impl {
         // The split's indexer and Q-B only read the normalized qr. Run the KV chain after any HC
         // work already on st2. BF16 index projections need no per-stream gg::mv scratch (no allocation
         // during capture). A folded rotation in kv_rows would depend on Q-B, so keep that case serial.
-        const bool kv_side = tp_balance && half && NHL > 0 && d.st2 && ds4_lane_pipe::kv_side(
-            tp_balance, mi, hruns, fin_fold && kv_one,
+        const int tb = L0.nm == 2 ? tp_balance : 0;   // (Wave 10B, Opus R3 #1: DSpark nm=1 has empty mates; never route to peer rank 1)
+        const bool kv_side = tb && half && NHL > 0 && d.st2 && ds4_lane_pipe::kv_side(
+            tb, mi, hruns, fin_fold && kv_one,
             !l.ix_src || (l.i_wq_b.fmt == gg::kFmtBF16 && (!l.owns_k || l.i_wk.fmt == gg::kFmtBF16)));
         if (kv_side && !dry) {
             CK(cudaEventRecord(d.ol_go, s));
@@ -35357,10 +35372,10 @@ struct Model::Impl {
             // layer where the two members' n_vram bookkeeping can give different priors.
             const unsigned sq = half && half->row ? wp.seq_b[l.il] : wp.seq[l.il];
             const int slot = (int) (sq % kRing);
-            const bool lead = ds4_lane_pipe::consumes(tp_balance, half != nullptr, mi, l.il, sq);   // (sq 0: host-free)
+            const bool lead = ds4_lane_pipe::consumes(tb, half != nullptr, mi, l.il, sq);   // (sq 0: host-free)
             const bool publish = ds4_lane_pipe::publishes(
-                tp_balance, half != nullptr, mi, sq,
-                !tp_balance || !(half || (tp_balance & ds4_lane_pipe::UnsplitPeer)) || prior_for(L0) == prior_for(member(L0, 1)));
+                tb, half != nullptr, mi, sq,
+                !tb || !(half || (tb & ds4_lane_pipe::UnsplitPeer)) || prior_for(L0) == prior_for(member(L0, 1)));
             // Eligibility lives on the lead, but the next gate and bias must belong to this GPU.
             auto next_gate = [&](int a) -> const Layer* {
                 const Layer* next = ahead_layer(L0, a);
@@ -35954,6 +35969,7 @@ struct Model::Impl {
             }
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, rows * sizeof(int), cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
+            flush_cache_tick();
             std::copy_n(h_idx, rows, pair_picks);
             for (auto& run : mruns) run.prepared = true;
         }
@@ -36426,7 +36442,11 @@ struct Model::Impl {
             if (wp.lane_cut && n > 2) ++st.multi_pipe_steps;
             if (wp.lane_cut) lane_finish(T, wp.rpos[0], wp, now_ms() - tl);
             const double ht_tick_start = host_timing ? now_ms() : 0;
-            cache_tick(T);
+            if (skip_multi_sync) cache_tick_pending += T;
+            else {
+                flush_cache_tick();
+                cache_tick(T);
+            }
             if (host_timing) ht_tick = now_ms() - ht_tick_start;
             // each row's conversation's drafter rings, from its row's taps (its own step's seeding, a row at a time;
             // a verify window's: verify_multi, with the rows it keeps)
@@ -36511,6 +36531,7 @@ struct Model::Impl {
             maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
+            flush_cache_tick();
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             if (!alternate && fly_cfg().window > 0 && m < n)
                 m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd, q.toks, r.p0);
@@ -36543,6 +36564,7 @@ struct Model::Impl {
                                              d_ints + 32, d_ints + 16, hd.st, hr, h);
                 CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) offered * 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
+                flush_cache_tick();
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
                 if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd, q.toks, r.p0);
             }
@@ -36554,6 +36576,7 @@ struct Model::Impl {
                 maya::kernels::sample_tokens(lg + (size_t) n * V, 1, V, hr, h, sp, hd.tok, hd.st);
                 CK(cudaMemcpyAsync(&next, hd.tok, 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
+                flush_cache_tick();
             }
         }
         if (r.prepared && DS4_OPT15(CHECK)) {
