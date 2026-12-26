@@ -191,6 +191,10 @@ void q6k_repack_rows_set(int rows);
 void q6k_repack_tail_set(int value);
 /// (MAYA_DS4_IQ_REPACK) the kernels that read IQ1_S and IQ2_XXS experts in planes against those for the GGUF's blocks on
 /// GPU `dev` (s: its idle stream), bit for bit, on random experts
+void gpuexp_count(const int* start, const int* count, cudaStream_t s);
+void gpuexp_report(int dev, cudaStream_t s);
+bool gpuexp_check(int dev, cudaStream_t s, int id, std::string& err);
+int gpuexp_round(const Args& a, int groups, unsigned* counters, cudaStream_t s, bool ticket);
 bool planes_check(int dev, cudaStream_t s, std::string& err);
 /// (Wave 13) the kernels TLLX_LIVE_iq_lean and TLLX_LIVE_pp_dec add against those they replace on GPU `dev` (s: its idle
 /// stream), bit for bit; the switches are left as they were

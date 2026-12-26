@@ -6,6 +6,7 @@
 #endif
 #include "ds4_opt15.hpp"
 #include "ds4_iq.cuh"
+#include "ds4_w15.hpp"
 #include "ds4_iq1_codes.hpp"
 #include "ds4_iq_repack.hpp"
 #include "ds4_iq_dn_pair.hpp"
@@ -1741,6 +1742,9 @@ struct Jobs {
 }  // namespace maya::ds4::gguf::iq
 #include "ds4_q6k_repack.hpp"
 #include "ds4_twin_check.cuh"
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+#include "ds4_gguf.cuh"
+#endif
 #include <array>
 namespace maya::ds4::gguf::iq {
 namespace {
@@ -2312,6 +2316,9 @@ bool tc_ok() {
 #endif
 #if DS4_IQ_PLANES
 #include "ds4_iq_planes_check.cuh"
+#if !defined(DS4_CUDA_CPU)
+#include "ds4_gpuexp.cuh"
+#endif
 #endif
 
 #if defined(DS4_PLUGIN_SDK)
@@ -3161,6 +3168,11 @@ const char* name(int t) {
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (!k_whole(a.n_embd, 0, a.tg, a.tu, 0) || a.n_ff % (kWarps * kGuRW) != 0) return false;
 #if DS4_IQ_PLANES
+#if !defined(DS4_CUDA_CPU)
+    if (a.grp_ptr && a.act == kActSwiglu && (a.tu == 0 || a.tu == a.tg) && a.n_embd == 5120 &&
+        (a.n_ff == 768 || a.n_ff == 1024 || a.n_ff == 1280) &&
+        gpuexp_gate(a, groups, ne_max, s, w15::get(w15::gpuexp_iq1cta), w15::get(w15::gpuexp_ne4))) return true;
+#endif
     if (iqr::packed(a.tg))
         return a.act == kActSwiglu && (a.tu == 0 || a.tu == a.tg) && launch_planes<true>(a, groups, ne_max, s);
 #endif
@@ -3778,6 +3790,37 @@ void q6k_repack_tail_set(int value) {
 #if !defined(MAYA_USE_HIP)
     q6r_tail_override.store(value, std::memory_order_relaxed);
 #endif
+}
+void gpuexp_count(const int* start, const int* count, cudaStream_t s) {
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+    pdl_launch(gpuexp_hist_kernel, 1, 128, 0, s, start, count);
+#endif
+}
+void gpuexp_report(int dev, cudaStream_t s) {
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+    const check::OnDevice on(dev);
+    unsigned b[17] = {};
+    if (on.ok && gpuexp_drain(s, b))
+        std::fprintf(stderr, "ds4: gpuexp_hist CUDA%d groups[1..16]=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+                     dev, b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16]);
+    else std::fprintf(stderr, "ds4: gpuexp_hist CUDA%d read failed\n", dev);
+#endif
+}
+bool gpuexp_check(int dev, cudaStream_t s, int id, std::string& err) {
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+    const check::OnDevice on(dev);
+    if (!on.ok) return err = "no GPU", false;
+    return gpuexp_twins(s, id, err);
+#else
+    return err = "CUDA only", false;
+#endif
+}
+int gpuexp_round(const Args& a, int groups, unsigned* counters, cudaStream_t s, bool ticket) {
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+    if (a.grp_ptr && a.hs && a.n_embd == 5120 && (a.n_ff == 768 || a.n_ff == 1024 || a.n_ff == 1280))
+        return gpuexp_launch(a, groups, counters, s, ticket);
+#endif
+    return false;
 }
 bool planes_check(int dev, cudaStream_t s, std::string& err) {
 #if DS4_IQ_PLANES
