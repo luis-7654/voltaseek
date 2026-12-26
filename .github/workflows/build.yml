@@ -15,6 +15,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/cuda-front
+          key: cuda-front-12.9.1
+      - name: nvcc's front end over the CUDA sources (syntax and types, no code)
+        run: engine/tools/ci/cuda_frontend.sh
+
   server:
     runs-on: ubuntu-latest
     timeout-minutes: 10
