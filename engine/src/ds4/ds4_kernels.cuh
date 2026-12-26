@@ -779,6 +779,11 @@ struct HcPost {
     int dim = 0, hc = 0;
     float* out = nullptr;
 };
+// Prompt TP2: the two halves of scratch hold the local and the incoming FP16 rows.
+#if !defined(MAYA_USE_HIP)
+cudaError_t ar2dup_pack(const float* x, uint2* tx, int n4, cudaStream_t s);
+cudaError_t ar2dup_sum(float* x, const uint2* tx, const uint2* rx, int q0, int q1, int mi, const HcPost& hp, cudaStream_t s);
+#endif
 /// allreduce, and where it takes the two members' pipelined kernel (DS4_AR2) hc_post(y = x, hp) in its sums' loop -
 /// hc_post_kernel's expression on each summed value, the same bits; false where it did not (the caller runs hc_post)
 /// (DS4_LATE_POST) add_part_rows and then hc_post(y = out, hp) in one launch, the same bits; false (nothing launched) where

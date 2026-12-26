@@ -6726,6 +6726,23 @@ __device__ __forceinline__ void hc_post4(const float4 v, int t, int e0, const Hc
             oo[(size_t) kk * hp.dim + u] = acc;
         }
 }
+// The copy engines have already exchanged the rounded partials. Keep ar2_kernel's
+// member order and FP32 result (ar_sum16_kernel would round the sum again).
+#if !defined(MAYA_USE_HIP)
+template <bool Post>
+__global__ void ar2dup_sum_kernel(float4* x, const uint2* tx, const uint2* rx, int q0, int q1, int mi, HcPost hp) {
+    for (int q = q0 + blockIdx.x * blockDim.x + threadIdx.x; q < q1; q += gridDim.x * blockDim.x) {
+        const float4 a = from_h4(tx[q]), b = from_h4(rx[q]);
+        const float4 p = mi == 0 ? a : b, r = mi == 0 ? b : a;
+        const float4 v = make_float4(__fadd_rn(p.x, r.x), __fadd_rn(p.y, r.y), __fadd_rn(p.z, r.z), __fadd_rn(p.w, r.w));
+        x[q] = v;
+        if constexpr (Post) {
+            const int t = (4 * q) / hp.dim;
+            hc_post4(v, t, 4 * q - t * hp.dim, hp);
+        }
+    }
+}
+#endif
 template <bool F16, bool kPost = false, bool kBackoff = false>
 __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* rows, size_t stride, unsigned* pflags,
                                                       int mi, int slot, int slots, unsigned seq,
@@ -9209,6 +9226,19 @@ static void ar2_launch(float* x, int n4, const ArGroup& a, int mi, unsigned seq,
     }
 }
 // cpu-test]
+
+#if !defined(MAYA_USE_HIP)
+cudaError_t ar2dup_pack(const float* x, uint2* tx, int n4, cudaStream_t s) {
+    ar_to16_kernel<<<std::min(1024, cdiv(n4, kThreads)), kThreads, 0, s>>>((const float4*) x, n4, tx);
+    return cudaGetLastError();
+}
+cudaError_t ar2dup_sum(float* x, const uint2* tx, const uint2* rx, int q0, int q1, int mi, const HcPost& hp, cudaStream_t s) {
+    const int blocks = std::min(1024, cdiv(q1 - q0, kThreads));
+    if (hp.out) ar2dup_sum_kernel<true><<<blocks, kThreads, 0, s>>>((float4*) x, tx, rx, q0, q1, mi, hp);
+    else ar2dup_sum_kernel<false><<<blocks, kThreads, 0, s>>>((float4*) x, tx, rx, q0, q1, mi, hp);
+    return cudaGetLastError();
+}
+#endif
 
 bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
                     const HcPost& hp) {

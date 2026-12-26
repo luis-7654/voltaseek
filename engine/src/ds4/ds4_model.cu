@@ -28186,6 +28186,19 @@ struct Model::Impl {
         const bool can_pp_ar_post = w4.pp_ar_post && H == 4 && (d.abl_r == nullptr || abl_on.empty()) &&
                                     ab_eff.nm == 2 && ab_eff.ar2 > 0 && ab_eff.pflags != nullptr &&
                                     groups[(size_t) d.grp].hred == nullptr && !peer_ar_on;
+        Ar2Dup* dup = nm == 2 && (size_t) L0.grp < ar2dup.size() ? ar2dup[L0.grp].get() : nullptr;
+        if (dup && !dup->mode) dup = nullptr;
+        auto exchange = [&](bool attn, int first, int count) {
+            HcPost hp;
+            if (can_pp_ar_post)
+                hp = {c.h, attn ? c.a_post : c.f_post, attn ? c.a_comb : c.f_comb, D, H, c.h};
+            if (!first) {
+                ++c.arb_seq;
+                dma_add(d.id, 3, (size_t) T * D * 2);
+            }
+            if (attn && count < T) ++dup->rank[mi].slabs;
+            return dup->exchange(mi, s, c.acc, c.y, T, first, count, hp, err);
+        };
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         auto post = [&]() -> bool {
             static const bool flow_ar_dma = [] {
@@ -28196,7 +28209,10 @@ struct Model::Impl {
             bool ap = false;
             if (nm > 1) {
                 // The DMA helper uses the same FP16 sums; keep F32 and two-member reductions unchanged.
-                if (flow_ar_dma && nm > 2) chunk_allreduce(d, c, ab, mi, T * D, s);
+                if (dup) {
+                    if (!exchange(false, 0, T)) return false;
+                    ap = can_pp_ar_post;
+                } else if (flow_ar_dma && nm > 2) chunk_allreduce(d, c, ab, mi, T * D, s);
                 else if (can_pp_ar_post) {
                     dma_add(d.id, 3, (size_t) T * D * (ab_eff.ar2 == 2 ? 2 : 4) * (size_t) (nm - 1));
                     HcPost hp;
@@ -28472,7 +28488,8 @@ struct Model::Impl {
         if (nm == 2 && w4.ar_slab && !slab2 && !ar_slab_said.exchange(true))
             std::fprintf(stderr, "ds4 w4: DS4_AR_SLAB2 off for this group: its members' attention slabs differ in rows\n");
         if (slab2 && d.id >= 0 && d.id < 2) pp_slab_used[d.id] = true;
-        const bool slab_ar = overlap && (nm > 2 || slab2) && c.ar_s != nullptr;
+        const bool dup_slabs = dup && dup->mode == 2 && overlap && T > c.A && same_a();
+        const bool slab_ar = dup_slabs || (overlap && (nm > 2 || slab2) && c.ar_s != nullptr);
         // Both layouts place the FFN buffers sg..h16 consecutively before y.
         // Leave y for DMA. A short borrowed chunk may only fit some matrices.
         uint16_t *qb = nullptr, *ob = nullptr, *oa[16] = {};
@@ -28500,6 +28517,10 @@ struct Model::Impl {
             const int na = std::min(c.A, T - a0);
             if (NHL == 0) {
                 CK(cudaMemsetAsync(c.acc + (size_t) a0 * D, 0, (size_t) na * D * sizeof(*c.acc), s));
+                if (dup_slabs) {
+                    if (!exchange(true, a0, na)) return false;
+                    continue;
+                }
                 CK(cudaEventRecord(c.ar_go, s));
                 CK(cudaStreamWaitEvent(c.ar_s, c.ar_go, 0));
                 chunk_allreduce_on(d, c, ab_eff, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2);
@@ -28544,7 +28565,9 @@ struct Model::Impl {
             x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
             if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err, ob, a0 != 0)) return false;
             prof_mark(d, 1, true);
-            if (slab_ar) {
+            if (dup_slabs) {
+                if (!exchange(true, a0, na)) return false;
+            } else if (slab_ar) {
                 CK(cudaEventRecord(c.ar_go, s));
                 CK(cudaStreamWaitEvent(c.ar_s, c.ar_go, 0));
                 chunk_allreduce_on(d, c, ab_eff, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2,
@@ -28552,7 +28575,10 @@ struct Model::Impl {
             }
         }
         bool ap_attn = false;
-        if (slab_ar) {   // (the residual and the MoE after every slab's sum)
+        if (dup) {
+            if (!dup_slabs && !exchange(true, 0, T)) return false;
+            ap_attn = can_pp_ar_post;
+        } else if (slab_ar) {   // (the residual and the MoE after every slab's sum)
             CK(cudaEventRecord(c.ar_done, c.ar_s));
             CK(cudaStreamWaitEvent(s, c.ar_done, 0));
         } else if (nm > 1) {
@@ -28891,7 +28917,10 @@ struct Model::Impl {
         if (hp_ran && !hp_join(d, c, T, err)) return false;
         if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
         bool ap_fb = false;
-        if (nm > 1) {
+        if (dup) {
+            if (!exchange(false, 0, T)) return false;
+            ap_fb = can_pp_ar_post;
+        } else if (nm > 1) {
             if (can_pp_ar_post) {
                 dma_add(d.id, 3, (size_t) T * D * (ab_eff.ar2 == 2 ? 2 : 4) * (size_t) (nm - 1));
                 HcPost hp;
@@ -31634,6 +31663,7 @@ struct Model::Impl {
             return false;
         }
 #endif
+        if (ar2dup_broken) return err = "prompt duplex exchange failed; model reload required", false;
         if (inner != nullptr && (whole != nullptr || inner->size() + 1 > (size_t) kSnapN)) {
             err = "forward_chunks: restore points a run cannot keep";
             return false;
@@ -32019,11 +32049,15 @@ struct Model::Impl {
             part_failed = true;
             return false;
         }
+        ar2dup_plan(per, run.xw ? run.Tp : 0);
         w4_ring_plan(run);   // (w4pre: every device's ring for the run, before any of them starts - spec_room reads them)
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
                 std::string e;
                 if (!run_dev_chunks((int) di, run, e)) {
+                    if (e != kHalted)
+                        for (auto& p : ar2dup)
+                            if (p && p->mode) p->abort();
                     errs[di] = e.empty() ? "a device's thread failed" : e;
                     // (said now: the other devices may wait on this one's work for good - the hand-off, the sums - and
                     //  the run's own report would never come)
@@ -32081,6 +32115,7 @@ struct Model::Impl {
                 if (now_all) break;
             }
         }
+        ar2dup_end();
         const double trc_done = now_ms();
         main_at.store("a run of chunks: the devices done, the head next", std::memory_order_relaxed);
         if (part_run) {   // (the part's answer: its layers through the same chunks)
@@ -32111,6 +32146,7 @@ struct Model::Impl {
                 err = e;
                 return false;
             }
+        if (ar2dup_broken) return err = "prompt duplex submission mismatch; model reload required", false;
         const bool yielded = yielding.load(std::memory_order_acquire);
         for (const std::string& e : errs)
             if (e == kHalted && !yielded) {
