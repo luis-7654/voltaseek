@@ -3,6 +3,7 @@
 // call (mx_rows: int8 dots, the CPU's best vector tier at run time; a scalar loop otherwise).
 #pragma once
 
+#include "maya/kernels/cpu/iq_few.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -20,7 +21,14 @@ void mx_cpu_rows(const uint8_t* w, size_t rb, int k, int r0, int r1, const float
 /// native experts (maya::kernels::cpu::native_*: its AVX-512 / AVX2 multi-token rows where they are ggml's bit for bit,
 /// ggml's dots otherwise; ds4_iq_cpu.cpp): an activation quantized once to the weight type's vec_dot_type (Q8_K: an F32
 /// scale per 256 values - the device takes one per 32, so the two sides agree to that rounding), each row one dot.
+using LaneOptions = maya::kernels::cpu::iq_few::Options;
+bool lane_rows_check(LaneOptions opt);
+bool lane_warm_rows();
+void lane_poll_mode(bool service);
+void lane_poll();
+void lane_pack_qs(void* row, int nb, int first, int count);
 struct IqCpu {
+    LaneOptions lane;
     int tg = 0, td = 0, n_embd = 0, n_ff = 0;
     int gu_act = 0, d_act = 0;                 // the activations' ggml types
     int gu_blk = 0, d_blk = 0;                 // block size when activation quant is block-independent
@@ -46,6 +54,14 @@ void lane_sum_rows(float* out, const float* const* y, const float* w, int n, int
 /// (Wave 13, TLLX_LIVE_combine_fp16) lane_sum_rows' sums held to +-65504 and rounded to FP16, to nearest even
 /// (f16_from_f32's bits); `stream` takes effect where out + e0 is 16-byte aligned
 void lane_sum_rows_f16(uint16_t* out, const float* const* y, const float* w, int n, int e0, int e1, bool stream);
+// The source band starts at zero. Retain the sum's +0 even with one pick.
+inline void lane_single_band(float* part, int first, const float* y, float weight, int n, bool half, bool stream) {
+    if (half) lane_sum_rows_f16(reinterpret_cast<uint16_t*>(part) + first, &y, &weight, 1, 0, n, stream);
+    else lane_sum_rows(part + first, &y, &weight, 1, 0, n, stream);
+}
+bool lane_single_check();
+void lane_size_rows(const float* y, int width, int rows, float* out);
+bool lane_size_check();
 /// (Wave 13, TLLX_LIVE_pub_fp16) n FP16 values as F32, exact
 void lane_rows_f32(const uint16_t* src, float* dst, int n);
 /// (Wave 13, TLLX_LIVE_pp_lane_sum) out[e] = lane_sum_rows' sum (first), or that sum continued from out[e]

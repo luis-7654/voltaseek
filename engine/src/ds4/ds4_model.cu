@@ -17792,7 +17792,7 @@ struct Model::Impl {
         }
     }
 
-    void run_nodes(int n, const std::function<void(int)>* f, int ph = -1) {
+    void run_nodes(int n, const std::function<void(int)>* f, int ph = -1, int sum = 0) {
         // DS4_DSTEST_NUMA_LANE=1 (MAYA_DS4_DSTEST_NUMA_LANE; diagnose only, off by default): the caller helps part 0
         // next to its workers.  Part 0's rows lie in node 0's RAM (node_map(bytes, X, NH)) and its workers are pinned
         // to node 0's cores (ds4_pool.hpp's Pool), but the caller is only pinned on the service thread (the engine's
@@ -17841,12 +17841,12 @@ struct Model::Impl {
                                              std::memory_order_relaxed);
                     cpu_job_n[ph].fetch_add(1, std::memory_order_relaxed);
                 };
-            for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, g[X]);
+            for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, g[X], sum);
             help();
             for (int X = 0; X < NH; ++X) pools[(size_t) X]->wait();
             return;
         }
-        for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, f[X]);
+        for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, f[X], sum);
         help();
         for (int X = 0; X < NH; ++X) pools[(size_t) X]->wait();
     }
@@ -18159,6 +18159,8 @@ struct Model::Impl {
         static constexpr int kBand = 256;   // rows a ticket
         int slots = 0;        // the request's: a call with fewer (the RAM store's split) leaves the sum to the caller
         bool stream = false, done = false;
+        bool single = false;
+        int target[kSlots];   // slot -> single-pick token, -1 for a SUM ticket
         bool half = false;    // (Wave 13: TLLX_LIVE_combine_fp16's parts)
         int nt = 0;           // the tokens with a slot: their part, how many slots, which (rows of c_yd), the weights
         float* part[kWin];
@@ -18172,6 +18174,7 @@ struct Model::Impl {
     }
     void lane_sum_band(const LaneSum& ls, int e0, int e1) const {
         for (int k = 0; k < ls.nt; ++k) {
+            if (ls.single && ls.n[k] == 1) continue;
             const float* y[kPicks];
             for (int q = 0; q < ls.n[k]; ++q) y[q] = c_yd.data() + (size_t) ls.sl[k][q] * g.dim;
             if (ls.half) gg::lane_sum_rows_f16(reinterpret_cast<uint16_t*>(ls.part[k]), y, ls.w[k], ls.n[k], e0, e1, ls.stream);
@@ -18309,15 +18312,29 @@ struct Model::Impl {
         const bool xq_tickets = xq_on && xq_flow && ne <= kSlots;
         alignas(64) std::atomic<int> xq_flag[kWin];
         for (int t = 0; t < kWin; ++t) xq_flag[t].store(0, std::memory_order_relaxed);
+        if (w15::get(w15::lane_cold)) gg::lane_poll();
+        fm.lane.lines = w15::get(w15::lane_lines) != 0;
+        // Each quantizer also publishes the aligned bytes in its row's unused tail. No second
+        // activation copy on Down. Leave split NUMA scratch and non-window inputs alone.
+        if (w15::get(w15::lane_pack) && xq_flow && ne <= kSlots && !cpu_numa_fast.load(std::memory_order_relaxed) &&
+            fm.gu_blk == 256 && fm.d_blk == 256 && fm.gu_blk_bytes == 292 && fm.d_blk_bytes == 292 &&
+            fm.act_bytes + E + 63 <= (size_t) E * 4 && fm.h_bytes + FF + 63 <= (size_t) E * 4 &&
+            !std::getenv("DS4_CPU_FLOW_CHECK")) {
+            fm.lane.packed = true;
+            for (const Ent& en : ents)
+                for (int i = 0; i < en.n; ++i)
+                    if (en.tok[i] >= kWin) fm.lane.packed = false;
+        }
         if (!xq_tickets) {
             for (int q = 0; q < nq; ++q) {
                 const int t = xq_tok[q];
                 gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act_of(t));
+                if (fm.lane.packed) gg::lane_pack_qs(x_act_of(t), E / 256, 0, E / 256);
             }
         }
         static const bool flow = std::getenv("DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("DS4_CPU_FLOW")) != 0;
         static const bool flow_check = flow && std::getenv("DS4_CPU_FLOW_CHECK") != nullptr;
-        const int J0 = gu_b.jobs(), J2 = dn_b.jobs();
+        int J0 = gu_b.jobs(), J2 = dn_b.jobs();
         // step 0: gate / up ticket j (gu_b.job(j): the entry at that place of ord, its rows) over node X's rows (part X's
         // rows of h in c_xhd or NUMA-local c_xhd_n[X]); step 1: entry (ord ? ord[j] : j)'s h quantized; step 2: down ticket j (dn_b)
         auto step0_ex = [&](int X, int j, bool nf_h, bool nf_x) {
@@ -18348,6 +18365,7 @@ struct Model::Impl {
                 gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF,
                                  aq + (size_t) (kWin + en.slot0 + i) * E * 4);
         };
+        LaneSum* direct = nullptr;
         auto step2 = [&](int X, int j) {
             const LaneBands::Job b = dn_b.job(j);
             const Ent& en = ents[(size_t) (ord != nullptr ? ord[b.pos] : b.pos)];
@@ -18359,7 +18377,7 @@ struct Model::Impl {
             alignas(64) uint8_t abuf[gg::kMxCpuMaxN * kAct];
             for (int i = 0; i < en.n; ++i) {
                 hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
-                if (act_copy && fm.h_bytes <= kAct) {
+                if (act_copy && !fm.lane.packed && fm.h_bytes <= kAct) {
                     std::memcpy(abuf + (size_t) i * kAct, hp[i], fm.h_bytes);
                     hp[i] = abuf + (size_t) i * kAct;
                 }
@@ -18367,6 +18385,19 @@ struct Model::Impl {
             }
             const uint8_t* q4d = q4x_use_dn(q4l, en.n)
                 ? q4l->dn_p[(size_t) en.e * kMaxNH + (size_t) X].load(std::memory_order_acquire) : nullptr;
+            if (direct) {
+                // Shift the weight origin too: never form a pointer before the local band.
+                alignas(64) float tmp[gg::kMxCpuMaxN][256];
+                for (int i = 0; i < en.n; ++i)
+                    yp[i] = direct->target[en.slot0 + i] >= 0 ? tmp[i] : yp[i] + b.r0;
+                gg::iq_cpu_down(fm, ent_part(l, en, 2, X) + (size_t) b.r0 * fm.d_row, hp, en.n, yp, 0, r1 - r0);
+                for (int i = 0; i < en.n; ++i) {
+                    const int k = direct->target[en.slot0 + i];
+                    if (k >= 0) gg::lane_single_band(direct->part[k], r0, tmp[i], direct->w[k][0], r1 - r0,
+                                                     direct->half, direct->stream);
+                }
+                return;
+            }
             if (q4d != nullptr)
                 q4x_kind_down(q4l->dn_kind, fm, q4d, hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
             else
@@ -18421,6 +18452,15 @@ struct Model::Impl {
                 ord = lpt;
             }
         }
+        if (w15::get(w15::lane_cost)) {
+            int nt[kSlots];
+            for (int j = 0; j < ne; ++j) nt[j] = ents[ord ? ord[j] : j].n;
+            const int threads = pools[0]->active() + 1;
+            lane_bands_cost(gu_b, fm.tg, E, threads, false, nt);
+            lane_bands_cost(dn_b, fm.td, FF, threads, true, nt);
+            J0 = gu_b.jobs();
+            J2 = dn_b.jobs();
+        }
         alignas(64) FlowCnt fc[kSlots];
         for (int j = 0; j < ne; ++j) fc[j].gu.store(0, std::memory_order_relaxed), fc[j].q.store(0, std::memory_order_relaxed);
         std::function<void(int)> f[4];
@@ -18455,11 +18495,37 @@ struct Model::Impl {
             for (const Ent& en : ents) have += en.n;
             if (have != ls->slots || E % NH != 0) ls = nullptr;
         }
-        const int J3 = ls != nullptr ? (Eh + LaneSum::kBand - 1) / LaneSum::kBand : 0;
+        int singles = 0;
+        if (ls && ls->single) {
+            // FP16 conversion uses F16C on complete 16-element groups only.
+            ls->single = !flow_check && !q4l && E == 5120;
+            for (int j = 0; ls->single && j < J2; ++j) {
+                const auto band = dn_b.job(j);
+                if (band.r1 - band.r0 > 256 || (ls->half && (band.r1 - band.r0) % 16)) ls->single = false;
+            }
+            if (ls->single) {
+                std::fill_n(ls->target, ls->slots, -1);
+                for (int k = 0; k < ls->nt; ++k)
+                    if (ls->n[k] == 1) ls->target[ls->sl[k][0]] = k, ++singles;
+                if (singles) direct = ls;
+            }
+        }
+        const int J3 = ls != nullptr && singles < ls->nt ? (Eh + LaneSum::kBand - 1) / LaneSum::kBand : 0;
         struct alignas(64) DownDone { std::atomic<int> v{0}; };
         DownDone dn_done[kMaxNH];
         const int tickets = xq_n + J0 + ne + J2 + J3;
-        if (sample) sample->reserve_rows(NH, tickets);
+        if (sample) {
+            sample->reserve_rows(NH, tickets);
+            if (sample->detail) {
+                std::fill_n(sample->hist, 9, 0);
+                for (const Ent& en : ents) sample->width(en.n);
+                sample->gu = J0;
+                sample->down = J2;
+                sample->sums = J3;
+                sample->singles = singles;
+                sample->packed = fm.lane.packed;
+            }
+        }
         // Compile the ordinary path without per-ticket branches or clock reads.
         auto make_job = [&](int X, auto timed) {
             return [&, X, timed](int j) {
@@ -18480,6 +18546,7 @@ struct Model::Impl {
                         if constexpr (decltype(timed)::value) rec->begin(ds4_iq_stats::XQ);
                         if constexpr (decltype(timed)::value) rec->run();
                         gg::iq_cpu_quant(fm.gu_act, x + (size_t) xq_tok[j] * ldx, E, x_act_of(xq_tok[j]));
+                        if (fm.lane.packed) gg::lane_pack_qs(x_act_of(xq_tok[j]), E / 256, 0, E / 256);
                         if constexpr (decltype(timed)::value) rec->done();
                         xq_flag[xq_tok[j]].store(1, std::memory_order_release);
                     }
@@ -18551,6 +18618,12 @@ struct Model::Impl {
                                                  aq + (size_t) (kWin + slot) * E * 4 + (size_t) band.first * fm.d_blk_bytes);
                             }
                         }
+                        if (fm.lane.packed) {
+                            const auto band = quant_band(blocks, writers, X);
+                            const Ent& en = ents[ord ? ord[j] : j];
+                            for (int i = 0; i < en.n; ++i)
+                                gg::lane_pack_qs(aq + (size_t) (kWin + en.slot0 + i) * E * 4, blocks, band.first, band.count);
+                        }
                         if constexpr (decltype(timed)::value) rec->done();
                         if (!nf_split_mid) {
                             if (writers == 1) fc[j].q.store(1, std::memory_order_release);
@@ -18562,8 +18635,11 @@ struct Model::Impl {
                 j -= ne;   // (a down job: its entry's h quantized, which took its gate / up jobs all done)
                 if (j >= J2) {   // (the weighted sum of a band of this node's rows)
                     const int b0 = (j - J2) * LaneSum::kBand;
+                    if constexpr (decltype(timed)::value) if (sample->detail) rec->begin(ds4_iq_stats::SUM);
                     flow_until(dn_done[X].v, J2);
+                    if constexpr (decltype(timed)::value) if (sample->detail) rec->run();
                     lane_sum_band(*ls, X * Eh + b0, X * Eh + std::min(Eh, b0 + LaneSum::kBand));
+                    if constexpr (decltype(timed)::value) if (sample->detail) rec->done();
                     return;
                 }
                 if constexpr (decltype(timed)::value) rec->begin(ds4_iq_stats::DOWN);
@@ -18579,7 +18655,7 @@ struct Model::Impl {
             else f[X] = make_job(X, std::false_type{});
         }
         if (sample) sample->enter = now_ms();
-        run_nodes(tickets, f);
+        run_nodes(tickets, f, -1, w15::get(w15::lane_smt) ? J3 : 0);
         if (ls != nullptr) ls->done = true;
         if (sample) sample->leave = now_ms();
         if (flow_check) {   // (the flow's outputs against the steps', bit for bit - twice the time)
@@ -24401,8 +24477,10 @@ struct Model::Impl {
                 if (!ents.empty()) {
                     const int64_t misses0 = store ? store->counts().misses.load(std::memory_order_relaxed) : 0;
                     static thread_local ds4_iq_stats::Sample trace{};
-                    auto* sample = ds4_iq_stats::selected(iq_every.load(std::memory_order_relaxed)) ? &trace : nullptr;
-                    if (sample) sample->nodes = 0;
+                    const bool detail = w15::get(w15::lane_stats) != 0;
+                    const int every = iq_every.load(std::memory_order_relaxed);
+                    auto* sample = ds4_iq_stats::selected(detail && !every ? 64 : every) ? &trace : nullptr;
+                    if (sample) sample->nodes = 0, sample->detail = detail;
                     const double tc = now_ms();
                     const float* rx = &r.x[0][0];
                     static thread_local std::vector<float> x_unpack;
@@ -24432,6 +24510,8 @@ struct Model::Impl {
                         ls.stream = sum_mode == 3;
                         ls.half = c16;
                         ls.done = false;
+                        ls.single = sum_mode >= 2 && w15::get(w15::lane_single) && !hon &&
+                                    !(size && (next & 3u) == 0);
                         ls.nt = 0;
                         int at[kWin];   // token -> its place among the ones with a slot
                         for (int t = 0; t < T; ++t) at[t] = -1;
@@ -24478,7 +24558,10 @@ struct Model::Impl {
                         }
                     }
                     if (sum_mode > 0) {
-                        if (!ls.done) lane_sum_band(ls, 0, D);
+                        if (!ls.done) {
+                            ls.single = false;
+                            lane_sum_band(ls, 0, D);
+                        }
                         for (int sl = 0; sl < nslots; ++sl) rp.cpu[tok_of[sl]] = c16 ? 2 : 1;   // (2: FP16 rows)
                     }
                     for (int t = 0; !own && sum_mode == 0 && t < T; ++t) {
@@ -24552,13 +24635,28 @@ struct Model::Impl {
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
             *(volatile unsigned*) lane_done = next;
+            const bool shadow = w15::get(w15::lane_took) != 0;
+            const auto published = shadow ? std::chrono::steady_clock::now() : began;
             if (defer_skip_size) {   // (Wave 6: run skip_size stats AFTER publishing rp.seq, off the GPU critical path)
                 const int D = g.dim;
+                float norms[kSlots];
+                int ready = 0;
+                if (w15::get(w15::lane_size)) {
+                    // A queued request gets the old path. Dropping an observation would
+                    // change size_by and hence subsequent routing.
+                    const int rows = ents.back().slot0 + ents.back().n;
+                    while (ready < rows && *(volatile unsigned*) &reqs[(next + 1u) % kRing].seq != next + 1u) {
+                        const int count = std::min(8, rows - ready);
+                        gg::lane_size_rows(c_yd.data() + (size_t) ready * D, D, count, norms + ready);
+                        ready += count;
+                    }
+                }
                 for (const Ent& en : ents)
                     for (int i = 0; i < en.n; ++i) {
                         const float* y = c_yd.data() + (size_t) (en.slot0 + i) * D;
                         float yy = 0;
-                        for (int e = 0; e < D; ++e) yy += y[e] * y[e];
+                        if (en.slot0 + i < ready) yy = norms[en.slot0 + i];
+                        else for (int e = 0; e < D; ++e) yy += y[e] * y[e];
                         float& usual = size_l[(size_t) li];   // (a step of 5 % towards each row)
                         if (!(usual > 0)) usual = yy;
                         else usual *= yy > usual ? 1.05f : 0.95f;
@@ -24572,6 +24670,19 @@ struct Model::Impl {
             }
             last = std::chrono::steady_clock::now();
             past[next & 3u] = {next, due_at, std::chrono::duration<float, std::milli>(last - began).count()};
+            if (shadow) {
+                static thread_local unsigned count = 0, samples = 0;
+                static thread_local double pub = 0, total = 0;
+                pub += lane_elapsed_us(began, published);
+                total += lane_elapsed_us(began, last);
+                samples += defer_skip_size;
+                if (++count == 256) {
+                    std::fprintf(stderr, "ds4: lane_took calls=%u size=%u publish_us=%.3f took_us=%.3f after_us=%.3f\n",
+                                 count, samples, pub / count, total / count, (total - pub) / count);
+                    count = samples = 0;
+                    pub = total = 0;
+                }
+            }
             ++next;
         }
         if (sharing.requests % 1024) report_sharing();

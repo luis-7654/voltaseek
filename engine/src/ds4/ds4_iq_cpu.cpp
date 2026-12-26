@@ -200,6 +200,109 @@ void lane_sum_rows_f16(uint16_t* out, const float* const* y, const float* w, int
 #endif
     }
 }
+// Vectorize across slots, never across the running sum. Each lane sees the original
+// e = 0 .. width-1 sequence, each product rounded before the addition.
+#if defined(DS4_LANE_SUM_AVX2)
+DS4_LANE_SUM_TGT
+#endif
+void lane_size_rows(const float* y, int width, int rows, float* out) {
+    int t = 0;
+#if defined(DS4_LANE_SUM_AVX2)
+    for (; t + 8 <= rows; t += 8) {
+        __m256 sum = _mm256_setzero_ps();
+        int e = 0;
+        for (; e + 8 <= width; e += 8) {
+            __m256 v[8];
+            for (int j = 0; j < 8; ++j) v[j] = _mm256_loadu_ps(y + (t + j) * width + e);
+            for (int j = 0; j < 8; j += 4) {
+                const auto a = _mm256_unpacklo_ps(v[j], v[j+1]), b = _mm256_unpackhi_ps(v[j], v[j+1]);
+                const auto c = _mm256_unpacklo_ps(v[j+2], v[j+3]), d = _mm256_unpackhi_ps(v[j+2], v[j+3]);
+                v[j] = _mm256_shuffle_ps(a, c, 0x44);
+                v[j+1] = _mm256_shuffle_ps(a, c, 0xee);
+                v[j+2] = _mm256_shuffle_ps(b, d, 0x44);
+                v[j+3] = _mm256_shuffle_ps(b, d, 0xee);
+            }
+            for (int j = 0; j < 8; ++j) {
+                const auto x = j < 4 ? _mm256_permute2f128_ps(v[j], v[j+4], 0x20)
+                                     : _mm256_permute2f128_ps(v[j-4], v[j], 0x31);
+                __m256 p = _mm256_mul_ps(x, x);
+                __asm__("" : "+x"(p));
+                sum = _mm256_add_ps(sum, p);
+            }
+        }
+        _mm256_storeu_ps(out + t, sum);
+        for (; e < width; ++e)
+            for (int j = t; j < t + 8; ++j) {
+                const float v = y[j * width + e];
+                const volatile float p = v * v;
+                out[j] += p;
+            }
+    }
+#endif
+    for (; t < rows; ++t) {
+        const float* row = y + t * width;
+        float sum = 0;
+        int e = 0;
+#if defined(DS4_LANE_SUM_AVX2)
+        for (; e + 8 <= width; e += 8) {
+            alignas(32) float p[8];
+            _mm256_store_ps(p, lane_mul(_mm256_loadu_ps(row + e), row + e));
+            for (float v : p) sum += v;
+        }
+#endif
+        for (; e < width; ++e) {
+            const volatile float p = row[e] * row[e];
+            sum += p;
+        }
+        out[t] = sum;
+    }
+}
+bool lane_size_check() {
+#if defined(DS4_LANE_SUM_AVX2)
+    if (!__builtin_cpu_supports("avx2")) return false;
+    for (int n : {1, 7, 8, 17, 5120}) {
+        std::vector<float> y(19 * n);
+        for (size_t j = 0; j < y.size(); ++j)
+            y[j] = j % 59 == 0 ? 1e-21f : ((int) (j % 47) - 23) * 0.01234f;
+        y[n] = -0.0f;
+        y[2*n] = std::numeric_limits<float>::infinity();
+        y[8*n] = std::numeric_limits<float>::quiet_NaN();
+        y[18*n] = 1e30f;
+        float ref[19]{}, got[19];
+        for (int t = 0; t < 19; ++t)
+            for (int j = 0; j < n; ++j) {
+                const float v = y[t * n + j];
+                const volatile float p = v * v;
+                ref[t] += p;
+            }
+        lane_size_rows(y.data(), n, 19, got);
+        if (std::memcmp(ref, got, sizeof ref)) return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+bool lane_single_check() {
+    alignas(64) float src[512], got[512], ref[512];
+    const float* y = src;
+    for (int i = 0; i < 512; ++i)
+        src[i] = i % 5 == 0 ? -0.0f : i % 7 == 0 ? 1e-40f : i % 9 == 0 ? 1e9f : (i - 256) * 1.01f;
+    src[13] = std::numeric_limits<float>::infinity();
+    src[33] = std::numeric_limits<float>::quiet_NaN();
+    for (bool half : {false, true})
+        for (bool stream : {false, true})
+            for (float w : {-0.0f, 0.13f, -2.0f}) {
+                std::memset(ref, 0, sizeof ref);
+                std::memset(got, 0, sizeof got);
+                if (half) lane_sum_rows_f16(reinterpret_cast<uint16_t*>(ref), &y, &w, 1, 0, 512, stream);
+                else lane_sum_rows(ref, &y, &w, 1, 0, 512, stream);
+                for (int i = 0; i < 512; i += half ? 48 : 24)
+                    lane_single_band(got, i, src + i, w, std::min(512 - i, half ? 48 : 24), half, stream);
+                if (std::memcmp(ref, got, sizeof got) != 0) return false;
+            }
+    return true;
+}
 void lane_rows_f32(const uint16_t* src, float* dst, int n) {
     int j = 0;
 #if defined(DS4_LANE_SUM_AVX2)
@@ -303,7 +406,9 @@ std::atomic<unsigned> g_live_set_mask{0};
 constexpr const char* kTllxLive[] = {"iq1_fast", "iq1_pf", "iq1x_pf", "iq1_fast8", "iq2_fast2", "iq1_one", "iq2_one",
                                      "iq1x_direct", "iq1x_pair", "q8k_fast", "rows_few", "rows_wide"};
 constexpr int kLiveCount = sizeof kTllxLive / sizeof kTllxLive[0];
-void tllx_live_poll() {
+std::atomic<bool> service_poll{false};
+void tllx_live_poll(bool service = false) {
+    if (!service && service_poll.load(std::memory_order_relaxed)) return;
     const long long now = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     if (now < g_live_next_ns.load(std::memory_order_relaxed)) return;
@@ -337,6 +442,8 @@ void tllx_live_poll() {
     g_live_busy.store(false, std::memory_order_release);
 }
 }  // namespace
+void lane_poll_mode(bool service) { service_poll.store(service, std::memory_order_relaxed); }
+void lane_poll() { tllx_live_poll(true); }
 bool iq_cpu_iq1_lut_enabled() {
     static const bool env = iq_switch("MAYA_DS4_IQ1_LUT", "DS4_IQ1_LUT");
     const int live = live_iq1_lut.load(std::memory_order_relaxed);
@@ -1773,9 +1880,11 @@ bool iq1_fast_enabled() {
 
 // The same signed byte products and int16 sums as iq1s_rows_avx2. Keep the eight float lanes per token in their
 // original order. Only the integer reduction of the delta is horizontal across registers.
-template <int NT>
+template <int NT, bool Packed = false>
 IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* const* act, float* const* out, int r0,
-                           int r1) {
+                           int r1, LaneOptions opt = {}) {
+    if constexpr (!Packed)
+        if (opt.packed) return iq1_fast_rows<NT, true>(w, rb, nb, act, out, r0, r1, opt);
     static_assert(NT >= 1 && NT <= 8, "iq1_fast_rows: 1-8 tokens");
     constexpr int G = (NT + 3) / 4;   // groups of four tokens: the delta sums of each in one register
     const int fm = g_iq1_fma;
@@ -1788,13 +1897,16 @@ IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* cons
     thread_local std::vector<Act> buf;
     buf.resize(nb);
     Act* a = buf.data();
+    const int8_t* packed[NT];
+    if constexpr (Packed)
+        for (int t = 0; t < NT; ++t) packed[t] = kc::iq_few::packed_qs(act[t], nb);
     for (int i = 0; i < nb; ++i) {
         for (int t = 0; t < NT; ++t) {
             const auto& b = ((const block_q8_K*) act[t])[i];
             a[i].d[t] = b.d;
             a[i].p[t] = _mm_hadd_epi16(_mm_loadu_si128((const __m128i*) b.bsums),
                                        _mm_loadu_si128((const __m128i*) (b.bsums + 8)));
-            for (int j = 0; j < 8; ++j) a[i].q[j][t] = _mm256_loadu_si256((const __m256i*) (b.qs + 32 * j));
+            if constexpr (!Packed) for (int j = 0; j < 8; ++j) a[i].q[j][t] = _mm256_loadu_si256((const __m256i*) (b.qs + 32 * j));
         }
     }
     const __m256i ca = _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3,
@@ -1838,7 +1950,9 @@ IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* cons
                     const int c = j * 2 + k;
                     const auto s = _mm256_shuffle_epi8(mag, _mm256_set1_epi8(2 * c));
                     for (int t = 0; t < NT; ++t) {
-                        const auto v = _mm256_sign_epi8(a[i].q[c][t], g[k]);
+                        const auto q = Packed ? _mm256_load_si256((const __m256i*) (packed[t] + i * 256 + c * 32))
+                                                  : a[i].q[c][t];
+                        const auto v = _mm256_sign_epi8(q, g[k]);
                         sums[t] = _mm256_add_epi16(sums[t], _mm256_maddubs_epi16(s, v));
                         IQ_CHAIN(NT > 1, sums[t]);
                     }
@@ -1885,16 +1999,16 @@ IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* cons
 // n <= 20 blocks. Where IQ1_FAST's four tokens stop the plain rows decode a block's grids once per six or eight tokens
 // but run every token's delta sum and activation reads on their own; packed activations and one delta register per four
 // tokens were 8 / 9 / 9 / 12 % faster at 5 / 6 / 7 / 8 tokens on one core (E5-2699 v3, weights in L2).
-void iq1_fast8_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+void iq1_fast8_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1, LaneOptions opt = {}) {
     const int nb = n / QK_K, passes = (nt + 7) / 8;
     for (int p = 0; p < passes; ++p) {
         const int c = nt / passes + (p < nt % passes ? 1 : 0);
         switch (c) {
-            case 4: iq1_fast_rows<4>(w, rb, nb, act, out, r0, r1); break;
-            case 5: iq1_fast_rows<5>(w, rb, nb, act, out, r0, r1); break;
-            case 6: iq1_fast_rows<6>(w, rb, nb, act, out, r0, r1); break;
-            case 7: iq1_fast_rows<7>(w, rb, nb, act, out, r0, r1); break;
-            default: iq1_fast_rows<8>(w, rb, nb, act, out, r0, r1); break;
+            case 4: iq1_fast_rows<4>(w, rb, nb, act, out, r0, r1, opt); break;
+            case 5: iq1_fast_rows<5>(w, rb, nb, act, out, r0, r1, opt); break;
+            case 6: iq1_fast_rows<6>(w, rb, nb, act, out, r0, r1, opt); break;
+            case 7: iq1_fast_rows<7>(w, rb, nb, act, out, r0, r1, opt); break;
+            default: iq1_fast_rows<8>(w, rb, nb, act, out, r0, r1, opt); break;
         }
         act += c;
         out += c;
@@ -2298,17 +2412,17 @@ void iq1s_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act,
     iq1s_short_rows_t<0>(w, rb, n, act, nt, out, r0, r1);
 }
 
-void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1, LaneOptions opt = {}) {
     if (nt <= 4 && n <= 20 * QK_K && (nt > 1 || n == 5120) && iq1_fast_enabled()) {
         switch (nt) {
-            case 1: return iq1_fast_rows<1>(w, rb, n / QK_K, act, out, r0, r1);
-            case 2: return iq1_fast_rows<2>(w, rb, n / QK_K, act, out, r0, r1);
-            case 3: return iq1_fast_rows<3>(w, rb, n / QK_K, act, out, r0, r1);
-            case 4: return iq1_fast_rows<4>(w, rb, n / QK_K, act, out, r0, r1);
+            case 1: return iq1_fast_rows<1>(w, rb, n / QK_K, act, out, r0, r1, opt);
+            case 2: return iq1_fast_rows<2>(w, rb, n / QK_K, act, out, r0, r1, opt);
+            case 3: return iq1_fast_rows<3>(w, rb, n / QK_K, act, out, r0, r1, opt);
+            case 4: return iq1_fast_rows<4>(w, rb, n / QK_K, act, out, r0, r1, opt);
         }
     }
     if (nt >= 5 && nt <= 16 && n <= 20 * QK_K && iq_cpu_iq1_variant(kIq1Fast8))
-        return iq1_fast8_rows(w, rb, n, act, nt, out, r0, r1);
+        return iq1_fast8_rows(w, rb, n, act, nt, out, r0, r1, opt);
     if (iq_cpu_iq1_variant(kIq1Pf)) {
         // Reuse the packed Q8 kernel only for a single gate/up token. Keep the
         // existing PF rows for down, prefill and speculative multi-token jobs.
@@ -2316,7 +2430,7 @@ void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int
             static const bool env = iq_switch("MAYA_DS4_IQ1_ONE", "DS4_IQ1_ONE");
             const int live = live_iq1_one.load(std::memory_order_relaxed);
             if (live < 0 ? env : live != 0)
-                return iq1_fast_rows<1>(w, rb, n / QK_K, act, out, r0, r1);
+                return iq1_fast_rows<1>(w, rb, n / QK_K, act, out, r0, r1, opt);
         }
         if (iq_wide_enabled(nt, true))
             return iq_wide_passes<iq1s_rows_avx2<7, 2>, iq1s_rows_avx2<8, 2>, iq1s_short_rows_t<2>>(
@@ -2469,7 +2583,7 @@ void iq2xs_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, in
 
 // out[t][r - r0] for the rows of `type` (an own type only)
 void own_rows(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
-              int r1) {
+              int r1, LaneOptions opt = {}) {
 #if defined(IQ_X86)
     if (type == GGML_TYPE_IQ2_XXS) {
         if (g_iq2v > 0) return kc::iq2v::rows(g_iq2v, w, rb, n, act, nt, out, r0, r1);
@@ -2489,7 +2603,7 @@ void own_rows(int type, const uint8_t* w, size_t rb, int n, const void* const* a
         return iq_rows_n<21>(w, rb, n, act, nt, out, r0, r1);
     }
     if (type == GGML_TYPE_IQ4_XS) return kc::iq3v::rows_iq4xs(g_iq4v, w, rb, n, act, nt, out, r0, r1);
-    if (type == GGML_TYPE_IQ1_S) return iq1s_rows_n(w, rb, n, act, nt, out, r0, r1);
+    if (type == GGML_TYPE_IQ1_S) return iq1s_rows_n(w, rb, n, act, nt, out, r0, r1, opt);
     if (type == GGML_TYPE_IQ2_XS) return x512_from(type) > 0 ? x512_rows<17>(w, rb, n, act, nt, out, r0, r1) : iq2xs_rows_n(w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ1_M) return x512_rows<29>(w, rb, n, act, nt, out, r0, r1);
 #endif
@@ -3634,6 +3748,13 @@ static bool rows_few_use(int type, int n, int nt) {
     const int live = live_rows_few.load(std::memory_order_relaxed);
     return (live < 0 ? env : live != 0) && rows_few_ok(type);
 }
+static bool rows_wide_ok(int type) {
+    const auto check = [](int t) { return iq_few_bits(t, kFewNt, kc::iq_few::kMaxNt); };
+    if (type == GGML_TYPE_IQ2_XXS) { static const bool ok = check(GGML_TYPE_IQ2_XXS); return ok; }
+    if (type == GGML_TYPE_IQ2_XS) { static const bool ok = check(GGML_TYPE_IQ2_XS); return ok; }
+    static const bool ok = check(GGML_TYPE_IQ2_S);
+    return ok;
+}
 // (Wave 14) MAYA_DS4_ROWS_WIDE=1 (DS4_ROWS_WIDE; live TLLX_LIVE_rows_wide), off by default: a call of five tokens or more
 // of an IQ2 type by the same rows, in the fewest passes of up to eight tokens (9 -> 5 + 4), once they gave ggml-cpu's
 // bits here (timings: iq_few.cpp; ds4_rows_few_test --wide).  IQ1_S has its own: MAYA_DS4_IQ1_FAST8 from five tokens on,
@@ -3645,11 +3766,7 @@ static bool rows_wide_use(int type, int n, int nt) {
     static const bool env = iq_switch("MAYA_DS4_ROWS_WIDE", "DS4_ROWS_WIDE");
     const int live = live_rows_wide.load(std::memory_order_relaxed);
     if (!(live < 0 ? env : live != 0) || !isa().avx2 || !isa().f16c || !kc::iq_few::has(type)) return false;
-    const auto check = [](int t) { return iq_few_bits(t, kFewNt, kc::iq_few::kMaxNt); };
-    if (type == GGML_TYPE_IQ2_XXS) { static const bool ok = check(GGML_TYPE_IQ2_XXS); return ok; }
-    if (type == GGML_TYPE_IQ2_XS) { static const bool ok = check(GGML_TYPE_IQ2_XS); return ok; }
-    static const bool ok = check(GGML_TYPE_IQ2_S);
-    return ok;
+    return rows_wide_ok(type);
 }
 // run(t0, c) for nt tokens in the fewest passes of up to iq_few's most, as even as they go
 template <class F>
@@ -3663,6 +3780,75 @@ static void iq_few_passes(int nt, F run) {
 }
 #endif
 
+bool lane_warm_rows() {
+#if defined(IQ_X86)
+    for (int type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S})
+        if (!rows_few_ok(type) || !rows_wide_ok(type)) return false;
+    return true;
+#else
+    return false;
+#endif
+}
+
+void lane_pack_qs(void* row, int nb, int first, int count) {
+    static_assert(sizeof(block_q8_K) == 292 && QK_K == 256);
+    auto* q = const_cast<int8_t*>(kc::iq_few::packed_qs(row, nb));
+    for (int i = first; i < first + count; ++i)
+        std::memcpy(q + i * QK_K, ((const block_q8_K*) row)[i].qs, QK_K);
+}
+
+bool lane_rows_check(LaneOptions opt) {
+#if defined(IQ_X86)
+    if (!isa().avx2 || !isa().f16c) return false;
+    ggml_cpu_init();
+    uint32_t seed = 193;
+    auto rnd = [&] { return (seed = seed * 1664525u + 1013904223u) >> 24; };
+    for (int n : {256, 2304, 5120}) {
+        const int nb = n / QK_K;
+        std::vector<uint8_t> a(8 * n * 4);
+        const void* act[8];
+        for (int t = 0; t < 8; ++t) {
+            auto* p = a.data() + t * n * 4;
+            act[t] = p;
+            for (int i = 0; i < nb; ++i) {
+                auto& b = ((block_q8_K*) p)[i];
+                b.d = t == 0 ? 1e-38f : (float) rnd() / 2048;
+                for (auto& v : b.qs) v = (int8_t) rnd();
+                for (auto& v : b.bsums) v = (int16_t) (rnd() * 8 - 1024);
+            }
+            lane_pack_qs(p, nb, nb / 2, nb - nb / 2);
+            lane_pack_qs(p, nb, 0, nb / 2);
+        }
+        for (int type : {16, 17, 19, 22}) {
+            const size_t rb = ggml_row_size((ggml_type) type, n);
+            std::vector<uint8_t> w(12 * rb);
+            for (auto& v : w) v = (uint8_t) rnd();
+            for (size_t j = 0; j < w.size(); j += rb / nb) {
+                const uint16_t scale = j == rb ? 1 : (uint16_t) (0x2800 + rnd());
+                std::memcpy(w.data() + j, &scale, 2);
+            }
+            for (int nt = 1; nt <= 8; ++nt) {
+                float y[2][8][12]{};
+                for (int on = 0; on < 2; ++on) {
+                    const auto mode = on ? opt : LaneOptions{};
+                    float* out[8];
+                    for (int t = 0; t < nt; ++t) out[t] = y[on][t];
+                    if (type != 19) kc::iq_few::rows(type, w.data(), rb, n, act, nt, out, 1, 12, 0, mode);
+                    else if (nt == 1) iq1_fast_rows<1>(w.data(), rb, nb, act, out, 1, 12, mode);
+                    else if (nt == 2) iq1_fast_rows<2>(w.data(), rb, nb, act, out, 1, 12, mode);
+                    else if (nt == 3) iq1_fast_rows<3>(w.data(), rb, nb, act, out, 1, 12, mode);
+                    else iq1_fast8_rows(w.data(), rb, n, act, nt, out, 1, 12, mode);
+                }
+                if (std::memcmp(y[0], y[1], sizeof y[0]) != 0) return false;
+            }
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit) {
 #if defined(IQ_X86)
@@ -3673,8 +3859,8 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
         iq_few_passes(nt, [&](int t0, int c) {
             float *go[kc::iq_few::kMaxNt], *uo[kc::iq_few::kMaxNt];
             for (int t = 0; t < c; ++t) go[t] = buf.data() + (size_t) t * nr, uo[t] = buf.data() + (size_t) (c + t) * nr;
-            kc::iq_few::rows(f.tg, gate, f.gu_row, f.n_embd, act + t0, c, go, r0, r1, g_iq1_fma);
-            kc::iq_few::rows(f.tg, up, f.gu_row, f.n_embd, act + t0, c, uo, r0, r1, g_iq1_fma);
+            kc::iq_few::rows(f.tg, gate, f.gu_row, f.n_embd, act + t0, c, go, r0, r1, g_iq1_fma, f.lane);
+            kc::iq_few::rows(f.tg, up, f.gu_row, f.n_embd, act + t0, c, uo, r0, r1, g_iq1_fma, f.lane);
             for (int t = 0; t < c; ++t)
                 for (int r = 0; r < nr; ++r) {
                     float g = go[t][r], u = uo[t][r];
@@ -3715,8 +3901,8 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
             go[(size_t) t] = buf.data() + (size_t) t * nr;
             uo[(size_t) t] = buf.data() + (size_t) (nt + t) * nr;
         }
-        own_rows(f.tg, gate, f.gu_row, f.n_embd, act, nt, go.data(), r0, r1);
-        own_rows(f.tg, up, f.gu_row, f.n_embd, act, nt, uo.data(), r0, r1);
+        own_rows(f.tg, gate, f.gu_row, f.n_embd, act, nt, go.data(), r0, r1, f.lane);
+        own_rows(f.tg, up, f.gu_row, f.n_embd, act, nt, uo.data(), r0, r1, f.lane);
         for (int t = 0; t < nt; ++t)
             for (int r = 0; r < nr; ++r) {
                 float g = go[(size_t) t][r], u = uo[(size_t) t][r];
@@ -3814,7 +4000,7 @@ void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int
         return iq_few_passes(nt, [&](int t0, int c) {
             float* o[kc::iq_few::kMaxNt];
             for (int t = 0; t < c; ++t) o[t] = out[t0 + t] + r0;
-            kc::iq_few::rows(f.td, down, f.d_row, f.n_ff, hq + t0, c, o, r0, r1, g_iq1_fma);
+            kc::iq_few::rows(f.td, down, f.d_row, f.n_ff, hq + t0, c, o, r0, r1, g_iq1_fma, f.lane);
         });
     if (r1 > r0 && nt > 0) {
         if (const int k2 = iq_cpu_iq2_down_kernel(f.td, nt)) {
@@ -3845,7 +4031,7 @@ void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int
         thread_local std::vector<float*> o;
         o.resize((size_t) nt);
         for (int t = 0; t < nt; ++t) o[(size_t) t] = out[t] + r0;
-        own_rows(f.td, down, f.d_row, f.n_ff, hq, nt, o.data(), r0, r1);
+        own_rows(f.td, down, f.d_row, f.n_ff, hq, nt, o.data(), r0, r1, f.lane);
         return;
     }
     kc::native_down_rows_split(native(f), down, hq, nt, out, r0, r1);
@@ -4233,6 +4419,9 @@ bool iq_cpu_fmt(int, int, int, int, IqCpu&, std::string& err) {
     return false;
 }
 void iq_cpu_prepare_rows(int) {}
+void lane_pack_qs(void*, int, int, int) {}
+bool lane_rows_check(LaneOptions) { return false; }
+bool lane_warm_rows() { return false; }
 void iq_cpu_quant(int, const float*, int, void*) {}
 void iq_cpu_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const void* const*, int, float* const*, int, int,
                     float) {}

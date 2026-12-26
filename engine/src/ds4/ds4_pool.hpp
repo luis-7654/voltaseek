@@ -163,12 +163,13 @@ public:
     }
     /// The batch goes to the workers; the caller may help() and must wait() before fn goes out of scope.  (Two pools
     /// - one a NUMA node - run at once this way: start both, help one, wait for both.)
-    void start(int n, const std::function<void(int)>& fn) {
+    void start(int n, const std::function<void(int)>& fn, int sum = 0) {
         n_ = n;
         if (n <= 0) return;
         const uint64_t g = (gen_.load(std::memory_order_relaxed) + 1) & 0xffffffffu;
         ticket_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
         fn_ = &fn;
+        sum_.store(sum, std::memory_order_relaxed);
         total_.store(n, std::memory_order_release);
         done_.store(0, std::memory_order_relaxed);
         ticket_.store(g << 32, std::memory_order_release);
@@ -342,7 +343,7 @@ private:
             Smt* const s = smt_.load(std::memory_order_acquire);
             if (s != nullptr) wake_shared(*s, (size_t) idx);
             const bool leave = s != nullptr && s->weak[(size_t) idx] && smt_sched().load(std::memory_order_relaxed);
-            work(g, leave ? s->strong : 0);
+            work(g, leave ? s->strong + sum_.load(std::memory_order_relaxed) : 0);
         }
     }
 
@@ -356,6 +357,7 @@ private:
     alignas(128) std::atomic<uint64_t> ticket_{0};
     alignas(128) std::atomic<uint64_t> gen_{0};
     alignas(128) std::atomic<int> total_{0};
+    std::atomic<int> sum_{0};   // trailing reductions, published with the batch generation
     alignas(128) std::atomic<int> done_{0};
     alignas(128) std::atomic<int> sleeping_{0};
     alignas(128) std::atomic<uint64_t> stolen_{0};
