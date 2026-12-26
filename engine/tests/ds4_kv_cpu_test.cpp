@@ -268,6 +268,27 @@ int attn_case(std::vector<Conv> cs, int lo, int mode, bool backups) {
     expect(finite, "the reference attention is not finite");
     expect(same(p0, p1) && same(o0, o1), "sparse v2 mode " + std::to_string(mode) + " out of the ring, " + std::to_string(nr) +
                                              " conversations, " + std::to_string(T) + " rows, first position " + std::to_string(cs[0].p0));
+    if (mode != 1) {
+        Buf<float> pref(p0.n), oref(o0.n);
+        pdl_launch(sparse_v2_rows_kernel, grid, kV2Threads, 0, nullptr, q.p(), ext.p(), ck, sel.p(), stride, a, kHeads, S, scale, pref.p());
+        pdl_launch(sparse_v2_combine_kernel<false>, dim3(kHeads, (unsigned) T), kThreads, 0, nullptr, (const float*) pref.p(), a, sink.p(),
+                   kHeads, S, oref.p(), Finish());
+        float max_abs = 0.0f, max_ref = 0.0f;
+        bool ok_fin = true;
+        for (size_t i = 0; i < o0.n; ++i) {
+            if (!std::isfinite(o1[i]) || !std::isfinite(oref[i])) {
+                ok_fin = false;
+                break;
+            }
+            max_abs = std::max(max_abs, std::fabs(o1[i] - oref[i]));
+            max_ref = std::max(max_ref, std::fabs(oref[i]));
+        }
+        const float rel_tol = mode == 2 ? 1e-4f : mode == 3 ? 2e-3f : 2.5e-2f;
+        const float tol = rel_tol * std::max(1.0f, max_ref);
+        expect(ok_fin && max_abs <= tol,
+               "sparse v2 mode " + std::to_string(mode) + " vs FP32 ref (max_abs=" + std::to_string(max_abs) +
+                   ", tol=" + std::to_string(tol) + ")");
+    }
     (void) rb;
     return 1;
 }

@@ -982,7 +982,7 @@ __device__ __forceinline__ void v7_splitk_attention(const float* __restrict__ q,
         __syncwarp();
     }
     if (tid < 16) {
-        po[kV2Heads * 512 + tid] = M_s[tid] * 0.6931471805599453f;
+        po[kV2Heads * 512 + tid] = M_s[tid];
         po[kV2Heads * 512 + kV2Heads + tid] = L_s[tid];
     }
 #else
@@ -1087,7 +1087,7 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
             const float up = __uint_as_float((uint32_t) (ex + 127) << 23);
             for (int c = lane; c < 512; c += 32) Qh[hh * kV7Fp16LdQ + c] = __float2half_rn(qr[c] * up);
             if (lane == 0) {
-                qf[hh] = scale / (up * kV7SkRowScale);
+                qf[hh] = (scale / (up * kV7SkRowScale)) * 1.4426950408889634f;
                 M_s[hh] = -1e30f;
                 L_s[hh] = 0.0f;
             }
@@ -1461,7 +1461,7 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
             } else if (cur.kind == 3) {   // FP8 ring row: direct bit-shift E4M3 -> __half2 + __hmul2
                 const uint4 cs[2] = {cur.c0, cur.c1};
 #if !defined(DS4_CUDA_CPU)
-                if (cur.sc >= 113u && cur.sc <= 142u) {
+                if (cur.sc >= 113u && cur.sc <= 138u) {
                     const __half2 kh = __half2half2(__float2half_rn(ue8m0_val((uint8_t) cur.sc) * (256.0f * kV7SkRowScale)));
 #pragma unroll
                     for (int g2 = 0; g2 < 2; ++g2) {

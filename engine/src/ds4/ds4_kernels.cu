@@ -9859,6 +9859,93 @@ bool direct_ring_check(int dev, cudaStream_t s, int heads, int sel_stride, const
         }
         ++ran;
     }
+    // Verify mode >= 2 numerically against FP32 mode 1 on realistic large logits + positive attention sinks
+    // (and include a high UE8M0 scale row in the ring to catch FP16 scale overflow / NaN).
+    const int orig_mode = g_sparse_v2_mode.load(std::memory_order_relaxed);
+    if (ran > 0 && on.ok && orig_mode >= 2 && sparse_v2_takes(3, heads, &scr)) {
+        struct ModeRestore {
+            int m;
+            ~ModeRestore() { g_sparse_v2_mode.store(m, std::memory_order_relaxed); }
+        } restore{orig_mode};
+        const int T = 3;
+        const long long p0 = 1021;
+        Twins t(s, 0x9e3779b9u);
+        const int x = t.floats((size_t) T * d, 3.0f, false), q = t.floats((size_t) T * heads * d, 1.5f),
+                  w = t.floats(d, 1.0f), out = t.floats((size_t) T * heads * d, 0.0f, true);
+        const int sink = t.add<float>((size_t) heads, false, [&] { return 10.0f + 4.0f * t.noise(1.0f); });
+        int e = 0, i = 0, j = 0;
+        const int fr = t.add<float>(32, false, [&] { return rope_freq(e++, 32); });
+        const int ring = t.add<uint8_t>((size_t) n * rb, false, [&] {
+            const int idx = i++;
+            const size_t row = (size_t) idx / rb, at = (size_t) idx % rb;
+            const uint8_t v = (uint8_t) t.bits();
+            // Row 17 exercises UE8M0 scale 139 with zero/tiny E4M3 codes (finite in FP32/FP16, NaN if kh overflows FP16).
+            if (row == 17) return at >= (size_t) d ? (uint8_t) 139 : (at & 3) == 0 ? (uint8_t) 0x00 : (uint8_t) 0x08;
+            return at >= (size_t) d ? (uint8_t) (112 + v % 9) : (v & 127) == 127 ? (uint8_t) 0 : v;
+        });
+        const int bak = t.add<uint8_t>((size_t) kWin * rb, false, [] { return (uint8_t) 0; });
+        const int ext = t.add<uint16_t>((size_t) (n + T) * d, false, [] { return (uint16_t) 0; });
+        const int ckv = t.add<uint8_t>((size_t) kRows * cb, false, [&] {
+            const size_t at = (size_t) j++ % cb;
+            const uint8_t v = (uint8_t) t.bits();
+            return at >= (size_t) d / 2 ? (uint8_t) (0x28 + v % 12) : v;
+        });
+        const int sel = t.add<int>((size_t) T * sel_stride, false, [&] { return (int) (t.bits() % (uint32_t) kRows); });
+        for (int k = 0; k < 2 && t.ok(); ++k) {
+            AttnRows a{};
+            RingWin rw;
+            rw.n = n;
+            for (int v = 0; v < T; ++v) {
+                const int first = (int) std::max<long long>(n - p0, v + 1);
+                a.win0[v] = first;
+                a.nwin[v] = n + v - first + 1;
+                a.nsel[v] = std::min(sel_stride, 32 * v + 16);
+                rw.ring[v] = t.at<uint8_t>(ring, k);
+                rw.bak[v] = t.at<uint8_t>(bak, k);
+                rw.at[v] = (int) (p0 % n);
+                rw.rep[v] = T;
+            }
+            Finish f;
+            f.w = t.at<float>(w, k), f.rd = 64, f.freqs = t.at<float>(fr, k), f.quant = 1, f.dst_stride = d;
+            f.pos = (int) p0, f.dst = t.at<uint16_t>(ext, k) + (size_t) n * d;
+            g_sparse_v2_mode.store(k == 0 ? 1 : orig_mode, std::memory_order_relaxed);
+            bool took = kv_rows(t.at<uint8_t>(ring, k), t.at<uint16_t>(ext, k), p0, n, d, t.at<float>(x, k), T, d, d, f,
+                                t.at<uint8_t>(bak, k), s, nullptr, 0, 0, nullptr, k == 1);
+            took = took && v2_launch(t.at<float>(q, k), t.at<uint16_t>(ext, k), t.at<uint8_t>(ckv, k), t.at<int>(sel, k),
+                                     sel_stride, a, t.at<float>(sink, k), heads, d, T, scale, t.at<float>(out, k), s, &scr,
+                                     nullptr, nullptr, k ? &rw : nullptr);
+            if (!took) {
+                err = "CUDA" + std::to_string(dev) + ": sparse v2 mode " + std::to_string(orig_mode) + " FP32 parity launch failed";
+                return false;
+            }
+        }
+        const size_t n_out = (size_t) T * heads * d;
+        std::vector<float> ref(n_out), got(n_out);
+        if (!t.ok() ||
+            cudaMemcpyAsync(ref.data(), t.at<float>(out, 0), n_out * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+            cudaMemcpyAsync(got.data(), t.at<float>(out, 1), n_out * sizeof(float), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+            cudaStreamSynchronize(s) != cudaSuccess) {
+            err = "CUDA" + std::to_string(dev) + ": sparse v2 mode " + std::to_string(orig_mode) + " FP32 parity copy failed";
+            return false;
+        }
+        float max_abs = 0.0f, max_ref = 0.0f;
+        bool finite = true;
+        for (size_t idx = 0; idx < n_out; ++idx) {
+            if (!std::isfinite(got[idx]) || !std::isfinite(ref[idx])) {
+                finite = false;
+                break;
+            }
+            max_abs = std::max(max_abs, std::fabs(got[idx] - ref[idx]));
+            max_ref = std::max(max_ref, std::fabs(ref[idx]));
+        }
+        const float rel_tol = orig_mode == 2 ? 1e-4f : orig_mode == 3 ? 2e-3f : 2.5e-2f;
+        const float tol = rel_tol * std::max(1.0f, max_ref);
+        if (!finite || max_abs > tol) {
+            err = "CUDA" + std::to_string(dev) + " sparse v2 mode " + std::to_string(orig_mode) +
+                  " vs FP32 ref: " + (finite ? ("max_abs=" + std::to_string(max_abs) + " > tol=" + std::to_string(tol)) : "non-finite output");
+            return false;
+        }
+    }
     if (ran == 0) err = "CUDA" + std::to_string(dev) + (on.ok ? ": sparse v2 takes no window here" : ": no device");
     return ran > 0;
 }
