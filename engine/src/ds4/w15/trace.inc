@@ -270,11 +270,11 @@ void trace_dump(const ds4_trace::Path& path) {
                 for (double t : {h.published(), h.previous_free, h.seen, h.answered}) add(t);
                 for (const auto& c : h.card) {
                     line += c.consumes ? "|1" : "|0";
-                    for (auto k : {Post, ArBegin, ArEnd, Experts, path.split ? Finish : Posted,
+                    for (auto k : {Post, ArBegin, ArEnd, Experts, path.split ? ds4_trace::Finish : Posted,
                                    Ready, Combined, Reduced, Done}) add(c.at[k]);
                     add(c.eg_start);
                     add(c.eg_end);
-                    for (auto k : {Post, ArBegin, Experts, Posted, Finish, Combined}) add(c.submit[k]);
+                    for (auto k : {Post, ArBegin, Experts, Posted, ds4_trace::Finish, Combined}) add(c.submit[k]);
                 }
             }
         std::fprintf(stderr, "ds4: trace_raw step=%u%s\n", gpu_trace.step, line.c_str());
