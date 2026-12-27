@@ -4991,7 +4991,7 @@ __global__ void __launch_bounds__(kThreads) markov_share_q8_multi_dp4a_kernel(co
 }
 #endif
 // (TLLX_LIVE_mk_sample) shard top-k selection matching sampler.cu's exact composite order (ordered(val) << 32) | ~id
-__global__ void __launch_bounds__(1024) topk_share_kernel(const float* __restrict__ row, int vn, int v0, int k_req,
+__device__ __forceinline__ void draft_topk_row(const float* __restrict__ row, int vn, int v0, int k_req,
                                                           MkTopkSlot* slot, unsigned seq) {
     pdl_wait();
     pdl_trigger();
@@ -5149,6 +5149,10 @@ __global__ void __launch_bounds__(1024) topk_share_kernel(const float* __restric
         __threadfence_system();
         *(volatile unsigned*) &slot->seq = seq;
     }
+}
+__global__ void __launch_bounds__(1024) topk_share_kernel(const float* __restrict__ row, int vn, int v0, int k_req,
+                                                          MkTopkSlot* slot, unsigned seq) {
+    draft_topk_row(row, vn, v0, k_req, slot, seq);
 }
 
 // (Wave 9C, #22, TLLX_LIVE_topk_fast=1) 16-SM 2-stage bit-exact topk_share:
@@ -5323,11 +5327,11 @@ __global__ void __launch_bounds__(256) topk_share_p2_kernel(const uint64_t* __re
     }
 }
 // (TLLX_LIVE_mk_sample) merge nm <= 4 shards' top-k lists, run exact sample_draft epilogue, broadcast pick, load E[pick]
-__global__ void __launch_bounds__(256) markov_sample_pick_kernel(const MkTopkSlot* slots, int nm, unsigned seq,
+__device__ __forceinline__ void draft_pick_row(const MkTopkSlot* slots, int nm, unsigned seq,
                                                                  const MarkSampleParams p,
                                                                  maya::kernels::SpecList* ql, int* tok,
                                                                  unsigned* bcast_slot, const uint16_t* E,
-                                                                 uint16_t* erow, int R) {
+                                                                 uint16_t* erow, int R, double* scratch) {
     pdl_wait();
     __shared__ int cnts[4];
     __shared__ int offs[4];
@@ -5390,7 +5394,7 @@ __global__ void __launch_bounds__(256) markov_sample_pick_kernel(const MkTopkSlo
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        const int pick = eff_k > 0 ? mk_sample_epilogue(sel_ids, sel_val, eff_k, p, &ql->n, ql->ids, ql->p) : 0;
+        const int pick = eff_k > 0 ? mk_sample_epilogue(sel_ids, sel_val, eff_k, p, &ql->n, ql->ids, ql->p, scratch) : 0;
         s_pick = pick;
         *tok = pick;
         if (bcast_slot != nullptr) {
@@ -5407,8 +5411,15 @@ __global__ void __launch_bounds__(256) markov_sample_pick_kernel(const MkTopkSlo
     for (int i = threadIdx.x; i < R; i += blockDim.x) erow[i] = __ldcv(E + (size_t) pick * R + i);
 #endif
 }
+__global__ void __launch_bounds__(256) markov_sample_pick_kernel(const MkTopkSlot* slots, int nm, unsigned seq,
+                                                                 const MarkSampleParams p,
+                                                                 maya::kernels::SpecList* ql, int* tok,
+                                                                 unsigned* bcast_slot, const uint16_t* E,
+                                                                 uint16_t* erow, int R) {
+    draft_pick_row(slots, nm, seq, p, ql, tok, bcast_slot, E, erow, R, nullptr);
+}
 // (TLLX_LIVE_mk_sample) non-lead member receives lead's sampled pick and loads E[pick] into erow
-__global__ void __launch_bounds__(256) markov_follow_kernel(const unsigned* bcast_slot, unsigned seq, int* tok,
+__device__ __forceinline__ void draft_follow_row(const unsigned* bcast_slot, unsigned seq, int* tok,
                                                             const uint16_t* E, uint16_t* erow, int R) {
     pdl_wait();
     __shared__ int s_pick;
@@ -5430,6 +5441,29 @@ __global__ void __launch_bounds__(256) markov_follow_kernel(const unsigned* bcas
 #else
     for (int i = threadIdx.x; i < R; i += blockDim.x) erow[i] = __ldcv(E + (size_t) pick * R + i);
 #endif
+}
+__global__ void __launch_bounds__(256) markov_follow_kernel(const unsigned* bcast_slot, unsigned seq, int* tok,
+                                                            const uint16_t* E, uint16_t* erow, int R) {
+    draft_follow_row(bcast_slot, seq, tok, E, erow, R);
+}
+__global__ void __launch_bounds__(1024) draft_topk_kernel(const MkDrawBatch a, const float* logits, int stride,
+                                                         int vn, int v0, MkTopkSlot* slots, int nm, unsigned seq) {
+    const int u = blockIdx.x, r = a.row[u];
+    draft_topk_row(logits + (size_t) r * stride, vn, v0, mk_effective_k(a.params[u].top_k, vn),
+                   slots + r * nm, seq);
+}
+__global__ void __launch_bounds__(256) draft_pick_kernel(const MkDrawBatch a, const MkTopkSlot* slots, int nm,
+                                                        unsigned seq, maya::kernels::SpecList* lists, int* tok,
+                                                        unsigned* bcast, const uint16_t* E, uint16_t* erow, int R) {
+    __shared__ double weights[kMkTopkMax];   // one sampler per block
+    const int u = blockIdx.x, r = a.row[u];
+    draft_pick_row(slots + r * nm, nm, seq, a.params[u], lists + a.list[u], tok + a.token[u],
+                   bcast + r * nm * 4, E, erow + a.embed[u] * R, R, weights);
+}
+__global__ void __launch_bounds__(256) draft_follow_kernel(const MkDrawBatch a, int nm, unsigned seq, int* tok,
+                                                          const unsigned* bcast, const uint16_t* E, uint16_t* erow, int R) {
+    const int u = blockIdx.x;
+    draft_follow_row(bcast + a.row[u] * nm * 4, seq, tok + a.token[u], E, erow + a.embed[u] * R, R);
 }
 // the share's argmax (the greedy sampler's rule: the larger value, on a tie the lower index) -> slot {value, v0 + i,
 // seq}, the seq last
@@ -9068,6 +9102,18 @@ void markov_sample_pick(const MkTopkSlot* slots, int nm, unsigned seq, const Mar
 void markov_follow(const unsigned* bcast_slot, unsigned seq, int* tok, const uint16_t* E, uint16_t* erow,
                    int R, cudaStream_t s) {
     pdl_launch(markov_follow_kernel, 1, 256, 0, s, bcast_slot, seq, tok, E, erow, R);
+}
+void draft_topk_batch(const MkDrawBatch& a, int n, const float* logits, int stride, int vn, int v0,
+                      MkTopkSlot* slots, int nm, unsigned seq, cudaStream_t s) {
+    pdl_launch(draft_topk_kernel, n, 1024, 0, s, a, logits, stride, vn, v0, slots, nm, seq);
+}
+void draft_draw_batch(const MkDrawBatch& a, int n, const MkTopkSlot* slots, int nm, unsigned seq,
+                      void* lists, int* tok, unsigned* bcast, const uint16_t* E, uint16_t* erow, int R, cudaStream_t s) {
+    if (slots)
+        pdl_launch(draft_pick_kernel, n, 256, 0, s, a, slots, nm, seq, (maya::kernels::SpecList*) lists, tok,
+                   bcast, E, erow, R);
+    else
+        pdl_launch(draft_follow_kernel, n, 256, 0, s, a, nm, seq, tok, bcast, E, erow, R);
 }
 void argmax_share(const float* row, int vn, int v0, unsigned* slot, unsigned seq, cudaStream_t s) {
     pdl_launch(argmax_share_kernel, 1, 1024, 0, s, row, vn, v0, slot, seq);

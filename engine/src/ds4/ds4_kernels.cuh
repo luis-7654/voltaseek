@@ -688,6 +688,11 @@ struct MkMultiArgs {
 void markov_share_q8_multi(const MkMultiArgs& a, const uint8_t* Hq, int vn, int R, cudaStream_t s);
 struct MkTopkSlot;
 struct MarkSampleParams;
+struct MkDrawBatch;
+void draft_topk_batch(const MkDrawBatch& a, int n, const float* logits, int stride, int vn, int v0,
+                      MkTopkSlot* slots, int nm, unsigned seq, cudaStream_t s);
+void draft_draw_batch(const MkDrawBatch& a, int n, const MkTopkSlot* slots, int nm, unsigned seq,
+                      void* lists, int* tok, unsigned* bcast, const uint16_t* E, uint16_t* erow, int R, cudaStream_t s);
 /// (TLLX_LIVE_mk_sample) shard top-k selection (exact composite key matching sampler.cu), host-mapped slot + seq.
 /// (Wave 9C, #22, TLLX_LIVE_topk_fast=1) optional 16*64-entry uint64_t device scratch enables 16-SM 2-stage top-k.
 void topk_share(const float* row, int vn, int v0, int k, MkTopkSlot* slot, unsigned seq, cudaStream_t s,

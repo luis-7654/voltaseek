@@ -27205,11 +27205,39 @@ struct Model::Impl {
                 }
             }
             if (mk_sample && markov_q8) {
+                const bool batch_draw = w15::get(w15::draft_multi) && !topk_fast_live && nm == 2 && n <= 3 && full &&
+                    std::all_of(full, full + n, [](const FullDraft& q) { return q.sampled(); });
+                auto draw_params = [&](const FullDraft& q, int i) {
+                    const float rs = i < FullDraft::kScales ? q.qs[i] : 0.0f;
+                    MarkSampleParams mp;
+                    mp.top_k = q.top_k;
+                    mp.top_p = q.top_p;
+                    mp.min_p = q.min_p;
+                    mp.temperature = rs > 0.0f ? q.temperature * rs
+                                               : q.temperature * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
+                    mp.min_keep = 1;
+                    mp.seed = q.seed;
+                    mp.counter = q.counter + (uint64_t) i;
+                    return mp;
+                };
                 // Step-major: batch all active conversations at step i so each GPU reads its Q8_0 Markov head once per step.
                 for (int i = 0; i < max_cnt; ++i) {
                     int act[kWin], na = 0;
                     for (int c = 0; c < n; ++c)
                         if (i < (packed ? full[c].count : T)) act[na++] = c;
+                    const bool batch = batch_draw && na > 1;
+                    MkDrawBatch draws{};
+                    if (batch) {
+                        ++draft_multi_positions;
+                        for (int u = 0; u < na; ++u) {
+                            const int c = act[u];
+                            draws.params[u] = draw_params(full[c], i);
+                            draws.row[u] = (packed ? packed->start[c] : c * T) + i;
+                            draws.token[u] = c * W + i + 1;
+                            draws.embed[u] = c;
+                            draws.list[u] = full[c].offset + i;
+                        }
+                    }
                     for (int m = 0; m < nm; ++m) {
                         Dev& e = devs[(size_t) hg[(size_t) m]];
                         cudaSetDevice(e.id);
@@ -27225,6 +27253,11 @@ struct Model::Impl {
                             if (ma.na == 1) markov_share_q8(ma.logits[0], e.mk_share_q8, ma.erow[0], e.mk_vn, R, e.st);
                             else markov_share_q8_multi(ma, e.mk_share_q8, e.mk_vn, R, e.st);
                         }
+                        if (batch) {
+                            draft_topk_batch(draws, na, m ? e.logits_part : hd.logits, m ? e.mk_vn : V, e.mk_vn,
+                                             e.mk_v0, mk_topk_slots + m, nm, seq, e.st);
+                            continue;
+                        }
                         for (int u = 0; u < na; ++u) {
                             const int c = act[u];
                             const int r = (packed ? packed->start[c] : c * T) + i;
@@ -27239,22 +27272,20 @@ struct Model::Impl {
                             }
                         }
                     }
-                    for (int u = 0; u < na; ++u) {
+                    if (batch) {
+                        for (int m = 0; m < nm; ++m) {
+                            Dev& e = devs[(size_t) hg[(size_t) m]];
+                            cudaSetDevice(e.id);
+                            draft_draw_batch(draws, na, m ? nullptr : mk_topk_slots, nm, seq, m ? nullptr : d_specq,
+                                             e.mk_ints, mk_slots, h_mk_embed, e.mk_erow, R, e.st);
+                        }
+                    } else for (int u = 0; u < na; ++u) {
                         const int c = act[u];
                         const int r = (packed ? packed->start[c] : c * T) + i;
                         const bool sampled = full && full[c].sampled();
                         if (sampled) {
                             const FullDraft& q = full[c];
-                            const float rs = i < FullDraft::kScales ? q.qs[i] : 0.0f;
-                            MarkSampleParams mp;
-                            mp.top_k = q.top_k;
-                            mp.top_p = q.top_p;
-                            mp.min_p = q.min_p;
-                            mp.temperature = rs > 0.0f ? q.temperature * rs
-                                                       : q.temperature * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
-                            mp.min_keep = 1;
-                            mp.seed = q.seed;
-                            mp.counter = q.counter + (uint64_t) i;
+                            const MarkSampleParams mp = draw_params(q, i);
                             unsigned* bcast = mk_slots + (size_t) r * nm * 4;
                             cudaSetDevice(hd.id);
                             markov_sample_pick(mk_topk_slots + (size_t) r * nm, nm, seq, mp, d_specq + q.offset + i,
