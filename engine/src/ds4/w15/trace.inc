@@ -116,11 +116,11 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
         why = "round partition failed";
         return false;
     }
-    if (id == w15::trace_path && !ds4_trace::Path::check()) {
+    if ((id == w15::trace_path || id == w15::trace_raw) && !ds4_trace::Path::check()) {
         why = "critical path joins";
         return false;
     }
-    if (id != w15::trace_path && id != w15::trace_unsplit && id != w15::trace_skip_sync && id != w15::trace_experts) return true;
+    if (id != w15::trace_raw && id != w15::trace_path && id != w15::trace_unsplit && id != w15::trace_skip_sync && id != w15::trace_experts) return true;
     if (!trace_tp2()) {
         why = "requires two complete TP ranks";
         return false;
@@ -173,6 +173,7 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
 }
 void w15_applied_trace(w15::Id id, int value) {
     if (id == w15::trace_experts) trace_experts.step = 0;
+    if (id == w15::trace_raw) trace_raw_left = value;
     if (id == w15::trace_round) trace_round.every = 0;
     if (id == w15::trace_denom || id == w15::trace_eg)
         trace_count_windows = w15::get(w15::trace_denom) || w15::get(w15::trace_eg);
@@ -246,6 +247,40 @@ struct TraceService {
 } trace_service[kTags];
 bool trace_path_sample = false;
 
+// Relative us. Each record: layer/side,seq,publisher,pub_hi,previous_free,seen,answered
+// then | per rank: consumes,post,attention in/out,route end,need,ready,FFN in/out,
+// done,Engram host in/out and submit gates (post,attention,route,posted,finish,FFN).
+int trace_raw_left = 0;
+void trace_dump(const ds4_trace::Path& path) {
+    using namespace ds4_trace;
+    const double base = std::min(path.halves[0].card[0].at[Post], path.halves[0].card[1].at[Post]);
+    auto us = [base](double t) { return t ? std::to_string(std::llround(1000 * (t - base))) : "-"; };
+    std::fprintf(stderr, "ds4: trace_raw step=%u us=relative submitted=%s end=%s,%s\n", gpu_trace.step,
+                 us(path.submitted).c_str(), us(path.end[0]).c_str(), us(path.end[1]).c_str());
+    for (int il = 0; il < path.layers;) {
+        std::string line;
+        line.reserve(3000);
+        const int stop = std::min(path.layers, il + 4);
+        for (; il < stop; ++il)
+            for (int b = 0; b <= int(path.split); ++b) {
+                const auto& h = path.halves[2 * il + b];
+                line += " " + std::to_string(il) + (b ? "B," : "A,") + std::to_string(h.seq) + "," +
+                        std::to_string(h.publisher);
+                auto add = [&](double t) { line += ','; line += us(t); };
+                for (double t : {h.published(), h.previous_free, h.seen, h.answered}) add(t);
+                for (const auto& c : h.card) {
+                    line += c.consumes ? "|1" : "|0";
+                    for (auto k : {Post, ArBegin, ArEnd, Experts, path.split ? Finish : Posted,
+                                   Ready, Combined, Reduced, Done}) add(c.at[k]);
+                    add(c.eg_start);
+                    add(c.eg_end);
+                    for (auto k : {Post, ArBegin, Experts, Posted, Finish, Combined}) add(c.submit[k]);
+                }
+            }
+        std::fprintf(stderr, "ds4: trace_raw step=%u%s\n", gpu_trace.step, line.c_str());
+    }
+}
+
 void trace_report_gpu(int rows, double lo, double hi, bool deferred = false) {
     auto& tr = gpu_trace;
     const int cut = wplan.lane_cut;
@@ -275,4 +310,8 @@ void trace_report_gpu(int rows, double lo, double hi, bool deferred = false) {
     std::fprintf(stderr, "ds4: trace_path step=%u users=%d rows=%d+%d cpu_ms=%.4f ar_ms=%.4f eg_ms=%.4f align_us=%.2f\n",
                  tr.step, tr.users, cut ? cut : rows, cut ? rows-cut : 0, path.saving(P::Cpu),
                  path.saving(P::Exchange), path.saving(P::Engram), 1000*(tr.rank[0].uncertainty+tr.rank[1].uncertainty));
+    if (trace_raw_left > 0) {
+        --trace_raw_left;
+        trace_dump(path);
+    }
 }
