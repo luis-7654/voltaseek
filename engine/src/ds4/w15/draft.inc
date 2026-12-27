@@ -116,6 +116,88 @@ bool draft_multi_check(Dev& d, std::string& why) {
     return true;
 }
 
+// Isolated from the trunk trace. Read GPU times only after the normal pick
+// sync. Keep up to three preceding seed calls (one per conversation).
+struct DraftMarks {
+    cudaEvent_t ev[2][12] = {};
+    uint64_t pass = 0;
+    int seeds = 0;
+    bool stage = false, good = true;
+    ~DraftMarks() {
+        for (int di = 0; di < 2; ++di) {
+            if (!ev[di][0]) continue;
+            check::OnDevice on(di);
+            if (on.ok) for (auto e : ev[di]) if (e) cudaEventDestroy(e);
+        }
+    }
+    void mark(Dev& d, int index) {
+        if (good && cudaEventRecord(ev[d.id][index], d.st) != cudaSuccess) good = false;
+    }
+    float ms(int di, int a) const {
+        float v = 0;
+        return cudaEventElapsedTime(&v, ev[di][a], ev[di][a + 1]) == cudaSuccess ? v : -1.0f;
+    }
+    void report(int users, int rows) {
+        if (!good) {
+            std::fprintf(stderr, "ds4: draft_marks event failure\n");
+            return;
+        }
+        float seed[2] = {};
+        for (int di = 0; di < 2; ++di) {
+            check::OnDevice on(di);
+            if (!on.ok) return;
+            for (int i = 0; i < seeds; ++i) {
+                float t = ms(di, 2 * i);
+                if (t < 0) { seed[di] = -1; break; }
+                seed[di] += t;
+            }
+        }
+        float proj = 0;
+        if (stage) {
+            check::OnDevice on(1);
+            if (!on.ok) return;
+            proj = ms(1, 6);
+        }
+        std::fprintf(stderr, "ds4: draft_marks users=%d rows=%d seeds=%d seed0_ms=%.4f seed1_ms=%.4f "
+                     "stage1_ms=%.4f blocks_xfer_ms=%.4f head_ms=%.4f markov_ms=%.4f\n",
+                     users, rows, seeds, seed[0], seed[1], proj, ms(0, 8), ms(0, 9), ms(0, 10));
+    }
+} draft_marks;
+
+void draft_mark_next() {
+    draft_marks.stage = false;
+    draft_marks.seeds = 0;
+}
+bool draft_measure(bool begin_pass = false) {
+    const int every = w15::get(w15::draft_marks);
+    if (!every) return false;
+    const bool due = draft_marks.pass % every == 0;
+    if (begin_pass) ++draft_marks.pass;
+    return due;
+}
+bool draft_mark_check(std::string& why) {
+    if (devs.size() != 2 || devs[0].id != 0 || devs[1].id != 1 || d_dev != 0 || head_dev != 0 ||
+        !block_dev(0) || !block_dev(1)) return why = "need split DSpark with lead CUDA0", false;
+    for (Dev& d : devs) {
+        check::OnDevice on(d.id);
+        if (!on.ok) return why = "DSpark timing device", false;
+        check::Twins t(d.st);
+        int src = t.floats(64, 1.f), dst = t.floats(64, 1.f, true);
+        if (!t.ok()) return why = "DSpark timing scratch", false;
+        for (auto& e : draft_marks.ev[d.id])
+            if (!e && cudaEventCreate(&e) != cudaSuccess) return why = "DSpark event allocation", false;
+        for (int side : {0, 1}) {
+            if (side) draft_marks.mark(d, 0);
+            if (cudaMemcpyAsync(t.at<float>(dst, side), t.at<float>(src, side), 64 * sizeof(float),
+                                cudaMemcpyDeviceToDevice, d.st) != cudaSuccess) return why = "DSpark timing copy", false;
+            if (side) draft_marks.mark(d, 1);
+        }
+        if (!draft_marks.good || !t.same() || draft_marks.ms(d.id, 0) < 0)
+            return why = "DSpark timing or copy mismatch", false;
+    }
+    return true;
+}
+
 float* draft_stage = nullptr;   // pinned FP32 rows, owned by host_allocs
 bool draft_single_proj = false;
 uint64_t draft_seed_windows = 0;
@@ -132,10 +214,16 @@ bool draft_seed_early() {
 bool draft_stage_rows(int row0, int n, std::string& err) {
     Dev& d = devs[1];
     CK(cudaSetDevice(d.id));
+    const bool measure = draft_measure();
+    if (measure) draft_marks.mark(d, 6);
     if (!draft_project(d, 1, row0, n, err)) return false;
     CK(cudaStreamWaitEvent(d.st, devs[0].ev_seed, 0));
     CK(cudaMemcpyAsync(draft_stage, d.ed, (size_t) n * g.dim * sizeof(float), cudaMemcpyDeviceToHost, d.st));
     CK(cudaEventRecord(d.ev_seed, d.st));
+    if (measure) {
+        draft_marks.mark(d, 7);
+        draft_marks.stage = true;
+    }
     return true;
 }
 
@@ -222,6 +310,7 @@ bool draft_release_projection(std::string& err) {
 }
 
 bool w15_check_draft(w15::Id id, int value, std::string& why) {
+    if (id == w15::draft_marks) return draft_mark_check(why);
     if (id == w15::draft_seed) {
         if (!draft_seed_check(why)) return false;
         std::fprintf(stderr, "ds4: %s=%d verified on both GPUs\n", w15::kDefs[id].key, value);
@@ -236,6 +325,10 @@ bool w15_check_draft(w15::Id id, int value, std::string& why) {
     return true;
 }
 void w15_applied_draft(w15::Id id, int value) {
+    if (id == w15::draft_marks) {
+        draft_marks.pass = draft_marks.seeds = 0;
+        draft_marks.stage = false;
+    }
     if (id == w15::draft_seed && !value) {
         std::fprintf(stderr, "ds4: draft_seed_windows=%llu\n", (unsigned long long) draft_seed_windows);
         draft_seed_windows = 0;

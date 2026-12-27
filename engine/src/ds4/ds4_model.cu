@@ -26382,12 +26382,14 @@ struct Model::Impl {
         if (!early && draft_single_proj && !draft_stage_rows(row0, n, err)) return false;
         const bool staged = early || draft_single_proj;
         const int first = early ? row0 : 0;
+        const int stamp = draft_measure() && draft_marks.seeds < 3 ? 2 * draft_marks.seeds++ : -1;
         std::vector<char> projected(devs.size(), 0);
         for (int i = 0; i < g.n_mtp; ++i) {
             Layer& l = L[(size_t) (g.nl + i)];
             Dev& d = devs[(size_t) l.dev];
             cudaSetDevice(d.id);
             if (!projected[(size_t) l.dev]) {
+                if (stamp >= 0) draft_marks.mark(d, stamp);
                 if (staged) {
                     if (l.dev == 0) {
                         CK(cudaStreamWaitEvent(d.st, devs[1].ev_seed, 0));
@@ -26414,6 +26416,7 @@ struct Model::Impl {
                 finish(d.kvr, na, HD, HD, fk, d.st);
                 ext_to_ring(d.ext, l.win, p0 + a, g.win, na, HD, d.st);
             }
+            if (stamp >= 0) draft_marks.mark(d, stamp + 1);
         }
         return true;
     }
@@ -26619,6 +26622,8 @@ struct Model::Impl {
         if (pos_off == 0) eg_early_start(nullptr, &y, 1);
         Dev& d = devs[(size_t) d_dev];
         cudaSetDevice(d.id);
+        const bool measure = draft_measure(true);
+        if (measure) draft_marks.mark(d, 8);
         for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
         CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, d.st));
         embed(d.emb_rows, T, d.h, D, H, d.st);
@@ -26775,12 +26780,14 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(e.ao, dl.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, e.st));
             } else   // (the lead's x came from the last block's device above; a member that is that device: its own)
                 CK(cudaMemcpyAsync(e.ao, m > 0 ? dl.x : e.x, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, e.st));
+            if (!m && measure) draft_marks.mark(e, 9);
             Finish fn;
             fn.w = e.d_norm;
             fn.eps = g.eps;
             finish(e.ao, T, D, D, fn, e.st);
             if (!lazy && !head_share(e, m, e.ao, T, err, !mk)) return false;
         }
+        if (measure) draft_marks.mark(hd, 10);
         pp_mark(7);
         h_idx[0] = y;
         maya::kernels::SamplerParams sp;
@@ -26948,11 +26955,14 @@ struct Model::Impl {
             picks(0, T);
         }
         if (!lazy) {
+            if (measure) draft_marks.mark(hd, 11);
             confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
             CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
         }
+        if (measure && !lazy) draft_marks.report(1, T);
+        if (measure) draft_mark_next();
         pp_mark(8);
         int tok[kWin + 1];
         float cf[kWin];
@@ -27052,6 +27062,8 @@ struct Model::Impl {
         Dev& d = devs[(size_t) d_dev];
         eg_early_start(sv, ys, n);
         cudaSetDevice(d.id);
+        const bool measure = draft_measure(true);
+        if (measure) draft_marks.mark(d, 8);
         for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
         CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) NR * D * 2, cudaMemcpyHostToDevice, d.st));
         embed(d.emb_rows, NR, d.h, D, H, d.st);
@@ -27195,12 +27207,14 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(e.ao, dl.bounce, nx, cudaMemcpyHostToDevice, e.st));
             } else
                 CK(cudaMemcpyAsync(e.ao, m > 0 ? dl.x : e.x, nx, cudaMemcpyDeviceToDevice, e.st));
+            if (!m && measure) draft_marks.mark(e, 9);
             Finish fn;
             fn.w = e.d_norm;
             fn.eps = g.eps;
             finish(e.ao, head_rows, D, D, fn, e.st);
             if (!head_share(e, m, e.ao, head_rows, err, !mk)) return false;
         }
+        if (measure) draft_marks.mark(hd, 10);
         // The token scratch and logical q rows retain their fixed stride.
         // Only the logits and the temporary sharded argmax rows are packed.
         const int W = T + 1;
@@ -27408,6 +27422,7 @@ struct Model::Impl {
                 }
             }
         }
+        if (measure) draft_marks.mark(hd, 11);
         if (full) {
             // Fixed before sampling. No confidence head, host copy or second
             // selection pass over the sampled proposals - except for MAYA_DS4_VERIFY_CONF: row i's confidence reads
@@ -27431,6 +27446,8 @@ struct Model::Impl {
             }
             CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
+            if (measure) draft_marks.report(n, head_rows);
+            if (measure) draft_mark_next();
             // The verification window will issue exactly the retained prefix.
             const bool read_ahead = eg_fly_on();
             if (read_ahead && full_conf && w15::get(w15::engram_cut)) {
@@ -27455,6 +27472,8 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
         CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
         CK(cudaStreamSynchronize(hd.st));
+        if (measure) draft_marks.report(n, head_rows);
+        if (measure) draft_mark_next();
         for (int c = 0; c < n; ++c)
             for (int i = 0; i < T; ++i) {
                 out[(size_t) c].push_back(h_idx[(size_t) c * W + i + 1]);
