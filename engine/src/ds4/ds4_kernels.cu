@@ -5453,7 +5453,8 @@ __global__ void __launch_bounds__(1024) draft_topk_kernel(const MkDrawBatch a, c
     draft_topk_row(logits + (size_t) r * stride, vn, v0, mk_effective_k(a.params[u].top_k, vn),
                    slots + r * nm, seq);
 }
-__global__ void __launch_bounds__(256) draft_pick_kernel(const MkDrawBatch a, const MkTopkSlot* slots, int nm,
+// Two or three blocks in the entire grid. Keep the sampler's doubles in registers over occupancy.
+__global__ void __launch_bounds__(256, 1) draft_pick_kernel(const MkDrawBatch a, const MkTopkSlot* slots, int nm,
                                                         unsigned seq, maya::kernels::SpecList* lists, int* tok,
                                                         unsigned* bcast, const uint16_t* E, uint16_t* erow, int R) {
     __shared__ double weights[kMkTopkMax];   // one sampler per block
