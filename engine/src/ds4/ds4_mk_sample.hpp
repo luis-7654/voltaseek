@@ -42,6 +42,13 @@ struct MarkSampleParams {
     uint64_t counter = 0;
 };
 
+// One position, one block per independent conversation. The packed logit row,
+// logical token and proposal list can all have different strides.
+struct MkDrawBatch {
+    MarkSampleParams params[3];
+    int row[3], token[3], embed[3], list[3];
+};
+
 DS4_MK_HD unsigned int mk_ordered(float x) {
     unsigned int b = 0u;
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
@@ -95,7 +102,7 @@ DS4_MK_HD int mk_effective_k(int top_k, int n_vocab) {
 
 // Exact instruction-for-instruction match with sampler.cu MODE == 1 (lines 411-469).
 DS4_MK_HD int mk_sample_epilogue(const int* sel_ids, const float* sel_logit, int k, const MarkSampleParams& p,
-                                 int* out_n, int* out_ids, double* out_p) {
+                                 int* out_n, int* out_ids, double* out_p, double* w) {
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
     int n_keep = k;
     float mx = sel_logit[0];
@@ -139,7 +146,6 @@ DS4_MK_HD int mk_sample_epilogue(const int* sel_ids, const float* sel_logit, int
     }
     double sum = 0.0;
     for (int i = 0; i < n_keep; ++i) sum += exp((double) scaled(i) - (double) smx);
-    double w[kMkTopkMax];
     for (int i = 0; i < n_keep; ++i) w[i] = exp((double) scaled(i) - (double) smx) / sum;
     *out_n = n_keep;
     for (int i = 0; i < n_keep; ++i) {
@@ -154,6 +160,12 @@ DS4_MK_HD int mk_sample_epilogue(const int* sel_ids, const float* sel_logit, int
         if ((double) u < cum) { pick = sel_ids[i]; break; }
     }
     return pick;
+}
+
+DS4_MK_HD int mk_sample_epilogue(const int* sel_ids, const float* sel_logit, int k, const MarkSampleParams& p,
+                                 int* out_n, int* out_ids, double* out_p) {
+    double weights[kMkTopkMax];
+    return mk_sample_epilogue(sel_ids, sel_logit, k, p, out_n, out_ids, out_p, weights);
 }
 
 // Host helper: rank-select top-k from a shard or merged candidate list using exact composite order.

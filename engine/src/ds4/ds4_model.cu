@@ -1419,6 +1419,7 @@ constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window p
 // mailbox seq of each layer (async: the device publishes its routing), the indexer's selection sizes and the candidate
 // blocks as each layer sees them, the window's hand-off seq
 struct WinPlan {
+    bool draft_vram = false;   // DSpark only: mask nonresident experts before routing
     bool par = false, async = false;
     unsigned win = 0;
     int k = 0;              // (a run of chunks) the chunk's index: its hand-off slot k % 2
@@ -1449,6 +1450,12 @@ struct WinPlan {
 
 // ------------------------------------------------------------------ the model
 namespace {
+// Rebuild the bias from the current table after any swaps. A large prior would round away close scores.
+__global__ void draft_mask_bias(const float* bias, const unsigned long long* table, float* dst, int n) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        dst[i] = table[i] ? bias[i] : -INFINITY;
+}
+
 struct BcPack64 {
     int v[64];
 };
@@ -8188,6 +8195,8 @@ struct Model::Impl {
                     return false;
                 }
         }
+        if (const char* v = ds4_env("DS4_DRAFT_SEED_GPU1"); v && std::atoi(v) == 1)
+            if (!draft_release_projection(err)) return false;
         if (!vram_eg_alloc(err)) return false;
         if (o.verbose)
             std::fprintf(stderr, "ds4: dense weights loaded in %.1f s\n", (now_ms() - t0) / 1000.0);
@@ -26334,7 +26343,33 @@ struct Model::Impl {
     // and each block's wkv / kv_norm / rope / FP8, for the positions the trunk kept.  draft() runs the block [y, noise x
     // (block - 1)] at positions pos .. through the blocks (each query attending to the ring and to the whole block),
     // the trunk's head, the markov bias token by token (greedy) and the confidence head.
-    bool seed_drafter(int64_t p0, int n, int row0, std::string& err) {
+    bool draft_project(Dev& d, int i, int row0, int n, std::string& err) {
+        const int nt = (int) g.d_targets.size(), D = g.dim;
+        if (d.d_proj_norm == nullptr) {
+            err = "CUDA" + std::to_string(d.id) + " holds DSpark block " + std::to_string(i) + " but not main_proj";
+            return false;
+        }
+        const bool local_src = taps_local_valid.load(std::memory_order_relaxed) && dump_d == nullptr &&
+                               row0 + n <= kWin && d.d_taps != nullptr;
+        for (int a = 0; a < n; a += kWin) {   // (a chunk's last 128 rows: 16 a GEMV)
+            const int na = std::min(kWin, n - a);
+            const float* x_in = d.xe;
+            if (local_src) {
+                x_in = d.d_taps + (size_t) (row0 + a) * nt * D;
+            } else {
+                CK(cudaMemcpyAsync(d.xe, h_taps + (size_t) (row0 + a) * nt * D, (size_t) na * nt * D * 4,
+                                   cudaMemcpyHostToDevice, d.st));
+            }
+            if (!mv(d, {job(d.d_proj, x_in, d.ed + (size_t) a * D, na, (size_t) nt * D, D)}, err)) return false;
+        }
+        if (!local_src) CK(cudaEventRecord(d.ev_seed, d.st));
+        Finish fm;
+        fm.w = d.d_proj_norm;
+        fm.eps = g.eps;
+        finish(d.ed, n, D, D, fm, d.st);
+        return true;
+    }
+    bool seed_drafter(int64_t p0, int n, int row0, std::string& err, bool early = false) {
         TracePhase phase_trace(RT::Seed);
         if (g.n_mtp == 0 || n <= 0) return true;
         if (n > kWin * kPicks) {
@@ -26352,41 +26387,32 @@ struct Model::Impl {
             std::fwrite(h_taps + (size_t) row0 * nt * D, 4, (size_t) n * nt * D, dump_d);
             std::fflush(dump_d);
         }
-        // each block device (DS4_DRAFT_DEV: more than one) projects the taps itself - main_proj / main_norm are on every
-        // one - then seeds its own blocks' rings, in block order; no row crosses the cards
+        // With only one copy of the weights, ordinary seeding (including prompts) also stages through GPU 1.
+        if (!early && draft_single_proj && !draft_stage_rows(row0, n, err)) return false;
+        const bool staged = early || draft_single_proj;
+        const int first = early ? row0 : 0;
+        const int stamp = draft_measure() && draft_marks.seeds < 3 ? 2 * draft_marks.seeds++ : -1;
         std::vector<char> projected(devs.size(), 0);
         for (int i = 0; i < g.n_mtp; ++i) {
             Layer& l = L[(size_t) (g.nl + i)];
             Dev& d = devs[(size_t) l.dev];
             cudaSetDevice(d.id);
             if (!projected[(size_t) l.dev]) {
-                if (d.d_proj_norm == nullptr) {
-                    err = "CUDA" + std::to_string(d.id) + " holds DSpark block " + std::to_string(i) + " but not main_proj";
-                    return false;
-                }
-                const bool local_src = taps_local_valid.load(std::memory_order_relaxed) && dump_d == nullptr &&
-                                       row0 + n <= kWin && d.d_taps != nullptr;
-                for (int a = 0; a < n; a += kWin) {   // (a chunk's last 128 rows: 16 a GEMV)
-                    const int na = std::min(kWin, n - a);
-                    const float* x_in = d.xe;
-                    if (local_src) {
-                        x_in = d.d_taps + (size_t) (row0 + a) * nt * D;
-                    } else {
-                        CK(cudaMemcpyAsync(d.xe, h_taps + (size_t) (row0 + a) * nt * D, (size_t) na * nt * D * 4,
+                if (stamp >= 0) draft_marks.mark(d, stamp);
+                if (staged) {
+                    if (l.dev == 0) {
+                        CK(cudaStreamWaitEvent(d.st, devs[1].ev_seed, 0));
+                        CK(cudaMemcpyAsync(d.ed, draft_stage + (size_t) first * D, (size_t) n * D * sizeof(float),
                                            cudaMemcpyHostToDevice, d.st));
+                        CK(cudaEventRecord(d.ev_seed, d.st));   // last reader of the pinned rows
                     }
-                    if (!mv(d, {job(d.d_proj, x_in, d.ed + (size_t) a * D, na, (size_t) nt * D, D)}, err)) return false;
-                }
-                if (!local_src) CK(cudaEventRecord(d.ev_seed, d.st));
-                Finish fm;
-                fm.w = d.d_proj_norm;
-                fm.eps = g.eps;
-                finish(d.ed, n, D, D, fm, d.st);
+                } else if (!draft_project(d, i, row0, n, err)) return false;
                 projected[(size_t) l.dev] = 1;
             }
+            const float* ed = d.ed + (l.dev == 1 ? (size_t) first * D : 0);
             for (int a = 0; a < n; a += kWin) {
                 const int na = std::min(kWin, n - a);
-                if (!mv(d, {job(l.wkv, d.ed + (size_t) a * D, d.kvr, na, D, HD)}, err)) return false;
+                if (!mv(d, {job(l.wkv, ed + (size_t) a * D, d.kvr, na, D, HD)}, err)) return false;
                 Finish fk;
                 fk.w = l.kv_norm;
                 fk.eps = g.eps;
@@ -26399,6 +26425,7 @@ struct Model::Impl {
                 finish(d.kvr, na, HD, HD, fk, d.st);
                 ext_to_ring(d.ext, l.win, p0 + a, g.win, na, HD, d.st);
             }
+            if (stamp >= 0) draft_marks.mark(d, stamp + 1);
         }
         return true;
     }
@@ -26604,6 +26631,8 @@ struct Model::Impl {
         if (pos_off == 0) eg_early_start(nullptr, &y, 1);
         Dev& d = devs[(size_t) d_dev];
         cudaSetDevice(d.id);
+        const bool measure = draft_measure(true);
+        if (measure) draft_marks.mark(d, 8);
         for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
         CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, d.st));
         embed(d.emb_rows, T, d.h, D, H, d.st);
@@ -26611,10 +26640,12 @@ struct Model::Impl {
         WinPlan dp;   // (window attention alone: the mailbox seqs)
         dp.one_stream = one_stream_for(1);
         dp.async = !sync_decode && T <= async_max_t;
+        dp.draft_vram = dp.async && w15::get(w15::draft_vram) && draft_resident_ok();
+        if (dp.draft_vram) ++draft_vram_steps;
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = 0;
-            if (host_free(L[(size_t) il])) continue;
+            if (dp.draft_vram || host_free(L[(size_t) il])) continue;
             dp.seq[il] = reserve_lane(il);
         }
         // (DS4_HELPER_DRAFT: a block with experts in the helper's pool - its requests to the helper's thread, as a
@@ -26758,12 +26789,14 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(e.ao, dl.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, e.st));
             } else   // (the lead's x came from the last block's device above; a member that is that device: its own)
                 CK(cudaMemcpyAsync(e.ao, m > 0 ? dl.x : e.x, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, e.st));
+            if (!m && measure) draft_marks.mark(e, 9);
             Finish fn;
             fn.w = e.d_norm;
             fn.eps = g.eps;
             finish(e.ao, T, D, D, fn, e.st);
             if (!lazy && !head_share(e, m, e.ao, T, err, !mk)) return false;
         }
+        if (measure) draft_marks.mark(hd, 10);
         pp_mark(7);
         h_idx[0] = y;
         maya::kernels::SamplerParams sp;
@@ -26931,11 +26964,14 @@ struct Model::Impl {
             picks(0, T);
         }
         if (!lazy) {
+            if (measure) draft_marks.mark(hd, 11);
             confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
             CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
         }
+        if (measure && !lazy) draft_marks.report(1, T);
+        if (measure) draft_mark_next();
         pp_mark(8);
         int tok[kWin + 1];
         float cf[kWin];
@@ -27035,16 +27071,20 @@ struct Model::Impl {
         Dev& d = devs[(size_t) d_dev];
         eg_early_start(sv, ys, n);
         cudaSetDevice(d.id);
+        const bool measure = draft_measure(true);
+        if (measure) draft_marks.mark(d, 8);
         for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
         CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) NR * D * 2, cudaMemcpyHostToDevice, d.st));
         embed(d.emb_rows, NR, d.h, D, H, d.st);
         init_pre(d.pre, NR, d.st);
         dp.async = par || (!sync_decode && NR <= async_max_t);   // (the trunk's rule for a window of NR rows)
         dp.one_stream = one_stream_for(n);
+        dp.draft_vram = dp.async && w15::get(w15::draft_vram) && draft_resident_ok();
+        if (dp.draft_vram) ++draft_vram_steps;
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = 0;
-            if (host_free(L[(size_t) il])) continue;
+            if (dp.draft_vram || host_free(L[(size_t) il])) continue;
             dp.seq[il] = reserve_lane(il);
         }
         // (DS4_HELPER_DRAFT: the blocks' requests to the helper's thread, as draft_'s - a window of NR rows, as the
@@ -27176,12 +27216,14 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(e.ao, dl.bounce, nx, cudaMemcpyHostToDevice, e.st));
             } else
                 CK(cudaMemcpyAsync(e.ao, m > 0 ? dl.x : e.x, nx, cudaMemcpyDeviceToDevice, e.st));
+            if (!m && measure) draft_marks.mark(e, 9);
             Finish fn;
             fn.w = e.d_norm;
             fn.eps = g.eps;
             finish(e.ao, head_rows, D, D, fn, e.st);
             if (!head_share(e, m, e.ao, head_rows, err, !mk)) return false;
         }
+        if (measure) draft_marks.mark(hd, 10);
         // The token scratch and logical q rows retain their fixed stride.
         // Only the logits and the temporary sharded argmax rows are packed.
         const int W = T + 1;
@@ -27203,11 +27245,39 @@ struct Model::Impl {
                 }
             }
             if (mk_sample && markov_q8) {
+                const bool batch_draw = w15::get(w15::draft_multi) && !topk_fast_live && nm == 2 && n <= 3 && full &&
+                    std::all_of(full, full + n, [](const FullDraft& q) { return q.sampled(); });
+                auto draw_params = [&](const FullDraft& q, int i) {
+                    const float rs = i < FullDraft::kScales ? q.qs[i] : 0.0f;
+                    MarkSampleParams mp;
+                    mp.top_k = q.top_k;
+                    mp.top_p = q.top_p;
+                    mp.min_p = q.min_p;
+                    mp.temperature = rs > 0.0f ? q.temperature * rs
+                                               : q.temperature * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
+                    mp.min_keep = 1;
+                    mp.seed = q.seed;
+                    mp.counter = q.counter + (uint64_t) i;
+                    return mp;
+                };
                 // Step-major: batch all active conversations at step i so each GPU reads its Q8_0 Markov head once per step.
                 for (int i = 0; i < max_cnt; ++i) {
                     int act[kWin], na = 0;
                     for (int c = 0; c < n; ++c)
                         if (i < (packed ? full[c].count : T)) act[na++] = c;
+                    const bool batch = batch_draw && na > 1;
+                    MkDrawBatch draws{};
+                    if (batch) {
+                        ++draft_multi_positions;
+                        for (int u = 0; u < na; ++u) {
+                            const int c = act[u];
+                            draws.params[u] = draw_params(full[c], i);
+                            draws.row[u] = (packed ? packed->start[c] : c * T) + i;
+                            draws.token[u] = c * W + i + 1;
+                            draws.embed[u] = c;
+                            draws.list[u] = full[c].offset + i;
+                        }
+                    }
                     for (int m = 0; m < nm; ++m) {
                         Dev& e = devs[(size_t) hg[(size_t) m]];
                         cudaSetDevice(e.id);
@@ -27223,6 +27293,11 @@ struct Model::Impl {
                             if (ma.na == 1) markov_share_q8(ma.logits[0], e.mk_share_q8, ma.erow[0], e.mk_vn, R, e.st);
                             else markov_share_q8_multi(ma, e.mk_share_q8, e.mk_vn, R, e.st);
                         }
+                        if (batch) {
+                            draft_topk_batch(draws, na, m ? e.logits_part : hd.logits, m ? e.mk_vn : V, e.mk_vn,
+                                             e.mk_v0, mk_topk_slots + m, nm, seq, e.st);
+                            continue;
+                        }
                         for (int u = 0; u < na; ++u) {
                             const int c = act[u];
                             const int r = (packed ? packed->start[c] : c * T) + i;
@@ -27237,22 +27312,20 @@ struct Model::Impl {
                             }
                         }
                     }
-                    for (int u = 0; u < na; ++u) {
+                    if (batch) {
+                        for (int m = 0; m < nm; ++m) {
+                            Dev& e = devs[(size_t) hg[(size_t) m]];
+                            cudaSetDevice(e.id);
+                            draft_draw_batch(draws, na, m ? nullptr : mk_topk_slots, nm, seq, m ? nullptr : d_specq,
+                                             e.mk_ints, mk_slots, h_mk_embed, e.mk_erow, R, e.st);
+                        }
+                    } else for (int u = 0; u < na; ++u) {
                         const int c = act[u];
                         const int r = (packed ? packed->start[c] : c * T) + i;
                         const bool sampled = full && full[c].sampled();
                         if (sampled) {
                             const FullDraft& q = full[c];
-                            const float rs = i < FullDraft::kScales ? q.qs[i] : 0.0f;
-                            MarkSampleParams mp;
-                            mp.top_k = q.top_k;
-                            mp.top_p = q.top_p;
-                            mp.min_p = q.min_p;
-                            mp.temperature = rs > 0.0f ? q.temperature * rs
-                                                       : q.temperature * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
-                            mp.min_keep = 1;
-                            mp.seed = q.seed;
-                            mp.counter = q.counter + (uint64_t) i;
+                            const MarkSampleParams mp = draw_params(q, i);
                             unsigned* bcast = mk_slots + (size_t) r * nm * 4;
                             cudaSetDevice(hd.id);
                             markov_sample_pick(mk_topk_slots + (size_t) r * nm, nm, seq, mp, d_specq + q.offset + i,
@@ -27358,6 +27431,7 @@ struct Model::Impl {
                 }
             }
         }
+        if (measure) draft_marks.mark(hd, 11);
         if (full) {
             // Fixed before sampling. No confidence head, host copy or second
             // selection pass over the sampled proposals - except for MAYA_DS4_VERIFY_CONF: row i's confidence reads
@@ -27381,6 +27455,8 @@ struct Model::Impl {
             }
             CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
+            if (measure) draft_marks.report(n, head_rows);
+            if (measure) draft_mark_next();
             // The verification window will issue exactly the retained prefix.
             const bool read_ahead = eg_fly_on();
             if (read_ahead && full_conf && w15::get(w15::engram_cut)) {
@@ -27405,6 +27481,8 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
         CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
         CK(cudaStreamSynchronize(hd.st));
+        if (measure) draft_marks.report(n, head_rows);
+        if (measure) draft_mark_next();
         for (int c = 0; c < n; ++c)
             for (int i = 0; i < T; ++i) {
                 out[(size_t) c].push_back(h_idx[(size_t) c * W + i + 1]);
@@ -27631,6 +27709,8 @@ struct Model::Impl {
         st.verify_ms += now_ms() - tv;
         spec_win = false;
         if (!ok) return false;
+        const bool early_seed = draft_seed_early();
+        if (early_seed && !draft_stage_rows(0, T, err)) return false;
         // Keep the sampler queued behind the head. No extra wait before sampling.
         TracePhase sampling_trace(RT::Sample);
         auto report_deferred = [&] {
@@ -27754,7 +27834,7 @@ struct Model::Impl {
         drafts_q = false;
         rollback(p0, T, m + 1);
         pp_mark(4);
-        if (!seed_drafter(p0, m + 1, 0, err)) return false;
+        if (!seed_drafter(p0, m + 1, 0, err, early_seed)) return false;
         pp_mark(5);
         accepted = m;
         st.drafts_offered += n;
@@ -36572,10 +36652,16 @@ struct Model::Impl {
                     route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, preq, (a - 1) * kAhead1, s);
                     na[a - 1] = m;
                 }
-                route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
+                const float* bias = l.gate_bias;
+                if (wp.draft_vram && l.n_vram < l.n_exp) {
+                    // seq == 0: no publish or lookahead. Reuse its scratch on the same stream.
+                    draft_mask_bias<<<1, 256, 0, s>>>(bias, l.vram_tab, d.glog_a, l.n_exp);
+                    bias = d.glog_a;
+                }
+                route_publish(d.glog, bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
                               d.plan_ptr, publish ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
                               na[0], na[1], publish && self_answer ? resps + slot : nullptr, d.cpu_any,
-                              lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
+                              lane_done, mi == 0 && sq == 0 && (wp.draft_vram || host_free(l)) ? dev_count(d, l.il) : nullptr,
                               prior_for(l));
             }
             if (rh_mir() && publish && !rh_req_out(slot, T, s, err)) return false;
@@ -37022,6 +37108,7 @@ struct Model::Impl {
         int q_offset = -1;   // DSpark order, independent of the trunk's physical row
         bool no_bonus = false;
         int points = 0;
+        bool early_seed = false;   // projected in physical row order before any verdict
         bool open = false;   // (its verdict not taken yet: verify_multi)
         bool qcal = false;   // (MAYA_DS4_DSPARK_QCAL: its target lists come back with the prepared picks)
         float qs0[kWin] = {};   // (... the scale each proposal row was drawn at)
@@ -37569,6 +37656,10 @@ struct Model::Impl {
 #endif
         spec_win = false;
         st.layer_ms += now_ms() - tl;
+        if (ok && spec && draft_seed_early()) {
+            ok = draft_stage_rows(0, T, err);
+            if (ok) for (auto& run : mruns) run.early_seed = true;
+        }
         if (ok) ht_window(par && wp.lane_cut ? 0 : 2, now_ms() - tl, T);   // (w9host: TLLX_LIVE_host_timing)
         if (spec) st.verify_ms += now_ms() - tl;
         for (auto& b : eg_win)
@@ -37779,7 +37870,7 @@ struct Model::Impl {
         bool ok = true;
         if (g.n_mtp > 0) {
             seq_point(r.seq, true);
-            ok = seed_drafter(r.p0, m + 1, r.r0, err);
+            ok = seed_drafter(r.p0, m + 1, r.r0, err, r.early_seed);
             seq_point(sq_bound, true);
         }
         seq_unpark();
