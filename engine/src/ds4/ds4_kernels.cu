@@ -5416,7 +5416,8 @@ __global__ void __launch_bounds__(256) markov_sample_pick_kernel(const MkTopkSlo
                                                                  maya::kernels::SpecList* ql, int* tok,
                                                                  unsigned* bcast_slot, const uint16_t* E,
                                                                  uint16_t* erow, int R) {
-    draft_pick_row(slots, nm, seq, p, ql, tok, bcast_slot, E, erow, R, nullptr);
+    double weights[kMkTopkMax];
+    draft_pick_row(slots, nm, seq, p, ql, tok, bcast_slot, E, erow, R, weights);
 }
 // (TLLX_LIVE_mk_sample) non-lead member receives lead's sampled pick and loads E[pick] into erow
 __device__ __forceinline__ void draft_follow_row(const unsigned* bcast_slot, unsigned seq, int* tok,
