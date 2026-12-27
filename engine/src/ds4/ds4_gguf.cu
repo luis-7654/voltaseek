@@ -4,6 +4,7 @@
 #include "ds4_twin_check.cuh"
 #include "ds4_moe_skinny.hpp"
 #include "ds4_pdl.cuh"
+#include "ds4_step_trace.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 
 #include "ds4_iq.cuh"
@@ -2795,7 +2796,11 @@ void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* 
                        cached_flag != nullptr ? a.T : 0);
         }
     }
-    if (ready && cudaEventRecord(ready, s) != cudaSuccess && valid) *valid = false;
+    if (ready) {
+        const bool ok = graphs::t_mode == graphs::Mode::kCapture ? ds4_trace::Rank::capture_event(ready, s)
+                                                               : cudaEventRecord(ready, s) == cudaSuccess;
+        if (!ok && valid) *valid = false;
+    }
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
     c.plan_w = a.plan_w;

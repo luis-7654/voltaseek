@@ -2348,10 +2348,10 @@ struct Model::Impl {
     };
     static_assert(sizeof(LaneTag) == 4 && kWin <= 127);
     std::atomic<LaneTag> layer_of[kTags];
-    unsigned reserve_lane(int il, int cut = 0, bool second = false, int regime = 0) {
+    unsigned reserve_lane(int il, int cut = 0, bool second = false, int regime = 0, int tracing = 0) {
         const unsigned seq = ++seq_issued;
         const unsigned char flags = (unsigned char) ((second ? 1 : 0) | ((regime & 3) << 1) |
-                                                       (trace_round.active ? 8 : 0) | (trace_experts.active ? 16 : 0));
+                                                       (trace_round.active ? 8 : 0) | (trace_experts.active ? 16 : 0) | tracing);
         layer_of[seq % kTags].store({(short) il, (signed char) cut, flags}, std::memory_order_release);
         return seq;
     }
@@ -20060,6 +20060,7 @@ struct Model::Impl {
     }
     void cache_tick(int T) {
         TracePhase phase_trace(RT::Tick);
+        if (trace_place.pending) trace_place_window();
         tick_begin();
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
@@ -20359,6 +20360,7 @@ struct Model::Impl {
     bool room_shut() {
         room.calm = 0;
         if (!room.open) return true;
+        if (trace_place.horizon) trace_place.close();
         room.fill.end();
         tick_begin();
         for (size_t i : room.live) {
@@ -20688,6 +20690,10 @@ struct Model::Impl {
             l.swap_pending = false;
             l.sw_in = -1;
             --sw_inflight;
+            if (trace_place.horizon && !l.mtp) {
+                const size_t base = (size_t) l.il * g.n_exp;
+                trace_place.moved(base + sw.in, base + sw.out);
+            }
             ++st.swaps;
         }
     }
@@ -24699,6 +24705,7 @@ struct Model::Impl {
                     }
                     ents.push_back(en);
                 }
+                if (tag.second & 64) trace_routes[next % kTags].capture(next, l, r, T, ents);
                 // lookahead: the entries asked for early (or in the RAM tier) computed first, so the ones asked for
                 // only now get the others' time to come in from the SSD (their slots, so the sums, stay the same)
                 int ord[kWin * kPicks];
@@ -24879,6 +24886,8 @@ struct Model::Impl {
                     helper_answer(l, r, rp, next, T, hpicks, hents);
                 }
             }
+            if (tag.second & 32)
+                trace_service[next % kTags].record(next, last, began, *(volatile unsigned*) &rp.seq == next);
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
             *(volatile unsigned*) lane_done = next;
@@ -27574,6 +27583,7 @@ struct Model::Impl {
                 uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, int point_tail = 0,
                 bool strict_suffix = false) {
         qcal_solo.clear();
+        if (qcal_on) trace_block = {};
         const bool own = drafts_q && dq_temp == temperature && dq_top_p == top_p && dq_top_k == top_k &&
                          dq_min_p == min_p && dq_seed == seed && dq_counter == counter;
         // Reject inconsistent mixed windows before advancing model state.
@@ -27625,7 +27635,7 @@ struct Model::Impl {
         TracePhase sampling_trace(RT::Sample);
         auto report_deferred = [&] {
             if (deferred_trace)
-                gpu_trace.report(devs, g.nl, head_dev, T, wplan.lane_cut, deferred_trace, now_ms(), true);
+                trace_report_gpu(T, deferred_trace, now_ms(), true);
         };
         pp_mark(2);
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
@@ -27727,6 +27737,7 @@ struct Model::Impl {
             m = maya::ds4::verified_prefix(h_idx, drafts.data(), n, fly_n, [&](int first, int end) {
                 return fly_apply(first, end, h_idx, drafts.data(), temperature, hd.logits, hd, toks, p0);
             }, &exact);
+            if (cal_rows == 5 && n == 5 && dq_count == 5 && !point_tail) trace_block_read(0, 0, drafts.data());
             if (cal_rows > 0) qcal_collect(exact, cal_rows, 0, 0, dq_scale, qcal_solo);
             next = fused || m < n
                        ? h_idx[m]
@@ -32914,8 +32925,12 @@ struct Model::Impl {
         }
         wp.lane_cut = lane_pipe == 1 ? cut : 0;
         if (trace_experts.active) trace_experts.rows = T;
+        trace_path_sample = gpu_trace.every && (wp.lane_cut || (graphs_step && !wp.vl && w15::get(w15::trace_unsplit))) &&
+                            (gpu_trace.step + 1) % gpu_trace.every == 0 && w15::get(w15::trace_path);
         const int runs = wp.nrow > 0 ? ds4_lane_pipe::runs(T, wp.rseq) : 1;
         wp.one_stream = one_stream_for(runs);
+        trace_place.pending = trace_place.decode;
+        const int tracing = (trace_path_sample ? 32 : 0) | (trace_place.pending ? 64 : 0);
         wp.paired_attn = nullptr;
         // Triple splits are always eager. The two-run side can share launches but
         // never change the v2 reduction tree. Adaptive v2 stays on attn_core.
@@ -32954,8 +32969,8 @@ struct Model::Impl {
                 // (MAYA_DS4_HALF_SHARE_STATS: a split window's requests tagged -2 / -1, first / second half)
                 const bool hs_tag = half_share_stats && wp.lane_cut;
                 const int reg = wp.nrow == 0 ? (wp.lane_cut ? 1 : 0) : (runs <= 2 ? 2 : 3);
-                wp.seq[il] = reserve_lane(il, hs_tag ? -2 : lane_pipe == 2 ? cut : 0, false, reg);
-                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il, hs_tag ? -1 : 0, true, reg);
+                wp.seq[il] = reserve_lane(il, hs_tag ? -2 : lane_pipe == 2 ? cut : 0, false, reg, tracing);
+                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il, hs_tag ? -1 : 0, true, reg, tracing);
             }
         }
     }
@@ -33179,7 +33194,7 @@ struct Model::Impl {
         } trace_scope{gpu_trace};
         if (gpu_trace.every && (wplan.lane_cut || (graphs_step && !wplan.vl && w15::get(w15::trace_unsplit) &&
                                                   trace_tp2())) && ++gpu_trace.step % gpu_trace.every == 0)
-            gpu_trace.start(devs, g.nl);
+            gpu_trace.start(devs, g.nl, trace_path_sample);
         int ht_kind = 2;   // (w9host: TLLX_LIVE_host_timing's window kind)
         if (!wplan.lane_cut && graphs_want(p0, T)) {   // (MAYA_DS4_GRAPHS: a decode step's window as one replayed graph - one GPU or,
             ht_kind = 1;
@@ -33211,7 +33226,7 @@ struct Model::Impl {
             const double sync_end = now_ms();
             if (trace_round.active) RT::add(trace_round.main, RT::HeadSync, th, sync_end);
             st.head_ms += sync_end - th;
-            if (gpu_trace.active) gpu_trace.report(devs, g.nl, head_dev, T, wplan.lane_cut, th, sync_end);
+            if (gpu_trace.active) trace_report_gpu(T, th, sync_end);
             prof_collect(false);
         } else if (gpu_trace.active && deferred_trace && w15::get(w15::trace_skip_sync)) {
             *deferred_trace = now_ms();
@@ -34901,6 +34916,7 @@ struct Model::Impl {
             if (taps_local_valid.load(std::memory_order_relaxed)) {
                 if (block_dev(di)) tap_local(d, il, part.n, part.row);
             } else if (!mi && !tap(d, il, part.n, err, part.row)) return false;
+            if (tr) gpu_trace.submit(di, il, side, ds4_trace::Post);
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Post], s);
 #if !defined(MAYA_USE_HIP)
             if (pf && !lane_pf_bad[di]) {   // (w9host: this post's fill and re-feed, then its launch)
@@ -34935,6 +34951,7 @@ struct Model::Impl {
             const bool fronted = wp.front_side && front_il[side] == il;
             if (!layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, &pending[side],
                        handoff ? d.dma_post[1-side] : nullptr, fronted ? &fc : nullptr)) return false;
+            if (tr) gpu_trace.submit(di, il, side, ds4_trace::Posted);
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
             return true;
         };
@@ -35035,6 +35052,7 @@ struct Model::Impl {
             if (tr) {
                 tr->waited[2 * il + side] = combined ? ds4_trace::SideWait :
                                             waited ? ds4_trace::InlineWait : ds4_trace::NoWait;
+                gpu_trace.submit(di, il, side, ds4_trace::Finish);
                 tr->mark(m[ds4_trace::Finish], s);
             }
             if (forked[side]) CK(cudaStreamWaitEvent(s, d.dma_done[side], 0));
@@ -35068,6 +35086,7 @@ struct Model::Impl {
                     gg::win_combine(ca, s, tr && waited ? m[ds4_trace::Ready] : nullptr, tr ? &tr->valid : nullptr);
                 }
             }
+            if (tr) gpu_trace.submit(di, il, side, ds4_trace::Combined);
             if (tr) tr->mark(m[ds4_trace::Combined], s);
             if (!reduce(il, side, false)) return false;
             if (tr) tr->mark(m[ds4_trace::Done], s);
@@ -35178,6 +35197,7 @@ struct Model::Impl {
                 if (block_dev(di)) tap_local(d, il, T, 0);
             } else if (mi == 0 && !tap(d, il, T, err)) return false;
             if (tr && il == 0 && !tr->inside(tr->events[1], s, capture)) return false;
+            if (tr) gpu_trace.submit(di, il, 0, ds4_trace::Post);
             if (tr && !tr->inside(tr->half(il, 0)[ds4_trace::Post], s, capture)) return false;
             if (!layer(L0, mi, p0, T, wp, err)) return false;
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
@@ -36055,7 +36075,12 @@ struct Model::Impl {
             const int rows = joint ? wp.eg_rows : T, r0 = joint ? 0 : (half ? half->row : 0);
             const bool need_sc = eg_q6k[(size_t) l.eg] == 0;
             if (!joint || half->row == 0) {
-                eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
+                auto& batch = *eg_win[(size_t) l.eg];
+                auto* stamp = gpu_trace.active && gpu_trace.tracing_path && batch.post.load(std::memory_order_acquire) != 2
+                    ? &gpu_trace.path.halves[2 * L0.il + int(half && half->row)].card[l.dev] : nullptr;
+                if (stamp) stamp->eg_start = now_ms();
+                eg_finish(batch);   // (asked for when the window began)
+                if (stamp) stamp->eg_end = now_ms();
                 uint8_t* src = h_eg + ((size_t) l.eg * eg_cap + r0) * per;
                 uint8_t* sc = d.eg_rows + (size_t) rows * cols * ehd;
                 if (joint) {   // the same bytes in the same places, one/two copies instead of two a row
@@ -36303,6 +36328,7 @@ struct Model::Impl {
         auto trace_post = [&](ds4_trace::Mark mark) {
             if (!gpu_trace.active || graphs::t_mode == graphs::Mode::kFill) return true;
             auto& tr = gpu_trace.rank[l.dev];
+            gpu_trace.submit(l.dev, L0.il, half && half->row != 0, mark);
             return tr.inside(tr.half(L0.il, half && half->row != 0)[mark], s, graphs::t_mode == graphs::Mode::kCapture);
         };
         if (!trace_post(ds4_trace::ArBegin)) return false;
@@ -36553,6 +36579,8 @@ struct Model::Impl {
                               prior_for(l));
             }
             if (rh_mir() && publish && !rh_req_out(slot, T, s, err)) return false;
+            if (gpu_trace.active && gpu_trace.tracing_path && publish)
+                gpu_trace.path.halves[2 * L0.il + int(half && half->row)].publisher = l.dev;
             if (!trace_post(ds4_trace::Experts)) return false;
             if (trace_experts.active && !l.mtp && graphs::t_mode != graphs::Mode::kFill)
                 CK(cudaMemcpyAsync(trace_experts.plan(l.dev, l.il, half && half->row), d.plan_ptr,
@@ -36570,6 +36598,8 @@ struct Model::Impl {
             //  contract)
             const bool rh_late_tok = rh_mir() && lead && rh_late_on() && rh_direct_on(l);
             const bool hd_tok = lead && helper_direct_on(l);
+            auto* solo_trace = !pending && gpu_trace.active ? &gpu_trace.rank[l.dev] : nullptr;
+            if (solo_trace) solo_trace->waited[2 * L0.il] = late ? ds4_trace::LateWait : ds4_trace::NoWait;
             if (!pending && T == 1 && moe_token_path && !rh_late_tok && !hd_tok) {
                 const int lc = lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
                 const bool zc_nowait = lc >= 0 && ln_zc_nowait && zc_layer_full(l);
@@ -36705,11 +36735,20 @@ struct Model::Impl {
                     *pending = wa;
                 } else if (!shared_join())   // (TLLX_LIVE_shared_side: win_experts' combine adds sh_out)
                     return false;
+                // Trace the same GGUF kernels in order, preserving win_combine's cached flags.
+                const bool separate = solo_trace && lay.fmt == gg::kFmtMXFP4;
+                if (separate) wa.do_combine = false;
                 const int sk = moe_skinny >= 2 ? moe_skinny : (pending && moe_skinny == 1 ? 1 : 0);
                 if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, sk)
                                                : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
+                }
+                if (separate) {
+                    if (!trace_post(ds4_trace::Posted)) return false;
+                    if (wa.wait_ptr) solo_trace->waited[2 * L0.il] = ds4_trace::InlineWait;
+                    cudaEvent_t ready = wa.wait_ptr && graphs::t_mode != graphs::Mode::kFill ? solo_trace->half(L0.il, 0)[ds4_trace::Ready] : nullptr;
+                    gg::win_combine(wa, s, ready, &solo_trace->valid);
                 }
                 prof_mark(d, 3);   // (DS4_PROF: a window's experts - without DS4_MOE_LATE_PART the host's answer waited
                                    //  for inside them)
@@ -36725,7 +36764,11 @@ struct Model::Impl {
                 if (!dry && !fuse) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
                 return true;
             }
-            if (!trace_post(ds4_trace::Posted)) return false;
+            if (solo_trace) {
+                if ((lay.fmt != gg::kFmtMXFP4 || (T == 1 && moe_token_path && !rh_late_tok && !hd_tok)) &&
+                    !trace_post(ds4_trace::Posted)) return false;
+                if (!trace_post(ds4_trace::Combined)) return false;
+            }
             TracePhase ffn_ar_trace(RT::ArSubmit);
             // (Wave 10B, Opus #6) fuse hc_post into FFN allreduce on the unsplit 6+0 path (same as split reduce()),
             // saving 40 extra hc_post launches + ~40 MB HBM2/round on Solo (100% bit-exact).
@@ -36758,7 +36801,7 @@ struct Model::Impl {
                 else wait_seq(&resps[slot].seq, sq, s);
                 prof_mark(d, 4);   // (DS4_PROF: the late answer's wait)
             }
-            if (!trace_post(ds4_trace::Ready)) return false;
+            if (late && !trace_post(ds4_trace::Finish)) return false;
             // (DS4_LATE_POST: the add and hc_post in one launch - no hc_side, no ablation)
             bool lp = false;
             if (late && late_post_on && !hs && (d.abl_r == nullptr || abl_on.empty())) {
@@ -37509,7 +37552,7 @@ struct Model::Impl {
         } multi_trace_scope{gpu_trace};
         if (par && wp.lane_cut && (n == 2 || n == 3) && gpu_trace.every &&
             ++gpu_trace.step % gpu_trace.every == 0) {
-            gpu_trace.start(devs, g.nl);
+            gpu_trace.start(devs, g.nl, trace_path_sample);
             gpu_trace.users = n;
             // A half can visit attn_core twice. Its fine-grained marks
             // would cover only the first visit. Keep the full spans.
@@ -37544,7 +37587,7 @@ struct Model::Impl {
             if (host_timing) ht_sync += now_ms() - ht_sync_start;
             st.head_ms += now_ms() - th;
             if (gpu_trace.active && se == cudaSuccess)
-                gpu_trace.report(devs, g.nl, head_dev, T, wp.lane_cut, th, now_ms());
+                trace_report_gpu(T, th, now_ms());
             if (se != cudaSuccess) {
                 err = std::string("the multi step: ") + cudaGetErrorString(se);
                 wp.nrow = 0;
@@ -37616,6 +37659,7 @@ struct Model::Impl {
             return false;
         }
         MRun& r = mruns[(size_t) i];
+        if (qcal_on) trace_block = {};
         // The last physical row always provides next. Without a bonus
         // it verifies the last draft instead of drawing an extra token.
         const int n = r.n - 1, V = g.vocab;
@@ -37640,6 +37684,7 @@ struct Model::Impl {
             if (r.qcal) {
                 int raw = m;
                 while (raw < offered && result[raw] == drafts[(size_t) raw]) ++raw;
+                if (n == 5 && !r.no_bonus && !r.points) trace_block_read(r.r0, r.q_offset, drafts.data());
                 qcal_collect(std::min(raw, offered - r.points), offered - r.points, r.r0, r.q_offset, r.qs0, r.qcal_rows);
             }
             if (fly_cfg().window > 0 && m < n - r.points) {
@@ -38219,7 +38264,10 @@ std::string Model::where() const { return p_->where(); }
 bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err, int after) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err, [&] { return feed_(tokens, n, logits_rows, err, after); });
+    if (p.trace_place.horizon) p.trace_place.before(p.sq_bound, p.prof);
+    const bool ok = pool_guard(p, p0, false, err, [&] { return feed_(tokens, n, logits_rows, err, after); });
+    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, logits_rows > 0 && p.fed_n == n, ok);
+    return ok;
 }
 bool Model::feed_(const int* tokens, int n, int logits_rows, std::string& err, int after) {
     Impl& p = *p_;
@@ -38240,7 +38288,10 @@ bool Model::feed_(const int* tokens, int n, int logits_rows, std::string& err, i
 bool Model::feed_mark(const int* tokens, int n, int logits_rows, int slot, std::string& err) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err, [&] { return feed_mark_(tokens, n, logits_rows, slot, err); });
+    if (p.trace_place.horizon) p.trace_place.before(p.sq_bound, p.prof);
+    const bool ok = pool_guard(p, p0, false, err, [&] { return feed_mark_(tokens, n, logits_rows, slot, err); });
+    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, logits_rows > 0 && p.fed_n == n, ok);
+    return ok;
 }
 bool Model::feed_mark_(const int* tokens, int n, int logits_rows, int slot, std::string& err) {
     Impl& p = *p_;
@@ -38267,7 +38318,10 @@ bool Model::feed_marks(const int* tokens, int n, int logits_rows, int slot,
         return slot >= 0 ? feed_mark(tokens, n, logits_rows, slot, err) : feed(tokens, n, logits_rows, err);
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err, [&] { return feed_marks_(tokens, n, logits_rows, slot, inner, err); });
+    if (p.trace_place.horizon) p.trace_place.before(p.sq_bound, p.prof);
+    const bool ok = pool_guard(p, p0, false, err, [&] { return feed_marks_(tokens, n, logits_rows, slot, inner, err); });
+    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, logits_rows > 0 && p.fed_n == n, ok);
+    return ok;
 }
 bool Model::feed_marks_(const int* tokens, int n, int logits_rows, int slot,
                         const std::vector<std::pair<int64_t, bool>>& inner, std::string& err) {
@@ -38357,7 +38411,12 @@ bool Model::feed_release(std::string& err) {
 bool Model::feed_part(const FeedPlan& plan, const int* tokens, int k0, int k1, std::string& err) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err, [&] { return feed_part_(plan, tokens, k0, k1, err); });
+    if (p.trace_place.horizon) p.trace_place.before(p.sq_bound, p.prof);
+    const bool ok = pool_guard(p, p0, false, err, [&] { return feed_part_(plan, tokens, k0, k1, err); });
+    if (p.trace_place.horizon)
+        p.trace_place.after(p.sq_bound, p.prof, ok && k1 == (int) plan.ends.size() && plan.logits_rows > 0 &&
+                            p.pos == plan.at + plan.ends.back(), ok);
+    return ok;
 }
 bool Model::feed_part_(const FeedPlan& plan, const int* tokens, int k0, int k1, std::string& err) {
     Impl& p = *p_;
@@ -38789,6 +38848,7 @@ bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, in
     return p_->verify_multi(i, d, t, tp, tk, mp, seed, counter, accepted, next, err);
 }
 void Model::set_qcal(bool on) { p_->qcal_on = on; }
+ds4_trace::BlockEstimate Model::trace_block_last() const { return p_->trace_block; }
 const std::vector<QcalRow>& Model::qcal_last(int i) const {
     static const std::vector<QcalRow> none;
     if (i < 0) return p_->qcal_solo;
@@ -38886,18 +38946,19 @@ void Model::trace_begin(double t, int users, int every, int experts) {
     x.active = experts && ++x.step % experts == 0;
     x.users = users;
     x.rows = 0;
+    p.trace_place.decode = p.trace_place.horizon != 0;
+    p.trace_place.users = users;
     if (!every) return;
     p.trace_round.begin(t, p.seq_issued, users, every);
-    p.gpu_trace.host = &p.trace_round.main;
-    p.gpu_trace.samples = &p.trace_round.samples;
+    p.gpu_trace.totals = &p.trace_round.gpu;
 }
 void Model::trace_end(bool ok) {
     auto& p = *p_;
-    p.gpu_trace.host = nullptr;
-    p.gpu_trace.samples = nullptr;
+    p.gpu_trace.totals = nullptr;
     if (p.trace_round.active) p.trace_round.end(now_ms(), p.seq_issued, ok);
     if (p.trace_experts.active && ok) p.trace_report_experts();
     p.trace_experts.active = false;
+    p.trace_place.decode = p.trace_place.pending = false;
 }
 const Stats& Model::stats() const { return p_->st; }
 std::string Model::describe() const { return p_->describe(); }

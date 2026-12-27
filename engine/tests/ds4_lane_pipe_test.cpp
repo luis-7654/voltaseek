@@ -408,6 +408,77 @@ static void slot_rates() {
     REQUIRE(samples[4][0] == 201 && samples[4][1] == 202 && samples[4][2] == 203);
 }
 
+static void path_test() {
+    using namespace ds4_trace;
+    REQUIRE(Path::check());
+    REQUIRE(Residency::check());
+    REQUIRE(BlockEstimate::check());
+    Path p;
+    p.layers = 1;
+    p.halves.resize(2);
+    auto& a = p.halves[0];
+    a.seq = 1;
+    a.publisher = 1;
+    a.seen = 9;
+    a.answered = 17;
+    for (int r = 0; r < 2; ++r) {
+        auto& c = a.card[r];
+        c.consumes = r == 1;
+        c.at[ArBegin] = 4 + r;
+        c.at[ArEnd] = 7;
+        c.at[Experts] = 8;
+        c.at[Posted] = 11;
+        c.at[Ready] = r ? 17 : 11;
+        c.at[Combined] = c.at[Ready] + 1;
+        c.at[Reduced] = p.end[r] = 21;
+    }
+    REQUIRE(p.saving(Path::Nothing) == 0);
+    REQUIRE(p.saving(Path::Cpu) == 6);  // peer waits in AR over the same six
+    REQUIRE(p.saving(Path::Exchange) == 5);
+    a.self = true;  // GPU already answered, the host reply is irrelevant
+    REQUIRE(p.saving(Path::Cpu) == 0 && p.saving(Path::Exchange) == 5);
+    a.self = false;
+    REQUIRE(p.saving(Path::Engram) == 0);
+    a.card[0].at[Combined] = 17;
+    REQUIRE(p.saving(Path::Cpu) == 1);  // peer still busy
+    a.card[0].at[Combined] = 12;
+    a.card[1].eg_end = 3;
+    REQUIRE(p.saving(Path::Engram) == 1);  // other rank arrives at four
+    a.card[1].at[Post] = 3;
+    REQUIRE(p.saving(Path::Engram) == 0);  // entirely hidden
+    p.submitted = 20;
+    REQUIRE(p.saving(Path::Cpu) == 1);
+    p.submitted = 0;
+
+    // Both halves published before either finish. B queues behind A,
+    // so saving both attention reductions advances its reply by only one.
+    p.split = true;
+    for (int b = 0; b < 2; ++b) {
+        auto& h = p.halves[b];
+        h.seq = b+1;
+        h.publisher = 0;
+        h.previous_free = b ? 12 : 0;
+        h.seen = b ? 12 : 2;
+        h.answered = b ? 18 : 12;
+        for (int r = 0; r < 2; ++r) {
+            auto& c = h.card[r];
+            c = {};
+            c.consumes = r == 1;
+            c.at[ArBegin] = 1 + 3*b;
+            c.at[ArEnd] = c.at[Experts] = 2 + 3*b;
+            c.at[Finish] = 8 + 8*b;
+            c.at[Ready] = r ? h.answered : c.at[Finish];
+            c.at[Combined] = c.at[Ready] + 1;
+            c.at[Reduced] = 15 + 6*b;
+        }
+    }
+    REQUIRE(p.saving(Path::Nothing) == 0);
+    REQUIRE(p.saving(Path::Cpu) == 6);
+    REQUIRE(p.saving(Path::Exchange) == 3);
+    p.halves[1].card[1].submit[Finish] = 16;
+    REQUIRE(p.saving(Path::Cpu) == 2);
+}
+
 static void trace_test() {
     using namespace ds4_trace;
     REQUIRE(check_slots());
@@ -420,14 +491,21 @@ static void trace_test() {
         one[0] = tick++;
         one[1] = tick++;
         for (int l = 0; l < 2; ++l)
-            for (auto k : {Post, ArBegin, ArEnd, Route, Experts, Posted, Reduced, Ready, Done})
+            for (auto k : {Post, ArBegin, ArEnd, Route, Experts, Posted, Ready, Combined, Reduced, Finish, Done})
                 one[2 + 2*l*Width + k] = tick++;
         one[one.size()-2] = tick++;
         one.back() = tick;
         Timeline solo;
         REQUIRE(solo.build(one, 2, 0, tick, nullptr, true));
-        REQUIRE(solo.sync[Wait] == 2 && solo.sync[Combine] == 0 && solo.sync[Tp] == 4);
+        REQUIRE(solo.sync[Wait] == 4 && solo.sync[Combine] == 2 && solo.sync[Tp] == 4);
         REQUIRE(solo.sync[Attention] == 4 && solo.sync[Vram] == 2 && solo.sync[Outside] == 0);
+        Timeline ranks[2] = {{}, solo};
+        DeviceTimes device;
+        REQUIRE(device.mean(1) == 0);
+        device.add(ranks);
+        ranks[1].full[Wait] = 6;
+        device.add(ranks);
+        REQUIRE(device.samples == 2 && device.mean(device.wait[0]) == 0 && device.mean(device.wait[1]) == 5);
         one[2 + Ready] = 0;
         REQUIRE(!Timeline{}.build(one, 2, 0, tick, nullptr, true));
     }
@@ -692,6 +770,7 @@ int main() {
     half_share();
     early_combine_test();
     multi_test();
+    path_test();
     trace_test();
     trace_parts_test();
     adaptive();

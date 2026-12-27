@@ -694,12 +694,45 @@ struct DraftCost {
     }
 };
 
+struct BlockStats {
+    struct Phase {
+        long long sampled = 0, blocks = 0, fly = 0, committed = 0, until = 0;
+        double single = 0, block = 0;
+    } phase[2];
+    void add(const maya::ds4::Model& m, bool thinking, int count, long long produced) {
+        if (!w15::get(w15::trace_block)) return;
+        auto& p = phase[thinking];
+        ++p.sampled;
+        const auto e = m.trace_block_last();
+        if (!e.single) return;
+        ++p.blocks;
+        p.single += e.single;
+        p.block += e.block;
+        p.fly += e.fly;
+        p.committed += count;
+        p.until = produced + count;
+    }
+    void print(long long rid, long long produced) const {
+        for (int i = 0; i < 2; ++i) {
+            const auto& p = phase[i];
+            if (!p.sampled) continue;
+            // Another round starts only after all previous outputs were
+            // drained. EOS or cancellation can truncate just the last one.
+            const long long emitted = p.committed - std::max(0LL, p.until - produced);
+            std::fprintf(stderr, "ds4: trace_block rid=%lld phase=%s sampled=%lld blocks=%lld fly=%lld "
+                         "single=%.6f block=%.6f committed=%lld emitted=%lld\n", rid, i ? "thinking" : "answer",
+                         p.sampled, p.blocks, p.fly, p.single, p.block, p.committed, emitted);
+        }
+    }
+};
+
 // DS4_SOLO_STATS=1: one summary per phase and request, stderr only. A
 // round belongs to the phase in which it starts. Count successful solo
 // windows, including plain steps and trusted lookup, never multi windows.
 // A window commits 1 + accepted candidates (possibly including EOS). This
 // is work done by the engine, not a count for billing or client throughput.
 struct SoloStats {
+    BlockStats blocks;
     struct Phase {
         long long rounds = 0, offered = 0, accepted = 0, ds_calls = 0, made = 0, ds_off = 0, ds_acc = 0;
         long long head_skips = 0, chain_skips = 0;
@@ -751,7 +784,7 @@ struct RoundTrace {
     RoundTrace(maya::ds4::Model& m, double start, int users) : model(m) {
         const int every = maya::ds4::w15::get(maya::ds4::w15::trace_round);
         const int experts = maya::ds4::w15::get(maya::ds4::w15::trace_experts);
-        on = every || experts;
+        on = every || experts || maya::ds4::w15::get(maya::ds4::w15::trace_place);
         if (on) model.trace_begin(start, users, every, experts);
     }
     ~RoundTrace() { if (on) model.trace_end(ok); }
@@ -3037,6 +3070,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     finish = "cancel";
                     break;
                 }
+                if (mode && off) solo.blocks.add(m, in_think, (int) got.size(), produced);
                 d_off += off;
                 d_acc += acc;
                 cool = try_spec && off == 0;
@@ -3116,6 +3150,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                      s.experts > s0.experts ? 100.0 * (double) (s.cpu_experts - s0.cpu_experts) / (double) (s.experts - s0.experts)
                                             : 0.0);
         solo.print(r.rid);
+        solo.blocks.print(r.rid, produced);
         feedback.report(r.rid);
         if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept (DSpark %lld of %lld); %s\n",
                                     d_acc, d_off, d_acc - lk_a, d_off - lk_o, per_position(s_dec, s).c_str());
@@ -3479,6 +3514,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                          a.produced, t2 - a.t1, t2 > a.t1 ? 1000.0 * (double) a.produced / (t2 - a.t1) : 0.0, acts.size(),
                          a.d_acc, a.d_off, a.d_acc - a.lk_acc, a.d_off - a.lk_off);
             a.solo.print(a.r.rid);
+            a.solo.blocks.print(a.r.rid, a.produced);
             if (dc != nullptr && a.d_off > 0)
                 std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n",
                              dc->text().c_str());
@@ -4115,6 +4151,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (by_conf && conf_verify) conf_book.observe(thinks[i], sure[i].data(), ds, hits);
                 all_rows += d.rows, all_tokens += prefix + 1;
                 if (qcal_mode && d.sampled()) {
+                    a.solo.blocks.add(m, a.in_think, prefix + 1, a.produced);
                     auto& cal = qcal_book.at(d.temperature, d.top_p, d.top_k, d.min_p, a.in_think);
                     for (const auto& row : m.qcal_last(order.run(i))) cal.observe(row);
                     if (multi_stats && cal.rows && cal.rows % 4096 < (long long) m.qcal_last(order.run(i)).size())
@@ -4317,6 +4354,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     a.finish = "cancel";
                     a.done = true;
                 } else {
+                    if (mode && off) a.solo.blocks.add(m, a.in_think, (int) a.got.size(), a.produced);
                     a.d_off += off;
                     a.d_acc += acc;
                     if (L != nullptr) {   // (this round's lookup drafts, to split them from DSpark's at DONE)
