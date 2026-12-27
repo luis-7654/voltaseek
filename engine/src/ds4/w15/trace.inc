@@ -116,7 +116,11 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
         why = "round partition failed";
         return false;
     }
-    if (id != w15::trace_unsplit && id != w15::trace_skip_sync && id != w15::trace_experts) return true;
+    if (id == w15::trace_path && !ds4_trace::Path::check()) {
+        why = "critical path joins";
+        return false;
+    }
+    if (id != w15::trace_path && id != w15::trace_unsplit && id != w15::trace_skip_sync && id != w15::trace_experts) return true;
     if (!trace_tp2()) {
         why = "requires two complete TP ranks";
         return false;
@@ -225,4 +229,50 @@ void trace_report_experts() {
         std::fprintf(stderr, "ds4: trace_experts step=%u users=%d half=%d rows=%d layers=%d gpu0/gpu1/cpu=%s\n",
                      x.step, x.users, side, rows, g.nl, layers.c_str());
     }
+}
+
+// Tagged at reservation, before either GPU can publish. Reuse the service
+// thread's existing clock readings even on empty and self-answered jobs.
+struct TraceService {
+    std::atomic<unsigned> ready{0};
+    double previous_free, seen, answered;
+    using Clock = std::chrono::steady_clock;
+    void record(unsigned seq, Clock::time_point last, Clock::time_point begin) {
+        previous_free = std::chrono::duration<double, std::milli>(last.time_since_epoch()).count();
+        seen = std::chrono::duration<double, std::milli>(begin.time_since_epoch()).count();
+        answered = now_ms();
+        ready.store(seq, std::memory_order_release);
+    }
+} trace_service[kTags];
+bool trace_path_sample = false;
+
+void trace_report_gpu(int rows, double lo, double hi, bool deferred = false) {
+    auto& tr = gpu_trace;
+    const int cut = wplan.lane_cut;
+    if (!tr.report(devs, g.nl, head_dev, rows, cut, lo, hi, deferred) || !tr.tracing_path) return;
+    auto& path = tr.path;
+    path.split = cut != 0;
+    path.submitted = lo;
+    auto discard = [&](const char* reason) {
+        std::fprintf(stderr, "ds4: trace_path step=%u discarded=%s\n", tr.step, reason);
+    };
+    // A projected side-stream timeline loses the true collective arrivals.
+    if (std::strcmp(tr.mode, "eager") || (cut && !wplan.one_stream) || lane_par || moe_late_part())
+        return discard("schedule");
+    for (int il = 0; il < g.nl; ++il)
+        for (int side = 0; side <= int(path.split); ++side) {
+            auto& h = path.halves[2 * il + side];
+            h.seq = side ? wplan.seq_b[il] : wplan.seq[il];
+            if (!h.seq) continue;
+            if (h.publisher < 0 || h.card[0].consumes == h.card[1].consumes) return discard("mailbox");
+            auto& job = trace_service[h.seq % kTags];
+            if (job.ready.load(std::memory_order_acquire) != h.seq) return discard("incomplete");
+            h.previous_free = job.previous_free;
+            h.seen = job.seen;
+            h.answered = job.answered;
+        }
+    using P = ds4_trace::Path;
+    std::fprintf(stderr, "ds4: trace_path step=%u users=%d rows=%d+%d cpu_ms=%.4f ar_ms=%.4f eg_ms=%.4f align_us=%.2f\n",
+                 tr.step, tr.users, cut ? cut : rows, cut ? rows-cut : 0, path.saving(P::Cpu),
+                 path.saving(P::Exchange), path.saving(P::Engram), 1000*(tr.rank[0].uncertainty+tr.rank[1].uncertainty));
 }

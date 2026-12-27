@@ -75,7 +75,8 @@ struct Rank {
     static double clock_ms() {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
-    bool read(cudaStream_t s, int layers, double lo, double hi, Timeline& out, bool single = false) {
+    bool read(cudaStream_t s, int layers, double lo, double hi, Timeline& out, bool single = false,
+              Path* path = nullptr, int rank = 0) {
         if (!valid || cudaSetDevice(device) != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess) return false;
         // Bracket an idle-stream marker on the host. Never subtract events
         // from different devices or assume their first kernels start together.
@@ -106,6 +107,14 @@ struct Rank {
                 auto* m = &t[2 + 2 * il * Width];
                 if (waited[2 * il] != LateWait) m[Finish] = m[Reduced];
             }
+        if (path) {
+            path->end[rank] = t.back();
+            for (int i = 0; i < 2 * layers; i += single ? 2 : 1) {
+                auto& c = path->halves[i].card[rank];
+                std::copy_n(&t[2 + Width * i], Width, c.at);
+                c.consumes = waited[i] == InlineWait;
+            }
+        }
         std::vector<double> st(sub_valid ? sub.size() : 0);
         for (size_t i = 0; i < st.size(); ++i) {
             if (single && (i/SubWidth)%2) continue;
@@ -124,6 +133,12 @@ struct Rank {
 struct Trace {
     Rank rank[2];
     DeviceTimes* totals = nullptr;
+    Path path;
+    bool tracing_path = false;
+    void submit(int di, int il, int side, Mark mark) {
+        if (tracing_path)
+            path.halves[2 * il + side].card[di].submit[mark] = Rank::clock_ms();
+    }
     unsigned every = 0, step = 0;
     bool active = false;
     const char* mode = "eager";
@@ -134,7 +149,12 @@ struct Trace {
         every = n;
     }
     template<class Devices>
-    void start(Devices& devs, int layers) {
+    void start(Devices& devs, int layers, bool replay_path) {
+        tracing_path = replay_path;
+        if (tracing_path) {
+            path.layers = layers;
+            path.halves.assign(2 * layers, PathHalf{});
+        }
         mode = "eager";
         users = 1;
         int old;
@@ -144,17 +164,18 @@ struct Trace {
         if (!active) std::fprintf(stderr, "ds4: gpu_trace unavailable (events)\n");
     }
     template<class Devices>
-    void report(Devices& devs, int layers, int head, int rows, int cut, double lo, double hi,
+    bool report(Devices& devs, int layers, int head, int rows, int cut, double lo, double hi,
                 bool deferred = false) {
         Timeline t[2];
         const bool single = cut == 0;
         const int parts = (single ? 1 : 2) * layers;
-        bool ok = rank[0].read(devs[0].st, layers, lo, hi, t[0], single) &&
-                  rank[1].read(devs[1].st, layers, lo, hi, t[1], single);
+        auto* p = tracing_path ? &path : nullptr;
+        bool ok = rank[0].read(devs[0].st, layers, lo, hi, t[0], single, p, 0) &&
+                  rank[1].read(devs[1].st, layers, lo, hi, t[1], single, p, 1);
         cudaSetDevice(devs[head].id);
         if (!ok) {
             std::fprintf(stderr, "ds4: gpu_trace discarded (event order or CUDA error)\n");
-            return;
+            return false;
         }
         if (totals) totals->add(t);
         char buf[256];
@@ -190,6 +211,7 @@ struct Trace {
                       t[head].detail_full[k]);
         } else line += " attn_split=discarded";
         std::fprintf(stderr, "%s\n", line.c_str());
+        return true;
     }
 };
 }  // namespace ds4_trace

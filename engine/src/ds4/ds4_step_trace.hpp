@@ -156,6 +156,111 @@ struct RoundTimes {
     }
 };
 
+// One ordered stream per TP rank. Times are on the same steady clock (ms).
+// Experts is the first event after the publisher. A folded router can still
+// be grouping when the lane sees its seq, so use the earlier upper bound.
+struct PathHalf {
+    struct Card {
+        double at[Width]{}, submit[Width]{};
+        double eg_start = 0, eg_end = 0;
+        bool consumes = false;
+    } card[2];
+    unsigned seq = 0;
+    int publisher = -1;
+    double seen = 0, answered = 0, previous_free = 0;
+    double published() const { return publisher < 0 ? 0 : std::min(seen, card[publisher].at[Experts]); }
+};
+
+struct Path {
+    int layers = 0;
+    bool split = false;
+    double end[2]{}, submitted = 0;
+    std::vector<PathHalf> halves;  // 2 * layer + side, also for solo
+
+    enum Free { Nothing, Cpu, Exchange, Engram };
+    // Track how much earlier each frontier moves. A join keeps the measured
+    // work after the later input. The earlier input can catch up but cannot
+    // contribute a second saving. This also preserves small clock offsets.
+    static double join(double a, double da, double b, double db) {
+        return std::max(a, b) - std::max(a - da, b - db);
+    }
+    double saving(Free what) const {
+        double gain[2]{}, host[2]{}, lane = 0;
+        double response[2]{};  // outstanding A and B
+        auto issue = [&](const PathHalf& h, int r, Mark mark) {
+            const auto& c = h.card[r];
+            if (c.submit[mark])
+                gain[r] = join(c.at[mark], gain[r], c.submit[mark], host[r]);
+        };
+        auto ar = [&](const PathHalf& h, Mark begin, Mark finish) {
+            const double a = h.card[0].at[begin], b = h.card[1].at[begin];
+            const double delta = join(a, gain[0], b, gain[1]);
+            for (int r = 0; r < 2; ++r) {
+                gain[r] = delta;
+                // Even a free collective needs both inputs.
+                if (what == Exchange)
+                    gain[r] += std::max(0., h.card[r].at[finish] - std::max(a,b));
+            }
+        };
+        auto post = [&](int il, int side) {
+            const auto& h = halves[2 * il + side];
+            for (int r = 0; r < 2; ++r) {
+                const auto& c = h.card[r];
+                issue(h, r, Post);
+                if (c.eg_end) {
+                    // Only the tail that exhausts this rank's queued work
+                    // blocks it. A faster GPU may expose a previously hidden wait.
+                    const double release = std::min(c.eg_end, c.at[ArBegin]);
+                    const double advance = what == Engram ? host[r] + c.eg_end - c.eg_start : 0;
+                    gain[r] = join(c.at[Post], gain[r], release, advance);
+                    host[r] = advance;
+                }
+                issue(h, r, ArBegin);
+            }
+            ar(h, ArBegin, ArEnd);
+            for (int r = 0; r < 2; ++r) issue(h, r, Experts);
+            if (h.seq) {
+                // Keep service, observation latency and the previous job's
+                // post-reply work. Never advance an already busy worker twice.
+                const double pub = h.published();
+                const double dp = gain[h.publisher];
+                lane = join(pub, dp, h.previous_free, lane);
+                response[side] = what == Cpu ? h.answered - pub + dp : lane;
+            }
+            for (int r = 0; r < 2; ++r) issue(h, r, Posted);
+            return true;
+        };
+        auto finish = [&](int il, int side) {
+            const auto& h = halves[2 * il + side];
+            for (int r = 0; r < 2; ++r) {
+                const auto& c = h.card[r];
+                if (split) issue(h, r, Finish);
+                if (h.seq && c.consumes) {
+                    // Ready can precede the host reply for GPU self-answers.
+                    // Keep the observed wait kernel/flag cost after release.
+                    const double need = c.at[split ? Finish : Posted];
+                    const double release = std::min(c.at[Ready], h.answered);
+                    const double dr = std::max(0., release - (h.answered - response[side]));
+                    gain[r] = join(need, gain[r], release, dr);
+                }
+                issue(h, r, Combined);
+            }
+            ar(h, Combined, Reduced);
+            return true;
+        };
+        if (split) ds4_lane_pipe::run(layers, post, finish);
+        else for (int il = 0; il < layers; ++il) {
+            post(il, 0);
+            finish(il, 0);
+        }
+        const double tail = join(end[0], gain[0], end[1], gain[1]);
+        return join(std::max(end[0], end[1]), tail, submitted, std::min(host[0], host[1]));
+    }
+    static bool check() {
+        return join(5, 2, 4, 0) == 1 && join(5, 2, 5, 2) == 2 && join(3, 1, 6, 0) == 0;
+    }
+};
+
 struct Timeline {
     Times full{}, sync{};
     PartTimes part_full{}, part_sync{};
