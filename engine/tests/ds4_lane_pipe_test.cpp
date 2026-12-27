@@ -420,14 +420,21 @@ static void trace_test() {
         one[0] = tick++;
         one[1] = tick++;
         for (int l = 0; l < 2; ++l)
-            for (auto k : {Post, ArBegin, ArEnd, Route, Experts, Posted, Reduced, Ready, Done})
+            for (auto k : {Post, ArBegin, ArEnd, Route, Experts, Posted, Ready, Combined, Reduced, Finish, Done})
                 one[2 + 2*l*Width + k] = tick++;
         one[one.size()-2] = tick++;
         one.back() = tick;
         Timeline solo;
         REQUIRE(solo.build(one, 2, 0, tick, nullptr, true));
-        REQUIRE(solo.sync[Wait] == 2 && solo.sync[Combine] == 0 && solo.sync[Tp] == 4);
+        REQUIRE(solo.sync[Wait] == 4 && solo.sync[Combine] == 2 && solo.sync[Tp] == 4);
         REQUIRE(solo.sync[Attention] == 4 && solo.sync[Vram] == 2 && solo.sync[Outside] == 0);
+        Timeline ranks[2] = {{}, solo};
+        DeviceTimes device;
+        REQUIRE(device.mean(1) == 0);
+        device.add(ranks);
+        ranks[1].full[Wait] = 6;
+        device.add(ranks);
+        REQUIRE(device.samples == 2 && device.mean(device.wait[0]) == 0 && device.mean(device.wait[1]) == 5);
         one[2 + Ready] = 0;
         REQUIRE(!Timeline{}.build(one, 2, 0, tick, nullptr, true));
     }

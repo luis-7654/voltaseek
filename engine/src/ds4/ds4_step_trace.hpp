@@ -50,7 +50,7 @@ inline unsigned interval(const char* v) {
 }
 
 enum Mark { Post, ArBegin, ArEnd, Route, Experts, Posted, Finish, Ready, Combined, Reduced, Done, Width };
-enum WaitKind : unsigned char { NoWait, InlineWait, SideWait, SplitWait, SplitLocal };
+enum WaitKind : unsigned char { NoWait, InlineWait, SideWait, SplitWait, SplitLocal, LateWait };
 // Project overlapping work onto the main stream. Each mark before its
 // join is hidden. Leave out-of-order marks after the join detectable.
 inline double finish_time(WaitKind kind, Mark mark, double finish, double stamp) {
@@ -219,16 +219,31 @@ struct Timeline {
         };
         if (!add(Embed, t[1])) return false;
         if (single) {
-            // Inline combine (including any inline wait) belongs to experts.
-            // Only a late CPU response has a separate wait after the reduction.
+            // Solo has no split join. Reuse Finish for the optional post-AR wait.
             for (int il = 0; il < layers; ++il) {
                 const double* m = &t[2 + Width * 2 * il];
-                if (!post(il, 0) || !add(Tp, m[Reduced]) || !add(Wait, m[Ready]) || !add(Residual, m[Done]))
+                if (!post(il, 0) || !add(Wait, m[Ready]) || !add(Combine, m[Combined]) ||
+                    !add(Tp, m[Reduced]) || !add(Wait, m[Finish]) || !add(Residual, m[Done]))
                     return false;
             }
         } else if (!ds4_lane_pipe::run(layers, post, finish)) return false;
         return add(Gap, t[t.size()-2]) && add(Head, t.back());
     }
+};
+
+// Separate from the exclusive host partition. Each rank covers the whole
+// sampled stream, including work hidden behind host submission.
+struct DeviceTimes {
+    int samples = 0;
+    double wait[2]{}, ar[2]{};
+    void add(const Timeline* t) {
+        ++samples;
+        for (int i = 0; i < 2; ++i) {
+            wait[i] += t[i].full[Wait];
+            ar[i] += t[i].full[Tp];
+        }
+    }
+    double mean(double ms) const { return samples ? ms / samples : 0; }
 };
 
 inline double peer_overlap(const Timeline& a, const Timeline& b) {

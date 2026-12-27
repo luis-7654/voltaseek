@@ -36570,6 +36570,8 @@ struct Model::Impl {
             //  contract)
             const bool rh_late_tok = rh_mir() && lead && rh_late_on() && rh_direct_on(l);
             const bool hd_tok = lead && helper_direct_on(l);
+            auto* solo_trace = !pending && gpu_trace.active ? &gpu_trace.rank[l.dev] : nullptr;
+            if (solo_trace) solo_trace->waited[2 * L0.il] = late ? ds4_trace::LateWait : ds4_trace::NoWait;
             if (!pending && T == 1 && moe_token_path && !rh_late_tok && !hd_tok) {
                 const int lc = lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
                 const bool zc_nowait = lc >= 0 && ln_zc_nowait && zc_layer_full(l);
@@ -36705,11 +36707,20 @@ struct Model::Impl {
                     *pending = wa;
                 } else if (!shared_join())   // (TLLX_LIVE_shared_side: win_experts' combine adds sh_out)
                     return false;
+                // Trace the same GGUF kernels in order, preserving win_combine's cached flags.
+                const bool separate = solo_trace && lay.fmt == gg::kFmtMXFP4;
+                if (separate) wa.do_combine = false;
                 const int sk = moe_skinny >= 2 ? moe_skinny : (pending && moe_skinny == 1 ? 1 : 0);
                 if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, sk)
                                                : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
+                }
+                if (separate) {
+                    if (!trace_post(ds4_trace::Posted)) return false;
+                    if (wa.wait_ptr) solo_trace->waited[2 * L0.il] = ds4_trace::InlineWait;
+                    cudaEvent_t ready = wa.wait_ptr && graphs::t_mode != graphs::Mode::kFill ? solo_trace->half(L0.il, 0)[ds4_trace::Ready] : nullptr;
+                    gg::win_combine(wa, s, ready, &solo_trace->valid);
                 }
                 prof_mark(d, 3);   // (DS4_PROF: a window's experts - without DS4_MOE_LATE_PART the host's answer waited
                                    //  for inside them)
@@ -36725,7 +36736,11 @@ struct Model::Impl {
                 if (!dry && !fuse) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
                 return true;
             }
-            if (!trace_post(ds4_trace::Posted)) return false;
+            if (solo_trace) {
+                if ((lay.fmt != gg::kFmtMXFP4 || (T == 1 && moe_token_path && !rh_late_tok && !hd_tok)) &&
+                    !trace_post(ds4_trace::Posted)) return false;
+                if (!trace_post(ds4_trace::Combined)) return false;
+            }
             TracePhase ffn_ar_trace(RT::ArSubmit);
             // (Wave 10B, Opus #6) fuse hc_post into FFN allreduce on the unsplit 6+0 path (same as split reduce()),
             // saving 40 extra hc_post launches + ~40 MB HBM2/round on Solo (100% bit-exact).
@@ -36758,7 +36773,7 @@ struct Model::Impl {
                 else wait_seq(&resps[slot].seq, sq, s);
                 prof_mark(d, 4);   // (DS4_PROF: the late answer's wait)
             }
-            if (!trace_post(ds4_trace::Ready)) return false;
+            if (late && !trace_post(ds4_trace::Finish)) return false;
             // (DS4_LATE_POST: the add and hc_post in one launch - no hc_side, no ablation)
             bool lp = false;
             if (late && late_post_on && !hs && (d.abl_r == nullptr || abl_on.empty())) {
@@ -38888,13 +38903,11 @@ void Model::trace_begin(double t, int users, int every, int experts) {
     x.rows = 0;
     if (!every) return;
     p.trace_round.begin(t, p.seq_issued, users, every);
-    p.gpu_trace.host = &p.trace_round.main;
-    p.gpu_trace.samples = &p.trace_round.samples;
+    p.gpu_trace.totals = &p.trace_round.gpu;
 }
 void Model::trace_end(bool ok) {
     auto& p = *p_;
-    p.gpu_trace.host = nullptr;
-    p.gpu_trace.samples = nullptr;
+    p.gpu_trace.totals = nullptr;
     if (p.trace_round.active) p.trace_round.end(now_ms(), p.seq_issued, ok);
     if (p.trace_experts.active && ok) p.trace_report_experts();
     p.trace_experts.active = false;

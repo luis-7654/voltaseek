@@ -55,6 +55,9 @@ struct Rank {
     // Plain capture of cudaEventRecord encodes dependencies only.
     bool inside(cudaEvent_t e, cudaStream_t s, bool capture) {
         if (!capture) { mark(e, s); return true; }
+        return capture_event(e, s);
+    }
+    static bool capture_event(cudaEvent_t e, cudaStream_t s) {
 #if !defined(MAYA_USE_HIP) && CUDART_VERSION >= 11030
         cudaStreamCaptureStatus status;
         cudaGraph_t graph;
@@ -84,7 +87,12 @@ struct Rank {
         std::vector<double> t(events.size()-1);
         for (size_t i = 0; i < t.size(); ++i) {
             const auto mark = i >= 2 && i < t.size()-2 ? Mark((i-2)%Width) : Width;
-            if (single && mark != Width && (((i-2)/Width)%2 || mark == Finish || mark == Combined)) continue;
+            if (single && mark != Width && ((i-2)/Width)%2) continue;
+            if (single && mark == Ready && waited[(i-2)/Width] != InlineWait) {
+                t[i] = t[i - (Ready - Posted)];
+                continue;
+            }
+            if (single && mark == Finish && waited[(i-2)/Width] != LateWait) continue;
             const bool side = !single && mark >= Ready && mark <= Reduced;
             const auto kind = side ? waited[(i-2)/Width] : InlineWait;
             const bool missing = mark == Ready && (kind == NoWait || kind == SplitLocal);
@@ -93,6 +101,11 @@ struct Rank {
             const double stamp = (a+b)/2 - ms;
             t[i] = side ? finish_time(kind, mark, t[i - (mark - Finish)], stamp) : stamp;
         }
+        if (single)
+            for (int il = 0; il < layers; ++il) {
+                auto* m = &t[2 + 2 * il * Width];
+                if (waited[2 * il] != LateWait) m[Finish] = m[Reduced];
+            }
         std::vector<double> st(sub_valid ? sub.size() : 0);
         for (size_t i = 0; i < st.size(); ++i) {
             if (single && (i/SubWidth)%2) continue;
@@ -110,8 +123,7 @@ struct Rank {
 
 struct Trace {
     Rank rank[2];
-    RoundTimes::Edges* host = nullptr;
-    int* samples = nullptr;
+    DeviceTimes* totals = nullptr;
     unsigned every = 0, step = 0;
     bool active = false;
     const char* mode = "eager";
@@ -144,12 +156,7 @@ struct Trace {
             std::fprintf(stderr, "ds4: gpu_trace discarded (event order or CUDA error)\n");
             return;
         }
-        if (host) {
-            ++*samples;
-            for (auto x : t[head].spans)
-                if (x.kind == Wait || x.kind == Tp)
-                    RoundTimes::add(*host, x.kind == Wait ? RoundTimes::LaneWait : RoundTimes::DeviceAr, x.start, x.end);
-        }
+        if (totals) totals->add(t);
         char buf[256];
         std::snprintf(buf, sizeof buf, "ds4: gpu_trace step=%u n=%u rows=%d+%d layers=%d mode=%s head_rank=%d "
                       "sync_ms=%.4f align_us=%.2f peer_overlap_ms=%.4f", step, every, single ? rows : cut, single ? 0 : rows-cut, layers,

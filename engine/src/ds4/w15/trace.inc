@@ -3,7 +3,8 @@ struct TraceRound {
     RT::Edges main, rank[2];
     RT::Times sum{};
     unsigned first = 0;
-    int n = 0, every = 0, users = 0, samples = 0;
+    int n = 0, every = 0, users = 0;
+    ds4_trace::DeviceTimes gpu, batch;
     double start = 0, elapsed = 0;
     bool active = false;
     // The lane may lag after a GPU self-answer. Only consume completed tags.
@@ -20,9 +21,11 @@ struct TraceRound {
         ~Worker() { current() = old; }
     };
     void begin(double t, unsigned issued, int count, int interval) {
+        gpu = {};
         if (count != users || every != interval) {
             sum = {};
-            n = samples = 0;
+            n = 0;
+            batch = {};
             elapsed = 0;
         }
         users = count;
@@ -45,18 +48,24 @@ struct TraceRound {
             if (e.ready.load(std::memory_order_acquire) == seq && seq) RT::add(main, RT::Cpu, e.a, e.b);
         }
         const auto ms = RT::partition(main, start, t);
+        batch.samples += gpu.samples;
+        for (int i = 0; i < 2; ++i) {
+            batch.wait[i] += gpu.wait[i];
+            batch.ar[i] += gpu.ar[i];
+        }
         elapsed += t - start;
         for (int k = 0; k < RT::Size; ++k) sum[k] += ms[k];
         if (++n < every) return;
         for (auto& x : sum) x /= n;
         std::fprintf(stderr, "ds4: trace_round users=%d n=%d gpu_samples=%d round_ms=%.6f draft=%.6f engram_wait=%.6f "
-                     "verify0=%.6f verify1=%.6f verify_both=%.6f head_sync=%.6f cpu=%.6f lane_wait=%.6f "
-                     "ar_submit=%.6f ar_gpu=%.6f sampling=%.6f sampler_sync=%.6f tick=%.6f rollback=%.6f seed=%.6f rest=%.6f\n",
-                     users, n, samples, elapsed/n, sum[RT::Draft], sum[RT::Engram], sum[RT::Rank0], sum[RT::Rank1],
-                     sum[RT::Both], sum[RT::HeadSync], sum[RT::Cpu], sum[RT::LaneWait], sum[RT::ArSubmit],
-                     sum[RT::DeviceAr], sum[RT::Sample], sum[RT::SampleSync], sum[RT::Tick], sum[RT::Rollback],
+                     "verify0=%.6f verify1=%.6f verify_both=%.6f head_sync=%.6f cpu=%.6f lane_wait0=%.6f lane_wait1=%.6f "
+                     "ar_submit=%.6f ar_gpu0=%.6f ar_gpu1=%.6f sampling=%.6f sampler_sync=%.6f tick=%.6f rollback=%.6f seed=%.6f rest=%.6f\n",
+                     users, n, batch.samples, elapsed/n, sum[RT::Draft], sum[RT::Engram], sum[RT::Rank0], sum[RT::Rank1],
+                     sum[RT::Both], sum[RT::HeadSync], sum[RT::Cpu], batch.mean(batch.wait[0]), batch.mean(batch.wait[1]),
+                     sum[RT::ArSubmit], batch.mean(batch.ar[0]), batch.mean(batch.ar[1]), sum[RT::Sample], sum[RT::SampleSync], sum[RT::Tick], sum[RT::Rollback],
                      sum[RT::Seed], sum[RT::Rest]);
-        n = samples = 0;
+        n = 0;
+        batch = {};
         elapsed = 0;
         sum = {};
     }
@@ -145,10 +154,12 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
         }
         r.mark(r.events[1], d.st);
         for (auto m : {ds4_trace::Post, ds4_trace::ArBegin, ds4_trace::ArEnd, ds4_trace::Route,
-                       ds4_trace::Experts, ds4_trace::Posted, ds4_trace::Reduced, ds4_trace::Ready, ds4_trace::Done})
+                       ds4_trace::Experts, ds4_trace::Posted, ds4_trace::Ready, ds4_trace::Combined,
+                       ds4_trace::Reduced, ds4_trace::Done})
             r.mark(r.half(0, 0)[m], d.st);
         r.mark(r.events[r.events.size()-3], d.st);
         r.mark(r.events[r.events.size()-2], d.st);
+        r.waited[0] = ds4_trace::InlineWait;
         r.sub_valid = false;
         ds4_trace::Timeline t;
         if (!pair.same() || !r.read(d.st, 1, 0, 0, t, true)) return false;
