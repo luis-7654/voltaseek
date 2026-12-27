@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cmath>
 #include <vector>
 
 namespace ds4_trace {
@@ -282,6 +283,45 @@ struct Residency {
         if (v.recent(1, 3)) return false;
         v.evict(0);
         return !v.recent(0, 3) && v.first_use(1, 3) && !v.first_use(2, 3) && v.recent(3, 3) && !v.recent(4, 3);
+    }
+};
+
+// Conditional length estimates on one *drawn* proposal chain. Include
+// correction/bonus once. Never expose the rejected suffix to QCAL training.
+struct BlockEstimate {
+    double single = 0, block = 0;
+    bool fly = false;
+    template<class List>
+    static BlockEstimate read(const List* p, const List* q, const int* draft, bool fly) {
+        BlockEstimate out{1, 1, fly};
+        double independent = 1, joint = 1;
+        for (int i = 0; i < 5; ++i) {
+            auto mass = [&](const List& row) {
+                if (row.n < 1 || row.n > 64) return -1.;
+                for (int j = 0; j < row.n; ++j)
+                    if (row.ids[j] == draft[i]) return double(row.p[j]);
+                return 0.;
+            };
+            const double a = mass(p[i]), b = mass(q[i]);
+            if (!(a >= 0 && a <= 1 && b > 0 && b <= 1)) return {};
+            independent *= a >= b ? 1. : a/b;
+            joint = std::min(1., (joint*a)/b);
+            out.single += independent;
+            out.block += joint;
+        }
+        return out;
+    }
+    static bool check() {
+        struct Row { int n = 1, ids[1]{}; double p[1]{1}; };
+        Row p[5], q[5];
+        int draft[5]{};
+        p[0].p[0] = q[1].p[0] = 0.5;
+        auto e = read(p, q, draft, true);
+        if (!e.fly || e.single != 3.5 || e.block != 5.5) return false;
+        p[0].ids[0] = 1;
+        if (read(p, q, draft, false).block != 1) return false;
+        q[4].p[0] = 0;
+        return !read(p, q, draft, false).single;
     }
 };
 

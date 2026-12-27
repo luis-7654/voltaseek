@@ -27582,6 +27582,7 @@ struct Model::Impl {
                 uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err, int point_tail = 0,
                 bool strict_suffix = false) {
         qcal_solo.clear();
+        if (qcal_on) trace_block = {};
         const bool own = drafts_q && dq_temp == temperature && dq_top_p == top_p && dq_top_k == top_k &&
                          dq_min_p == min_p && dq_seed == seed && dq_counter == counter;
         // Reject inconsistent mixed windows before advancing model state.
@@ -27735,6 +27736,7 @@ struct Model::Impl {
             m = maya::ds4::verified_prefix(h_idx, drafts.data(), n, fly_n, [&](int first, int end) {
                 return fly_apply(first, end, h_idx, drafts.data(), temperature, hd.logits, hd, toks, p0);
             }, &exact);
+            if (cal_rows == 5 && n == 5 && dq_count == 5 && !point_tail) trace_block_read(0, 0, drafts.data());
             if (cal_rows > 0) qcal_collect(exact, cal_rows, 0, 0, dq_scale, qcal_solo);
             next = fused || m < n
                        ? h_idx[m]
@@ -37655,6 +37657,7 @@ struct Model::Impl {
             return false;
         }
         MRun& r = mruns[(size_t) i];
+        if (qcal_on) trace_block = {};
         // The last physical row always provides next. Without a bonus
         // it verifies the last draft instead of drawing an extra token.
         const int n = r.n - 1, V = g.vocab;
@@ -37679,6 +37682,7 @@ struct Model::Impl {
             if (r.qcal) {
                 int raw = m;
                 while (raw < offered && result[raw] == drafts[(size_t) raw]) ++raw;
+                if (n == 5 && !r.no_bonus && !r.points) trace_block_read(r.r0, r.q_offset, drafts.data());
                 qcal_collect(std::min(raw, offered - r.points), offered - r.points, r.r0, r.q_offset, r.qs0, r.qcal_rows);
             }
             if (fly_cfg().window > 0 && m < n - r.points) {
@@ -38840,6 +38844,7 @@ bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, in
     return p_->verify_multi(i, d, t, tp, tk, mp, seed, counter, accepted, next, err);
 }
 void Model::set_qcal(bool on) { p_->qcal_on = on; }
+ds4_trace::BlockEstimate Model::trace_block_last() const { return p_->trace_block; }
 const std::vector<QcalRow>& Model::qcal_last(int i) const {
     static const std::vector<QcalRow> none;
     if (i < 0) return p_->qcal_solo;

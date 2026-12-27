@@ -412,6 +412,7 @@ static void path_test() {
     using namespace ds4_trace;
     REQUIRE(Path::check());
     REQUIRE(Residency::check());
+    REQUIRE(BlockEstimate::check());
     Path p;
     p.layers = 1;
     p.halves.resize(2);

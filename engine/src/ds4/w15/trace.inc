@@ -93,6 +93,11 @@ bool trace_tp2() {
 
 bool trace_count_windows = false;
 bool w15_check_trace(w15::Id id, int value, std::string& why) {
+    if (id == w15::trace_block) {
+        if (ds4_trace::BlockEstimate::check()) return true;
+        why = "QCAL five-row length estimates";
+        return false;
+    }
     if (id == w15::trace_place) {
         if (trace_tp2() && g.n_exp > 0 && g.n_exp <= 32767 && !lane_par &&
             prof.size() >= (size_t) g.nl * g.n_exp && ds4_trace::Residency::check()) return true;
@@ -446,4 +451,11 @@ void trace_place_window() {
                  x.window, x.users, heat[0], heat[1], misses, jobs, rows, room_hits[0], room_hits[1],
                  x.moves, x.promoted_hits, x.promoted_jobs, reused, lost, missing);
     x.moves = x.promoted_hits = x.promoted_jobs = 0;
+}
+
+ds4_trace::BlockEstimate trace_block;
+void trace_block_read(int p, int q, const int* draft) {
+    if (w15::get(w15::trace_block) && g.d_block == 5 && h_specp && h_specq_cal &&
+        p >= 0 && q >= 0 && p <= kWin-5 && q <= kWin-5)
+        trace_block = ds4_trace::BlockEstimate::read(h_specp+p, h_specq_cal+q, draft, fly_cfg().window > 0);
 }

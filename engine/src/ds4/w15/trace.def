@@ -9,3 +9,4 @@ W15(trace_experts, "TLLX_LIVE_trace_experts", 0, 63, "Sample distinct GPU plans 
 W15(trace_path, "TLLX_LIVE_trace_path", 0, 1, "Replay sampled eager TP2 windows with an instant lane, free AR or ready Engram")
 W15(trace_raw, "TLLX_LIVE_trace_raw", 0, 8, "Dump the next N valid trace_path samples as relative microseconds, no token data")
 W15(trace_place, "TLLX_LIVE_trace_place", 0, 63, "Per-window heat vs lane jobs, victim reuse over N windows and next prompt, Room hits")
+W15(trace_block, "TLLX_LIVE_trace_block", 0, 1, "Shadow five sampled QCAL rows before truncation, by request and start phase")

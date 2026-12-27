@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+namespace ds4_trace { struct BlockEstimate; }
+
 namespace maya::ds4 {
 
 struct Options {
@@ -453,6 +455,7 @@ public:
     /// verify_multi of physical run i, or of the last solo verify (i < 0). set_draft_scales: the solo drafter's scale
     /// for the next block's rows (0 = default), decided before drawing and used once.
     void set_qcal(bool on);
+    ds4_trace::BlockEstimate trace_block_last() const;
     const std::vector<QcalRow>& qcal_last(int i) const;
     void set_draft_scales(const float* scales, int n);
 
