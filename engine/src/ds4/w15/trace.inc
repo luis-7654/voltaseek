@@ -254,8 +254,10 @@ void trace_report_experts() {
 struct TraceService {
     std::atomic<unsigned> ready{0};
     double previous_free, seen, answered;
+    bool self;
     using Clock = std::chrono::steady_clock;
-    void record(unsigned seq, Clock::time_point last, Clock::time_point begin) {
+    void record(unsigned seq, Clock::time_point last, Clock::time_point begin, bool device_reply) {
+        self = device_reply;
         previous_free = std::chrono::duration<double, std::milli>(last.time_since_epoch()).count();
         seen = std::chrono::duration<double, std::milli>(begin.time_since_epoch()).count();
         answered = now_ms();
@@ -264,8 +266,8 @@ struct TraceService {
 } trace_service[kTags];
 bool trace_path_sample = false;
 
-// Relative us. Each record: layer/side,seq,publisher,pub_hi,previous_free,seen,answered
-// then | per rank: consumes,post,attention in/out,route end,need,ready,FFN in/out,
+// Relative us. Each record: layer/side,seq,publisher,self,pub_hi,previous_free,seen,answered
+// then | per rank: consumes,post,attention in/out,route in/out,posted,need,ready,FFN in/out,
 // done,Engram host in/out and submit gates (post,attention,route,posted,finish,FFN).
 int trace_raw_left = 0;
 void trace_dump(const ds4_trace::Path& path) {
@@ -282,12 +284,12 @@ void trace_dump(const ds4_trace::Path& path) {
             for (int b = 0; b <= int(path.split); ++b) {
                 const auto& h = path.halves[2 * il + b];
                 line += " " + std::to_string(il) + (b ? "B," : "A,") + std::to_string(h.seq) + "," +
-                        std::to_string(h.publisher);
+                        std::to_string(h.publisher) + (h.self ? ",1" : ",0");
                 auto add = [&](double t) { line += ','; line += us(t); };
                 for (double t : {h.published(), h.previous_free, h.seen, h.answered}) add(t);
                 for (const auto& c : h.card) {
                     line += c.consumes ? "|1" : "|0";
-                    for (auto k : {Post, ArBegin, ArEnd, Experts, path.split ? ds4_trace::Finish : Posted,
+                    for (auto k : {Post, ArBegin, ArEnd, Route, Experts, Posted, path.split ? ds4_trace::Finish : Posted,
                                    Ready, Combined, Reduced, Done}) add(c.at[k]);
                     add(c.eg_start);
                     add(c.eg_end);
@@ -319,6 +321,7 @@ void trace_report_gpu(int rows, double lo, double hi, bool deferred = false) {
             if (h.publisher < 0 || h.card[0].consumes == h.card[1].consumes) return discard("mailbox");
             auto& job = trace_service[h.seq % kTags];
             if (job.ready.load(std::memory_order_acquire) != h.seq) return discard("incomplete");
+            h.self = job.self;
             h.previous_free = job.previous_free;
             h.seen = job.seen;
             h.answered = job.answered;

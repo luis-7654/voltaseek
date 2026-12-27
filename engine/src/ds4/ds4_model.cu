@@ -24886,7 +24886,8 @@ struct Model::Impl {
                     helper_answer(l, r, rp, next, T, hpicks, hents);
                 }
             }
-            if (tag.second & 32) trace_service[next % kTags].record(next, last, began);
+            if (tag.second & 32)
+                trace_service[next % kTags].record(next, last, began, *(volatile unsigned*) &rp.seq == next);
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
             *(volatile unsigned*) lane_done = next;
@@ -32924,8 +32925,8 @@ struct Model::Impl {
         }
         wp.lane_cut = lane_pipe == 1 ? cut : 0;
         if (trace_experts.active) trace_experts.rows = T;
-        trace_path_sample = gpu_trace.every && (gpu_trace.step + 1) % gpu_trace.every == 0 &&
-                            w15::get(w15::trace_path);
+        trace_path_sample = gpu_trace.every && (wp.lane_cut || (graphs_step && !wp.vl && w15::get(w15::trace_unsplit))) &&
+                            (gpu_trace.step + 1) % gpu_trace.every == 0 && w15::get(w15::trace_path);
         const int runs = wp.nrow > 0 ? ds4_lane_pipe::runs(T, wp.rseq) : 1;
         wp.one_stream = one_stream_for(runs);
         trace_place.pending = trace_place.decode;
@@ -34950,6 +34951,7 @@ struct Model::Impl {
             const bool fronted = wp.front_side && front_il[side] == il;
             if (!layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, &pending[side],
                        handoff ? d.dma_post[1-side] : nullptr, fronted ? &fc : nullptr)) return false;
+            if (tr) gpu_trace.submit(di, il, side, ds4_trace::Posted);
             if (tr) tr->mark(tr->half(il, side)[ds4_trace::Posted], s);
             return true;
         };
@@ -38264,7 +38266,7 @@ bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err, in
     const int64_t p0 = p.pos;
     if (p.trace_place.horizon) p.trace_place.before(p.sq_bound, p.prof);
     const bool ok = pool_guard(p, p0, false, err, [&] { return feed_(tokens, n, logits_rows, err, after); });
-    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, logits_rows > 0, ok);
+    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, logits_rows > 0 && p.fed_n == n, ok);
     return ok;
 }
 bool Model::feed_(const int* tokens, int n, int logits_rows, std::string& err, int after) {
@@ -38288,7 +38290,7 @@ bool Model::feed_mark(const int* tokens, int n, int logits_rows, int slot, std::
     const int64_t p0 = p.pos;
     if (p.trace_place.horizon) p.trace_place.before(p.sq_bound, p.prof);
     const bool ok = pool_guard(p, p0, false, err, [&] { return feed_mark_(tokens, n, logits_rows, slot, err); });
-    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, logits_rows > 0, ok);
+    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, logits_rows > 0 && p.fed_n == n, ok);
     return ok;
 }
 bool Model::feed_mark_(const int* tokens, int n, int logits_rows, int slot, std::string& err) {
@@ -38318,7 +38320,7 @@ bool Model::feed_marks(const int* tokens, int n, int logits_rows, int slot,
     const int64_t p0 = p.pos;
     if (p.trace_place.horizon) p.trace_place.before(p.sq_bound, p.prof);
     const bool ok = pool_guard(p, p0, false, err, [&] { return feed_marks_(tokens, n, logits_rows, slot, inner, err); });
-    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, logits_rows > 0, ok);
+    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, logits_rows > 0 && p.fed_n == n, ok);
     return ok;
 }
 bool Model::feed_marks_(const int* tokens, int n, int logits_rows, int slot,
@@ -38411,7 +38413,9 @@ bool Model::feed_part(const FeedPlan& plan, const int* tokens, int k0, int k1, s
     const int64_t p0 = p.pos;
     if (p.trace_place.horizon) p.trace_place.before(p.sq_bound, p.prof);
     const bool ok = pool_guard(p, p0, false, err, [&] { return feed_part_(plan, tokens, k0, k1, err); });
-    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, k1 == (int) plan.ends.size() && plan.logits_rows > 0, ok);
+    if (p.trace_place.horizon)
+        p.trace_place.after(p.sq_bound, p.prof, ok && k1 == (int) plan.ends.size() && plan.logits_rows > 0 &&
+                            p.pos == plan.at + plan.ends.back(), ok);
     return ok;
 }
 bool Model::feed_part_(const FeedPlan& plan, const int* tokens, int k0, int k1, std::string& err) {

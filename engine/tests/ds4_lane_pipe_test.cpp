@@ -435,6 +435,9 @@ static void path_test() {
     REQUIRE(p.saving(Path::Nothing) == 0);
     REQUIRE(p.saving(Path::Cpu) == 6);  // peer waits in AR over the same six
     REQUIRE(p.saving(Path::Exchange) == 5);
+    a.self = true;  // GPU already answered, the host reply is irrelevant
+    REQUIRE(p.saving(Path::Cpu) == 0 && p.saving(Path::Exchange) == 5);
+    a.self = false;
     REQUIRE(p.saving(Path::Engram) == 0);
     a.card[0].at[Combined] = 17;
     REQUIRE(p.saving(Path::Cpu) == 1);  // peer still busy

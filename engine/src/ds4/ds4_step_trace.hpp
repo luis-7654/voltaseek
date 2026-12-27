@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
-#include <cmath>
 #include <vector>
 
 namespace ds4_trace {
@@ -168,6 +167,7 @@ struct PathHalf {
     } card[2];
     unsigned seq = 0;
     int publisher = -1;
+    bool self = false;
     double seen = 0, answered = 0, previous_free = 0;
     double published() const { return publisher < 0 ? 0 : std::min(seen, card[publisher].at[Experts]); }
 };
@@ -187,7 +187,7 @@ struct Path {
     }
     double saving(Free what) const {
         double gain[2]{}, host[2]{}, lane = 0;
-        double response[2]{};  // outstanding A and B
+        double response[2]{}, publication[2]{};  // outstanding A and B
         auto issue = [&](const PathHalf& h, int r, Mark mark) {
             const auto& c = h.card[r];
             if (c.submit[mark])
@@ -225,6 +225,7 @@ struct Path {
                 // post-reply work. Never advance an already busy worker twice.
                 const double pub = h.published();
                 const double dp = gain[h.publisher];
+                publication[side] = dp;
                 lane = join(pub, dp, h.previous_free, lane);
                 response[side] = what == Cpu ? h.answered - pub + dp : lane;
             }
@@ -240,8 +241,9 @@ struct Path {
                     // Ready can precede the host reply for GPU self-answers.
                     // Keep the observed wait kernel/flag cost after release.
                     const double need = c.at[split ? Finish : Posted];
-                    const double release = std::min(c.at[Ready], h.answered);
-                    const double dr = std::max(0., release - (h.answered - response[side]));
+                    const double release = h.self ? h.published() : std::min(c.at[Ready], h.answered);
+                    const double dr = h.self ? publication[side] :
+                        std::max(0., release - (h.answered - response[side]));
                     gain[r] = join(need, gain[r], release, dr);
                 }
                 issue(h, r, Combined);
