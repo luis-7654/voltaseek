@@ -1419,6 +1419,7 @@ constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window p
 // mailbox seq of each layer (async: the device publishes its routing), the indexer's selection sizes and the candidate
 // blocks as each layer sees them, the window's hand-off seq
 struct WinPlan {
+    bool draft_vram = false;   // DSpark only: mask nonresident experts before routing
     bool par = false, async = false;
     unsigned win = 0;
     int k = 0;              // (a run of chunks) the chunk's index: its hand-off slot k % 2
@@ -1449,6 +1450,12 @@ struct WinPlan {
 
 // ------------------------------------------------------------------ the model
 namespace {
+// Rebuild the bias from the current table after any swaps. A large prior would round away close scores.
+__global__ void draft_mask_bias(const float* bias, const unsigned long long* table, float* dst, int n) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        dst[i] = table[i] ? bias[i] : -INFINITY;
+}
+
 struct BcPack64 {
     int v[64];
 };
@@ -26602,10 +26609,12 @@ struct Model::Impl {
         WinPlan dp;   // (window attention alone: the mailbox seqs)
         dp.one_stream = one_stream_for(1);
         dp.async = !sync_decode && T <= async_max_t;
+        dp.draft_vram = dp.async && w15::get(w15::draft_vram) && draft_resident_ok();
+        if (dp.draft_vram) ++draft_vram_steps;
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = 0;
-            if (host_free(L[(size_t) il])) continue;
+            if (dp.draft_vram || host_free(L[(size_t) il])) continue;
             dp.seq[il] = reserve_lane(il);
         }
         // (DS4_HELPER_DRAFT: a block with experts in the helper's pool - its requests to the helper's thread, as a
@@ -27032,10 +27041,12 @@ struct Model::Impl {
         init_pre(d.pre, NR, d.st);
         dp.async = par || (!sync_decode && NR <= async_max_t);   // (the trunk's rule for a window of NR rows)
         dp.one_stream = one_stream_for(n);
+        dp.draft_vram = dp.async && w15::get(w15::draft_vram) && draft_resident_ok();
+        if (dp.draft_vram) ++draft_vram_steps;
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = 0;
-            if (host_free(L[(size_t) il])) continue;
+            if (dp.draft_vram || host_free(L[(size_t) il])) continue;
             dp.seq[il] = reserve_lane(il);
         }
         // (DS4_HELPER_DRAFT: the blocks' requests to the helper's thread, as draft_'s - a window of NR rows, as the
@@ -36546,10 +36557,16 @@ struct Model::Impl {
                     route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, preq, (a - 1) * kAhead1, s);
                     na[a - 1] = m;
                 }
-                route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
+                const float* bias = l.gate_bias;
+                if (wp.draft_vram && l.n_vram < l.n_exp) {
+                    // seq == 0: no publish or lookahead. Reuse its scratch on the same stream.
+                    draft_mask_bias<<<1, 256, 0, s>>>(bias, l.vram_tab, d.glog_a, l.n_exp);
+                    bias = d.glog_a;
+                }
+                route_publish(d.glog, bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
                               d.plan_ptr, publish ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
                               na[0], na[1], publish && self_answer ? resps + slot : nullptr, d.cpu_any,
-                              lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
+                              lane_done, mi == 0 && sq == 0 && (wp.draft_vram || host_free(l)) ? dev_count(d, l.il) : nullptr,
                               prior_for(l));
             }
             if (rh_mir() && publish && !rh_req_out(slot, T, s, err)) return false;
