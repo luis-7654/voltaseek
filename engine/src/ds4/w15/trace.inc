@@ -93,6 +93,12 @@ bool trace_tp2() {
 
 bool trace_count_windows = false;
 bool w15_check_trace(w15::Id id, int value, std::string& why) {
+    if (id == w15::trace_place) {
+        if (trace_tp2() && g.n_exp > 0 && g.n_exp <= 32767 && !lane_par &&
+            prof.size() >= (size_t) g.nl * g.n_exp && ds4_trace::Residency::check()) return true;
+        why = "requires TP2 trunk lane and victim accounting";
+        return false;
+    }
     if (id == w15::trace_eg) {
         Stats a, b;
         a.eg_pf_wait_ms = 9;
@@ -174,6 +180,12 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
 void w15_applied_trace(w15::Id id, int value) {
     if (id == w15::trace_experts) trace_experts.step = 0;
     if (id == w15::trace_raw) trace_raw_left = value;
+    if (id == w15::trace_place) {
+        trace_place.close();
+        trace_place = {};
+        trace_place.horizon = value;
+        if (value) trace_place.state.resize((size_t) g.nl * g.n_exp);
+    }
     if (id == w15::trace_round) trace_round.every = 0;
     if (id == w15::trace_denom || id == w15::trace_eg)
         trace_count_windows = w15::get(w15::trace_denom) || w15::get(w15::trace_eg);
@@ -314,4 +326,124 @@ void trace_report_gpu(int rows, double lo, double hi, bool deferred = false) {
         --trace_raw_left;
         trace_dump(path);
     }
+}
+
+// The lane owns this slot until release, even for an empty answer. Copy
+// only indices. Join with the still-current placement before the cache tick.
+struct TraceRoutes {
+    std::atomic<unsigned> ready{0};
+    int heat = 0, jobs = 0, rows = 0;
+    int16_t picks[kWin*kPicks], expert[kWin*kPicks];
+    void capture(unsigned seq, const Layer& l, const Req& req, int n, const std::vector<LaneEnt>& entries) {
+        heat = jobs = rows = 0;
+        for (int t = 0; t < n; ++t)
+            for (int k = 0; k < l.k_exp; ++k) {
+                const int e = req.ids[t][k];
+                if (e >= 0 && e < l.n_exp) picks[heat++] = (int16_t) e;
+            }
+        for (auto& en : entries) {
+            expert[jobs++] = (int16_t) en.e;
+            rows += en.n;
+        }
+        ready.store(seq, std::memory_order_release);
+    }
+} trace_routes[kTags];
+
+struct TracePlace {
+    unsigned horizon = 0, window = 0;
+    bool decode = false, pending = false;
+    int users = 0, moves = 0, promoted_hits = 0, promoted_jobs = 0;
+    std::vector<ds4_trace::Residency> state;
+    std::vector<size_t> victims;
+    struct Room { int hits, picks; };
+    std::vector<Room> life;
+
+    void close() {
+        if (life.empty()) return;
+        long long hits[2]{}, picks[2]{};
+        for (size_t j = 0; j < life.size(); ++j) {
+            const int half = j >= (life.size()+1)/2;
+            hits[half] += life[j].hits;
+            picks[half] += life[j].picks;
+        }
+        std::fprintf(stderr, "ds4: trace_room windows=%zu first=%lld/%lld second=%lld/%lld\n",
+                     life.size(), hits[0], picks[0], hits[1], picks[1]);
+        life.clear();
+    }
+    void moved(size_t in, size_t out) {
+        ++moves;
+        promoted_hits += state[in].misses;
+        promoted_jobs += state[in].jobs;
+        state[in].misses = state[in].jobs = 0;
+        if (!state[out].pending) victims.push_back(out);
+        state[out].evict(window);
+    }
+
+    // Follow the first subsequent prompt, across feed pieces. Exclude
+    // intervening decode and other slots from the profile deltas.
+    struct Follow { size_t index; uint32_t before, picks; };
+    std::vector<Follow> follow;
+    int slot = -1;
+    void before(int seq, const std::vector<uint32_t>& prof) {
+        if (slot < 0 && !victims.empty()) {
+            slot = seq;
+            for (size_t i : victims) {
+                follow.push_back({i, 0, 0});
+                state[i].pending = false;
+            }
+            victims.clear();
+        }
+        if (slot == seq)
+            for (auto& f : follow) f.before = prof[f.index];
+    }
+    void after(int seq, const std::vector<uint32_t>& prof, bool final, bool ok) {
+        if (slot != seq || follow.empty()) return;
+        int reused = 0;
+        long long picks = 0;
+        for (auto& f : follow) {
+            f.picks += prof[f.index] - f.before;
+            reused += f.picks > 0;
+            picks += f.picks;
+        }
+        if (!final && ok) return;
+        if (ok) std::fprintf(stderr, "ds4: trace_prompt victims=%zu reused=%d picks=%lld\n", follow.size(), reused, picks);
+        follow.clear();
+        slot = -1;
+    }
+} trace_place;
+
+void trace_place_window() {
+    auto& x = trace_place;
+    x.pending = false;
+    ++x.window;
+    int heat[2]{}, room_hits[2]{}, misses = 0, jobs = 0, rows = 0, lost = 0, reused = 0, missing = 0;
+    for (int il = 0; il < g.nl; ++il)
+        for (int b = 0; b <= int(wplan.lane_cut != 0); ++b) {
+            const unsigned seq = b ? wplan.seq_b[il] : wplan.seq[il];
+            if (!seq) continue;
+            const auto& route = trace_routes[seq % kTags];
+            if (route.ready.load(std::memory_order_acquire) != seq) { ++missing; continue; }
+            const auto& l = L[il];
+            auto* state = x.state.data() + (size_t) il * g.n_exp;
+            heat[b] += route.heat;
+            jobs += route.jobs;
+            rows += route.rows;
+            for (int j = 0; j < route.heat; ++j) {
+                const int e = route.picks[j];
+                reused += state[e].first_use(x.window, x.horizon);
+                room_hits[b] += l.slot[e] >= l.n_slots;
+                if (l.slot[e] < 0) { ++misses; ++state[e].misses; }
+            }
+            for (int j = 0; j < route.jobs; ++j) {
+                auto& v = state[route.expert[j]];
+                ++v.jobs;
+                lost += v.recent(x.window, x.horizon);
+            }
+        }
+    if (room.open) x.life.push_back({room_hits[0]+room_hits[1], heat[0]+heat[1]});
+    std::fprintf(stderr, "ds4: trace_place window=%u users=%d heat=%d/%d cpu_hits=%d jobs=%d rows=%d room=%d/%d "
+                 "moves=%d promoted_hits=%d promoted_jobs=%d reused=%d victim_jobs=%d missing=%d\n",
+                 x.window, x.users, heat[0], heat[1], misses, jobs, rows, room_hits[0], room_hits[1],
+                 x.moves, x.promoted_hits, x.promoted_jobs, reused, lost, missing);
+    x.moves = x.promoted_hits = x.promoted_jobs = 0;
 }

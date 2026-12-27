@@ -261,6 +261,30 @@ struct Path {
     }
 };
 
+struct Residency {
+    unsigned evicted = 0;
+    bool seen = false, pending = false, tracked = false;
+    int misses = 0, jobs = 0;
+    void evict(unsigned at) {
+        tracked = pending = true;
+        seen = false;
+        evicted = at;
+        misses = jobs = 0;
+    }
+    bool recent(unsigned now, unsigned n) const { return tracked && now != evicted && now - evicted <= n; }
+    bool first_use(unsigned now, unsigned n) {
+        if (seen || !recent(now, n)) return false;
+        seen = true;
+        return true;
+    }
+    static bool check() {
+        Residency v;
+        if (v.recent(1, 3)) return false;
+        v.evict(0);
+        return !v.recent(0, 3) && v.first_use(1, 3) && !v.first_use(2, 3) && v.recent(3, 3) && !v.recent(4, 3);
+    }
+};
+
 struct Timeline {
     Times full{}, sync{};
     PartTimes part_full{}, part_sync{};

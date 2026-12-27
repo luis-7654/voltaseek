@@ -2348,10 +2348,10 @@ struct Model::Impl {
     };
     static_assert(sizeof(LaneTag) == 4 && kWin <= 127);
     std::atomic<LaneTag> layer_of[kTags];
-    unsigned reserve_lane(int il, int cut = 0, bool second = false, int regime = 0, bool path = false) {
+    unsigned reserve_lane(int il, int cut = 0, bool second = false, int regime = 0, int tracing = 0) {
         const unsigned seq = ++seq_issued;
         const unsigned char flags = (unsigned char) ((second ? 1 : 0) | ((regime & 3) << 1) |
-                                                       (trace_round.active ? 8 : 0) | (trace_experts.active ? 16 : 0) | (path ? 32 : 0));
+                                                       (trace_round.active ? 8 : 0) | (trace_experts.active ? 16 : 0) | tracing);
         layer_of[seq % kTags].store({(short) il, (signed char) cut, flags}, std::memory_order_release);
         return seq;
     }
@@ -20060,6 +20060,7 @@ struct Model::Impl {
     }
     void cache_tick(int T) {
         TracePhase phase_trace(RT::Tick);
+        if (trace_place.pending) trace_place_window();
         tick_begin();
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
@@ -20359,6 +20360,7 @@ struct Model::Impl {
     bool room_shut() {
         room.calm = 0;
         if (!room.open) return true;
+        if (trace_place.horizon) trace_place.close();
         room.fill.end();
         tick_begin();
         for (size_t i : room.live) {
@@ -20688,6 +20690,10 @@ struct Model::Impl {
             l.swap_pending = false;
             l.sw_in = -1;
             --sw_inflight;
+            if (trace_place.horizon && !l.mtp) {
+                const size_t base = (size_t) l.il * g.n_exp;
+                trace_place.moved(base + sw.in, base + sw.out);
+            }
             ++st.swaps;
         }
     }
@@ -24699,6 +24705,7 @@ struct Model::Impl {
                     }
                     ents.push_back(en);
                 }
+                if (tag.second & 64) trace_routes[next % kTags].capture(next, l, r, T, ents);
                 // lookahead: the entries asked for early (or in the RAM tier) computed first, so the ones asked for
                 // only now get the others' time to come in from the SSD (their slots, so the sums, stay the same)
                 int ord[kWin * kPicks];
@@ -32919,6 +32926,8 @@ struct Model::Impl {
                             w15::get(w15::trace_path);
         const int runs = wp.nrow > 0 ? ds4_lane_pipe::runs(T, wp.rseq) : 1;
         wp.one_stream = one_stream_for(runs);
+        trace_place.pending = trace_place.decode;
+        const int tracing = (trace_path_sample ? 32 : 0) | (trace_place.pending ? 64 : 0);
         wp.paired_attn = nullptr;
         // Triple splits are always eager. The two-run side can share launches but
         // never change the v2 reduction tree. Adaptive v2 stays on attn_core.
@@ -32957,8 +32966,8 @@ struct Model::Impl {
                 // (MAYA_DS4_HALF_SHARE_STATS: a split window's requests tagged -2 / -1, first / second half)
                 const bool hs_tag = half_share_stats && wp.lane_cut;
                 const int reg = wp.nrow == 0 ? (wp.lane_cut ? 1 : 0) : (runs <= 2 ? 2 : 3);
-                wp.seq[il] = reserve_lane(il, hs_tag ? -2 : lane_pipe == 2 ? cut : 0, false, reg, trace_path_sample);
-                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il, hs_tag ? -1 : 0, true, reg, trace_path_sample);
+                wp.seq[il] = reserve_lane(il, hs_tag ? -2 : lane_pipe == 2 ? cut : 0, false, reg, tracing);
+                if (wp.lane_cut) wp.seq_b[il] = reserve_lane(il, hs_tag ? -1 : 0, true, reg, tracing);
             }
         }
     }
@@ -38249,7 +38258,10 @@ std::string Model::where() const { return p_->where(); }
 bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err, int after) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err, [&] { return feed_(tokens, n, logits_rows, err, after); });
+    if (p.trace_place.horizon) p.trace_place.before(p.sq_bound, p.prof);
+    const bool ok = pool_guard(p, p0, false, err, [&] { return feed_(tokens, n, logits_rows, err, after); });
+    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, logits_rows > 0, ok);
+    return ok;
 }
 bool Model::feed_(const int* tokens, int n, int logits_rows, std::string& err, int after) {
     Impl& p = *p_;
@@ -38270,7 +38282,10 @@ bool Model::feed_(const int* tokens, int n, int logits_rows, std::string& err, i
 bool Model::feed_mark(const int* tokens, int n, int logits_rows, int slot, std::string& err) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err, [&] { return feed_mark_(tokens, n, logits_rows, slot, err); });
+    if (p.trace_place.horizon) p.trace_place.before(p.sq_bound, p.prof);
+    const bool ok = pool_guard(p, p0, false, err, [&] { return feed_mark_(tokens, n, logits_rows, slot, err); });
+    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, logits_rows > 0, ok);
+    return ok;
 }
 bool Model::feed_mark_(const int* tokens, int n, int logits_rows, int slot, std::string& err) {
     Impl& p = *p_;
@@ -38297,7 +38312,10 @@ bool Model::feed_marks(const int* tokens, int n, int logits_rows, int slot,
         return slot >= 0 ? feed_mark(tokens, n, logits_rows, slot, err) : feed(tokens, n, logits_rows, err);
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err, [&] { return feed_marks_(tokens, n, logits_rows, slot, inner, err); });
+    if (p.trace_place.horizon) p.trace_place.before(p.sq_bound, p.prof);
+    const bool ok = pool_guard(p, p0, false, err, [&] { return feed_marks_(tokens, n, logits_rows, slot, inner, err); });
+    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, logits_rows > 0, ok);
+    return ok;
 }
 bool Model::feed_marks_(const int* tokens, int n, int logits_rows, int slot,
                         const std::vector<std::pair<int64_t, bool>>& inner, std::string& err) {
@@ -38387,7 +38405,10 @@ bool Model::feed_release(std::string& err) {
 bool Model::feed_part(const FeedPlan& plan, const int* tokens, int k0, int k1, std::string& err) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err, [&] { return feed_part_(plan, tokens, k0, k1, err); });
+    if (p.trace_place.horizon) p.trace_place.before(p.sq_bound, p.prof);
+    const bool ok = pool_guard(p, p0, false, err, [&] { return feed_part_(plan, tokens, k0, k1, err); });
+    if (p.trace_place.horizon) p.trace_place.after(p.sq_bound, p.prof, k1 == (int) plan.ends.size() && plan.logits_rows > 0, ok);
+    return ok;
 }
 bool Model::feed_part_(const FeedPlan& plan, const int* tokens, int k0, int k1, std::string& err) {
     Impl& p = *p_;
@@ -38916,6 +38937,8 @@ void Model::trace_begin(double t, int users, int every, int experts) {
     x.active = experts && ++x.step % experts == 0;
     x.users = users;
     x.rows = 0;
+    p.trace_place.decode = p.trace_place.horizon != 0;
+    p.trace_place.users = users;
     if (!every) return;
     p.trace_round.begin(t, p.seq_issued, users, every);
     p.gpu_trace.totals = &p.trace_round.gpu;
@@ -38926,6 +38949,7 @@ void Model::trace_end(bool ok) {
     if (p.trace_round.active) p.trace_round.end(now_ms(), p.seq_issued, ok);
     if (p.trace_experts.active && ok) p.trace_report_experts();
     p.trace_experts.active = false;
+    p.trace_place.decode = p.trace_place.pending = false;
 }
 const Stats& Model::stats() const { return p_->st; }
 std::string Model::describe() const { return p_->describe(); }
