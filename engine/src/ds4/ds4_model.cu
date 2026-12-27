@@ -8195,6 +8195,8 @@ struct Model::Impl {
                     return false;
                 }
         }
+        if (const char* v = ds4_env("DS4_DRAFT_SEED_GPU1"); v && std::atoi(v) == 1)
+            if (!draft_release_projection(err)) return false;
         if (!vram_eg_alloc(err)) return false;
         if (o.verbose)
             std::fprintf(stderr, "ds4: dense weights loaded in %.1f s\n", (now_ms() - t0) / 1000.0);
@@ -26332,7 +26334,33 @@ struct Model::Impl {
     // and each block's wkv / kv_norm / rope / FP8, for the positions the trunk kept.  draft() runs the block [y, noise x
     // (block - 1)] at positions pos .. through the blocks (each query attending to the ring and to the whole block),
     // the trunk's head, the markov bias token by token (greedy) and the confidence head.
-    bool seed_drafter(int64_t p0, int n, int row0, std::string& err) {
+    bool draft_project(Dev& d, int i, int row0, int n, std::string& err) {
+        const int nt = (int) g.d_targets.size(), D = g.dim;
+        if (d.d_proj_norm == nullptr) {
+            err = "CUDA" + std::to_string(d.id) + " holds DSpark block " + std::to_string(i) + " but not main_proj";
+            return false;
+        }
+        const bool local_src = taps_local_valid.load(std::memory_order_relaxed) && dump_d == nullptr &&
+                               row0 + n <= kWin && d.d_taps != nullptr;
+        for (int a = 0; a < n; a += kWin) {   // (a chunk's last 128 rows: 16 a GEMV)
+            const int na = std::min(kWin, n - a);
+            const float* x_in = d.xe;
+            if (local_src) {
+                x_in = d.d_taps + (size_t) (row0 + a) * nt * D;
+            } else {
+                CK(cudaMemcpyAsync(d.xe, h_taps + (size_t) (row0 + a) * nt * D, (size_t) na * nt * D * 4,
+                                   cudaMemcpyHostToDevice, d.st));
+            }
+            if (!mv(d, {job(d.d_proj, x_in, d.ed + (size_t) a * D, na, (size_t) nt * D, D)}, err)) return false;
+        }
+        if (!local_src) CK(cudaEventRecord(d.ev_seed, d.st));
+        Finish fm;
+        fm.w = d.d_proj_norm;
+        fm.eps = g.eps;
+        finish(d.ed, n, D, D, fm, d.st);
+        return true;
+    }
+    bool seed_drafter(int64_t p0, int n, int row0, std::string& err, bool early = false) {
         TracePhase phase_trace(RT::Seed);
         if (g.n_mtp == 0 || n <= 0) return true;
         if (n > kWin * kPicks) {
@@ -26350,41 +26378,30 @@ struct Model::Impl {
             std::fwrite(h_taps + (size_t) row0 * nt * D, 4, (size_t) n * nt * D, dump_d);
             std::fflush(dump_d);
         }
-        // each block device (DS4_DRAFT_DEV: more than one) projects the taps itself - main_proj / main_norm are on every
-        // one - then seeds its own blocks' rings, in block order; no row crosses the cards
+        // With only one copy of the weights, ordinary seeding (including prompts) also stages through GPU 1.
+        if (!early && draft_single_proj && !draft_stage_rows(row0, n, err)) return false;
+        const bool staged = early || draft_single_proj;
+        const int first = early ? row0 : 0;
         std::vector<char> projected(devs.size(), 0);
         for (int i = 0; i < g.n_mtp; ++i) {
             Layer& l = L[(size_t) (g.nl + i)];
             Dev& d = devs[(size_t) l.dev];
             cudaSetDevice(d.id);
             if (!projected[(size_t) l.dev]) {
-                if (d.d_proj_norm == nullptr) {
-                    err = "CUDA" + std::to_string(d.id) + " holds DSpark block " + std::to_string(i) + " but not main_proj";
-                    return false;
-                }
-                const bool local_src = taps_local_valid.load(std::memory_order_relaxed) && dump_d == nullptr &&
-                                       row0 + n <= kWin && d.d_taps != nullptr;
-                for (int a = 0; a < n; a += kWin) {   // (a chunk's last 128 rows: 16 a GEMV)
-                    const int na = std::min(kWin, n - a);
-                    const float* x_in = d.xe;
-                    if (local_src) {
-                        x_in = d.d_taps + (size_t) (row0 + a) * nt * D;
-                    } else {
-                        CK(cudaMemcpyAsync(d.xe, h_taps + (size_t) (row0 + a) * nt * D, (size_t) na * nt * D * 4,
+                if (staged) {
+                    if (l.dev == 0) {
+                        CK(cudaStreamWaitEvent(d.st, devs[1].ev_seed, 0));
+                        CK(cudaMemcpyAsync(d.ed, draft_stage + (size_t) first * D, (size_t) n * D * sizeof(float),
                                            cudaMemcpyHostToDevice, d.st));
+                        CK(cudaEventRecord(d.ev_seed, d.st));   // last reader of the pinned rows
                     }
-                    if (!mv(d, {job(d.d_proj, x_in, d.ed + (size_t) a * D, na, (size_t) nt * D, D)}, err)) return false;
-                }
-                if (!local_src) CK(cudaEventRecord(d.ev_seed, d.st));
-                Finish fm;
-                fm.w = d.d_proj_norm;
-                fm.eps = g.eps;
-                finish(d.ed, n, D, D, fm, d.st);
+                } else if (!draft_project(d, i, row0, n, err)) return false;
                 projected[(size_t) l.dev] = 1;
             }
+            const float* ed = d.ed + (l.dev == 1 ? (size_t) first * D : 0);
             for (int a = 0; a < n; a += kWin) {
                 const int na = std::min(kWin, n - a);
-                if (!mv(d, {job(l.wkv, d.ed + (size_t) a * D, d.kvr, na, D, HD)}, err)) return false;
+                if (!mv(d, {job(l.wkv, ed + (size_t) a * D, d.kvr, na, D, HD)}, err)) return false;
                 Finish fk;
                 fk.w = l.kv_norm;
                 fk.eps = g.eps;
@@ -27663,6 +27680,8 @@ struct Model::Impl {
         st.verify_ms += now_ms() - tv;
         spec_win = false;
         if (!ok) return false;
+        const bool early_seed = draft_seed_early();
+        if (early_seed && !draft_stage_rows(0, T, err)) return false;
         // Keep the sampler queued behind the head. No extra wait before sampling.
         TracePhase sampling_trace(RT::Sample);
         auto report_deferred = [&] {
@@ -27785,7 +27804,7 @@ struct Model::Impl {
         drafts_q = false;
         rollback(p0, T, m + 1);
         pp_mark(4);
-        if (!seed_drafter(p0, m + 1, 0, err)) return false;
+        if (!seed_drafter(p0, m + 1, 0, err, early_seed)) return false;
         pp_mark(5);
         accepted = m;
         st.drafts_offered += n;
@@ -37027,6 +37046,7 @@ struct Model::Impl {
         int q_offset = -1;   // DSpark order, independent of the trunk's physical row
         bool no_bonus = false;
         int points = 0;
+        bool early_seed = false;   // projected in physical row order before any verdict
         bool open = false;   // (its verdict not taken yet: verify_multi)
         bool qcal = false;   // (MAYA_DS4_DSPARK_QCAL: its target lists come back with the prepared picks)
         float qs0[kWin] = {};   // (... the scale each proposal row was drawn at)
@@ -37574,6 +37594,10 @@ struct Model::Impl {
 #endif
         spec_win = false;
         st.layer_ms += now_ms() - tl;
+        if (ok && spec && draft_seed_early()) {
+            ok = draft_stage_rows(0, T, err);
+            if (ok) for (auto& run : mruns) run.early_seed = true;
+        }
         if (ok) ht_window(par && wp.lane_cut ? 0 : 2, now_ms() - tl, T);   // (w9host: TLLX_LIVE_host_timing)
         if (spec) st.verify_ms += now_ms() - tl;
         for (auto& b : eg_win)
@@ -37782,7 +37806,7 @@ struct Model::Impl {
         bool ok = true;
         if (g.n_mtp > 0) {
             seq_point(r.seq, true);
-            ok = seed_drafter(r.p0, m + 1, r.r0, err);
+            ok = seed_drafter(r.p0, m + 1, r.r0, err, r.early_seed);
             seq_point(sq_bound, true);
         }
         seq_unpark();

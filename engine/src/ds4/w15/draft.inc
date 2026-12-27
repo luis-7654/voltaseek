@@ -116,7 +116,117 @@ bool draft_multi_check(Dev& d, std::string& why) {
     return true;
 }
 
+float* draft_stage = nullptr;   // pinned FP32 rows, owned by host_allocs
+bool draft_single_proj = false;
+uint64_t draft_seed_windows = 0;
+
+bool draft_seed_early() {
+    if (!w15::get(w15::draft_seed) || !taps_local_valid.load(std::memory_order_relaxed) ||
+        !use_local_tap() || !par) return false;
+    ++draft_seed_windows;
+    return true;
+}
+
+// The head has already published its shard on st. Nothing overwrites ed between
+// verification and seeding. Both the ring write and the H2D wait until acceptance.
+bool draft_stage_rows(int row0, int n, std::string& err) {
+    Dev& d = devs[1];
+    CK(cudaSetDevice(d.id));
+    if (!draft_project(d, 1, row0, n, err)) return false;
+    CK(cudaStreamWaitEvent(d.st, devs[0].ev_seed, 0));
+    CK(cudaMemcpyAsync(draft_stage, d.ed, (size_t) n * g.dim * sizeof(float), cudaMemcpyDeviceToHost, d.st));
+    CK(cudaEventRecord(d.ev_seed, d.st));
+    return true;
+}
+
+// Use the real projections. The same input rows go through each GEMV width
+// separately and as one window. Compare after normalization and across cards.
+bool draft_seed_check(std::string& err) {
+    if (devs.size() != 2 || devs[0].id != 0 || devs[1].id != 1 || head_dev != 0 || groups.size() != 1 ||
+        !par || !pk.gguf || part_link() || part_srv || rh_lead || rh_only() || !block_dev(0) || !block_dev(1) ||
+        g.dim != 5120 || g.d_targets.size() != 3)
+        return err = "need TP2 with local DSpark blocks on CUDA0 and CUDA1", false;
+    const int D = g.dim, K = (int) g.d_targets.size() * D;
+    const size_t bytes = (size_t) kWin * D * sizeof(float);
+    if (!draft_stage && !halloc(draft_stage, (size_t) kWin * kPicks * D, err)) return false;
+    std::vector<float> back((size_t) kWin * D);
+    // A previous prompt may still be reading draft_stage on CUDA0.
+    {
+        check::OnDevice on(devs[0].id);
+        if (!on.ok) return err = "DSpark seed reader", false;
+        CK(cudaStreamSynchronize(devs[0].st));
+    }
+    for (int di : {1, 0}) {
+        Dev& d = devs[di];
+        check::OnDevice on(d.id);
+        if (!on.ok) return err = "DSpark seed device", false;
+        CK(cudaStreamSynchronize(d.st));
+        if (di || !draft_single_proj) {
+            if (d.d_proj.fmt != gg::kFmtQ8_0R || d.d_proj.k != K || d.d_proj.n != D ||
+                !d.d_proj_norm || !d.d_taps || !d.ev_seed)
+                return err = "need Q8_0_R main_proj, local taps and seed events", false;
+            check::Twins t(d.st);
+            int x = t.floats((size_t) kWin * K, 0.125f);
+            int y = t.floats((size_t) kWin * D, 1.0f, true);
+            if (!t.ok()) return err = "DSpark seed buffers", false;
+            auto run = [&](int side, int first, int n) {
+                float* dst = t.at<float>(y, side) + (size_t) first * D;
+                if (!mv(d, {job(d.d_proj, t.at<float>(x, side) + (size_t) first * K, dst, n, K, D)}, err)) return false;
+                Finish f;
+                f.w = d.d_proj_norm;
+                f.eps = g.eps;
+                finish(dst, n, D, D, f, d.st);
+                return true;
+            };
+            if (!run(0, 0, 1) || !run(0, 1, 2) || !run(0, 3, 4) || !run(0, 7, 8) || !run(0, 15, 1) ||
+                !run(1, 0, kWin)) return false;
+            if (cudaGetLastError() != cudaSuccess || !t.same()) return err = "DSpark projection width mismatch", false;
+            CK(cudaMemcpyAsync(di ? draft_stage : back.data(), t.at<float>(y, 1), bytes, cudaMemcpyDeviceToHost, d.st));
+            CK(cudaStreamSynchronize(d.st));
+            if (!di && std::memcmp(back.data(), draft_stage, bytes)) return err = "DSpark projection GPU mismatch", false;
+        }
+    }
+    check::OnDevice on(devs[0].id);
+    if (!on.ok) return err = "DSpark seed destination", false;
+    Dev& d = devs[0];
+    CK(cudaMemcpyAsync(d.ed, draft_stage, bytes, cudaMemcpyHostToDevice, d.st));
+    CK(cudaMemcpyAsync(back.data(), d.ed, bytes, cudaMemcpyDeviceToHost, d.st));
+    CK(cudaStreamSynchronize(d.st));
+    if (std::memcmp(back.data(), draft_stage, bytes)) return err = "DSpark projection transfer mismatch", false;
+    return true;
+}
+
+// Start only. Keep both copies until the byte comparison, then return GPU 0's
+// allocation before expert placement. Non-verify paths can still seed on demand.
+bool draft_release_projection(std::string& err) {
+    for (Dev& d : devs) {
+        CK(cudaSetDevice(d.id));
+        CK(cudaDeviceSynchronize());   // weight uploads on the default stream
+    }
+    if (!draft_seed_check(err)) return false;
+    Dev& d = devs[0];
+    CK(cudaSetDevice(d.id));
+    const size_t bytes = mat_bytes("mtp.0.main_proj") + align256((size_t) g.dim * sizeof(float));
+    for (const void* ptr : {d.d_proj.raw, (const void*) d.d_proj_norm}) {
+        auto it = std::find(d.allocs.begin(), d.allocs.end(), ptr);
+        if (it == d.allocs.end()) return err = "DSpark projection ownership", false;
+        CK(cudaFree(*it));
+        d.allocs.erase(it);
+    }
+    d.weights -= bytes;
+    d.d_proj = {};
+    d.d_proj_norm = nullptr;
+    draft_single_proj = true;
+    std::fprintf(stderr, "ds4: DS4_DRAFT_SEED_GPU1=1 verified, released %zu bytes on CUDA0\n", bytes);
+    return true;
+}
+
 bool w15_check_draft(w15::Id id, int value, std::string& why) {
+    if (id == w15::draft_seed) {
+        if (!draft_seed_check(why)) return false;
+        std::fprintf(stderr, "ds4: %s=%d verified on both GPUs\n", w15::kDefs[id].key, value);
+        return true;
+    }
     if (id != w15::draft_vram && id != w15::draft_multi) return true;
     if (devs.empty()) return why = "no GPU", false;
     if (id == w15::draft_vram && !draft_resident_ok()) return why = "need partial single-GPU blocks with k resident experts", false;
@@ -126,6 +236,10 @@ bool w15_check_draft(w15::Id id, int value, std::string& why) {
     return true;
 }
 void w15_applied_draft(w15::Id id, int value) {
+    if (id == w15::draft_seed && !value) {
+        std::fprintf(stderr, "ds4: draft_seed_windows=%llu\n", (unsigned long long) draft_seed_windows);
+        draft_seed_windows = 0;
+    }
     if (id == w15::draft_multi && !value) {
         std::fprintf(stderr, "ds4: draft_multi_positions=%llu\n", (unsigned long long) draft_multi_positions);
         draft_multi_positions = 0;
