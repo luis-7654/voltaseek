@@ -183,6 +183,8 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
     return true;
 }
 void w15_applied_trace(w15::Id id, int value) {
+    // At a request boundary, publish pending transfers once before comparing runs.
+    if (id == w15::trace_parity && value) cache_drain();
     if (id == w15::trace_experts) trace_experts.step = 0;
     if (id == w15::trace_raw) trace_raw_left = value;
     if (id == w15::trace_place) {

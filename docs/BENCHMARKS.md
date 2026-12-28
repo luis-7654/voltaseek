@@ -2,6 +2,16 @@
 
 **Dec 25, evening** · [Current production speed, Wave 8](data/2026-12-25-wave8/) · **Dec 23, evening** · [Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## Expert placement control for parity tests
+
+In a drained measurement window, set `TLLX_LIVE_trace_parity=1` to drain pending expert swaps
+and stop both burst and ordinary cache moves. Mode 2 also prints nine significant digits for
+each FP32 token and top-k log probability, enough to round-trip the bits. Mode 0 (default)
+restores ordinary swaps and the seven-digit wire format. Disable the room cache and FLy
+separately. Warm the probe, require zero swaps and room hits, and compare the same greedy
+workloads before and after each candidate. Discard the comparison if either control differs.
+Measure speed separately with all probe settings removed.
+
 ## Wave 8 production rollout, Dec 25 (`w123`, `w124c`)
 
 Full sanitized counters, charts, screening results, and checks are in [data/2026-12-25-wave8/](data/2026-12-25-wave8/). Live since Dec 25, 15:59 UTC on `3a81da3` (`b170271` on `main`, image `tllx-ds4-bridge:wave8-3a81da33481d`, 0 engine error lines).

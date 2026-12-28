@@ -20509,6 +20509,7 @@ struct Model::Impl {
     // stays pending and lands at a later tick, as any other; a failed one is discarded there (the active experts as
     // they were).  The same moves, spares and tables as the windows' ticks: every invariant theirs
     void session_burst() {
+        if (w15::get(w15::trace_parity)) return;
         if ((lane_session && !lane_move) || !ss_on || ss_burst <= 0 || ss_ms <= 0.0f || !o.expert_cache || cache_ths.empty() || lent || lend_broken ||
             lend_held.load(std::memory_order_relaxed) || part_link() || quit.load())
             return;
@@ -20744,7 +20745,8 @@ struct Model::Impl {
     void cache_queue(bool decode = false) {
         // Keep the worker pool and its allocations. Freeze new moves at the
         // request boundary without reverting already published placements.
-        if (lane_session && !lane_move) {
+        // DS4_SESSION_SWAP=0 alone just selects the ordinary expert cache policy.
+        if ((lane_session && !lane_move) || w15::get(w15::trace_parity)) {
             for (auto& layer : L) layer.cpu_hits.clear();
             return;
         }

@@ -1398,7 +1398,10 @@ std::vector<maya::ds4::LogprobRow> lp_take(const maya::ds4::Model& m, size_t n) 
 }
 // ... and a token's LP line after its T line (rid >= 0: --parallel's tag)
 void lp_out(long long rid, int tok, const maya::ds4::LogprobRow& row) {
-    if (row.id == tok) std::printf("%s\n", maya::ds4::lp_line(rid, row).c_str());
+    if (row.id == tok) {
+        const bool exact = maya::ds4::w15::get(maya::ds4::w15::trace_parity) == 2;
+        std::printf("%s\n", maya::ds4::lp_line(rid, row, exact).c_str());
+    }
 }
 
 // the serve watchdog (#539, #494): a request whose heartbeat - its prompt's progress, its tokens, the steps between -
