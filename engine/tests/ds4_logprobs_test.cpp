@@ -234,6 +234,14 @@ int main() {
         const Parsed p = parse(b, true);
         assert(p.rid == 12 && p.id == 42 && p.lp == -0.25 && p.top.size() == 2 && p.top[1].first == 7);
         assert(near(p.top[1].second, -1.6094379, 1e-6));
+        // One ULP at -1 disappears at seven digits. The probe must distinguish it
+        // in both the emitted token and the alternatives, including signed zero.
+        r.lp = r.top_lp[0] = std::nextafter(-1.0f, -2.0f);
+        r.top_lp[1] = -0.0f;
+        assert(parse(lp_line(12, r), true).lp == -1.0);
+        const Parsed exact = parse(lp_line(12, r, true), true);
+        assert((float) exact.lp == r.lp && (float) exact.top[0].second == r.top_lp[0]);
+        assert(std::signbit(exact.top[1].second));
         r.n = 0, r.lp = -INFINITY;
         assert(lp_line(-1, r) == "LP 42 -inf");
         r.lp = -1.0e-7f;
