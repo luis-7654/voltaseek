@@ -5427,6 +5427,7 @@ struct Model::Impl {
         }
         hq_cv.notify_all();
         if (helper_th.joinable()) helper_th.join();
+        room.stopping.store(true, std::memory_order_release);
         room.fill.quit();   // (its threads read the RAM copies and write the prompt path's room)
         for (std::thread& t : room.th) t.join();
         for (RoomCache::Stage& s : room.stage)
@@ -20108,6 +20109,9 @@ struct Model::Impl {
         std::vector<Stage> stage;        // a thread's
         std::atomic<int> to_check{8};    // the first copies of a process: against the model's files
         std::atomic<bool> broken{false};
+        std::atomic<bool> stopping{false};
+        std::atomic<int> multi_busy{0};
+        std::mutex pace_mu;
         double t0 = 0;
     } room;
     // the bytes of an expert of l in room m: its member's part, or all of it on a drafter block's GPU (0: none)
@@ -20281,17 +20285,43 @@ struct Model::Impl {
             const ds4_room::Put& p = room.plan[i];   // (the plan stands while a copy is under way)
             const Layer& l = L[(size_t) p.layer];
             const int from = l.ram[(size_t) p.expert];   // (room_mark: no swap moves it)
+            const int pace = w15::get(w15::vram_room_pace);
             bool ok = from >= 0;
-            for (int m = 0; m < 2 && ok; ++m) {
-                if (room_part(l, m) == 0) continue;
-                const Layer& x = room_layer(l, m);
-                if (l.nm > 1) ram_to_half(l, from, m, s.half[m]), vram_form(l, m, s.half[m]);
-                else ram_to_blob(l, from, s.half[m]);
-                ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess &&
-                     cudaMemcpyAsync(vram_addr(room.base[m], room.bytes[m], room.ring[m], p.at[m]), s.half[m], unit(x), cudaMemcpyHostToDevice, s.st[m]) == cudaSuccess;
+            if (pace > 0) {
+                std::unique_lock<std::mutex> plk(room.pace_mu);
+                while (pace == 2 && room.multi_busy.load(std::memory_order_relaxed) > 0 &&
+                       !room.stopping.load(std::memory_order_relaxed)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (room.stopping.load(std::memory_order_relaxed)) {
+                    room.fill.finish(i, false);
+                    continue;
+                }
+                for (int m = 0; m < 2 && ok; ++m) {
+                    if (room_part(l, m) == 0) continue;
+                    const Layer& x = room_layer(l, m);
+                    if (l.nm > 1) ram_to_half(l, from, m, s.half[m]), vram_form(l, m, s.half[m]);
+                    else ram_to_blob(l, from, s.half[m]);
+                    ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess &&
+                         cudaMemcpyAsync(vram_addr(room.base[m], room.bytes[m], room.ring[m], p.at[m]), s.half[m], unit(x), cudaMemcpyHostToDevice, s.st[m]) == cudaSuccess;
+                }
+                for (int m = 0; m < 2; ++m)
+                    ok = cudaSetDevice(devs[(size_t) room.dev[m]].id) == cudaSuccess && cudaStreamSynchronize(s.st[m]) == cudaSuccess && ok;
+                const int sleep_ms = pace == 1 ? 4 : pace == 3 ? 2 : 0;
+                for (int t = 0; t < sleep_ms && !room.stopping.load(std::memory_order_relaxed); ++t)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } else {
+                for (int m = 0; m < 2 && ok; ++m) {
+                    if (room_part(l, m) == 0) continue;
+                    const Layer& x = room_layer(l, m);
+                    if (l.nm > 1) ram_to_half(l, from, m, s.half[m]), vram_form(l, m, s.half[m]);
+                    else ram_to_blob(l, from, s.half[m]);
+                    ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess &&
+                         cudaMemcpyAsync(vram_addr(room.base[m], room.bytes[m], room.ring[m], p.at[m]), s.half[m], unit(x), cudaMemcpyHostToDevice, s.st[m]) == cudaSuccess;
+                }
+                for (int m = 0; m < 2; ++m)
+                    ok = cudaSetDevice(devs[(size_t) room.dev[m]].id) == cudaSuccess && cudaStreamSynchronize(s.st[m]) == cudaSuccess && ok;
             }
-            for (int m = 0; m < 2; ++m)
-                ok = cudaSetDevice(devs[(size_t) room.dev[m]].id) == cudaSuccess && cudaStreamSynchronize(s.st[m]) == cudaSuccess && ok;
             if (ok && room.to_check.load(std::memory_order_relaxed) > 0 && room.to_check.fetch_sub(1) > 0) {
                 ok = room_same(l, p);
                 if (!ok)
@@ -20332,6 +20362,7 @@ struct Model::Impl {
         for (const ds4_room::Put& p : room.plan) L[(size_t) p.layer].room_mark[(size_t) p.expert] = 1;
         room.open = true;
         room.full = false;
+        room.stopping.store(false, std::memory_order_release);
         room.t0 = now_ms();
         room.fill.start(room.plan.size());
     }
@@ -20370,7 +20401,9 @@ struct Model::Impl {
         room.calm = 0;
         if (!room.open) return true;
         if (trace_place.horizon) trace_place.close();
+        room.stopping.store(true, std::memory_order_release);
         room.fill.end();
+        room.stopping.store(false, std::memory_order_release);
         tick_begin();
         for (size_t i : room.live) {
             const ds4_room::Put& p = room.plan[i];
@@ -35148,7 +35181,8 @@ struct Model::Impl {
                                         ca.cpu_part == &resps[slot].part[0][0] && ca.cpu_flag == resps[slot].cpu &&
                                         !ca.cpu_picks && ca.T >= 1 && ca.T <= kWin && ca.n_embd == D;
                 if (inline_dma) {
-                    gg::wait_late(&resps[slot].seq, sq, ca.wait_late, s);
+                    gg::wait_late(&resps[slot].seq, sq, ca.wait_late, s,
+                                  w15::get(w15::pipe_idma_hw) ? wait_hw : false);
                     if (tr && waited) tr->mark(m[ds4_trace::Ready], s);
                     const size_t dma_row_bytes = (combine_fp16.load(std::memory_order_relaxed) && helper_n == 0)
                                                      ? (size_t) D * 2 : (size_t) D * 4;
@@ -35665,7 +35699,9 @@ struct Model::Impl {
     }
     // ... and a split half's several conversations (attn_multi, by sparse_attn_v2_rows)
     bool rings_read_multi(const Layer& l, const Dev& d, const MaPlan& mp, const ds4_lane_pipe::Half* half) const {
-        if (half == nullptr || !multi_kv || mp.nrun < 2 || !sparse_v2_rows_takes(mp.T, l.ahn, d.attn_scr)) return false;
+        if ((half == nullptr && w15::get(w15::pipe_unsplit_v2) == 0) || !multi_kv || mp.nrun < 2 ||
+            !sparse_v2_rows_takes(mp.T, l.ahn, d.attn_scr))
+            return false;
         for (int k = 0; k < mp.nrun; ++k)
             if (!rings_read(l, mp.run[k].n)) return false;
         return true;
@@ -35948,7 +35984,7 @@ struct Model::Impl {
             }
             iota_rows_at(d.topk, T, io, ts, s);
             sparse_attn(d.q, d.mext, d.mext, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, kKvBf16, 0, &d.attn_scr);
-        } else if (half && sparse_v2 && (rings || sparse_v2_rows_takes(T, NHL, d.attn_scr))) {
+        } else if ((half || w15::get(w15::pipe_unsplit_v2) != 0) && sparse_v2 && (rings || sparse_v2_rows_takes(T, NHL, d.attn_scr))) {
             RingWin rw;   // (TLLX_LIVE_direct_ring: each row's own ring, its window's rows counted from its run's first)
             for (int t = 0; rings && t < T; ++t) {
                 const MaRun& u = mp.run[mp.row_run[t]];
@@ -36600,11 +36636,16 @@ struct Model::Impl {
                     err = "the fused router stage: a launch did not go in";
                     return false;
                 }
-            } else if (route_solo_fuse && route_fuse && rf_t && !l.mtp && publish && eff_ahead == 0 && !self_answer &&
+            } else if (route_solo_fuse && route_fuse && rf_t && !l.mtp &&
+                       (publish || (w15::get(w15::pipe_gpu0_pub) != 0 && pub_fold == 2 &&
+                                    graphs::t_mode == graphs::Mode::kEager && T >= 2 && nm >= 2 && !rh_mir() &&
+                                    d.pub_cnt != nullptr && d.grp_ptr != nullptr)) &&
+                       eff_ahead == 0 && !self_answer &&
                        !(mi == 0 && sq == 0 && host_free(l)) && l.gate_w != nullptr && l.n_exp >= 1 && l.n_exp <= 1024 &&
                        l.k_exp >= 1 && l.k_exp <= kPicks && D >= 4 && D % 4 == 0 && D <= kMaxDim) {
-                // (Wave 8, TLLX_LIVE_route_solo_fuse=1): retain x_early, warp_topk and pub_fold when ahead_off=1
-                const bool xe = ((x_early && wp.nrow == 0) || (router_fast >= 2 && graphs::t_mode == graphs::Mode::kEager)) &&
+                // (Wave 8, TLLX_LIVE_route_solo_fuse=1; Wave 16A, TLLX_LIVE_pipe_gpu0_pub=1):
+                // retain x_early, warp_topk and pub_fold when ahead_off=1, and fused grouping on GPU 0 when !publish
+                const bool xe = publish && ((x_early && wp.nrow == 0) || (router_fast >= 2 && graphs::t_mode == graphs::Mode::kEager)) &&
                                 !rh_lead;
                 bool xc = false;
                 gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s, xe ? &preq->x[0][0] : nullptr,
@@ -36622,7 +36663,7 @@ struct Model::Impl {
                 rps.idx = d.ridx;
                 rps.w = d.rw;
                 rps.plan_ptr = d.plan_ptr;
-                rps.req = preq;
+                rps.req = publish ? preq : nullptr;
                 rps.vl = wp.vl;
                 rps.bias_vl = rps.vl != 0 ? l.gate_bias_vl : nullptr;
                 rps.seq = sq;
@@ -37578,6 +37619,16 @@ struct Model::Impl {
                 return false;
             }
         }
+        struct RoomBusy {
+            std::atomic<int>& b;
+            bool on;
+            RoomBusy(std::atomic<int>& b_, bool on_) : b(b_), on(on_) {
+                if (on) b.fetch_add(1, std::memory_order_relaxed);
+            }
+            ~RoomBusy() {
+                if (on) b.fetch_sub(1, std::memory_order_relaxed);
+            }
+        } room_busy{room.multi_busy, n >= 2};
         seq_park();   // (every conversation's host state in sqs while the rows run)
         WinPlan& wp = wplan;
         wp.nrow = T;

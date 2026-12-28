@@ -9,3 +9,4 @@ W15(lane_took, "TLLX_LIVE_lane_took", 0, 1, "Shadow the service time at publicat
 W15(lane_size, "TLLX_LIVE_lane_size", 0, 1, "Use AVX2 for ordered skip_size norms while the next request is not queued")
 W15(lane_lines, "TLLX_LIVE_lane_lines", 0, 1, "Prefetch each IQ2 cache line once two rows ahead")
 W15(lane_cold, "TLLX_LIVE_lane_cold", 0, 1, "Warm the IQ2 row checks and poll the CPU switches from the service thread")
+W15(lane_steal_fix, "TLLX_LIVE_lane_steal_fix", 0, 1, "Invoke sibling steal() after work_fetch() when MAYA_DS4_POOL_FETCH=1")

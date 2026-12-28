@@ -65,6 +65,10 @@ public:
         static std::atomic<int> k{0};
         return k;
     }
+    static std::atomic<int>& lane_steal_fix() {
+        static std::atomic<int> on{0};
+        return on;
+    }
     // lane_pause(n): an idle worker's poll for the next batch pauses n times between its looks (1: as before).  Broadwell's
     //   PAUSE is ~10 cycles, so a worker polling next to a busy SMT sibling takes a good share of that core's issue slots
     //   - the sibling's last jobs of a batch (the call's tail) run slower; a longer poll leaves them the core.  Every
@@ -257,7 +261,11 @@ private:
     void work(uint64_t g, int hold = 0) {
         int local_done = 0;
         const int n = total_.load(std::memory_order_acquire);
-        if (fetch_ && hold == 0) return work_fetch(g, (uint32_t) n);
+        if (fetch_ && hold == 0) {
+            work_fetch(g, (uint32_t) n);
+            if (lane_steal_fix().load(std::memory_order_relaxed) != 0) steal();
+            return;
+        }
         const int nthr = (int) th_.size() + 1;
         // One job a ticket, as before #1717: contiguous blocks of n / (2 x threads) jobs measured 13.6% slower decode
         // on 3 V100s with DeepSeek-V4.1-Flash-1214 Maya-XS (CPU lane: ~4,200 experts a token, 20 threads; 49.8 vs

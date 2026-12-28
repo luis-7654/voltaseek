@@ -1,2 +1,3 @@
-// Wave 15, the decode's indexer, top-k and sparse attention.
+// Wave 15/16, the decode's indexer, top-k and sparse attention.
 // W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with index_, 0 is off and the default
+W15(index_v7_wide, "TLLX_LIVE_index_v7_wide", 0, 1, "Use dp4a_v7 for multi-user index_score_rows and prefill T>kWin slabs")

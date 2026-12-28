@@ -65,6 +65,8 @@ inline Switch stage_all{"MAYA_DS4_Q6K_STAGE", "DS4_Q6K_STAGE"};
 inline std::atomic<int> v5{0};
 // (Wave 9B, TLLX_LIVE_q6r_wide=0|1) widen Q6_K_R staging to NC=4..6 K=6144 (eg_wkv on 6+0), NC=7..12 K=5120, and QB8 NC=9..16
 inline std::atomic<int> wide_stage{0};
+// (Wave 16A, TLLX_LIVE_dense_q6r_cap=0|1) keep QB8/K=6144 wide staging, cap Q6PS_ at NC<=8 so NC=9..12 keep 2 blocks/SM
+inline std::atomic<int> cap_stage{0};
 // (Wave 9C, #13, TLLX_LIVE_q6r_wmma=0|1|2|3) Volta FP16 Tensor Core WMMA for Q6_K_R (1: NC>=4, 2: NC>=3, 3: NC>=6)
 inline std::atomic<int> wmma_mode{0};
 

@@ -618,7 +618,8 @@ static bool q6r_mv_at(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t 
                 return true;
             }
         }
-        if (staged && max_c >= 2 && max_c <= (wide ? 12 : 8)) {
+        const int ps_cap = (wide && q6r::cap_stage.load(std::memory_order_relaxed) == 0) ? 12 : 8;
+        if (staged && max_c >= 2 && max_c <= ps_cap) {
 #define Q6PS_(N)                                                                                                  \
     case N: {                                                                                                     \
         constexpr size_t kDyn = (size_t) q6r::stage_entries(N) * 36 > 48 * 1024 ? (size_t) q6r::stage_entries(N) * 36 : 0; \

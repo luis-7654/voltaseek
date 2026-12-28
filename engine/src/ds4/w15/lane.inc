@@ -69,4 +69,5 @@ bool w15_check_lane(w15::Id id, int value, std::string& why) {
 // The switch has its new value (another file's setter, a cache to drop); no window running.
 void w15_applied_lane(w15::Id id, int value) {
     if (id == w15::lane_cold) gg::lane_poll_mode(value != 0);
+    if (id == w15::lane_steal_fix) Pool::lane_steal_fix().store(value != 0 ? 1 : 0, std::memory_order_relaxed);
 }
