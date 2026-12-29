@@ -261,3 +261,43 @@ const int vram_arena = [] {
 static size_t vram_arena_bytes(const Chunk& c) {
     return c.own && c.bounds ? (size_t) ((uint8_t*) c.bounds - c.own) : 0;
 }
+
+// Only permanent dense and KV allocations qualify. Chunk rollback, the
+// releasable main_proj and resizable expert arenas retain individual ownership.
+const bool vmm_arena = lane_flag("DS4_VMM_ARENA");
+const bool dead_vram_free = lane_flag("DS4_DEAD_VRAM_FREE");
+const bool lay_chunk_alias = lane_flag("DS4_LAY_CHUNK_ALIAS");
+static constexpr size_t weight_block = size_t(256) << 20;
+void* arena_take(Dev& d, size_t bytes) {
+    constexpr size_t page = size_t(2) << 20;
+    if (bytes < page || bytes >= weight_block) return nullptr;
+    Dev::WeightArena* best = nullptr;
+    for (auto& a : d.weight_arenas)
+        if (weight_block - a.used >= bytes && (!best || a.used > best->used)) best = &a;
+    if (!best) {
+        void* base = nullptr;
+        if (cudaMalloc(&base, weight_block) != cudaSuccess) {
+            (void) cudaGetLastError();   // the individual allocation may still fit
+            return nullptr;
+        }
+        d.weight_arenas.push_back({static_cast<uint8_t*>(base), 0});
+        best = &d.weight_arenas.back();
+    }
+    void* ptr = best->base + best->used;
+    best->used += bytes;
+    d.arena_rounded += (bytes + page - 1) & ~(page - 1);
+    ++d.arena_count;
+    return ptr;
+}
+
+// Sparse v2 requires a non-null rows pointer even with dedicated partials.
+// The fallback decodes into the same storage, on the same stream. A multi
+// span uses either mscr or attn_scr, never both. Keep full fallback capacity.
+bool attn_rows_alloc(Dev& d, AttnScratch& scr, int rows, std::string& err, size_t* acct = nullptr) {
+    const size_t count = (size_t) rows * topk_stride() * g.hd;
+    if (dead_vram_free && d.attn_scr.v2 && d.attn_scr.v2_floats * 2 >= count) {
+        scr.rows = reinterpret_cast<uint16_t*>(d.attn_scr.v2);
+        return true;
+    }
+    return dalloc(d, scr.rows, count, err, acct);
+}

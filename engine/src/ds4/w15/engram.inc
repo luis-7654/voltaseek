@@ -161,3 +161,18 @@ bool w15_check_engram(w15::Id id, int value, std::string& why) {
     return true;
 }
 void w15_applied_engram(w15::Id id, int value) { (void) id, (void) value; }
+
+// x16 and acc are unused until attention. Limit each cache to the current
+// slab range, including the final short microbatch of an XW window.
+void engram_pp_weights(Chunk& c, const Layer& l, int rows, uint16_t*& key, uint16_t*& value) const {
+    if (!l.eg_sharded || rows <= 256 || !w15::get(w15::engram_pp_cache)) return;
+    const size_t nk = (size_t) l.eg_wk.k * l.eg_wk.n, nv = (size_t) l.eg_wv.k * l.eg_wv.n;
+    const size_t cap = (size_t) rows * g.dim;
+    if (nk + nv <= c.w16_elems && !DS4_OPT15(CHECK)) {
+        key = c.w16;
+        value = key + nk;
+    } else if (nk <= 2 * cap && nv <= cap) {
+        key = reinterpret_cast<uint16_t*>(c.acc);
+        value = c.x16;
+    }
+}

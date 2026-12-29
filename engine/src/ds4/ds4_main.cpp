@@ -107,6 +107,12 @@
 #endif
 #endif
 
+namespace maya::ds4 {
+int draft_planned(Model&, const FullDraft*, const int*, int, std::vector<std::vector<int>>&,
+                  std::vector<std::vector<float>>&, std::string&, const FullDraft*, const int*,
+                  const bool*, const ConfVerify*, double);
+}
+
 namespace {
 namespace w15 = maya::ds4::w15;
 maya::ds4::LiveVerify live_verify[4];
@@ -853,8 +859,12 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
                 scales[t] = qcal.cal->choose(t, qcal.min_obs);
             m.set_draft_scales(scales, maya::ds4::FullDraft::kScales);
         }
+        const int block = m.draft_block();
+        const bool chain = w15::get(w15::draft_chain_full) && cap >= block && m.draft_limit() == block &&
+                           2 * block + 1 <= std::min(room, m.verify_max());
         if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter,
-                     m.draft_limit(), 0, 0, 0, {}, true)) return false;
+                     chain ? 2 * block : m.draft_limit(), 0, 0, 0, {}, true)) return false;
+        if (chain && (int) drafts.size() > block) cap = (int) drafts.size();
         draft_ms = now_ms() - td;
         made_count = (int) drafts.size();
         offered = std::min({made_count, room - 1, cap});
@@ -904,7 +914,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
                 live_verify[1].confidence.observe(thinking, conf.data(), ds_keep, ds_acc);
                 if (alternate.empty()) verify_time(1, offered + 1, accepted + 1, now_ms() - t0);
             }
-            if (adaptive && ds_keep == cap) {
+            if (adaptive && ds_keep == cap && ds_keep <= 5) {
                 if (stats) ++stats->widths[ds_keep];
                 solo_verify->observe(ds_keep, ds_acc, !ext && alternate.empty() && temperature <= 0 ? now_ms() - t0 : 0);
             }
@@ -4043,11 +4053,20 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (pack) std::copy_n(run, n, active);
             std::vector<std::vector<int>> proposed;
             std::vector<std::vector<float>> sure;
-            if (nd && !m.draft_full(active, ys, nd, proposed, err, pack, by_conf ? &sure : nullptr)) return false;
             bool thinks[8] = {};
+            int chained = -1;
+            if (nd == n && !pack && (n == 2 || n == 3) && block == maya::ds4::ConfVerify::width &&
+                (w15::get(w15::draft_asym_chain) || (by_conf && w15::get(w15::draft_preconf_stop)))) {
+                for (int i = 0; i < n; ++i) thinks[i] = group[i]->in_think;
+                const auto& book = live_conf_cut ? live_verify[n].confidence : conf_book;
+                const double least = verify_need > 0 ? verify_need : live_conf_cut ? live_verify[n].need(n) : book.need(n);
+                chained = maya::ds4::draft_planned(m, active, ys, nd, proposed, sure, err, run, rooms, thinks,
+                                                   by_conf ? &book : nullptr, least);
+                if (chained < -1) return false;
+            } else if (nd && !m.draft_full(active, ys, nd, proposed, err, pack, by_conf ? &sure : nullptr)) return false;
             if (by_conf) {   // (every run drafted a complete block, so each keeps its q rows; only its length changes)
                 for (int i = 0; i < n; ++i) {
-                    if (i >= (int) sure.size() || (int) sure[i].size() != block) {
+                    if (i >= (int) sure.size() || (int) sure[i].size() != (i == chained ? 2 * block : block)) {
                         err = "full DSpark block without its confidences";
                         return false;
                     }
@@ -4060,6 +4079,25 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     return false;
                 }
                 split = maya::ds4::verify_split(run, n, balance);
+            }
+            if (chained >= 0) {
+                int next = 2 * block;
+                for (int i = 0; i < n; ++i) {
+                    if (i == chained) {
+                        run[i].count += block;
+                        run[i].rows += block;
+                        active[i].count += block;
+                        run[i].offset = active[i].offset = 0;
+                    } else {
+                        run[i].offset = active[i].offset = next;
+                        next += run[i].count;
+                    }
+                }
+                split = maya::ds4::verify_split(run, n, balance);
+                if (split.rows() > m.verify_max() || next > m.verify_max() || run[chained].rows > rooms[chained]) {
+                    err = "invalid asymmetric draft layout";
+                    return false;
+                }
             }
             std::vector<int> drafts[8], inputs[8];
             const int* ptr[8];

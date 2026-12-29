@@ -1,3 +1,17 @@
+// Reserve a bonus row per request before extending a single complete prefix.
+// The proposal probabilities are already stored at their original offsets.
+static int draft_winner(int n, int block, int win, const int* keep, const int* rooms, const float* products) {
+    int used = n, winner = -1;
+    float best = .65f;
+    for (int c = 0; c < n; ++c) {
+        used += keep[c];
+        if (keep[c] == block && rooms[c] >= 2 * block + 1 && products[c] >= best)
+            best = products[c], winner = c;
+    }
+    return used + block <= win ? winner : -1;
+}
+
+#ifndef DS4_DRAFT_POLICY_ONLY
 // Wave 15, the DSpark drafter: members of Model::Impl.
 uint64_t draft_vram_steps = 0;
 
@@ -310,6 +324,15 @@ bool draft_release_projection(std::string& err) {
 }
 
 bool w15_check_draft(w15::Id id, int value, std::string& why) {
+    if (id == w15::draft_preconf_stop && value) {
+#if defined(DS4_DRAFT_CONDITIONAL)
+        if (!mk_split || head_nm() != 2 || !pk.gguf || g.d_block != ConfVerify::width)
+            return why = "requires a split TP2 GGUF head and five draft rows", false;
+        if (!draft_active && !hmap(draft_active, kWin, why)) return false;
+#else
+        return why = "requires CUDA 12.4 conditional graphs", false;
+#endif
+    }
     if (id == w15::draft_marks) return draft_mark_check(why);
     if (id == w15::draft_seed) {
         if (!draft_seed_check(why)) return false;
@@ -342,3 +365,204 @@ void w15_applied_draft(w15::Id id, int value) {
         draft_vram_steps = 0;
     }
 }
+
+// Keep q contiguous per request, including the second block. Move the
+// winner first and compact only retained prefixes of the other requests.
+maya::kernels::SpecList* chain_q = nullptr;
+bool draft_second(DraftRound& round, const FullDraft* full, int n, std::vector<std::vector<int>>& out,
+                  std::vector<std::vector<float>>& conf, std::string& err) {
+    const int block = g.d_block;
+    if (n < 2 || n > 3 || block != ConfVerify::width || (max_drafts > 0 && max_drafts < 2 * block)) return true;
+    int keep[3];
+    float products[3] = {};
+    for (int c = 0; c < n; ++c) {
+        keep[c] = round.planned[c].count;
+        if (keep[c] < 1 || keep[c] > full[c].count || (int) out[c].size() != full[c].count ||
+            conf[c].size() != out[c].size()) return err = "DSpark asymmetric prefix", false;
+        if (round.book)
+            keep[c] = round.book->choose(n, round.thinking[c], conf[c].data(), keep[c], round.least);
+        if (keep[c] != block || sqs[full[c].seq].pos + 2 * block > o.max_context) continue;
+        products[c] = 1.f;
+        for (float v : conf[c]) products[c] *= v;
+    }
+    const int winner = draft_winner(n, block, kWin, keep, round.rooms, products);
+    if (winner < 0) return true;
+    Dev& hd = devs[head_dev];
+    CK(cudaSetDevice(hd.id));
+    if (!chain_q && !dalloc(hd, chain_q, kWin, err)) return false;
+    int next = 2 * block;
+    for (int c = 0; c < n; ++c) {
+        const int dst = c == winner ? 0 : next;
+        if (full[c].sampled())
+            CK(cudaMemcpyAsync(chain_q + dst, d_specq + full[c].offset, keep[c] * sizeof(*chain_q),
+                               cudaMemcpyDeviceToDevice, hd.st));
+        if (c != winner) next += keep[c];
+    }
+    // draft_ writes q[block..2*block) and samples at counter+block.
+    // The original q is still intact if the second pass declines the block.
+    const FullDraft& run = full[winner];
+    const int64_t saved_pos = pos;
+    pos = sqs[run.seq].pos;
+    seq_point(run.seq, true);
+    std::swap(d_specq, chain_q);
+    drafts_q = run.sampled();
+    dq_temp = run.temperature;
+    dq_top_p = run.top_p;
+    dq_min_p = run.min_p;
+    dq_top_k = run.top_k;
+    dq_seed = run.seed;
+    dq_counter = run.counter;
+    std::vector<int> tail;
+    std::vector<float> sure;
+    const bool ok = draft_(out[winner].back(), tail, sure, err, block, 0.f, 0.f, 0, block, block);
+    drafts_q = false;
+    seq_point(sq_bound, true);
+    pos = saved_pos;
+    if (!ok || (int) tail.size() != block || (int) sure.size() != block) {
+        std::swap(d_specq, chain_q);
+        return ok;
+    }
+    out[winner].insert(out[winner].end(), tail.begin(), tail.end());
+    conf[winner].insert(conf[winner].end(), sure.begin(), sure.end());
+    round.winner = winner;
+    return true;
+}
+
+#if defined(DS4_DRAFT_CONDITIONAL)
+int* draft_active = nullptr;  // pinned UVA, one write per row, stream-ordered across ranks
+struct DraftStage {
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cudaGraphNode_t last = nullptr;
+    int device = -1;
+    ~DraftStage() {
+        if (!graph) return;
+        check::OnDevice on(device);
+        if (exec) cudaGraphExecDestroy(exec);
+        if (graph) cudaGraphDestroy(graph);
+    }
+    // Serialize the per-slot bodies: the ordinary kernels share temporary
+    // storage and perform a two-rank rendezvous in request order.
+    template<class Body>
+    bool add(cudaStream_t s, const int* active, Body body, std::string& err) {
+        if (!graph) {
+            CK(cudaGetDevice(&device));
+            CK(cudaGraphCreate(&graph, 0));
+        }
+        cudaGraphConditionalHandle h;
+        CK(cudaGraphConditionalHandleCreate(&h, graph, 0, 0));
+        void* args[] = {&h, &active};
+        cudaKernelNodeParams pred{};
+        pred.func = (void*) draft_condition_kernel;
+        pred.gridDim = pred.blockDim = dim3(1);
+        pred.kernelParams = args;
+        cudaGraphNode_t test;
+        CK(cudaGraphAddKernelNode(&test, graph, last ? &last : nullptr, last ? 1 : 0, &pred));
+        cudaGraphNodeParams node{};
+        node.type = cudaGraphNodeTypeConditional;
+        node.conditional.handle = h;
+        node.conditional.type = cudaGraphCondTypeIf;
+        node.conditional.size = 1;
+        CK(cudaGraphAddNode(&last, graph, &test, 1, &node));
+        CK(cudaStreamBeginCaptureToGraph(s, node.conditional.phGraph_out[0], nullptr, nullptr, 0,
+                                         cudaStreamCaptureModeRelaxed));
+        const bool ok = body();
+        cudaGraph_t captured = nullptr;
+        CK(cudaStreamEndCapture(s, &captured));
+        return ok;
+    }
+};
+
+bool draft_preconf(const DraftRound& round, const FullDraft* full, const int* ys, int n,
+                   const std::vector<int>& hg, std::string& err) {
+    constexpr int T = ConfVerify::width, W = T + 1, nm = 2;
+    const int D = g.dim, V = g.vocab, R = g.d_rank;
+    Dev& hd = devs[hg[0]];
+    Dev& peer = devs[hg[1]];
+    DraftBins bins{};
+    bins.least = round.least;
+    for (int t = 0; t < 2; ++t)
+        for (int b = 0; b < ConfVerify::kBins; ++b) {
+            const auto& x = round.book->bins[t][b];
+            bins.delta[t][b] = (x.hit - x.conf) / (x.n + ConfVerify::kPrior);
+        }
+    for (int c = 0; c < n; ++c) bins.think[c] = round.thinking[c];
+    const unsigned seq = ++mk_seq;
+    auto draw = [&](Dev& e, int m, int c, int i) {
+        const int r = c * T + i;
+        float* row = m ? e.logits_part + (size_t) r * e.mk_vn : hd.logits + (size_t) r * V;
+        auto* erow = e.mk_erow + (size_t) c * R;
+        auto* tok = e.mk_ints + c * W + i + 1;
+        auto* slot = mk_slots + r * nm * 4;
+        if (markov_q8) markov_share_q8(row, e.mk_share_q8, erow, e.mk_vn, R, e.st);
+        else markov_share(row, e.mk_share, erow, e.mk_vn, R, e.st);
+        const FullDraft& q = full[c];
+        if (!q.sampled()) {
+            argmax_share(row, e.mk_vn, e.mk_v0, slot + m * 4, seq, e.st);
+            markov_pick(slot, nm, seq, tok, h_mk_embed, erow, R, e.st);
+        } else {
+            auto* top = mk_topk_slots + r * nm;
+            topk_share(row, e.mk_vn, e.mk_v0, mk_effective_k(q.top_k, V), top + m, seq, e.st,
+                       topk_fast_live ? e.topk_scr : nullptr);
+            if (m) markov_follow(slot, seq, tok, h_mk_embed, erow, R, e.st);
+            else {
+                MarkSampleParams mp{};
+                mp.top_k = q.top_k;
+                mp.top_p = q.top_p;
+                mp.min_p = q.min_p;
+                mp.temperature = q.temperature * (q.qs[i] > 0.f ? q.qs[i] : q_temp_scale > 0.f ? q_temp_scale : 1.f);
+                mp.min_keep = 1;
+                mp.seed = q.seed;
+                mp.counter = q.counter + i;
+                markov_sample_pick(top, nm, seq, mp, d_specq + q.offset + i, tok, slot, h_mk_embed, erow, R, e.st);
+            }
+        }
+        return true;
+    };
+    // Finish building both ranks before submitting any inter-rank waits.
+    // Stage 0 is the optional head tail. The first draw itself is mandatory.
+    DraftStage stages[nm][T];
+    for (int m = 0; m < nm; ++m) {
+        Dev& e = devs[hg[m]];
+        CK(cudaSetDevice(e.id));
+        CK(cudaMemsetAsync(e.mk_ints, 0, n * W * sizeof(int), e.st));
+        for (int c = 0; c < n; ++c) {
+            CK(cudaMemcpyAsync(e.mk_ints + c * W, h_idx + c * W, sizeof(int), cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(e.mk_erow + c * R, h_mk_embed + (size_t) ys[c] * R, R * 2, cudaMemcpyHostToDevice, e.st));
+        }
+        for (int i = 0; i < T; ++i) {
+            auto& stage = stages[m][i];
+            for (int c = 0; c < n; ++c)
+                if (!stage.add(e.st, draft_active + c * T + i, [&] {
+                    return i ? draw(e, m, c, i) : head_share(e, m, e.ao, T - 1, err, false, c * T + 1);
+                }, err)) return false;
+            CK(cudaGraphInstantiateWithFlags(&stage.exec, stage.graph, 0));
+        }
+    }
+    for (int i = 0; i < T; ++i) {
+        CK(cudaSetDevice(hd.id));
+        for (int c = 0; c < n; ++c)
+            confidence(hd.x + (size_t) (c * T + i) * D, d_mk_embed, d_ints + c * W + i,
+                       d_conf, 1, D, R, d_confv + c * T + i, hd.st);
+        draft_active_kernel<<<1, n, 0, hd.st>>>(bins, d_confv, i, draft_active);
+        CK(cudaEventRecord(hd.ev_out, hd.st));
+        for (int m = 1; m >= 0; --m) {
+            Dev& e = devs[hg[m]];
+            CK(cudaSetDevice(e.id));
+            if (m) CK(cudaStreamWaitEvent(e.st, hd.ev_out, 0));
+            if (!i)
+                for (int c = 0; c < n; ++c)
+                    if (!head_share(e, m, e.ao, 1, err, false, c * T)) return false;
+            CK(cudaGraphLaunch(stages[m][i].exec, e.st));
+            if (!i) for (int c = 0; c < n; ++c) draw(e, m, c, 0);
+        }
+    }
+    // Reuse the mask only after the follower has consumed the last column.
+    CK(cudaSetDevice(peer.id));
+    CK(cudaEventRecord(peer.ev_out, peer.st));
+    CK(cudaSetDevice(hd.id));
+    CK(cudaStreamWaitEvent(hd.st, peer.ev_out, 0));
+    return true;
+}
+#endif
+#endif  // DS4_DRAFT_POLICY_ONLY
