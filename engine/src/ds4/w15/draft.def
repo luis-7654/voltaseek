@@ -4,3 +4,5 @@ W15(draft_vram, "TLLX_LIVE_draft_vram", 0, 1, "CHANGES THE ANSWERS: restrict asy
 W15(draft_multi, "TLLX_LIVE_draft_multi", 0, 1, "batch the exact sharded top-k, draw and broadcast for two or three sampled DSpark conversations")
 W15(draft_seed, "TLLX_LIVE_draft_seed", 0, 1, "project the full verification window on GPU 1 alongside sampling and seed only accepted prefixes")
 W15(draft_marks, "TLLX_LIVE_draft_marks", 0, 63, "diagnostic: GPU intervals for every Nth non-lazy DSpark pass, including the preceding seed")
+W15(draft_asym_chain, "TLLX_LIVE_draft_asym_chain", 0, 1, "Asymmetric 1-slot Block-2 DSpark chaining in draft_multi_ when kWin has room (KL=0)")
+W15(draft_chain_full, "TLLX_LIVE_draft_chain_full", 0, 1, "Allow confidence-gated DS4_DSPARK_CHAIN=2 in full/prod mode (T<=16, KL=0)")

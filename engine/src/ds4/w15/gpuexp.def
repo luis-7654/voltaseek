@@ -6,3 +6,5 @@ W15(gpuexp_ticket, "TLLX_LIVE_gpuexp_ticket", 0, 1, "Gate/up, Q8_K and two-ahead
 W15(gpuexp_iq1cta, "TLLX_LIVE_gpuexp_iq1cta", 0, 1, "Fit three IQ1_S gate/up CTAs per SM for NE=2")
 W15(gpuexp_ne4, "TLLX_LIVE_gpuexp_ne4", 0, 1, "Gate/up with four entries a pass, two rows a warp and preload")
 W15(gpuexp_hist, "TLLX_LIVE_gpuexp_hist", 0, 1, "Count entries per expert group on each GPU and report when disabled")
+W15(gpuexp_decode_tc, "TLLX_LIVE_gpuexp_decode_tc", 0, 2, "Volta FP16-WMMA decode for hot IQ GPU experts (1: ne>=4, 2: ne>=3)")
+W15(gpuexp_iq1_lut4, "TLLX_LIVE_gpuexp_iq1_lut4", 0, 1, "4x replicated SMEM LUT for Book<kIQ1_SR> (bit-exact)")

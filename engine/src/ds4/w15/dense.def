@@ -1,3 +1,5 @@
 // Wave 15/16, the decode's HC, dense projections and their quantised inputs.
 // W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with dense_, 0 is off and the default
 W15(dense_q6r_cap, "TLLX_LIVE_dense_q6r_cap", 0, 1, "Cap Q6_K_R staged planes at NC<=8 so NC=9..12 keep 2 blocks/SM occupancy")
+W15(dense_q6r_occ, "TLLX_LIVE_dense_q6r_occ", 0, 2, "High-occupancy Q6_K_R pair kernel at NC=3..6 (1: unstaged L1, 2: 256-thread; bit-exact)")
+W15(dense_q6r_wmma_fast, "TLLX_LIVE_dense_q6r_wmma_fast", 0, 1, "IEEE-FP16 0x6400 bit-trick unpack in q6r_wmma_kernel for T=8..16")

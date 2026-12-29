@@ -6,3 +6,4 @@ W15(engram_row, "TLLX_LIVE_engram_row", 0, 1, "Release each shared Engram row as
 W15(engram_first, "TLLX_LIVE_engram_first", 0, 1, "Start draft one's reads during the step-major multi Markov chain")
 W15(engram_hint, "TLLX_LIVE_engram_hint", 0, 1, "Hint a solo text continuation before its checkpoint (DS4_ENGRAM_HINT)")
 W15(engram_join, "TLLX_LIVE_engram_join", 0, 1, "Join all hint tables once before publishing their rows in order")
+W15(engram_pp_cache, "TLLX_LIVE_engram_pp_cache", 0, 1, "Cache dequantized eg_wk/eg_wv across prefill 256-loops (bit-exact)")

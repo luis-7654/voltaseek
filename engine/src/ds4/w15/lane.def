@@ -10,3 +10,6 @@ W15(lane_size, "TLLX_LIVE_lane_size", 0, 1, "Use AVX2 for ordered skip_size norm
 W15(lane_lines, "TLLX_LIVE_lane_lines", 0, 1, "Prefetch each IQ2 cache line once two rows ahead")
 W15(lane_cold, "TLLX_LIVE_lane_cold", 0, 1, "Warm the IQ2 row checks and poll the CPU switches from the service thread")
 W15(lane_steal_fix, "TLLX_LIVE_lane_steal_fix", 0, 1, "Let only the caller help sibling pools after work_fetch() with lane_steal > 0")
+W15(lane_q3x, "TLLX_LIVE_lane_q3x", 0, 1, "Use 3-bit split-plane q3x/iq1x Broadwell AVX2 decode (bit-exact)")
+W15(lane_swiglu_avx2, "TLLX_LIVE_lane_swiglu_avx2", 0, 1, "8-wide AVX2 expf SwiGLU epilogue in CPU lane")
+W15(lane_l3_predec, "TLLX_LIVE_lane_l3_predec", 0, 2, "Idle-attn half-layer speculative L3 pre-decode ring (1: top-24 layers P=3, 2: all layers P=4; bit-exact)")

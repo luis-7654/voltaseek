@@ -2,3 +2,9 @@
 // W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with index_, 0 is off and the default
 W15(index_v7_wide, "TLLX_LIVE_index_v7_wide", 0, 2, "Tile rows and prefill with index_v7>=2: 1=W14 scalar FP32 bits, 2=dp4a_v7 bits")
 W15(index_v2_pair, "TLLX_LIVE_index_v2_pair", 0, 1, "Sparse mode 4 with fixed 16 splits: compute two independent splits per CTA")
+W15(index_v7_tc, "TLLX_LIVE_index_v7_tc", 0, 2, "Volta FP16-WMMA multi-query indexer with exact E2M1xUE8M0 alignment (1: prefill T>16, 2: prefill+decode)")
+W15(index_hc_chunk_fuse, "TLLX_LIVE_index_hc_chunk_fuse", 0, 1, "1-pass fused hc_mix_scale for DS4_HC_FP16=1 prefill (bit-exact)")
+W15(index_rope_sincos, "TLLX_LIVE_index_rope_sincos", 0, 1, "Share sincosf across heads in finish_rope (bit-exact)")
+W15(index_sampler_fast, "TLLX_LIVE_index_sampler_fast", 0, 1, "Sparse head_restore clear and parallel warp softmax in sampler (bit-exact)")
+W15(index_eg_tp2_vec4, "TLLX_LIVE_index_eg_tp2_vec4", 0, 1, "Vectorized float4 PCIe writes in engram_gate_tp2_apply (bit-exact)")
+W15(index_q8r_wmma, "TLLX_LIVE_index_q8r_wmma", 0, 1, "Exact INT8-in-FP16 Volta WMMA for Q8_0_R at T>=10")
