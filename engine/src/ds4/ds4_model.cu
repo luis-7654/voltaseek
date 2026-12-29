@@ -4574,7 +4574,8 @@ struct Model::Impl {
     //      MAYA_DS4_Q4X_MODE=both|all|iq1x|q4x|q4x16 (default both = all: q4x + iq1x + q4x16; else that form alone).
     struct Q4xLayer {
         uint8_t gu_kind = 0, dn_kind = 0;                // 0 = none, 1 = q4x (IQ2_XXS), 2 = iq1x (IQ1_S),
-                                                         // 3 = q4x16 (IQ2_XS), 4 = q4x16 (IQ2_S)
+                                                         // 3 = q4x16 (IQ2_XS), 4 = q4x16 (IQ2_S), 5 = iq1_lut (IQ1_S GU),
+                                                         // 6 = q3x (IQ2_XXS), 7 = q3x (IQ2_XS), 8 = q3x (IQ2_S)
         size_t gu_half = 0, dn_half = 0;                 // aligned recoded bytes per matrix per NUMA half
         std::unique_ptr<std::atomic<uint8_t*>[]> gu_p;   // [n_exp * kMaxNH] -> Gate+Up (2 * gu_half) on node X
         std::unique_ptr<std::atomic<uint8_t*>[]> dn_p;   // [n_exp * kMaxNH] -> Down (dn_half) on node X
@@ -4651,13 +4652,18 @@ struct Model::Impl {
     bool q4x_use_dn(const Q4xLayer* layer, int nt) const {
         return layer && layer->dn_kind && q4x_worth(recode_plan::kDn, layer->dn_kind, nt);
     }
+    static int q3x_kind_type(int kind) {
+        return kind == 6 ? gg::iq::kIQ2_XXS : kind == 7 ? gg::iq::kIQ2_XS : kind == 8 ? gg::iq::kIQ2_S : 0;
+    }
     static size_t q4x_kind_rb(int kind, int n) {
+        if (const int qt = q3x_kind_type(kind)) return gg::iq_cpu_q3x_row_bytes(qt, n);
         return kind == 5 ? gg::iq_cpu_iq1_lut_row_bytes(n)
              : kind == 1 ? gg::iq_cpu_q4x_row_bytes(n) : kind == 2 ? gg::iq_cpu_iq1x_row_bytes(n)
              : (kind == 3 || kind == 4) ? gg::iq_cpu_q4x16_row_bytes(n) : 0;
     }
     static void q4x_kind_convert(int kind, const uint8_t* src, size_t src_row, int rows, int n, uint8_t* dst) {
-        if (kind == 5) gg::iq_cpu_iq1_lut_convert(src, src_row, rows, n, dst);
+        if (const int qt = q3x_kind_type(kind)) gg::iq_cpu_q3x_convert(qt, src, src_row, rows, n, dst);
+        else if (kind == 5) gg::iq_cpu_iq1_lut_convert(src, src_row, rows, n, dst);
         else if (kind == 1) gg::iq_cpu_q4x_convert(src, src_row, rows, n, dst);
         else if (kind == 2) gg::iq_cpu_iq1x_convert(src, src_row, rows, n, dst);
         else if (kind == 3) gg::iq_cpu_q4x16_convert(gg::iq::kIQ2_XS, src, src_row, rows, n, dst);
@@ -4665,14 +4671,16 @@ struct Model::Impl {
     }
     static void q4x_kind_gate_up(int kind, const gg::IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act,
                                  int nt, float* const* ff, int r0, int r1, float lim) {
-        if (kind == 5) gg::iq_cpu_iq1_lut_gate_up(f, gate, up, act, nt, ff, r0, r1, lim);
+        if (q3x_kind_type(kind)) gg::iq_cpu_q3x_gate_up(f, gate, up, act, nt, ff, r0, r1, lim);
+        else if (kind == 5) gg::iq_cpu_iq1_lut_gate_up(f, gate, up, act, nt, ff, r0, r1, lim);
         else if (kind == 1) gg::iq_cpu_q4x_gate_up(f, gate, up, act, nt, ff, r0, r1, lim);
         else if (kind == 2) gg::iq_cpu_iq1x_gate_up(f, gate, up, act, nt, ff, r0, r1, lim);
         else gg::iq_cpu_q4x16_gate_up(f, gate, up, act, nt, ff, r0, r1, lim);
     }
     static void q4x_kind_down(int kind, const gg::IqCpu& f, const uint8_t* down, const void* const* hq, int nt,
                               float* const* out, int r0, int r1) {
-        if (kind == 1) gg::iq_cpu_q4x_down(f, down, hq, nt, out, r0, r1);
+        if (q3x_kind_type(kind)) gg::iq_cpu_q3x_down(f, down, hq, nt, out, r0, r1);
+        else if (kind == 1) gg::iq_cpu_q4x_down(f, down, hq, nt, out, r0, r1);
         else if (kind == 2) gg::iq_cpu_iq1x_down(f, down, hq, nt, out, r0, r1);
         else gg::iq_cpu_q4x16_down(f, down, hq, nt, out, r0, r1);
     }
@@ -4723,28 +4731,35 @@ struct Model::Impl {
         const char* v = cs_env("Q4X_GB");
         if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) return;
         if (!pk.gguf || g.dim % 256 != 0 || g.ff % 256 != 0 || g.dim % NH != 0 || g.ff % NH != 0) return;
-        // (both / all / unset: every form; iq1x, q4x or q4x16: that form alone; anything else: every form, as before)
+        // (both / all / unset: every form; q3x / iq1x_q3x: compact 3-bit q3x for IQ2_* + iq1x for IQ1_S;
+        //  only_q3x: q3x alone; iq1x, q4x or q4x16: that form alone)
         const char* ms = cs_env("Q4X_MODE");
+        const bool mode_q3x = ms != nullptr && (std::strcmp(ms, "q3x") == 0 || std::strcmp(ms, "iq1x_q3x") == 0);
+        const bool only_q3x = ms != nullptr && std::strcmp(ms, "only_q3x") == 0;
         const bool only_iq1x = ms != nullptr && std::strcmp(ms, "iq1x") == 0;
         const bool only_q4x = ms != nullptr && std::strcmp(ms, "q4x") == 0;
         const bool only_q4x16 = ms != nullptr && std::strcmp(ms, "q4x16") == 0;
-        const bool allow_q4x = !only_iq1x && !only_q4x16;
-        const bool allow_iq1x = !only_q4x && !only_q4x16;
-        const bool allow_q4x16 = !only_iq1x && !only_q4x;
+        const bool allow_q3x = mode_q3x || only_q3x;
+        const bool allow_q4x = !allow_q3x && !only_iq1x && !only_q4x16;
+        const bool allow_iq1x = !only_q3x && !only_q4x && !only_q4x16;
+        const bool allow_q4x16 = !allow_q3x && !only_iq1x && !only_q4x;
         int n_gu_lut = 0;
-        int n_gu_q4 = 0, n_dn_q4 = 0, n_gu_i1 = 0, n_dn_i1 = 0, n_gu_q16 = 0, n_dn_q16 = 0;
+        int n_gu_q4 = 0, n_dn_q4 = 0, n_gu_i1 = 0, n_dn_i1 = 0, n_gu_q16 = 0, n_dn_q16 = 0, n_gu_q3 = 0, n_dn_q3 = 0;
         q4x_L.resize(L.size());
         // a role's kind: the form that takes its type (each takes other types), if allowed and this CPU runs it
         const auto pick_kind = [&](int t, int n) -> uint8_t {
+            if (allow_q3x && gg::iq_cpu_q3x_ok(t) && gg::iq_cpu_q3x_row_bytes(t, n) > 0)
+                return t == gg::iq::kIQ2_XXS ? 6 : t == gg::iq::kIQ2_XS ? 7 : t == gg::iq::kIQ2_S ? 8 : 0;
             if (allow_q4x && q4x_kind_rb(1, n) > 0 && gg::iq_cpu_q4x_ok(t)) return 1;
             if (allow_iq1x && q4x_kind_rb(2, n) > 0 && gg::iq_cpu_iq1x_ok(t)) return 2;
             if (allow_q4x16 && q4x_kind_rb(3, n) > 0 && gg::iq_cpu_q4x16_ok(t))
                 return t == gg::iq::kIQ2_XS ? 3 : t == gg::iq::kIQ2_S ? 4 : 0;
             return 0;
         };
-        const auto count_kind = [&](int kind, int& q4, int& i1, int& q16) {
+        const auto count_kind = [&](int kind, int& q4, int& i1, int& q16, int& q3) {
             if (kind == 1) ++q4;
             else if (kind == 2) ++i1;
+            else if (q3x_kind_type(kind)) ++q3;
             else ++q16;
         };
         for (const Layer& l : L) {
@@ -4764,19 +4779,19 @@ struct Model::Impl {
                 ql.gu_p.reset(new std::atomic<uint8_t*>[cnt]);
                 for (size_t i = 0; i < cnt; ++i) ql.gu_p[i].store(nullptr, std::memory_order_relaxed);
                 if (ql.gu_kind == 5) ++n_gu_lut;
-                else count_kind(ql.gu_kind, n_gu_q4, n_gu_i1, n_gu_q16);
+                else count_kind(ql.gu_kind, n_gu_q4, n_gu_i1, n_gu_q16, n_gu_q3);
             }
             if (ql.dn_kind) {
                 ql.dn_half = align256((size_t) (g.dim / NH) * q4x_kind_rb(ql.dn_kind, g.ff));
                 const size_t cnt = (size_t) l.n_exp * kMaxNH;
                 ql.dn_p.reset(new std::atomic<uint8_t*>[cnt]);
                 for (size_t i = 0; i < cnt; ++i) ql.dn_p[i].store(nullptr, std::memory_order_relaxed);
-                count_kind(ql.dn_kind, n_dn_q4, n_dn_i1, n_dn_q16);
+                count_kind(ql.dn_kind, n_dn_q4, n_dn_i1, n_dn_q16, n_dn_q3);
             }
             ql.hits.assign((size_t) l.n_exp, 0);
             ql.enq.assign((size_t) l.n_exp, 0);
         }
-        if (n_gu_lut + n_gu_q4 + n_dn_q4 + n_gu_i1 + n_dn_i1 + n_gu_q16 + n_dn_q16 == 0) { q4x_L.clear(); return; }
+        if (n_gu_lut + n_gu_q4 + n_dn_q4 + n_gu_i1 + n_dn_i1 + n_gu_q16 + n_dn_q16 + n_gu_q3 + n_dn_q3 == 0) { q4x_L.clear(); return; }
         recode_plan::GainTable table = recode_plan::GainTable::builtin();
         const char* const gain_file = cs_env("Q4X_GAIN");
         if (gain_file != nullptr) {
@@ -4841,7 +4856,8 @@ struct Model::Impl {
                 if (l.mtp || l.il < 0 || (size_t) l.il >= q4x_L.size() || l.ram.empty()) continue;
                 const Q4xLayer& ql = q4x_L[(size_t) l.il];
                 if (!ql.gu_kind && !ql.dn_kind) continue;
-                const double w = (ql.gu_kind == 2 || ql.gu_kind == 5 || ql.dn_kind == 2) ? 2.5 : 1.0;
+                const double w = (ql.gu_kind == 2 || ql.gu_kind == 5 || ql.dn_kind == 2) ? 2.5
+                               : (q3x_kind_type(ql.gu_kind) || q3x_kind_type(ql.dn_kind)) ? 1.5 : 1.0;
                 for (int e = 0; e < l.n_exp; ++e) {
                     if (l.ram[(size_t) e] < 0) continue;
                     const size_t pidx = (size_t) l.il * (size_t) g.n_exp + (size_t) e;
@@ -4940,10 +4956,10 @@ struct Model::Impl {
         }
         q4x_th = std::thread([this] { q4x_loop(); });
         std::fprintf(stderr,
-                     "ds4: recode cache ready: %.2f GiB across %d NUMA nodes (iq1x: %d GU / %d DN layers; q4x: %d GU / %d DN layers; "
-                     "q4x16: %d GU / %d DN layers; iq1_lut: %d GU layers; promote >= %d hits)\n",
+                     "ds4: recode cache ready: %.2f GiB across %d NUMA nodes (iq1x: %d GU / %d DN layers; q3x: %d GU / %d DN layers; "
+                     "q4x: %d GU / %d DN layers; q4x16: %d GU / %d DN layers; iq1_lut: %d GU layers; promote >= %d hits)\n",
                      (double) q4x_slab_b * (double) NH / (1024.0 * 1024.0 * 1024.0), NH,
-                     n_gu_i1, n_dn_i1, n_gu_q4, n_dn_q4, n_gu_q16, n_dn_q16, n_gu_lut, q4x_hits_thresh);
+                     n_gu_i1, n_dn_i1, n_gu_q3, n_dn_q3, n_gu_q4, n_dn_q4, n_gu_q16, n_dn_q16, n_gu_lut, q4x_hits_thresh);
         q4x_gate_said();
     }
     // the gate's start value: on, unless MAYA_DS4_Q4X_NT_GATE=0
@@ -4954,7 +4970,8 @@ struct Model::Impl {
     void q4x_gate_said() const {
         if (!q4x_on) return;
         std::string from;
-        const char* const names[] = {"", "q4x", "iq1x", "q4x16 (IQ2_XS)", "q4x16 (IQ2_S)", "iq1_lut"};
+        const char* const names[] = {"", "q4x", "iq1x", "q4x16 (IQ2_XS)", "q4x16 (IQ2_S)", "iq1_lut",
+                                     "q3x (IQ2_XXS)", "q3x (IQ2_XS)", "q3x (IQ2_S)"};
         bool used[recode_plan::kMaxKind + 1] = {};
         for (const Q4xLayer& ql : q4x_L) used[ql.gu_kind] = used[ql.dn_kind] = true;
         for (int k = 1; k <= recode_plan::kMaxKind; ++k)
@@ -26889,7 +26906,9 @@ struct Model::Impl {
         const int DB = g.d_block;
         // (DS4_DSPARK_CHAIN=2: the first block's KV rows kept for a second block - its members' buffers on the first
         //  such round; none to be had: no second block, said once)
-        const int chain = full && (!w15::get(w15::draft_chain_full) || dspark_chain != 2) ? 0 : dspark_chain;
+        const int chain_live = w15::get(w15::draft_chain_full);
+        const int eff_chain = chain_live >= 2 ? 2 : dspark_chain;
+        const int chain = full && (!chain_live || eff_chain != 2) ? 0 : eff_chain;
         const bool chain2 = chain >= 2 && DB > 0 && DB <= g.win && 2 * DB + 1 <= kWin && dchain_bufs();
         bool ok;
         dchain_bad.store(false, std::memory_order_release);

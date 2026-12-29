@@ -1935,7 +1935,7 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
     for (int c = 0; c < NC; ++c)
         if (c < b.ncol) {
             const float v = warp_sum(acc[c]);
-            if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+            if (lane == 0) b.y[c * b.ycs + row] = fadd_no_fma(fmul_no_fma(b.alpha, v), b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
 
@@ -2021,7 +2021,7 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 
         for (int c = 0; c < NC; ++c)
             if (r < nr && c < b.ncol) {
                 const float v = warp_sum(acc[r][c]);
-                if (lane == 0) b.y[c * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+                if (lane == 0) b.y[c * b.ycs + row0 + r] = fadd_no_fma(fmul_no_fma(b.alpha, v), b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
             }
 }
 std::atomic<int> g_rpw_live{0};   // (MAYA_IQ_MV_ROWS from DS4_LIVE_TUNE, mv_rpw_set; 0: the start's)
@@ -2085,7 +2085,7 @@ __global__ void __launch_bounds__(kThreads) mv_heads_kernel(const MvJob b0, size
     for (int c = 0; c < NC; ++c)
         if (c < b.ncol) {
             const float v = warp_sum(acc[c]);
-            if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+            if (lane == 0) b.y[c * b.ycs + row] = fadd_no_fma(fmul_no_fma(b.alpha, v), b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
 
@@ -2179,7 +2179,7 @@ __device__ __forceinline__ void mv_reg_body(const MvJob& b, int bx, int nbx) {
         if (lane == 0) {
 #pragma unroll
             for (int c = 0; c < NC; ++c)
-                if (c < b.ncol) b.y[c * b.ycs + row] = b.alpha * acc[c] + (b.bias != nullptr ? b.bias[row] : 0.0f);
+                if (c < b.ncol) b.y[c * b.ycs + row] = fadd_no_fma(fmul_no_fma(b.alpha, acc[c]), b.bias != nullptr ? b.bias[row] : 0.0f);
         }
     }
 }
@@ -2264,7 +2264,7 @@ __global__ void __launch_bounds__(kThreads) mv_heads_rows_kernel(const MvJob b0,
     for (int c = 0; c < NC; ++c)
         if (c < b.ncol) {
             const float v = lanes_sum<RW>(acc[c]);
-            if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+            if (lane == 0) b.y[c * b.ycs + row] = fadd_no_fma(fmul_no_fma(b.alpha, v), b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
 

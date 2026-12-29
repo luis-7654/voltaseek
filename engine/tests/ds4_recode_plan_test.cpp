@@ -90,7 +90,7 @@ void test_score() {
     CHECK(u.at(rp::kGu, 2, 1, raw, rc) && raw == 10.0 && rc == 8.0);
     CHECK(u.at(rp::kGu, 2, 3, raw, rc) && std::fabs(raw - 15.0) < 1e-12 && std::fabs(rc - 10.0) < 1e-12);
     CHECK(u.at(rp::kGu, 2, 8, raw, rc) && raw == 20.0 && rc == 12.0);
-    CHECK(!u.at(rp::kDn, 2, 3, raw, rc) && !u.at(rp::kGu, 0, 3, raw, rc) && !u.at(rp::kGu, 6, 3, raw, rc) && !u.at(2, 2, 3, raw, rc));
+    CHECK(!u.at(rp::kDn, 2, 3, raw, rc) && !u.at(rp::kGu, 0, 3, raw, rc) && !u.at(rp::kGu, rp::kMaxKind + 1, 3, raw, rc) && !u.at(2, 2, 3, raw, rc));
 }
 
 // items: n experts of 3 layers, both roles (kinds 2 gu, 3 dn), bytes by role, heat falling with the expert's index
@@ -297,7 +297,7 @@ void test_csv() {
         "gain,gu,2,1,3.5,2.5,9\n",                // long
         "gain,up,2,1,3.5,2.5\n",                  // role
         "gain,gu,0,1,3.5,2.5\n",                  // kind 0
-        "gain,gu,6,1,3.5,2.5\n",                  // kind 6
+        "gain,gu,9,1,3.5,2.5\n",                  // kind 9 (out of range)
         "gain,gu,2,0,3.5,2.5\n",                  // nt 0
         "gain,gu,2,17,3.5,2.5\n",                 // nt 17
         "gain,gu,2,1,-3.5,2.5\n",                 // negative
@@ -310,7 +310,7 @@ void test_csv() {
         "gain,gu,2,1,3.5,2.5\ngain,gu,2,1,3,2\n", // duplicate
         "conv,2\n",                               // short
         "conv,2,-1\n",
-        "conv,7,10\n",
+        "conv,9,10\n",
         "param,horizon_steps\n",
         "param,horizon_steps,0\n",
         "param,speed,3\n",
@@ -481,6 +481,11 @@ void test_gate() {
     }
     CHECK(!g(rp::kGu, 5, 1) && !g(rp::kGu, 5, 6) && g(rp::kGu, 5, 7));
     CHECK(g(rp::kDn, 5, 1));   // (not in the table: as without the gate)
+    for (int k : {6, 7, 8})
+        for (int role : {rp::kGu, rp::kDn}) {
+            CHECK(g.from(role, k) == 1);
+            for (int nt = 1; nt <= 16; ++nt) CHECK(g(role, k, nt));
+        }
     CHECK(g(rp::kGu, 0, 1) && g(rp::kGu, 9, 1) && g(7, 2, 1) && g(rp::kGu, 2, 0) && g(rp::kGu, 2, 99));   // (outside: no gate)
     const rp::NtGate open;
     for (int nt = 1; nt <= 16; ++nt) CHECK(open(rp::kGu, 2, nt) && open(rp::kDn, 1, nt));

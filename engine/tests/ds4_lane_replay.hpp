@@ -46,6 +46,7 @@
 #include "../src/ds4/ds4_os.hpp"
 #include "../src/ds4/ds4_pool.hpp"
 #include "../src/ds4/ds4_recode_plan.hpp"
+#include "../src/ds4/ds4_wave17_hooks.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -179,14 +180,17 @@ inline int type_of(const std::string& n) {   // (ggml's type ids; -1: not one th
 }
 
 // ---- the recode cache's forms by kind (Q4xLayer::gu_kind / dn_kind in ds4_model.cu; q4x_kind_* ~L2857-2885, the same calls) ----
+inline int q3x_kind_type(int kind) { return kind == 6 ? 16 : kind == 7 ? 17 : kind == 8 ? 22 : 0; }
 inline bool use_gu_kind(int kind, int nt) { return kind != 0 && (kind != 5 || (nt <= 16 && gg::iq_cpu_iq1_lut_enabled())); }
 inline size_t kind_rb(int kind, int n) {
+    if (const int qt = q3x_kind_type(kind)) return gg::iq_cpu_q3x_row_bytes(qt, n);
     return kind == 5 ? gg::iq_cpu_iq1_lut_row_bytes(n)
          : kind == 1 ? gg::iq_cpu_q4x_row_bytes(n) : kind == 2 ? gg::iq_cpu_iq1x_row_bytes(n)
          : (kind == 3 || kind == 4) ? gg::iq_cpu_q4x16_row_bytes(n) : 0;
 }
 inline void kind_convert(int kind, const uint8_t* src, size_t src_row, int rows, int n, uint8_t* dst) {
-    if (kind == 5) gg::iq_cpu_iq1_lut_convert(src, src_row, rows, n, dst);
+    if (const int qt = q3x_kind_type(kind)) gg::iq_cpu_q3x_convert(qt, src, src_row, rows, n, dst);
+    else if (kind == 5) gg::iq_cpu_iq1_lut_convert(src, src_row, rows, n, dst);
     else if (kind == 1) gg::iq_cpu_q4x_convert(src, src_row, rows, n, dst);
     else if (kind == 2) gg::iq_cpu_iq1x_convert(src, src_row, rows, n, dst);
     else if (kind == 3) gg::iq_cpu_q4x16_convert(17, src, src_row, rows, n, dst);
@@ -194,13 +198,15 @@ inline void kind_convert(int kind, const uint8_t* src, size_t src_row, int rows,
 }
 inline void kind_gate_up(int kind, const gg::IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                          float* const* ff, int r0, int r1, float lim) {
-    if (kind == 5) gg::iq_cpu_iq1_lut_gate_up(f, gate, up, act, nt, ff, r0, r1, lim);
+    if (q3x_kind_type(kind)) gg::iq_cpu_q3x_gate_up(f, gate, up, act, nt, ff, r0, r1, lim);
+    else if (kind == 5) gg::iq_cpu_iq1_lut_gate_up(f, gate, up, act, nt, ff, r0, r1, lim);
     else if (kind == 1) gg::iq_cpu_q4x_gate_up(f, gate, up, act, nt, ff, r0, r1, lim);
     else if (kind == 2) gg::iq_cpu_iq1x_gate_up(f, gate, up, act, nt, ff, r0, r1, lim);
     else gg::iq_cpu_q4x16_gate_up(f, gate, up, act, nt, ff, r0, r1, lim);
 }
 inline void kind_down(int kind, const gg::IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
-    if (kind == 1) gg::iq_cpu_q4x_down(f, down, hq, nt, out, r0, r1);
+    if (q3x_kind_type(kind)) gg::iq_cpu_q3x_down(f, down, hq, nt, out, r0, r1);
+    else if (kind == 1) gg::iq_cpu_q4x_down(f, down, hq, nt, out, r0, r1);
     else if (kind == 2) gg::iq_cpu_iq1x_down(f, down, hq, nt, out, r0, r1);
     else gg::iq_cpu_q4x16_down(f, down, hq, nt, out, r0, r1);
 }
@@ -498,12 +504,12 @@ struct EntRec {
 };
 
 struct Exposure {
-    size_t kind[6] = {}, fast[3] = {};
+    size_t kind[recode_plan::kMaxKind + 1] = {}, fast[3] = {};
     std::map<std::string, size_t> raw;
 
     void print(char arm) const {
-        std::printf("jobs arm %c: lut=%zu iq2_fast=%zu iq2_fast2=%zu iq1x=%zu q4x=%zu q4x16=%zu",
-                    arm, kind[5], fast[1], fast[2], kind[2], kind[1], kind[3] + kind[4]);
+        std::printf("jobs arm %c: lut=%zu iq2_fast=%zu iq2_fast2=%zu iq1x=%zu q3x=%zu q4x=%zu q4x16=%zu",
+                    arm, kind[5], fast[1], fast[2], kind[2], kind[6] + kind[7] + kind[8], kind[1], kind[3] + kind[4]);
         for (const auto& kv : raw) std::printf(" raw_%s=%zu", kv.first.c_str(), kv.second);
         std::printf("\n");
     }

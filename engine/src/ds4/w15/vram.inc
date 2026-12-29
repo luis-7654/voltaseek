@@ -267,7 +267,7 @@ static size_t vram_arena_bytes(const Chunk& c) {
 const bool vmm_arena = lane_flag("DS4_VMM_ARENA");
 const bool dead_vram_free = lane_flag("DS4_DEAD_VRAM_FREE");
 const bool lay_chunk_alias = lane_flag("DS4_LAY_CHUNK_ALIAS");
-static constexpr size_t weight_block = size_t(256) << 20;
+static constexpr size_t weight_block = size_t(64) << 20;
 void* arena_take(Dev& d, size_t bytes) {
     constexpr size_t page = size_t(2) << 20;
     if (bytes < page || bytes >= weight_block) return nullptr;

@@ -59,7 +59,7 @@ inline int gain_calibrate_main(int argc, char** argv) {
     gg::iq_cpu_row_hint(E);
 
     // the raw type of a kind, gate+up and down (a kind takes one raw type)
-    static const int kind_type[6] = {0, 16, 19, 17, 22, 19};
+    static const int kind_type[rp::kMaxKind + 1] = {0, 16, 19, 17, 22, 19, 16, 17, 22};
     rp::GainTable gt;
     gt.conv_threads = 16;
     Rng rng(4242);
@@ -77,7 +77,8 @@ inline int gain_calibrate_main(int argc, char** argv) {
             std::snprintf(tag, sizeof tag, ",%s:%d,", gu ? "gu" : "dn", kind);
             if (!only.empty() && only.find(tag) == std::string::npos) continue;
             const int ty = kind_type[kind];
-            const bool ok = kind == 5 ? gg::iq_cpu_iq1_lut_ok(ty) : kind == 2 ? gg::iq_cpu_iq1x_ok(ty) : kind == 1 ? gg::iq_cpu_q4x_ok(ty) : gg::iq_cpu_q4x16_ok(ty);
+            const bool ok = q3x_kind_type(kind) ? gg::iq_cpu_q3x_ok(ty)
+                          : kind == 5 ? gg::iq_cpu_iq1_lut_ok(ty) : kind == 2 ? gg::iq_cpu_iq1x_ok(ty) : kind == 1 ? gg::iq_cpu_q4x_ok(ty) : gg::iq_cpu_q4x16_ok(ty);
             if (!ok) continue;
             gg::IqCpu fm;
             std::string err;

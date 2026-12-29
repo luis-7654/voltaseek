@@ -264,9 +264,9 @@ bool draft_seed_check(std::string& err) {
         if (!on.ok) return err = "DSpark seed device", false;
         CK(cudaStreamSynchronize(d.st));
         if (di || !draft_single_proj) {
-            if (d.d_proj.fmt != gg::kFmtQ8_0R || d.d_proj.k != K || d.d_proj.n != D ||
+            if ((d.d_proj.fmt != gg::kFmtQ8_0R && d.d_proj.fmt != gg::kFmtGG) || d.d_proj.k != K || d.d_proj.n != D ||
                 !d.d_proj_norm || !d.d_taps || !d.ev_seed)
-                return err = "need Q8_0_R main_proj, local taps and seed events", false;
+                return err = "need Q8_0_R or GG main_proj, local taps and seed events", false;
             check::Twins t(d.st);
             int x = t.floats((size_t) kWin * K, 0.125f);
             int y = t.floats((size_t) kWin * D, 1.0f, true);
@@ -308,14 +308,15 @@ bool draft_release_projection(std::string& err) {
     if (!draft_seed_check(err)) return false;
     Dev& d = devs[0];
     CK(cudaSetDevice(d.id));
-    const size_t bytes = mat_bytes("mtp.0.main_proj") + align256((size_t) g.dim * sizeof(float));
+    const size_t proj_bytes = d.d_proj.ld > 0 ? align256((size_t) d.d_proj.n * (size_t) d.d_proj.ld) : mat_bytes("mtp.0.main_proj");
+    const size_t bytes = proj_bytes + align256((size_t) g.dim * sizeof(float));
     for (const void* ptr : {d.d_proj.raw, (const void*) d.d_proj_norm}) {
         auto it = std::find(d.allocs.begin(), d.allocs.end(), ptr);
         if (it == d.allocs.end()) return err = "DSpark projection ownership", false;
         CK(cudaFree(*it));
         d.allocs.erase(it);
     }
-    d.weights -= bytes;
+    d.weights = d.weights >= bytes ? d.weights - bytes : 0;
     d.d_proj = {};
     d.d_proj_norm = nullptr;
     draft_single_proj = true;
