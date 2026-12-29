@@ -7,6 +7,8 @@ struct Ar2Dup {
     struct Rank {
         Chunk* c = nullptr;
         uint64_t next = 0, start = 0, sums = 0, slabs = 0;
+        // Published with sent[j], protected from reuse by received[j].
+        int begin[kArPieces]{}, end[kArPieces]{}, next_row = 0;
         std::atomic<uint64_t> sent[kArPieces]{}, received[kArPieces]{};
     } rank[2];
     uint8_t* host = nullptr;   // [sender][kArPieces][piece], each half on its reader's node
@@ -48,6 +50,9 @@ struct Ar2Dup {
         return err = "ar2dup requires CUDA", false;
 #else
         Rank &a = rank[m], &b = rank[1 - m];
+        if (first != a.next_row || count <= 0 || first < 0 || first > T || count > T - first)
+            return err = "ar2dup: non-contiguous or invalid slab", false;
+        a.next_row = first + count == T ? 0 : first + count;
         Chunk &c = *a.c, &peer = *b.c;
         const cudaStream_t out = c.ar_aux.s2, in = c.ar_aux2.s2;
         constexpr int width = 5120 / 4;
@@ -70,8 +75,11 @@ struct Ar2Dup {
             }
             CK(cudaMemcpyAsync(host + (m * kArPieces + j) * piece, tx + q0, bytes, cudaMemcpyDeviceToHost, out));
             CK(cudaEventRecord(c.ar_aux.ev[j], out));
+            a.begin[j] = q0;
+            a.end[j] = q1;
             publish(a.sent[j], k);
             if (!queued(b.sent[j], k, err)) return false;
+            if (b.begin[j] != q0 || b.end[j] != q1) return err = "ar2dup: peer slab mismatch", false;
             CK(cudaStreamWaitEvent(in, peer.ar_aux.ev[j], 0));
             CK(cudaMemcpyAsync(rx + q0, host + ((1 - m) * kArPieces + j) * piece, bytes, cudaMemcpyHostToDevice, in));
             CK(cudaEventRecord(c.ar_aux2.ev[j], in));
@@ -185,6 +193,13 @@ bool ar2dup_trial(Ar2Dup& test, int m, int di, float* buf, int mode, std::string
         return true;
     };
     if (!sample(405, 0, 1)) return false;
+    // Boundaries around both the DMA piece and the attention slab, with
+    // both HC destinations and a one-row tail after multiple ring wraps.
+    if (mode == 2) {
+        for (int kind : {0, 1, 2})
+            for (int slab : {64, 127, 128, 129})
+                if (!sample(2 * slab + 1, kind, slab)) return false;
+    }
     if (test.slots != 3) return sample(257, 1, 257);
     for (int T : {1, 3, 6, 7, 12, 16, 37, 127, 128, 129, 255, 256, 257, 385, 1024, 2048})
         if (!sample(T, T > 385 ? 0 : T % 3, mode == 2 ? 193 : T)) return false;
@@ -289,7 +304,8 @@ void ar2dup_end() {
     for (auto& p : ar2dup) {
         if (!p || !p->mode) continue;
         auto& a = p->rank[0];
-        if (p->failed.load() || a.next != p->rank[1].next) {
+        auto& b = p->rank[1];
+        if (p->failed.load() || a.next != b.next || a.next_row || b.next_row || a.sums != b.sums || a.slabs != b.slabs) {
             p->drain();
             ar2dup_broken = true;
         }
