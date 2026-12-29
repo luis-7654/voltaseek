@@ -740,7 +740,7 @@ __device__ __forceinline__ void q6r_store4(__half* dst, uint32_t w, __half2 scal
 // unpacking Q6_K_R weights directly to FP16 SMEM and firing 16 back-to-back wmma::mma_sync per 256-value superblock.
 template <int STEP, bool FAST = false>
 __global__ void __launch_bounds__(128, 2) q6r_wmma_kernel(const Jobs J) {
-#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if !defined(MAYA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
     pdl_wait();
     pdl_trigger();
     const MvJob& b = J.j[blockIdx.y];
@@ -786,6 +786,7 @@ __global__ void __launch_bounds__(128, 2) q6r_wmma_kernel(const Jobs J) {
                 q6r::q6r_words(qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qw);
                 __half* const dst = myW + r_loc * kLd + kb_loc * 32;
                 if constexpr (FAST) {
+#if !defined(DS4_CUDA_CPU)
                     // Signed scale bytes use the same trick with an offset of 128.
                     // d*scale is rounded to half before multiplying by q here.
                     const __half2 scales = __hsub2(q6r_half_bits(q6r::biased_halves<0>(sc ^ 0x8080u)),
@@ -794,6 +795,7 @@ __global__ void __launch_bounds__(128, 2) q6r_wmma_kernel(const Jobs J) {
 #pragma unroll
                     for (int p = 0; p < 8; ++p)
                         q6r_store4(dst + p * 4, qw[p], p < 4 ? __low2half2(dl) : __high2half2(dl));
+#endif
                 } else {
                     const float d4 = __fmul_rn(__half2float(__ushort_as_half((unsigned short) db)), 0.25f);
                     const float dl0 = __fmul_rn(d4, (float) (int) (int8_t) (sc & 0xffu));

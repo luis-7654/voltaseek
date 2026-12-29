@@ -194,7 +194,8 @@ static void swiglu() {
         for (int i = 0; i < n; ++i) {
             const float a = limit > 0 ? std::fmin(g[i], limit) : g[i];
             const float b = limit > 0 ? std::clamp(u[i], -limit, limit) : u[i];
-            const float diff = std::fabs(out[i] - (a / (1.f + std::exp(-a))) * b);
+            const volatile float ref = (a / (1.f + std::exp(-a))) * b;
+            const float diff = std::fabs(out[i] - ref);
             CHECK(diff < 1.e-6f);
             worst = std::max(worst, diff);
         }
