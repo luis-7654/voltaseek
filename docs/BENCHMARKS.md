@@ -1,6 +1,28 @@
 # Benchmarks
 
-**Dec 26** · [Current production speed](data/2026-12-26-production/) · **Dec 25, evening** · [Wave 8](data/2026-12-25-wave8/) · **Dec 23, evening** · [Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
+**Dec 29** · [Wave 14 and Wave 16](data/2026-12-29-w138/) · **Dec 26** · [Production speed](data/2026-12-26-production/) · **Dec 25, evening** · [Wave 8](data/2026-12-25-wave8/) · **Dec 23, evening** · [Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
+
+## W14 stayed in production, Dec 29 (`w138`)
+
+[Report, charts and raw counters](data/2026-12-29-w138/) · [Paired switch trials](data/2026-12-29-w138/screen.csv) · [Bit comparison](data/2026-12-29-w138/parity.csv)
+
+Two warm passes on production `d64bc02` and one on candidate `4c82de4` used the same 34 requests per pass,
+capped at 96 tokens. All-user rounds only for concurrent decode.
+
+| Tokens/s per user | W14 production | W16 candidate |
+|---|---:|---:|
+| Solo code | 107.0 | 124.4 |
+| Solo reasoning | 64.9 | 70.4 |
+| Two users | 44.3 | 46.4 |
+| Three users | 32.3 | 33.4 |
+
+Only two of 34 timed outputs matched per comparison. In the separate greedy probe, W14 repeated exactly
+on all eight responses. W16 repeated on six and matched none of W14's complete FP32 fingerprints.
+The individual switch trials therefore had no path to rollout. The cause remains open.
+
+The wide indexer reduced mean time to first token on a fresh 99K prompt from 51.78 to 48.29 s.
+With a cached 99K prefix it reduced two-user decode from 51.1 to 42.5 tok/s each. Duplex transfers
+reduced mean time to first token at 13.3K from 6.459 to 6.191 s. Both results describe W16 trials.
 
 ## Production, Dec 26 (`w135`, `w137`)
 

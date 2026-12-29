@@ -2,6 +2,11 @@
 
 Times in UTC, 2026.
 
+**Dec 29, 02:04–03:33 UTC.** [Window 138](data/2026-12-29-w138/) measured production on `d64bc02` and tested
+`4c82de4` on both V100s. The W14 diagnostic reference repeated all eight responses exactly. W16 repeated six.
+Neither W16 pass matched a complete W14 log-probability fingerprint. The window restored W14 and reopened
+all three slots. No switch or startup experiment remained active.
+
 **Dec 26, 23:43 to Dec 27, 00:14 UTC.** Closed to measure the [KL against exact routing](data/2026-12-26-production/#quality),
 **0.082**. The first restart failed. After 1,006 expert exchanges the engine had to reload 8.5 GB, above the limit of
 8,192 MB, and [refused to start](BUGS.md) (B13). It came back with an expert profile that puts the missing experts on the GPUs.
