@@ -881,9 +881,11 @@ static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, 
     }
     // (TLLX_LIVE_dense_q6r_cap=1) Q6PS_ (STAGE=true, cap_stage=0) vs Q6P_ (STAGE=false, cap_stage=1)
     // for NC=9..12 at K=5120 and K=4096, bit for bit.
-    int optin = 0;
+    int optin = 96 * 1024;
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
     if (err.empty() && cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess)
         optin = 48 * 1024;
+#endif
     const Shape cap_shapes[] = {{5120, 2, 40}, {4096, 4, 17}};
     const int cap_ncs[] = {9, 10, 11, 12};
     for (int nc : cap_ncs) {
