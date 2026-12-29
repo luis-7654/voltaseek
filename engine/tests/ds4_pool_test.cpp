@@ -286,7 +286,40 @@ bool within(std::thread& t, std::atomic<bool>& done, int seconds) {
 
 }  // namespace
 
+// Keep the sibling caller-only. Any steal before help() is a worker
+// crossing NUMA nodes. No timing assumptions, and the functions outlive both pools.
+static void fetch_steal() {
+    using maya::ds4::Pool;
+    const char* v = std::getenv("MAYA_DS4_POOL_FETCH");
+    if (!v) v = std::getenv("DS4_POOL_FETCH");
+    if (!v || std::strcmp(v, "1")) return;
+    Pool b(0), a(2);
+    a.set_siblings({&b});
+    Pool::lane_steal_fix().store(1);
+    Pool::lane_steal().store(3);
+    const auto caller = std::this_thread::get_id();
+    std::atomic<int> hits[9]{};
+    std::function<void(int)> remote = [&](int i) {
+        if (std::this_thread::get_id() != caller) fail("worker stole remote ticket", i, 0);
+        ++hits[i];
+    };
+    std::function<void(int)> local = [](int) {};
+    b.start(9, remote);
+    a.start(9, local);
+    a.wait();  // workers exhaust a batch without the caller
+    a.start(1, local);
+    a.help();
+    a.wait();
+    if (a.stolen() != 7) fail("steal threshold", (int) a.stolen(), 7);
+    b.help();
+    b.wait();
+    for (int i = 0; i < 9; ++i) if (hits[i] != 1) fail("remote ticket count", i, hits[i]);
+    Pool::lane_steal().store(0);
+    Pool::lane_steal_fix().store(0);
+}
+
 int main(int argc, char** argv) {
+    fetch_steal();
     const int rounds = argc > 1 ? std::atoi(argv[1]) : 20000;
     {   // one caller, short spins (the workers sleep and wake between batches) and long ones
         for (int spin : {0, 50, 200}) {

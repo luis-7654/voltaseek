@@ -187,8 +187,12 @@ public:
         }
     }
     void help() {
-        if (n_ > 0) work(gen_.load(std::memory_order_acquire));
-        else steal();   // (a caller whose own batch is empty helps the siblings, w10lane lane_steal)
+        if (n_ > 0) {
+            work(gen_.load(std::memory_order_acquire));
+            // Only the caller helps across NUMA nodes in fetch mode. Workers
+            // (including late arrivals) never race for a sibling's last bands.
+            if (fetch_ && lane_steal_fix().load(std::memory_order_relaxed)) steal();
+        } else steal();   // (a caller whose own batch is empty helps the siblings, w10lane lane_steal)
     }
     void wait() {
         if (n_ <= 0) return;
@@ -263,7 +267,6 @@ private:
         const int n = total_.load(std::memory_order_acquire);
         if (fetch_ && hold == 0) {
             work_fetch(g, (uint32_t) n);
-            if (lane_steal_fix().load(std::memory_order_relaxed) != 0) steal();
             return;
         }
         const int nthr = (int) th_.size() + 1;

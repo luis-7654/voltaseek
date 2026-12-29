@@ -134,9 +134,47 @@ static void filling() {
     f.quit();
     for (auto& t : th) t.join();
     EXPECT(bad.load() == 0);
+    // Parity stops all workers. Resuming must neither replay old work nor
+    // leave the replacement worker stuck on a permanent quit flag.
+    f.restart();
+    f.start(1);
+    std::thread resumed([&] {
+        size_t i;
+        if (f.take(i)) f.finish(i, true);
+    });
+    resumed.join();
+    EXPECT(f.ready() == std::vector<size_t>{0});
+    EXPECT(f.complete());
+    f.end();
+    f.quit();
+}
+
+static void startup() {
+    int total[2]{}, first = 0, count = 0;
+    for (int l = 0; l < 40; ++l) {
+        const std::vector<int> w = l % 2 ? std::vector<int>{5,4} : std::vector<int>{4,5};
+        int end = 0;
+        for (int m = 0; m < 2; ++m) {
+            EXPECT(split_ff(w, 2304, 256, m, first, count));
+            EXPECT(first == end && count == 256 * w[m]);
+            end += count;
+            total[m] += count;
+        }
+        EXPECT(end == 2304);
+    }
+    EXPECT(total[0] == 20 * 2304 && total[0] == total[1]);
+    EXPECT(!split_ff({1,1}, 2304, 256, 1, first, count));
+    EXPECT(!split_ff({0,9}, 2304, 256, 0, first, count));
+    EXPECT(!split_ff({1,std::numeric_limits<int>::max()}, 2304, 256, 0, first, count));
+    EXPECT(!split_ff({}, 2304, 256, 0, first, count));
+    EXPECT(ring_slots_mb(26, 4u << 20, 4) == 4);
+    EXPECT(ring_slots_mb(64, 4u << 20, 4) == 16);
+    EXPECT(ring_slots_mb(1, 4u << 20, 4) == 4);
+    EXPECT(ring_slots_mb((size_t) -1, 256, 2) == 0);
 }
 
 int main() {
+    startup();
     packing();
     filling();
     std::printf(fails ? "FAILED %d\n" : "ok\n", fails);
