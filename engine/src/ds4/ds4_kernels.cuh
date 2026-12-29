@@ -17,7 +17,56 @@
 #include <string>
 #include <vector>
 
+#if defined(__CUDACC__) && !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+#include <mutex>
+#endif
+
 namespace maya::ds4 {
+
+#if defined(__CUDACC__) && !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+// The host FLy guard copies a dense vocabulary. Check its current settings
+// at each restore, including live reloads that leave sampler_fast unchanged.
+// Restrict compact output to the registered model's verification buffer.
+struct SparseHeadPolicy {
+    inline static std::mutex mutex;
+    inline static SparseHeadPolicy* active = nullptr;
+    const float* logits = nullptr;
+    const int* window = nullptr;
+    const bool* gpu = nullptr;
+
+    void bind(const float* l, const int& w, const bool& g) {
+        std::lock_guard<std::mutex> lock(mutex);
+        logits = l, window = &w, gpu = &g;
+        active = this;
+    }
+    ~SparseHeadPolicy() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (active == this) active = nullptr;
+    }
+    static bool allows(const float* l) {
+        std::lock_guard<std::mutex> lock(mutex);
+        return active && active->logits == l && (!*active->window || *active->gpu);
+    }
+};
+
+// The next dense projection always overwrites the prefix. Include the
+// address so copying an arbitrary NaN row cannot create a compact view.
+struct SparseHeadRow {
+    unsigned tag[4];
+    int id[130];
+    float score[130];
+    __device__ void mark() {
+        tag[0] = 0x7fda5731u, tag[1] = 0xffda5732u;
+        tag[2] = (unsigned) (uintptr_t) this, tag[3] = (unsigned) ((uintptr_t) this >> 32);
+    }
+    __device__ static const SparseHeadRow* view(const float* l, int vocab) {
+        if (vocab < (int) (sizeof(SparseHeadRow) / sizeof(float))) return nullptr;
+        const auto* r = (const SparseHeadRow*) l;
+        return r->tag[0] == 0x7fda5731u && r->tag[1] == 0xffda5732u &&
+               r->tag[2] == (unsigned) (uintptr_t) l && r->tag[3] == (unsigned) ((uintptr_t) l >> 32) ? r : nullptr;
+    }
+};
+#endif
 
 constexpr int kWin = 16;      // tokens a window takes at most (the EXL3 GEMV's activations per job)
 constexpr int kPicks = 8;     // routed experts a token can take at most
@@ -274,6 +323,9 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 /// (Wave 4 / Wave 6, TLLX_LIVE_index_v7=0|1|2): 0=tile128 FP32, 1=Volta FP16 WMMA, 2=Volta INT8 __dp4a (62.8 TOPS).
 /// 3: mode 2's bits, the keys decoded in registers.
 void index_v7_set(int mode);
+bool index_v7_tc_check(int dev, cudaStream_t s, std::string& err);
+bool router_t16_check(int dev, cudaStream_t s, std::string& err);
+bool hc_mix_f16_fused_check(int dev, cudaStream_t s, std::string& err);
 /// With index_v7 >= 2, tile multi-user and T>kWin prefill scores. 1: W14 FP32, 2: dp4a_v7. Solo decode unchanged.
 void index_v7_wide_set(int mode);
 /// Compare every score bit against a separate untiled launch for each query.

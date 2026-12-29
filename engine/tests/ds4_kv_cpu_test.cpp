@@ -67,6 +67,22 @@ Buf<float> noise(size_t n, float amp) {
     return b;
 }
 
+void test_index_alignment() {
+    constexpr float e2m1[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+    int cases = 0;
+    for (int top = 1; top <= 254; ++top)
+        for (int e = std::max(0, top - 23); e <= top; ++e)
+            for (int code = 0; code < 16; ++code) {
+                const float m = (code & 8 ? -1.f : 1.f) * e2m1[code & 7];
+                const float got = __half2float(__ushort_as_half(index_aligned_half(code, e, top)));
+                const float ref = e ? std::ldexp(m, 10 + e - top) : m * 0.f;
+                expect(got == ref && std::signbit(got) == std::signbit(ref), "E2M1 aligned FP16");
+                expect(std::ldexp(got, top - 137) == m * ue8m0_val(e), "E2M1 restored UE8M0");
+                ++cases;
+            }
+    std::printf("index: %d E2M1 x UE8M0 FP16 cases\n", cases);
+}
+
 void test_fp8() {
     int n = 0;
     // (a stored group's scale: 0 in a row never written, else 88 or more - finish_vec's smallest value is 2^-31, its
@@ -740,7 +756,7 @@ int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const auto want = [&](const char* n) { return only.empty() || only == n; };
     if (want("fp8")) test_fp8();
-    if (want("index")) test_index(), test_index_wide();
+    if (want("index")) test_index_alignment(), test_index(), test_index_wide();
     for (unsigned seed : {1u, 2u}) {   // (two interleavings of a block's threads)
         cuda_cpu::seed() = seed;
         if (want("finish")) test_finish();

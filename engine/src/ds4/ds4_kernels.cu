@@ -1,6 +1,8 @@
 // src/ds4/ds4_kernels.cu - DeepSeek-V4.1's device kernels (see ds4_kernels.cuh).  No fast math here: the rotary
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_opt15.hpp"
+#include "ds4_w15.hpp"
+#include "ds4_wave17_hooks.hpp"
 #include "ds4_kernels.cuh"
 #include "ds4_mk_sample.hpp"
 #include "maya/kernels/sampler.hpp"
@@ -314,8 +316,9 @@ constexpr int fin_tier(int len) { return len <= 2 * kThreads ? 2 : len <= 5 * kT
 // one vector of a finish: v its values, pos its rope position, d its BF16 row (or null), vi its index (its packed
 // row's, its int8 row's).  kPack: the rounded rows packed to f.pdst (f.quant's cache format) instead of written to x
 // or f.dst.  kMaxJ: fin_tier(len) or more
-template <bool kPack, int kMaxJ = kFinMax>
-__device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, int pos, uint16_t* d, long long vi) {
+template <bool kPack, int kMaxJ = kFinMax, bool Cached = false>
+__device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, int pos, uint16_t* d, long long vi,
+                                          const float2* cs = nullptr) {
     float r[kMaxJ];
     const int nj = (len + kThreads - 1) / kThreads;
     float ss = 0.0f;
@@ -349,9 +352,14 @@ __device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, i
                 float c = 0.0f, sn = 0.0f;
                 if (in_r && ((e - r0) & 1) == 0) {
                     const int i = (e - r0) >> 1;
-                    const float ang = (float) pos * f.freqs[i];
-                    c = cosf(ang);
-                    sn = f.inverse ? -sinf(ang) : sinf(ang);
+                    if constexpr (Cached) {
+                        c = cs[i].x;
+                        sn = cs[i].y;
+                    } else {
+                        const float ang = (float) pos * f.freqs[i];
+                        c = cosf(ang);
+                        sn = f.inverse ? -sinf(ang) : sinf(ang);
+                    }
                 }
                 const float c_o = __shfl_xor_sync(0xffffffffu, c, 1);
                 const float sn_o = __shfl_xor_sync(0xffffffffu, sn, 1);
@@ -451,6 +459,41 @@ __device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, i
         }
     }
 }
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+// One CTA per position. The common rotation-only path touches only the
+// rotary suffix. For a combined finish retain the original reduction tree.
+template <bool Only>
+__global__ void finish_sincos_kernel(float* x, int nv, int len, long long stride, Finish f, FinishRows rows, bool multi) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float2 cs[64];
+    const int t = blockIdx.x, first = t * f.vpp, count = min(nv - first, f.vpp);
+    const int pos = multi ? rows.pos[t] : f.pos + t * f.pos_step;
+    const int i = threadIdx.x, pairs = f.rd / 2;
+    if (i < pairs) {
+        float sn, c;
+        sincosf((float) pos * f.freqs[i], &sn, &c);
+        cs[i] = make_float2(c, f.inverse ? -sn : sn);
+    }
+    __syncthreads();
+    if constexpr (Only) {
+        for (int j = i; j < count * pairs; j += kThreads) {
+            const int h = j / pairs, d = j % pairs;
+            float* v = x + (long long) (first + h) * stride + len - f.rd + 2 * d;
+            const float a = v[0], b = v[1];
+            v[0] = a * cs[d].x - b * cs[d].y;
+            v[1] = a * cs[d].y + b * cs[d].x;
+        }
+    } else {
+        for (int h = 0; h < count; ++h) {
+            const int v = first + h, dst = multi ? rows.dst[t] * f.vpp + h : v;
+            finish_vec<false, 2, true>(x + (long long) v * stride, len, f, pos,
+                f.dst ? f.dst + (long long) dst * f.dst_stride : nullptr, v, cs);
+        }
+    }
+}
+#endif
+
 __global__ void __launch_bounds__(kThreads) finish_rope_only_kernel(float* x, int n_vec, int len, long long stride,
                                                                     Finish f) {
     pdl_wait();
@@ -3097,6 +3140,15 @@ struct IndexTiles {
     uint8_t start[kWin], count[kWin];
 };
 
+// Pre-bias by 10 powers of two. Even 0.5 * 2^(10-23) is normal
+// FP16. A zero scale is an unwritten group. Wider spreads use FP32.
+__device__ __forceinline__ uint16_t index_aligned_half(unsigned code, int scale, int top) {
+    const unsigned m = code & 7u, sign = (code & 8u) << 12;
+    if (!m || !scale || top - scale > 23) return (uint16_t) sign;
+    const unsigned mag = m == 1 ? 0x3800u : 0x3800u + (m << 9);
+    return (uint16_t) (sign | (mag + ((10 + scale - top) * 1024)));
+}
+
 struct IndexQ32 { float v[32 * 128]; };
 struct IndexQ8 { int32_t v[32 * 32]; float scale[32 * 4]; };
 
@@ -3122,6 +3174,115 @@ __device__ __forceinline__ float index_score_fp32(const IndexQ32& q, const float
     for (int h = 0; h < 32; ++h) score += fmaxf(acc[h], 0.0f) * ws[h];
     return score;
 }
+
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+// Eight warps share 128 keys for up to 16 queries. Each warp owns 16
+// consecutive keys. Only the completed K=128 result leaves the fragment.
+__global__ void __launch_bounds__(256) index_v7_tc_kernel(
+    const float* q, const float* w, const uint8_t* kc, IndexTiles tiles, int T, int qt, int n,
+    const int* cand, int cand_stride, int blk, Rows lim, float* out, long long os) {
+    pdl_wait();
+    pdl_trigger();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    namespace wm = nvcuda::wmma;
+    __shared__ __align__(32) __half keys[128][128], query[16][128];
+    __shared__ __align__(32) float dot[8][16][16];
+    __shared__ int rid[128], exponent[128];
+    __shared__ float weight[32];
+    constexpr size_t stride = kv_row_bytes(kKvFp4p, 128);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, y = blockIdx.y;
+    const int first = kc ? y * qt : tiles.start[y], count = kc ? min(qt, T - first) : tiles.count[y];
+    const uint8_t* base = kc ? kc : tiles.base[y];
+    const int start = blockIdx.x * 128, idx = warp * 16 + (lane & 15);
+    int widest = 0;
+    for (int j = 0; j < count; ++j) {
+        int ln, lk;
+        rows_at(lim, first + j, ln, lk);
+        widest = max(widest, ln);
+    }
+    for (int j = 0; j < count; ++j) {
+        const int t = first + j;
+        int ln, lk;
+        rows_at(lim, t, ln, lk);
+        const float* qr = q + (size_t) t * 4096;
+        if (tid < 32) weight[tid] = w[(size_t) t * 64 + tid];
+        if (!j || cand) {
+            if (tid < 128) {
+                const int i = start + tid;
+                long long pos = i;
+                if (cand) pos = i < n && i / blk < lk ?
+                    (long long) cand[(size_t) t * cand_stride + i / blk] * blk + i % blk : -1;
+                rid[tid] = i < n && pos >= 0 && pos < (cand ? ln : widest) ? (int) pos : -1;
+            }
+            __syncthreads();
+#pragma unroll 2
+            for (int u = 0; u < 8; ++u) {
+                const int r = u * 16 + tid / 16, col = tid % 16;
+                const int p = rid[r];
+                const uint32_t* src = (const uint32_t*) (base + (size_t) max(p, 0) * stride);
+                const unsigned sc = __shfl_sync(0xffffffffu, !col && p >= 0 ? src[16] : 0u, 0, 16);
+                const unsigned word = p >= 0 ? src[col] : 0u;
+                int top = 0, low = 255;
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const int e = (sc >> (8 * g)) & 255;
+                    top = max(top, e);
+                    if (e) low = min(low, e);
+                }
+                if (!col) exponent[r] = top - low > 23 || top == 255 ? -1 : top;
+                const int e = (sc >> (8 * (col / 4))) & 255;
+                alignas(16) uint16_t packed[8];
+#pragma unroll
+                for (int v = 0; v < 8; ++v) packed[v] = index_aligned_half(word >> (4 * v), e, top);
+                *(uint4*) &keys[r][col * 8] = *(const uint4*) packed;
+            }
+        }
+        float score = 0.f;
+#pragma unroll
+        for (int group = 0; group < 2; ++group) {
+#pragma unroll
+            for (int i = tid; i < 16 * 128; i += 256)
+                query[i / 128][i % 128] = __float2half_rn(qr[group * 2048 + i]);
+            __syncthreads();
+            wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+            wm::fill_fragment(acc, 0.f);
+#pragma unroll
+            for (int k = 0; k < 128; k += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> a;
+                wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
+                wm::load_matrix_sync(a, &query[0][k], 128);
+                wm::load_matrix_sync(b, &keys[warp * 16][k], 128);
+                wm::mma_sync(acc, a, b, acc);
+            }
+            wm::store_matrix_sync(&dot[warp][0][0], acc, 16, wm::mem_row_major);
+            __syncwarp();
+            if (lane < 16) {
+                const int top = exponent[idx], p = rid[idx];
+#pragma unroll 1
+                for (int h = 0; h < 16; ++h) {
+                    const int head = group * 16 + h;
+                    float v = dot[warp][h][lane] * 0x1p-10f * ue8m0_val(max(top, 0));
+                    if (top < 0 && p >= 0) {
+                        const uint8_t* row = base + (size_t) p * stride;
+                        v = 0.f;
+#pragma unroll 1
+                        for (int k = 0; k < 128; ++k) {
+                            const unsigned code = row[k / 2] >> (4 * (k & 1));
+                            v += qr[head * 128 + k] * (e2m1_val14(code) * 16384.f * ue8m0_val(row[64 + k / 32]));
+                        }
+                    }
+                    score += fmaxf(v, 0.f) * weight[head];
+                }
+            }
+            __syncthreads();
+        }
+        if (lane < 16 && start + idx < n)
+            out[(long long) t * os + start + idx] = rid[idx] >= 0 && rid[idx] < ln ? score : -INFINITY;
+        __syncthreads();
+    }
+#endif
+}
+#endif
 
 template <bool DP>
 __global__ void __launch_bounds__(128, 2) index_score_wide_kernel(
@@ -6486,7 +6647,7 @@ __global__ void __launch_bounds__(1024) engram_gate_tp2_pack_kernel(
 
 __global__ void __launch_bounds__(1024) engram_gate_tp2_apply_kernel(
     float* __restrict__ h, const float* __restrict__ my_v, int hc, int dim, EngramTp2 eg, int mi, unsigned seq,
-    unsigned* ack_cnt) {
+    unsigned* ack_cnt, bool vec) {
     pdl_wait();
     const int t = (int) blockIdx.x, half_d = dim >> 1;
     const int slot = (int) (seq % (unsigned) eg.slots);
@@ -6503,7 +6664,28 @@ __global__ void __launch_bounds__(1024) engram_gate_tp2_apply_kernel(
     float* ht = h + (size_t) t * hc * dim;
     const float* v_own = my_v + (size_t) t * half_d;
     const float* v_peer = peer_src + 4;
-    for (int e = (int) threadIdx.x; e < dim; e += (int) blockDim.x) {
+    int done = 0;
+    if (vec && !(dim & 3) && !(((uintptr_t) ht | (uintptr_t) v_own | (uintptr_t) v_peer) & 15u)) {
+        // Never cross the ownership boundary with a vector. When a half is
+        // misaligned, finish from that boundary with the scalar loop.
+        done = half_d % 4 ? half_d & ~3 : dim;
+        const float gates[] = {g0, g1, g2, g3};
+        for (int e = 4 * (int) threadIdx.x; e < done; e += 4 * (int) blockDim.x) {
+            const int owner = e >= half_d, off = e - owner * half_d;
+            const float4 v = owner == mi ? *(const float4*) (v_own + off) : ld_fresh_v((const float4*) (v_peer + off));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float4* dst = (float4*) (ht + i * dim + e);
+                float4 a = *dst;
+                a.x += gates[i] * v.x;
+                a.y += gates[i] * v.y;
+                a.z += gates[i] * v.z;
+                a.w += gates[i] * v.w;
+                *dst = a;
+            }
+        }
+    }
+    for (int e = done + (int) threadIdx.x; e < dim; e += (int) blockDim.x) {
         const bool mine = mi == 0 ? (e < half_d) : (e >= half_d);
         const float val = mine ? v_own[e - mi * half_d] : ld_fresh(v_peer + (e - (1 - mi) * half_d));
         ht[0 * dim + e] = ht[0 * dim + e] + g0 * val;
@@ -7069,6 +7251,51 @@ __global__ void hc_post_inplace_kernel(const float* __restrict__ y, float* h, co
     }
 }
 
+// Match gemv_f16_rows_kernel's 8 elements per lane and hc_mix_scale_kernel's
+// 4 elements per thread. Stage each input tile once for all output warps.
+__global__ void __launch_bounds__(kThreads) hc_mix_f16_fused_kernel(
+    const uint16_t* __restrict__ fn, const float* __restrict__ h, int k, int n, float eps, float* mixes, int ld) {
+    pdl_wait();
+    pdl_trigger();
+    constexpr int tile = 4096;
+    __shared__ float4 buf[tile / 4];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, t = blockIdx.x;
+    const float* x = h + (size_t) t * k;
+    float ss = 0.0f, acc[4] = {};
+    for (int base = 0; base < k; base += tile) {
+        const int len = min(tile, k - base);
+        for (int c = tid * 4; c < len; c += kThreads * 4) {
+            const float4 hv = *(const float4*) (x + base + c);
+            buf[c / 4] = hv;
+            ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+        }
+        __syncthreads();
+        for (int c = lane * 8; c < len; c += 32 * 8) {
+            const float4 a = buf[c / 4], b = buf[c / 4 + 1];
+            const float xv[] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int m = warp + 8 * r;
+                if (m >= n) continue;
+                const uint4 q = *(const uint4*) (fn + (size_t) m * k + base + c);
+                const __half2* hp = (const __half2*) &q;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = __half22float2(hp[i]);
+                    acc[r] += f.x * xv[2 * i] + f.y * xv[2 * i + 1];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const float inv = rsqrtf(block_sum(ss) / (float) k + eps);
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const float sum = warp_sum(acc[r]);
+        if (lane == 0 && warp + 8 * r < n) mixes[(size_t) t * ld + warp + 8 * r] = sum * inv;
+    }
+}
+
 __global__ void __launch_bounds__(kThreads) hc_mix_scale_kernel(const float* __restrict__ h, int hcdim, int n_mix,
                                                                 float eps, float* mixes) {
     pdl_wait();
@@ -7594,6 +7821,15 @@ void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cud
         }
         return;
     }
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    if (w15::get(w15::index_rope_sincos) && f.vpp > 1 && f.rd > 0 && f.rd <= 128 && f.rd <= len &&
+        !(len & 1) && !(f.rd & 1) && len <= 512) {
+        const bool only = !f.w && !f.quant && !f.dst && !f.q8;
+        pdl_launch(only ? finish_sincos_kernel<true> : finish_sincos_kernel<false>, cdiv(n_vec, f.vpp),
+                   kThreads, 0, s, x, n_vec, len, stride, f, FinishRows{}, false);
+        return;
+    }
+#endif
     if (f.w == nullptr && f.quant == 0 && f.dst == nullptr && f.q8 == nullptr && f.vpp >= 1 && f.rd > 0 && f.rd < len &&
         ((len - f.rd) & 1) == 0 && (f.rd & 1) == 0) {
         const unsigned blocks = (unsigned) ((n_vec + (kThreads / 32) - 1) / (kThreads / 32));
@@ -7613,6 +7849,15 @@ bool finish_rows(float* x, int n_vec, int len, long long stride, const Finish& f
         return false;
     }
     if (n_vec <= 0) return true;
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    if (w15::get(w15::index_rope_sincos) && f.vpp > 1 && f.rd > 0 && f.rd <= 128 && f.rd <= len &&
+        !(len & 1) && !(f.rd & 1) && len <= 512) {
+        const bool only = !f.w && !f.quant && !f.dst && !f.q8;
+        pdl_launch(only ? finish_sincos_kernel<true> : finish_sincos_kernel<false>, cdiv(n_vec, f.vpp),
+                   kThreads, 0, s, x, n_vec, len, stride, f, r, true);
+        return true;
+    }
+#endif
     switch (tier_of(len)) {
         case 2: pdl_launch(finish_rows_kernel<2>, n_vec, kThreads, 0, s, x, len, stride, f, r); break;
         case 5: pdl_launch(finish_rows_kernel<5>, n_vec, kThreads, 0, s, x, len, stride, f, r); break;
@@ -7660,6 +7905,59 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s) {
     if (T > 0) raw_launch(project_out_kernel, T, 1024, 0, s, y, r, scale, dim);
 }
+void hc_mix_f16_fused(const uint16_t* fn_h, const float* h, int hcd, int n_mix, int T, float eps,
+                      float* mixes, int mixes_ld, cudaStream_t s) {
+    if (T > 0) pdl_launch(hc_mix_f16_fused_kernel, T, kThreads, 0, s, fn_h, h, hcd, n_mix, eps, mixes, mixes_ld);
+}
+
+bool hc_mix_f16_fused_check(int dev, cudaStream_t s, std::string& err) {
+    const check::OnDevice on(dev);
+    if (!on.ok) return err = "HC mix: no device", false;
+    for (int k : {5128, 20480}) {
+        constexpr int n = 24, T = 5;
+        check::Twins t(s);
+        int h = t.floats(k * T, 1.25f), y = t.floats(T * 32, 1.f, true);
+        int w = t.add<uint16_t>(k * n, false, [&] { return (uint16_t) ((t.bits() & 0x83ff) | 0x3400); });
+        if (!t.ok()) return err = "HC mix: no scratch", false;
+        gemv_f16_rows(t.at<uint16_t>(w, 0), t.at<float>(h, 0), k, n, k, T, 1.f, t.at<float>(y, 0), 32, s);
+        hc_mix_scale(t.at<float>(h, 0), k, n, T, 1e-6f, t.at<float>(y, 0), s);
+        hc_mix_f16_fused(t.at<uint16_t>(w, 1), t.at<float>(h, 1), k, n, T, 1e-6f, t.at<float>(y, 1), 32, s);
+        if (cudaGetLastError() != cudaSuccess || !t.same()) return err = "HC mix: different bits or launch failed", false;
+    }
+    return true;
+}
+
+template <typename TW>
+static bool router_t16_twins(cudaStream_t s) {
+    constexpr int n = 17, k = 5120, ld = 20;
+    check::Twins t(s);
+    int w = t.add<TW>(2 * n * k, false, [&] {
+        if constexpr (std::is_same_v<TW, float>) return t.noise(.25f);
+        else return (uint16_t) ((t.bits() & 0x807f) | 0x3e00);
+    });
+    int x = t.floats(16 * k, 1.f), y = t.floats(3 * 16 * ld, 2.f, true);
+    if (!t.ok()) return false;
+    for (int T = 9; T <= 16; ++T) {
+        for (int i = 0; i < 2; ++i) {
+            auto* W = t.at<TW>(w, i);
+            auto* out = t.at<float>(y, i);
+            auto* X = t.at<float>(x, i);
+            pdl_launch(i ? gemv_f32_nt_kernel<TW, 16> : gemv_f32_nt_kernel<TW, 8>,
+                       dim3(3, 2 - i), kThreads, 0, s, W, X, n, k, T, out, ld, (float*) nullptr, size_t(0), 0);
+            raw_launch(i ? gemv_f32_pair_nt_kernel<TW, 16> : gemv_f32_pair_nt_kernel<TW, 8>,
+                       dim3(6, 2 - i), kThreads, 0, s, W, n, out + 16 * ld, W + n * k, n, out + 32 * ld,
+                       X, k, T, ld, (float*) nullptr, size_t(0), 0);
+        }
+        if (cudaGetLastError() != cudaSuccess || !t.same()) return false;
+    }
+    return true;
+}
+bool router_t16_check(int dev, cudaStream_t s, std::string& err) {
+    const check::OnDevice on(dev);
+    if (on.ok && router_t16_twins<uint16_t>(s) && router_t16_twins<float>(s)) return true;
+    return err = "router T=9..16: different bits or launch failed", false;
+}
+
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s) {
     pdl_launch(hc_mix_scale_kernel, T, kThreads, 0, s, h, hcdim, n_mix, eps, mixes);
 }
@@ -7841,7 +8139,7 @@ static bool gemv_f32_pair_t(const TW* W0, int n0, float* y0, const TW* W1, int n
         raw_launch(gemv_f32_pair_kernel<TW>, b0 + b1 + bx, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k,
                    xc ? xdst : nullptr, xpitch, xfp);
     else if (rows_env == 3) {
-        const int nt = T <= 8 ? T : 8;
+        const int nt = T <= 8 ? T : (T <= 16 && w15::get(w15::index_router_t16) ? 16 : 8);
         const dim3 grid(b0 + b1 + bx, cdiv(T, nt));
         float* xd = xc ? xdst : nullptr;
         switch (nt) {
@@ -7851,6 +8149,7 @@ static bool gemv_f32_pair_t(const TW* W0, int n0, float* y0, const TW* W1, int n
         case 5: raw_launch(gemv_f32_pair_nt_kernel<TW, 5>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch, xfp); break;
         case 6: raw_launch(gemv_f32_pair_nt_kernel<TW, 6>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch, xfp); break;
         case 7: raw_launch(gemv_f32_pair_nt_kernel<TW, 7>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch, xfp); break;
+        case 16: raw_launch(gemv_f32_pair_nt_kernel<TW, 16>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch, xfp); break;
         default: raw_launch(gemv_f32_pair_nt_kernel<TW, 8>, grid, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k, T, ldy, xd, xpitch, xfp); break;
         }
     } else if (rows_env == 0 || rows_env == 2)   // (DS4_ROUTER_ROWS 2 / 0: T <= kWin here)
@@ -7875,7 +8174,7 @@ static void gemv_f32_t(const TW* W, const float* x, int n, int k, int T, float* 
     if (x_copied != nullptr) *x_copied = xc;
     float* xd = xc ? xdst : nullptr;
     if (T >= 2 && T <= kWin && rows_env == 3) {
-        const int nt = T <= 8 ? T : 8;
+        const int nt = T <= 8 ? T : (T <= 16 && w15::get(w15::index_router_t16) ? 16 : 8);
         const dim3 grid(cdiv(n, kThreads / 32) + bx, cdiv(T, nt));
         switch (nt) {
         case 2: pdl_launch(gemv_f32_nt_kernel<TW, 2>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
@@ -7884,6 +8183,7 @@ static void gemv_f32_t(const TW* W, const float* x, int n, int k, int T, float* 
         case 5: pdl_launch(gemv_f32_nt_kernel<TW, 5>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
         case 6: pdl_launch(gemv_f32_nt_kernel<TW, 6>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
         case 7: pdl_launch(gemv_f32_nt_kernel<TW, 7>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
+        case 16: pdl_launch(gemv_f32_nt_kernel<TW, 16>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
         default: pdl_launch(gemv_f32_nt_kernel<TW, 8>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
         }
         return;
@@ -8016,6 +8316,24 @@ void index_score_ref(const float* q, const float* w, const void* k, int heads, i
 }
 
 #if !defined(MAYA_USE_HIP)
+#if !defined(DS4_CUDA_CPU)
+static void index_v7_tc_launch(const float* q, const float* w, const void* k, const KeyRows& rows, int T, int n,
+                               const int* cand, int st, int blk, const Rows& lim, float* out, long long os, cudaStream_t s) {
+    const int qt = std::min(16, std::max(4, T));
+    IndexTiles tiles{};
+    int ny = 0;
+    if (k) ny = cdiv(T, qt);
+    else for (int t = 0; t < T;) {
+        const int first = t++;
+        while (t < T && t - first < qt && rows.p[t] == rows.p[first]) ++t;
+        tiles.start[ny] = (uint8_t) first;
+        tiles.count[ny] = (uint8_t) (t - first);
+        tiles.base[ny++] = (const uint8_t*) rows.p[first];
+    }
+    pdl_launch(index_v7_tc_kernel, dim3(cdiv(n, 128), ny), 256, 0, s, q, w, (const uint8_t*) k, tiles, T, qt, n,
+               cand, st, blk, lim, out, os);
+}
+#endif
 static void index_score_wide(int mode, const float* q, const float* w, const void* k, const KeyRows& rows,
                              int T, int n, const int* cand, int cand_stride, int blk, const Rows& lim,
                              float* out, long long out_stride, cudaStream_t s) {
@@ -8043,6 +8361,61 @@ static void index_score_wide(int mode, const float* q, const float* w, const voi
 #endif
 // cpu-test]
 
+bool index_v7_tc_check(int dev, cudaStream_t s, std::string& err) {
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    const check::OnDevice on(dev);
+    int major = 0;
+    if (!on.ok || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major < 7)
+        return err = "FP16 WMMA unavailable", false;
+    // Dyadic operands whose complete dots are exact in FP32 isolate the
+    // unpack, tile layout, candidate indexing and masking from MMA rounding.
+    for (int T : {6, 19}) for (bool gather : {false, true}) {
+        constexpr int keys = 259, blk = 32, st = 9, pitch = 303;
+        constexpr int kb = (int) kv_row_bytes(kKvFp4p, 128);
+        const int n = gather ? blk * st : keys;
+        check::Twins t(s);
+        int q = t.add<float>(T * 4096, false, [&] { return (int(t.bits() % 9) - 4) * .125f; });
+        int w = t.floats(64 * T, .2f);
+        int i = 0;
+        int k = t.add<uint8_t>(2 * keys * kb, false, [&] {
+            const int j = i++;
+            if (j % kb < 64) return (uint8_t) t.bits();
+            if ((j / kb) % 17 == 0) return (uint8_t) (j % kb == 64 ? 89 : 128);
+            return (uint8_t) (t.bits() % 7 ? 123 + t.bits() % 7 : 0);
+        });
+        int c = t.add<int>(T * st, false, [&] { return int(t.bits() % st); });
+        int y = t.floats(T * pitch, 1.f, true);
+        if (!t.ok()) return err = "index WMMA: no scratch", false;
+        const auto* base = t.at<uint8_t>(k, 0);
+        const auto* qr = t.at<float>(q, 0);
+        const auto* wr = t.at<float>(w, 0);
+        const auto* cd = gather ? t.at<int>(c, 0) : nullptr;
+        KeyRows rows{};
+        Rows lim{};
+        if (T > kWin) {
+            lim.gen = gather ? 2 : 1;
+            lim.R = 4, lim.p0 = keys * 4 - T, lim.blk = blk, lim.kcap = 64, lim.ccap = st;
+        } else for (int r = 0; r < T; ++r) {
+            rows.p[r] = base + (r >= 4 ? keys * kb : 0);
+            lim.n[r] = r == 1 ? 0 : keys - 3 * r;
+            lim.k[r] = st - r % 3;
+        }
+        for (int r = 0; r < T; ++r) {
+            Rows one = lim;
+            if (T > kWin) one.p0 += r;
+            else one.n[0] = lim.n[r], one.k[0] = lim.k[r];
+            index_score_ref(qr + r * 4096, wr + r * 64, T > kWin ? base : rows.p[r], 32, 1, n,
+                            cd ? cd + r * st : nullptr, st, blk, one, t.at<float>(y, 0) + r * pitch, pitch, s);
+        }
+        index_v7_tc_launch(qr, wr, T > kWin ? base : nullptr, rows, T, n, cd, st, blk, lim, t.at<float>(y, 1), pitch, s);
+        if (cudaGetLastError() != cudaSuccess || !t.same()) return err = "index WMMA: score or mask mismatch", false;
+    }
+    return true;
+#else
+    return err = "index WMMA requires CUDA", false;
+#endif
+}
+
 static std::atomic<int> g_index_v7{0};
 void index_v7_set(int mode) { g_index_v7.store(mode < 0 ? 0 : mode > 3 ? 3 : mode, std::memory_order_relaxed); }
 static std::atomic<int> g_index_v7_wide{0};
@@ -8057,6 +8430,13 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
         return;
     }
     if (n <= 0) return;
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    const int v7tc = w15::get(w15::index_v7_tc);
+    if (v7tc && (T > 16 || v7tc == 2) && T > 0 && heads == 32 && kfmt == kKvFp4p) {
+        index_v7_tc_launch(q, w, k, KeyRows{}, T, n, cand, cand_stride, blk, lim, out, out_stride, s);
+        return;
+    }
+#endif
     // The tensor cores' kernel (RDNA 3 / 3.5: its WMMAs) sums the same exact products in another order than the CUDA
     // cores' one: the last bits differ and a long greedy run's tokens part after a while, the quality is the same
     // (perplexity 7.5366 both on 4 x 1024 tokens; a Gorgon Halo, DeepSeek EXL3 2.25: KL to the full-precision model 0.1649
@@ -8241,6 +8621,13 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
         return false;
     }
     if (n <= 0 || T < 1 || T > kWin) return false;
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    if (w15::get(w15::index_v7_tc) == 2 && heads == 32 && kfmt == kKvFp4p) {
+        graphs::Dyn dyn;
+        index_v7_tc_launch(q, w, nullptr, k_rows, T, n, cand, cand_stride, blk, lim, out, out_stride, s);
+        return true;
+    }
+#endif
     if (!index_rows_ok()) return false;   // (the tensor cores' kernel one base only)
 #if !defined(MAYA_USE_HIP)
     const int wide = g_index_v7_wide.load(std::memory_order_relaxed);
@@ -9360,7 +9747,7 @@ void engram_gate_tp2(float* h, const float* my_k, const float* my_v, const float
                cnt + slot);
     win_submit(s);
     pdl_launch(engram_gate_tp2_apply_kernel, dim3(T), 1024, 0, s, h, my_v, hc, dim, eg, mi, seq,
-               cnt + eg.slots + slot);
+               cnt + eg.slots + slot, w15::get(w15::index_eg_tp2_vec4) != 0);
     win_submit(s);
 }
 
@@ -10704,7 +11091,7 @@ bool route_group_check(int, cudaStream_t, int, float, unsigned*, GroupLaunch, st
 // (Wave 6, TLLX_LIVE_fly_gpu=1) GPU-side FLy guard: 1 block of 1024 threads, exact max and rank count over V logits,
 // double exp((lt - mx) / t) < min_p — 100% bit-identical to fly_guard_host, returning 1 int (4 B) instead of 517 KB D2H.
 __global__ void __launch_bounds__(1024) fly_guard_kernel(const float* __restrict__ logits, int V, int tok,
-                                                         float temperature, int topk, float min_p, int* __restrict__ out) {
+                                                         float temperature, int topk, float min_p, int* __restrict__ out, bool fast) {
     pdl_wait();
     pdl_trigger();
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -10712,7 +11099,21 @@ __global__ void __launch_bounds__(1024) fly_guard_kernel(const float* __restrict
         if (tid == 0) *out = 0;
         return;
     }
-    const float lt = logits[tok];
+    float lt;
+#if defined(__CUDACC__) && !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    const auto* row = fast ? SparseHeadRow::view(logits, V) : nullptr;
+    if (row) {
+        __shared__ float guard;
+        if (!tid) guard = __uint_as_float(0xffffffffu);
+        __syncthreads();
+        if (tid < 130 && row->id[tid] == tok) guard = row->score[tid];
+        __syncthreads();
+        lt = guard;
+        logits = row->score;
+        V = 130;
+    } else
+#endif
+    lt = logits[tok];
     float mx = lt;
     int rank = 0;
     for (int i = tid; i < V; i += 1024) {
@@ -10753,7 +11154,8 @@ __global__ void __launch_bounds__(1024) fly_guard_kernel(const float* __restrict
 
 void fly_guard_gpu(const float* logits, int V, int tok, float temperature, int topk, float min_p, int* out,
                    cudaStream_t s) {
-    pdl_launch(fly_guard_kernel, 1, 1024, 0, s, logits, V, tok, temperature, topk, min_p, out);
+    pdl_launch(fly_guard_kernel, 1, 1024, 0, s, logits, V, tok, temperature, topk, min_p, out,
+               w15::get(w15::index_sampler_fast) != 0);
 }
 
 }  // namespace maya::ds4
