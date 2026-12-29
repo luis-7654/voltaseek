@@ -1,6 +1,14 @@
+static bool pipe_unsplit_window(int rows, const int* seq, int mode) {
+    if (!seq || mode < 2 || rows < 2 || rows > 16) return false;
+    const int runs = ds4_lane_pipe::runs(rows, seq);
+    return runs == 2 || (mode == 3 && runs == 3);
+}
+
+#ifndef DS4_PIPE_POLICY_ONLY
 // Wave 15/16, the split pipeline, the lane's answer on the GPU and the decode's all-reduce: members of Model::Impl (included in its body, ds4_model.cu).
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_pipe(w15::Id id, int value, std::string& why) {
+    if (id == w15::lane_l3_predec && value) return l3_start(why);
     if (id == w15::pipe_gpu0_pub && value != 0) {
         const GroupLaunch group = [](const RoutePair& g, cudaStream_t s) {
             gf::MoeWin mw{};
@@ -86,4 +94,10 @@ bool w15_check_pipe(w15::Id id, int value, std::string& why) {
     return true;
 }
 // The switch has its new value (another file's setter, a cache to drop); no window running.
-void w15_applied_pipe(w15::Id id, int value) { (void) id, (void) value; }
+void w15_applied_pipe(w15::Id id, int) {
+    if (id == w15::pipe_pf_q6r_fix && attn_pf && !pf_sets.empty()) {
+        std::string err;
+        if (!pf_build(err)) std::fprintf(stderr, "ds4: prefetch refresh failed: %s\n", err.c_str());
+    }
+}
+#endif

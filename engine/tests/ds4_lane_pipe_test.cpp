@@ -767,9 +767,33 @@ static void solo_graph_reuse() {
 //   even when trimmed to T <= 10 (avoiding pipe_min_t=11's 3-user regression).
 // - UnsplitPeer forces unsplit multi windows onto the exact same tp_balance publisher & consumer
 //   rank as split windows (preserving FP32 reduction associativity across split vs unsplit).
+#define DS4_PIPE_POLICY_ONLY
+#include "w15/pipe.inc"
+#undef DS4_PIPE_POLICY_ONLY
+
+#define DS4_DRAFT_POLICY_ONLY
+#include "w15/draft.inc"
+#undef DS4_DRAFT_POLICY_ONLY
+
+static void asymmetric_draft_test() {
+    int keep[] = {5, 4, 1}, room[] = {11, 16, 16};
+    float product[] = {.65f, .98f, .99f};
+    REQUIRE(draft_winner(2, 5, 16, keep, room, product) == 0);   // exactly 16 rows
+    REQUIRE(draft_winner(3, 5, 16, keep, room, product) == -1);
+    keep[1] = 5;
+    REQUIRE(draft_winner(2, 5, 16, keep, room, product) == -1);
+    keep[0] = 2;
+    REQUIRE(draft_winner(3, 5, 16, keep, room, product) == 1);
+    room[1] = 10;
+    REQUIRE(draft_winner(3, 5, 16, keep, room, product) == -1);
+    room[1] = 11;
+    product[1] = .649f;
+    REQUIRE(draft_winner(3, 5, 16, keep, room, product) == -1);
+}
+
 static void unsplit_v2_policy_test() {
     auto cut_for_v2 = [](int rows, const int* seq, int mode) {
-        if (seq && mode >= 2 && lp::runs(rows, seq) == 2) return 0;
+        if (pipe_unsplit_window(rows, seq, mode)) return 0;
         const int c = lp::cut(rows, seq);
         if (c || !seq) return c;
         return lp::runs(rows, seq) > 2 ? lp::cut_multi(rows, seq) : 0;
@@ -783,6 +807,7 @@ static void unsplit_v2_policy_test() {
             REQUIRE(lp::runs(a + b, seq) == 2);
             REQUIRE(cut_for_v2(a + b, seq, 1) == a);
             REQUIRE(cut_for_v2(a + b, seq, 2) == 0);
+            REQUIRE(cut_for_v2(a + b, seq, 3) == 0);
         }
     // All 3-user shapes (including trimmed T = 3..10): mode 2 keeps EVERY one split!
     for (int a = 1; a <= 14; ++a)
@@ -794,9 +819,14 @@ static void unsplit_v2_policy_test() {
                 for (int t = 0; t < c; ++t) seq[a + b + t] = 3;
                 const int rows = a + b + c;
                 REQUIRE(lp::runs(rows, seq) == 3);
+                REQUIRE(cut_for_v2(rows, seq, 3) == 0);
                 const int split = cut_for_v2(rows, seq, 2);
                 REQUIRE(split == lp::cut_multi(rows, seq) && split > 0 && split < rows);
             }
+    const int four[17] = {0, 1, 2, 3};
+    REQUIRE(!pipe_unsplit_window(4, four, 3));
+    REQUIRE(!pipe_unsplit_window(17, four, 3));
+    REQUIRE(!pipe_unsplit_window(11, nullptr, 3));
     // Solo (seq == nullptr): unaffected by mode 2.
     for (int rows = 2; rows <= 16; ++rows) REQUIRE(cut_for_v2(rows, nullptr, 2) == lp::cut(rows, nullptr));
     // UnsplitPeer rank parity with split across all tp_balance modes.
@@ -817,6 +847,7 @@ int main() {
     slot_rates();
     balance_three();
     unsplit_v2_policy_test();
+    asymmetric_draft_test();
     for (int n : {0, 1, 2, 40, 64}) overlapped(n);
     for (int n : {0, 1, 2, 3, 40}) overlapped_front(n);
     half_share();
