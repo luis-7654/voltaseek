@@ -3330,6 +3330,7 @@ struct Model::Impl {
         const int64_t sz = (int64_t) fst.st_size;
         if (mt == live_tune_mtime && sz == live_tune_size) return;
         w15::Set w15_new;
+        w15_new.v[w15::trace_parity] = trace_parity_boot;
         FILE* f = std::fopen(path, "r");
         if (f == nullptr) return;
         live_tune_mtime = mt;
@@ -8943,6 +8944,7 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4 pool: %s - every layer runs here\n", e.c_str());
             }
         }
+        trace_parity_boot_init();   // (honor DS4_TRACE_PARITY / TLLX_LIVE_trace_parity before prewarm)
         late_check(true);   // (#1026: what the start took after the experts' plan, against the reserve)
         return true;
     }
@@ -13348,7 +13350,25 @@ struct Model::Impl {
                         }
                     if (mine > 0) mslots[mi] = mroom[mi] * mean / mine;
                 }
-            const double budget = *std::min_element(mslots.begin(), mslots.end());
+            double budget = *std::min_element(mslots.begin(), mslots.end());
+            // Opt-in deterministic trunk expert placement caps (DS4_VRAM_EXP_MB / DS4_VRAM_EXP_CAP):
+            // lets builds with different CUDA fatbin footprints place the exact same VRAM experts.
+            const double exp_mb_cap = [] {
+                const char* v = ds4_env("DS4_VRAM_EXP_MB");
+                return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
+            }();
+            const int exp_slot_cap = [] {
+                const char* v = ds4_env("DS4_VRAM_EXP_CAP");
+                return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+            }();
+            if (exp_mb_cap > 0.0) {
+                const double cap_b = exp_mb_cap * 1048576.0;
+                if (budget > cap_b) {
+                    std::fprintf(stderr, "ds4: DS4_VRAM_EXP_MB=%.0f: group %zu trunk expert budget capped %.2f -> %.2f GB\n",
+                                 exp_mb_cap, gi, budget / 1e9, cap_b / 1e9);
+                    budget = cap_b;
+                }
+            }
             double want = 0, seen = 0;
             for (const Layer& l : L)
                 if (l.grp == (int) gi && !l.mtp && l.n_cls == 1 && !away(l.il)) {
@@ -13379,8 +13399,8 @@ struct Model::Impl {
             // then the queue below with each slot priced at the static it adds (the split keeps recent_n + 1 of a
             // layer's slots for the cache); the floor over the budget, or no recent slots here: as at 1
             bool fitted = false;
-            if (recent_fit >= 2 && seen > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr && recent_n > 0 &&
-                o.expert_cache && (!file_experts || (pk.gguf && ln_land)) &&
+            if (recent_fit >= 2 && exp_slot_cap == 0 && seen > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr &&
+                recent_n > 0 && o.expert_cache && (!file_experts || (pk.gguf && ln_land)) &&
                 std::none_of(groups[gi].mem.begin(), groups[gi].mem.end(), x3_lends)) {
                 std::vector<place::QLayer> q;
                 for (const Layer& l : L)
@@ -13433,12 +13453,15 @@ struct Model::Impl {
                 const int pf_from = std::getenv("DS4_W4_PF_FROM") ? std::atoi(std::getenv("DS4_W4_PF_FROM")) : 0;
                 const int pf_to = std::getenv("DS4_W4_PF_TO") ? std::atoi(std::getenv("DS4_W4_PF_TO")) : 19;
                 const double budget1 = pf_f > 0 ? budget * (1.0 - pf_f) : budget;
+                int placed_slots = 0;
                 while (!pq.empty()) {
+                    if (exp_slot_cap > 0 && placed_slots >= exp_slot_cap) break;
                     const int il = pq.top().second;
                     pq.pop();
                     Layer& l = L[(size_t) il];
                     if (used + ucount(l) > budget1) continue;   // (this layer's experts no longer fit; smaller ones may)
                     used += ucount(l);
+                    ++placed_slots;
                     if (++l.n_vram < l.n_exp) pq.push({sh[(size_t) il][(size_t) l.n_vram] * layer_cost(l) / ucount(l), il});
                 }
                 if (pf_f > 0) {
@@ -13448,11 +13471,13 @@ struct Model::Impl {
                             l.il <= pf_to && l.n_vram < l.n_exp)
                             pq.push({sh[(size_t) l.il][(size_t) l.n_vram] * layer_cost(l) / ucount(l), l.il});
                     while (!pq.empty()) {
+                        if (exp_slot_cap > 0 && placed_slots >= exp_slot_cap) break;
                         const int il = pq.top().second;
                         pq.pop();
                         Layer& l = L[(size_t) il];
                         if (used + ucount(l) > budget) continue;
                         used += ucount(l);
+                        ++placed_slots;
                         if (++l.n_vram < l.n_exp) pq.push({sh[(size_t) il][(size_t) l.n_vram] * layer_cost(l) / ucount(l), il});
                     }
                     int n_in = 0, n_out = 0;
@@ -13463,13 +13488,22 @@ struct Model::Impl {
                                          "%.2f more to layers %d-%d: %d experts in VRAM there, %d on the other layers\n",
                                  pf_f, gi, budget / 1e9, used1 / 1e9, (used - used1) / 1e9, pf_from, pf_to, n_in, n_out);
                 }
+                if (exp_slot_cap > 0)
+                    std::fprintf(stderr, "ds4: DS4_VRAM_EXP_CAP=%d: group %zu trunk placed %d slots\n",
+                                 exp_slot_cap, gi, placed_slots);
             } else {   // as even as the room goes: each layer the same share of its experts
-                const double frac = want > 0 ? std::min(1.0, budget / want) : 0.0;
+                int total_exp = 0;
+                for (const Layer& l : L)
+                    if (l.grp == (int) gi && !l.mtp && l.n_cls == 1 && !away(l.il)) total_exp += l.n_exp;
+                double frac = want > 0 ? std::min(1.0, budget / want) : 0.0;
+                if (exp_slot_cap > 0 && total_exp > 0) frac = std::min(frac, (double) exp_slot_cap / (double) total_exp);
+                int placed_slots = 0;
                 for (Layer& l : L) {
                     if (l.grp != (int) gi || l.mtp || l.n_cls > 1) continue;
                     l.n_vram = away(l.il) ? 0 : std::min(l.n_exp, (int) std::floor(frac * l.n_exp));
                     // never more than fits: the floor of each layer's share can still round up the total
                     while (l.n_vram > 0 && (double) ucount(l) * l.n_vram > budget) --l.n_vram;
+                    placed_slots += l.n_vram;
                 }
                 double used = 0;
                 for (Layer& l : L)
@@ -13477,11 +13511,16 @@ struct Model::Impl {
                 // what the floors left: whole experts, layer by layer
                 for (Layer& l : L) {
                     if (l.grp != (int) gi || l.mtp || l.n_cls > 1 || away(l.il)) continue;
-                    while (l.n_vram < l.n_exp && used + (double) ucount(l) <= budget) {
+                    while (l.n_vram < l.n_exp && used + (double) ucount(l) <= budget &&
+                           (exp_slot_cap == 0 || placed_slots < exp_slot_cap)) {
                         ++l.n_vram;
+                        ++placed_slots;
                         used += (double) ucount(l);
                     }
                 }
+                if (exp_slot_cap > 0)
+                    std::fprintf(stderr, "ds4: DS4_VRAM_EXP_CAP=%d: group %zu trunk placed %d slots (uniform)\n",
+                                 exp_slot_cap, gi, placed_slots);
             }
             if (o.verbose) {
                 int nv = 0, ne = 0;
@@ -14028,6 +14067,21 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: DSpark block %d: %d of its %d experts' slots in VRAM, at most %d "
                                      "(DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane\n",
                              l.il - g.nl, l.n_slots, l.n_exp, vram_cap(l));
+        {
+            uint64_t p_hash = 14695981039346656037ull;
+            int p_trunk_vram = 0, p_trunk_slots = 0, p_draft_vram = 0;
+            auto mix = [&](uint64_t v) { p_hash = (p_hash ^ v) * 1099511628211ull; };
+            for (const Layer& l : L) {
+                if (l.mtp) p_draft_vram += l.n_vram;
+                else p_trunk_vram += l.n_vram, p_trunk_slots += l.n_slots;
+                mix((uint64_t) (uint32_t) l.il);
+                mix((uint64_t) (uint32_t) l.n_slots);
+                mix((uint64_t) (uint32_t) l.n_vram);
+                for (int sl : l.slot) mix((uint64_t) (uint32_t) sl);
+            }
+            std::fprintf(stderr, "ds4: placement fingerprint=%016llx trunk_vram=%d trunk_slots=%d draft_vram=%d\n",
+                         (unsigned long long) p_hash, p_trunk_vram, p_trunk_slots, p_draft_vram);
+        }
         return true;
     }
 
@@ -19674,6 +19728,7 @@ struct Model::Impl {
     }
     void rc_tick(bool start_fills = true) {
         if (recent_n <= 0 || lent) return;   // (the tail lent: the recent slots under the buffers are the run's)
+        if (w15::get(w15::trace_parity)) start_fills = false;
         const double t_tick = now_ms();
         struct Tm {
             Model::Impl* m;
@@ -20587,6 +20642,7 @@ struct Model::Impl {
     // burst's rounds within `ms` - so a user who comes back after another one's session finds the experts he uses on
     // the card from his first token, instead of the decode's slow swaps catching up over a minute or two
     int session_recall(const std::vector<float>& h, float w, double ms, int burst) {
+        if (w15::get(w15::trace_parity)) return 0;
         if (!o.expert_cache || cache_ths.empty() || h.size() != prof.size() || !(w > 0.0f)) return 0;
         int seeded = 0;
         for (Layer& l : L) {
@@ -23656,7 +23712,8 @@ struct Model::Impl {
             l.hr_hist.push_back(l.cpu_hits);   // (this window's CPU-lane experts: cache_queue takes them after this)
             while ((int) l.hr_hist.size() > hr_win) l.hr_hist.pop_front();
             if (!o.expert_cache || cache_ths.empty()) l.cpu_hits.clear();   // (no cache_queue to take them)
-            if (!free_mirrors || hr_busy.load() || queued >= kHrQueued || lend_held.load(std::memory_order_relaxed))
+            if (!free_mirrors || hr_busy.load() || queued >= kHrQueued || lend_held.load(std::memory_order_relaxed) ||
+                w15::get(w15::trace_parity))
                 continue;   // (none while a prompt's room is kept between its parts: its experts go back to VRAM)
             std::vector<int> n((size_t) l.n_exp, 0);
             for (const auto& h : l.hr_hist) {
@@ -33026,6 +33083,9 @@ struct Model::Impl {
                 return 0;
         }
         if (wp.nrow && multi_unsplit) return 0;   // (DS4_MULTI_UNSPLIT: a multi step as before the pipeline)
+        // (Wave 16, TLLX_LIVE_pipe_unsplit_v2=2): unsplit 2-user multi steps cleanly without
+        // catching trimmed 3+ user rounds (which pipe_min_t=11 regressed).
+        if (wp.nrow && w15::get(w15::pipe_unsplit_v2) >= 2 && ds4_lane_pipe::runs(T, wp.rseq) == 2) return 0;
         const int c = ds4_lane_pipe::cut(T, wp.nrow ? wp.rseq : nullptr);
         if (c || !wp.nrow || !multi_pipe) return c;
         // (DS4_MULTI_PIPE: three or more conversations, cut at the most even boundary between two of them)
@@ -35962,8 +36022,18 @@ struct Model::Impl {
         }
         // the ix_src layer's indexer chains one call the window's runs where they share the parts - every run's
         // rows the same side of the candidates' cap, and the tensor cores' kernel off (its one base); the rounds
-        // that do not their per-run chains, as before, as a non-ix_src layer's always do
-        bool sel_multi = l.ix_src && l.ratio > 0 && !l.mtp && d.h_ikrow != nullptr && index_rows_ok();
+        // that do not their per-run chains, as before, as a non-ix_src layer's always do.
+        // Only batch via index_score_rows when it runs the exact same indexer kernel as attn_core's index_score:
+        // when index_v7 > 0 (WMMA or DP4A), index_score_rows silently falls back to FP32 unless index_v7 >= 2
+        // and index_v7_wide != 0, which caused u=3 paired-half divergence vs u=1/u=2.
+        const bool idx_rows_exact =
+#if !defined(MAYA_USE_HIP)
+            !(index_v7 > 0 && g.ix_heads == 32 && g.ix_hd == 128) ||
+            (index_v7 >= 2 && w15::get(w15::index_v7_wide) != 0);
+#else
+            true;
+#endif
+        bool sel_multi = l.ix_src && l.ratio > 0 && !l.mtp && d.h_ikrow != nullptr && index_rows_ok() && idx_rows_exact;
         if (sel_multi) {
             bool r_any = false, r_all = true;
             for (int k = 0; k < mp.nrun; ++k) {
@@ -36581,10 +36651,16 @@ struct Model::Impl {
             // layer where the two members' n_vram bookkeeping can give different priors.
             const unsigned sq = half && half->row ? wp.seq_b[l.il] : wp.seq[l.il];
             const int slot = (int) (sq % kRing);
-            const bool lead = ds4_lane_pipe::consumes(tb, half != nullptr, mi, l.il, sq);   // (sq 0: host-free)
+            // (Wave 16 parity): when pipe_unsplit_v2 keeps a multi-user window unsplit, keep the
+            // split path's tp_balance publisher & consumer rank (UnsplitPeer) so AR2 adds cpu_part
+            // on the exact same rank (FP32 bit-identical to split, and stays on GPU 1's PCIe x16).
+            const int tb_lane = (tb && !half && wp.nrow > 0 && w15::get(w15::pipe_unsplit_v2) != 0)
+                                    ? (tb | ds4_lane_pipe::UnsplitPeer)
+                                    : tb;
+            const bool lead = ds4_lane_pipe::consumes(tb_lane, half != nullptr, mi, l.il, sq);   // (sq 0: host-free)
             const bool publish = ds4_lane_pipe::publishes(
-                tb, half != nullptr, mi, sq,
-                !tb || !(half || (tb & ds4_lane_pipe::UnsplitPeer)) || prior_for(L0) == prior_for(member(L0, 1)));
+                tb_lane, half != nullptr, mi, sq,
+                !tb_lane || !(half || (tb_lane & ds4_lane_pipe::UnsplitPeer)) || prior_for(L0) == prior_for(member(L0, 1)));
             // Eligibility lives on the lead, but the next gate and bias must belong to this GPU.
             auto next_gate = [&](int a) -> const Layer* {
                 const Layer* next = ahead_layer(L0, a);
@@ -36649,8 +36725,8 @@ struct Model::Impl {
                     err = "the fused router stage: a launch did not go in";
                     return false;
                 }
-            } else if (route_solo_fuse && route_fuse && rf_t && !l.mtp &&
-                       (publish || (w15::get(w15::pipe_gpu0_pub) != 0 && pub_fold == 2 &&
+            } else if (route_solo_fuse && route_fuse && rf_t && !l.mtp && !wp.draft_vram &&
+                       (publish || (w15::get(w15::pipe_gpu0_pub) != 0 && pub_fold == 2 && pub_fold_ok &&
                                     graphs::t_mode == graphs::Mode::kEager && T >= 2 && nm >= 2 && !rh_mir() &&
                                     d.pub_cnt != nullptr && d.grp_ptr != nullptr)) &&
                        eff_ahead == 0 && !self_answer &&

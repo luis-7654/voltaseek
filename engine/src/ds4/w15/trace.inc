@@ -182,9 +182,52 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
     why.clear();
     return true;
 }
+int trace_parity_boot = 0;
+void trace_parity_boot_init() {
+    int boot_val = 0;
+    if (const char* v = ds4_env("DS4_TRACE_PARITY"); v != nullptr && v[0] != '\0')
+        boot_val = std::max(0, std::min(2, std::atoi(v)));
+    trace_parity_boot = boot_val;
+    int eff = boot_val;
+    // Also honor TLLX_LIVE_trace_parity in DS4_LIVE_TUNE at boot (before prewarm / first
+    // request) without advancing live_tune_mtime so begin_request() still applies all knobs.
+    if (eff == 0) {
+        if (const char* path = ds4_env("DS4_LIVE_TUNE"); path != nullptr && path[0] != '\0') {
+            if (FILE* f = std::fopen(path, "r"); f != nullptr) {
+                char line[512];
+                w15::Set tmp;
+                while (std::fgets(line, sizeof(line), f) != nullptr) {
+                    char* p = line;
+                    while (*p == ' ' || *p == '\t') ++p;
+                    if (*p == '#' || *p == '\0' || *p == '\n' || *p == '\r') continue;
+                    char* eq = std::strchr(p, '=');
+                    if (eq == nullptr) continue;
+                    *eq = '\0';
+                    char* ke = eq;
+                    while (ke > p && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = '\0';
+                    char* val = eq + 1;
+                    while (*val == ' ' || *val == '\t') ++val;
+                    if (std::strcmp(p, w15::kDefs[w15::trace_parity].key) == 0)
+                        w15::parse(p, val, tmp);
+                }
+                std::fclose(f);
+                eff = tmp.v[w15::trace_parity];
+            }
+        }
+    }
+    if (eff > 0) {
+        w15::g_val[w15::trace_parity].store(eff, std::memory_order_relaxed);
+        std::fprintf(stderr, "ds4: trace_parity=%d active at boot (%s, before prewarm)\n",
+                     eff, boot_val > 0 ? "DS4_TRACE_PARITY" : "DS4_LIVE_TUNE");
+    }
+}
+
 void w15_applied_trace(w15::Id id, int value) {
     // At a request boundary, publish pending transfers once before comparing runs.
-    if (id == w15::trace_parity && value) cache_drain();
+    if (id == w15::trace_parity && value) {
+        cache_drain();
+        rc_drain();
+    }
     if (id == w15::trace_experts) trace_experts.step = 0;
     if (id == w15::trace_raw) trace_raw_left = value;
     if (id == w15::trace_place) {

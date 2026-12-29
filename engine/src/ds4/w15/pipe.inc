@@ -8,9 +8,80 @@ bool w15_check_pipe(w15::Id id, int value, std::string& why) {
             mw.grp_ptr = g.grp_ptr, mw.grp_start = g.grp_start, mw.grp_ent = g.grp_ent, mw.n_groups = g.n_groups;
             gf::moe_win_group(mw, s, true);
         };
-        for (Dev& d : devs)
-            if (d.pub_cnt != nullptr && !route_group_check(d.id, d.st, g.dim, g.route_scale, d.pub_cnt, group, why, true))
+        int checked = 0;
+        for (Dev& d : devs) {
+            if (d.pub_cnt == nullptr || d.grp_ptr == nullptr) continue;
+            if (!route_group_check(d.id, d.st, g.dim, g.route_scale, d.pub_cnt, group, why, true)) return false;
+            ++checked;
+        }
+        if (checked == 0) {
+            why = "no device with pub_cnt and grp_ptr";
+            return false;
+        }
+    }
+    if (id == w15::pipe_unsplit_v2 && value != 0) {
+        if (devs.size() != 2 || groups.size() != 1) {
+            why = "requires one TP2 group";
+            return false;
+        }
+        if (!multi_attn || !multi_kv) {
+            why = "requires multi_attn and multi_kv";
+            return false;
+        }
+        for (const Dev& d : devs) {
+            if (d.mext == nullptr) {
+                why = "multi attention buffer not allocated";
                 return false;
+            }
+            if (sparse_v2 && d.attn_scr.v2 == nullptr) {
+                why = "sparse_v2 scratch not allocated";
+                return false;
+            }
+        }
+        // Verify UnsplitPeer keeps split publisher and consumer ranks identical for every tp_balance mode.
+        for (int m = 0; m <= 31; ++m) {
+            const int u = m | ds4_lane_pipe::UnsplitPeer;
+            for (int mi = 0; mi < 2; ++mi) {
+                if (ds4_lane_pipe::publishes(u, false, mi, 1u, true) != ds4_lane_pipe::publishes(m, true, mi, 1u, true) ||
+                    ds4_lane_pipe::consumes(u, false, mi, 0, 1u) != ds4_lane_pipe::consumes(m, true, mi, 0, 1u) ||
+                    ds4_lane_pipe::consumes(u, false, mi, 1, 1u) != ds4_lane_pipe::consumes(m, true, mi, 1, 1u)) {
+                    why = "UnsplitPeer rank symmetry check failed";
+                    return false;
+                }
+            }
+        }
+    }
+    if (id == w15::pipe_idma_hw && value != 0) {
+        if (devs.empty()) {
+            why = "no device";
+            return false;
+        }
+        void* raw = nullptr;
+        if (cudaHostAlloc(&raw, 2 * sizeof(unsigned), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            raw == nullptr) {
+            why = "host-mapped flag alloc failed";
+            return false;
+        }
+        unsigned* flag = (unsigned*) raw;
+        flag[0] = 1u;
+        flag[1] = 0u;
+        bool ok = true;
+        for (Dev& d : devs) {
+            check::OnDevice on(d.id);
+            if (!on.ok || d.st == nullptr) {
+                why = "device switch or stream unavailable";
+                ok = false;
+                break;
+            }
+            gg::wait_late(flag, 1u, flag + 1, d.st, true);
+            if (cudaStreamSynchronize(d.st) != cudaSuccess || flag[1] != 0u) {
+                why = "wait_late hw smoke test failed on CUDA" + std::to_string(d.id);
+                ok = false;
+                break;
+            }
+        }
+        cudaFreeHost(raw);
+        if (!ok) return false;
     }
     return true;
 }

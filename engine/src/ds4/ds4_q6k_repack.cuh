@@ -831,15 +831,19 @@ static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, 
     return q6r_mv_at<2>(of[0], n[0], max_n, max_c, s, planes) && q6r_mv_at<16>(of[1], n[1], max_n, max_c, s, planes);
 }
 
-// (TLLX_LIVE_q6r_v5=1|2) q6r_pair_kernel against q6r_kernel on GPU `dev` (s: its idle stream): random matrices of the
-// model's shapes, NC=2 (staged & not) and NC=3,4,6 (staged), bit for bit.  No window may run meanwhile
+// (TLLX_LIVE_q6r_v5=1|2, TLLX_LIVE_dense_q6r_cap=1) q6r_pair_kernel and unstaged q6r_kernel against staged
+// q6r_kernel on GPU `dev` (s: its idle stream): random matrices of the model's shapes, NC=2 (staged & not),
+// NC=3,4,6 (staged), and NC=9..12 (STAGE=true vs STAGE=false cap), bit for bit.  No window may run meanwhile
 [[maybe_unused]] static bool q6r_v5_twins(int dev, cudaStream_t s, std::string& err) {
     const check::OnDevice on(dev);
     struct Shape { int k, jobs, rows; };
     const Shape shapes[] = {{5120, 2, 40}, {4096, 4, 17}, {6144, 1, 16}};
     const int ncs[] = {2, 3, 4, 6};
     const int was_v5 = q6r::v5.load(), was_stage = q6r::stage_all.live.load();
+    const int was_wide = q6r::wide_stage.load(), was_cap = q6r::cap_stage.load();
     if (!on.ok) err = "no device";
+    q6r::wide_stage.store(0);
+    q6r::cap_stage.store(0);
     for (int nc : ncs) {
         for (const Shape& c : shapes) {
             if (!err.empty()) break;
@@ -875,7 +879,51 @@ static bool q6r_mv(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, 
             if (!err.empty()) err = "K " + std::to_string(c.k) + " NC " + std::to_string(nc) + ": " + err;
         }
     }
+    // (TLLX_LIVE_dense_q6r_cap=1) Q6PS_ (STAGE=true, cap_stage=0) vs Q6P_ (STAGE=false, cap_stage=1)
+    // for NC=9..12 at K=5120 and K=4096, bit for bit.
+    int optin = 0;
+    if (err.empty() && cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess)
+        optin = 48 * 1024;
+    const Shape cap_shapes[] = {{5120, 2, 40}, {4096, 4, 17}};
+    const int cap_ncs[] = {9, 10, 11, 12};
+    for (int nc : cap_ncs) {
+        if (!err.empty()) break;
+        if ((size_t) q6r::stage_entries(nc) * 36 > (size_t) optin) continue;
+        for (const Shape& c : cap_shapes) {
+            if (!err.empty()) break;
+            check::Twins t(s);
+            const size_t one = (size_t) c.rows * q6r::row_bytes(c.k), ny = (size_t) c.jobs * nc * c.rows;
+            std::vector<uint8_t> m(c.jobs * one);
+            for (size_t i = 0; i < m.size(); ++i) m[i] = (uint8_t) t.bits();
+            for (size_t i = 209; i < m.size(); i += q6r::kBlockBytes) m[i] = (uint8_t) ((m[i] & 0x83) | 0x1c);
+            if (!q6r::repack_matrix(m.data(), c.jobs * c.rows, c.k)) err = "the layout refused";
+            size_t at = 0;
+            const int w = t.add<uint8_t>(m.size(), false, [&] { return m[at++]; });
+            const int xq = t.add<uint8_t>((size_t) c.jobs * nc * c.k, false, [&] { return (uint8_t) t.bits(); });
+            const int xd = t.floats((size_t) c.jobs * nc * c.k / 32, 0.01f), bias = t.floats((size_t) c.rows, 1.0f);
+            const int y = t.floats(ny, 0.0f, true);
+            for (int k = 0; k < 2 && t.ok(); ++k) {
+                Jobs J{};
+                for (int j = 0; j < c.jobs; ++j) {
+                    MvJob& b = J.j[j];
+                    b.w = t.at<uint8_t>(w, k) + j * one, b.ld = q6r::row_bytes(c.k), b.type = kQ6_KR;
+                    b.k = c.k, b.n = c.rows, b.ncol = nc;
+                    b.xq = t.at<int8_t>(xq, k) + (size_t) j * nc * c.k, b.xd = t.at<float>(xd, k) + (size_t) j * nc * c.k / 32;
+                    b.y = t.at<float>(y, k) + (size_t) j * nc * c.rows, b.ycs = (size_t) c.rows;
+                    if (j & 1) b.bias = t.at<float>(bias, k), b.alpha = 0.70710677f;
+                }
+                q6r::v5.store(0);
+                q6r::stage_all.live.store(1);
+                q6r::wide_stage.store(1);
+                q6r::cap_stage.store(k);
+                if (!q6r_mv(J, c.jobs, c.rows, nc, s, true)) err = "a launch was refused";
+            }
+            if (err.empty() && !t.same()) err = t.ok() ? "other bits" : "no memory, or a call failed";
+            if (!err.empty()) err = "cap K " + std::to_string(c.k) + " NC " + std::to_string(nc) + ": " + err;
+        }
+    }
     q6r::v5.store(was_v5), q6r::stage_all.live.store(was_stage);
+    q6r::wide_stage.store(was_wide), q6r::cap_stage.store(was_cap);
     if (!err.empty()) err = "CUDA" + std::to_string(dev) + ", " + err;
     return err.empty();
 }
