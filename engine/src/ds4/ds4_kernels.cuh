@@ -274,10 +274,10 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 /// (Wave 4 / Wave 6, TLLX_LIVE_index_v7=0|1|2): 0=tile128 FP32, 1=Volta FP16 WMMA, 2=Volta INT8 __dp4a (62.8 TOPS).
 /// 3: mode 2's bits, the keys decoded in registers.
 void index_v7_set(int mode);
-/// (Wave 16A, TLLX_LIVE_index_v7_wide=1) enable dp4a_v7 for multi-user index_score_rows and prefill T>kWin slabs
+/// With index_v7 >= 2, tile multi-user and T>kWin prefill scores. 1: W14 FP32, 2: dp4a_v7. Solo decode unchanged.
 void index_v7_wide_set(int mode);
-/// TLLX_LIVE_index_v7_wide GPU self-test: dp4a_v7_rows bit-identical to dp4a_v7 and T>kWin prefill within FP32 tol
-bool index_v7_wide_check(int dev, cudaStream_t s, std::string& err);
+/// Compare every score bit against a separate untiled launch for each query.
+bool index_v7_wide_check(int dev, cudaStream_t s, std::string& err, int mode = 1);
 /// index_score's FP32 kernel for kKvFp4p keys (hd 128) whatever is switched on: what the checks measure a mode against
 void index_score_ref(const float* q, const float* w, const void* k, int heads, int T, int n, const int* cand, int cand_stride,
                      int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s);

@@ -418,6 +418,32 @@ void test_ar2() {
     std::printf("ar2: %d windows\n", runs);
 }
 
+// A legal FP4p example where the DP4A group sums actually reverse a
+// ranking. The middle 32 products are each half an ULP of the first one.
+// Grouping them before adding preserves them; scalar accumulation loses all.
+void test_index_wide() {
+    std::string err;
+    for (int mode : {1, 2}) {
+        const bool ok = index_v7_wide_check(0, nullptr, err, mode);
+        expect(ok, "index_v7_wide_check: " + err);
+    }
+    constexpr size_t kb = kv_row_bytes(kKvFp4p, 128);
+    Buf<float> q(32 * 128), w(64), ref(2), dp(2);
+    Buf<uint8_t> keys(2 * kb);
+    std::fill_n(q.p(), 128, 1.0f);
+    w[0] = 1.0f;
+    keys[0] = 2, keys[32] = 10;  // +1 and -1
+    std::fill_n(keys.p() + 16, 16, (uint8_t) 0x22);
+    keys[64] = keys[66] = 139, keys[65] = 115;
+    keys[kb] = 2, keys[kb + 64] = 119;
+    Rows lim{};
+    lim.n[0] = 2;
+    index_score_ref(q.p(), w.p(), keys.p(), 32, 1, 2, nullptr, 0, 1, lim, ref.p(), 2, nullptr);
+    index_score_wide(2, q.p(), w.p(), keys.p(), KeyRows{}, 1, 2, nullptr, 0, 1, lim, dp.p(), 2, nullptr);
+    expect(ref[0] == 0.0f && ref[1] == 0x1p-8f && dp[0] == 0x1p-7f && dp[1] == ref[1],
+           "FP32 and DP4A must retain their distinct reduction orders");
+}
+
 // TLLX_LIVE_index_v7=3's decode, the formula the device runs (its PRMT as PTX defines it): every codeword against E2M1
 void test_index() {
     constexpr float mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
@@ -693,7 +719,7 @@ int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const auto want = [&](const char* n) { return only.empty() || only == n; };
     if (want("fp8")) test_fp8();
-    if (want("index")) test_index();
+    if (want("index")) test_index(), test_index_wide();
     for (unsigned seed : {1u, 2u}) {   // (two interleavings of a block's threads)
         cuda_cpu::seed() = seed;
         if (want("finish")) test_finish();

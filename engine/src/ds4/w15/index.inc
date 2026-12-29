@@ -3,7 +3,7 @@
 bool w15_check_index(w15::Id id, int value, std::string& why) {
     if (id == w15::index_v7_wide && value != 0) {
         for (Dev& d : devs)
-            if (!index_v7_wide_check(d.id, d.st, why)) return false;
+            if (!index_v7_wide_check(d.id, d.st, why, value)) return false;
     }
     return true;
 }
