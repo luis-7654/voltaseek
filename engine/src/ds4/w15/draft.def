@@ -6,3 +6,4 @@ W15(draft_seed, "TLLX_LIVE_draft_seed", 0, 1, "project the full verification win
 W15(draft_marks, "TLLX_LIVE_draft_marks", 0, 63, "diagnostic: GPU intervals for every Nth non-lazy DSpark pass, including the preceding seed")
 W15(draft_asym_chain, "TLLX_LIVE_draft_asym_chain", 0, 1, "Asymmetric 1-slot Block-2 DSpark chaining in draft_multi_ when kWin has room (KL=0)")
 W15(draft_chain_full, "TLLX_LIVE_draft_chain_full", 0, 1, "Allow confidence-gated DS4_DSPARK_CHAIN=2 in full/prod mode (T<=16, KL=0)")
+W15(draft_preconf_stop, "TLLX_LIVE_draft_preconf_stop", 0, 1, "Causal pre-head conf[0] gate and GPU per-step early-stop in draft_multi_ (bit-exact)")
