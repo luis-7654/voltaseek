@@ -2,7 +2,8 @@
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_gpuexp(w15::Id id, int value, std::string& why) {
     if (id != w15::gpuexp_q8xor && id != w15::gpuexp_q8k && id != w15::gpuexp_ticket
-        && id != w15::gpuexp_iq1cta && id != w15::gpuexp_ne4 && id != w15::gpuexp_hist) return true;
+        && id != w15::gpuexp_iq1cta && id != w15::gpuexp_ne4 && id != w15::gpuexp_hist
+        && id != w15::gpuexp_decode_tc && id != w15::gpuexp_iq1_lut4) return true;
     if (devs.empty()) return why = "no GPU", false;
     for (Dev& d : devs)
         if (!(id == w15::gpuexp_q8xor ? gg::q8r_xor_check(d.id, d.st, why)
