@@ -4,7 +4,15 @@ static double lane_elapsed_us(std::chrono::steady_clock::time_point a, std::chro
 }
 // Before a value's first use, no window running: false (and why) keeps the switch off.
 bool w15_check_lane(w15::Id id, int value, std::string& why) {
-    (void) value;
+    if (value && id == w15::lane_q3x && !gg::lane_q3x_check()) {
+        why = "q3x rows differ from ggml or AVX2/FMA unavailable";
+        return false;
+    }
+    if (value && id == w15::lane_swiglu_avx2 && !gg::lane_swiglu_check()) {
+        why = "AVX2/FMA unavailable or SwiGLU outside tolerance";
+        return false;
+    }
+    if (value && id == w15::lane_l3_predec && !gg::l3_predec_init(NH, size_t(30) << 20, why)) return false;
     if (id == w15::lane_cost && !lane_cost_check()) {
         why = "IQ cost bands changed rows or completion counts";
         return false;
@@ -68,6 +76,12 @@ bool w15_check_lane(w15::Id id, int value, std::string& why) {
 }
 // The switch has its new value (another file's setter, a cache to drop); no window running.
 void w15_applied_lane(w15::Id id, int value) {
+    // The epilogue reads lane_swiglu_avx2 directly. Invalidate borrowed recodes
+    // on mode changes, including re-enabling a previously checked value.
+    if (id == w15::lane_l3_predec || (id == w15::lane_q3x && w15::get(w15::lane_l3_predec))) {
+        if (id == w15::lane_l3_predec && !value) gg::l3_predec_report();
+        gg::l3_predec_reset_gen(0, -1);
+    }
     if (id == w15::lane_cold) gg::lane_poll_mode(value != 0);
     if (id == w15::lane_steal_fix) Pool::lane_steal_fix().store(value != 0 ? 1 : 0, std::memory_order_relaxed);
 }

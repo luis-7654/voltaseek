@@ -188,10 +188,7 @@ public:
     }
     void help() {
         if (n_ > 0) {
-            work(gen_.load(std::memory_order_acquire));
-            // Only the caller helps across NUMA nodes in fetch mode. Workers
-            // (including late arrivals) never race for a sibling's last bands.
-            if (fetch_ && lane_steal_fix().load(std::memory_order_relaxed)) steal();
+            work(gen_.load(std::memory_order_acquire), 0, true);
         } else steal();   // (a caller whose own batch is empty helps the siblings, w10lane lane_steal)
     }
     void wait() {
@@ -243,11 +240,11 @@ private:
         for (int w : s.wakes[i])
             if (s.word[(size_t) w].asleep.load(std::memory_order_seq_cst)) s.ring((size_t) w);
     }
-    void work_fetch(uint64_t g, uint32_t n) {
+    int work_fetch(uint64_t g, uint32_t n) {
         // A late worker still needs the generation-checked CAS. On failure retry with the value CAS returned.
         uint64_t t = ticket_.load(std::memory_order_acquire);
         do {
-            if ((t >> 32) != g || (uint32_t) t >= n) return;
+            if ((t >> 32) != g || (uint32_t) t >= n) return 0;
         } while (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel));
 
         // Until we publish the first job's completion the caller cannot finish this batch. One excess ticket
@@ -259,14 +256,18 @@ private:
             ++local_done;
             i = (uint32_t) ticket_.fetch_add(1, std::memory_order_relaxed);
         } while (i < n);
-        done_.fetch_add(local_done, std::memory_order_acq_rel);
+        return local_done;
     }
     // hold > 0 (smt_sched, a worker that shares its core): the batch's last `hold` tickets are left to the others
-    void work(uint64_t g, int hold = 0) {
+    void work(uint64_t g, int hold = 0, bool caller = false) {
         int local_done = 0;
         const int n = total_.load(std::memory_order_acquire);
         if (fetch_ && hold == 0) {
-            work_fetch(g, (uint32_t) n);
+            local_done = work_fetch(g, (uint32_t) n);
+            // Keep a ticket outstanding while touching siblings. A late worker with
+            // no ticket cannot extend the batch lifetime, but help() owns the batch.
+            if ((local_done || caller) && lane_steal_fix().load(std::memory_order_relaxed)) steal();
+            if (local_done) done_.fetch_add(local_done, std::memory_order_acq_rel);
             return;
         }
         const int nthr = (int) th_.size() + 1;
@@ -307,7 +308,7 @@ private:
                 const uint32_t i0 = (uint32_t) t;
                 if (i0 == 0x7fffffffu) break;   // (a start() under way)
                 const int n = p.total_.load(std::memory_order_acquire);
-                if ((int) i0 >= n || n - (int) i0 < k) break;
+                if (i0 >= (uint32_t) n || n - (int) i0 < k) break;
                 if (!p.ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
                 (*p.fn_)((int) i0);
                 ++took;

@@ -24,6 +24,15 @@ void mx_cpu_rows(const uint8_t* w, size_t rb, int k, int r0, int r1, const float
 using LaneOptions = maya::kernels::cpu::iq_few::Options;
 bool lane_rows_check(LaneOptions opt);
 bool lane_warm_rows();
+bool lane_q3x_check();
+bool lane_swiglu_check();
+// Return false for the scalar epilogue when disabled or unsupported.
+bool lane_swiglu_avx2(const float* gate, const float* up, float* dst, int n, float limit);
+// Initialize between windows. Lookup results borrow part-local rows until reset.
+// Drain consumers before reset. In-flight producers cancel on the epoch change.
+bool l3_predec_init(int num_sockets, size_t bytes_per_socket, std::string& err);
+void l3_predec_reset_gen(uint64_t gen, int layer);
+void l3_predec_report();
 void lane_poll_mode(bool service);
 void lane_poll();
 void lane_pack_qs(void* row, int nb, int first, int count);

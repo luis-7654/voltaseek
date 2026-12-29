@@ -3,7 +3,10 @@
 // down, Maya-M's gate / up / down), the IQ2s and IQ4_XS rows of our own, the same numbers bit for bit, faster.  On a
 // CPU with AVX but not AVX2 (Sandy / Ivy Bridge) the IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S rows in 128-bit integer form,
 // from the call's token count where they time faster than ggml-cpu's dot (iq_rows_avx1).
-#include "ds4_gguf_cpu.hpp"
+#include "ds4_wave17_hooks.hpp"
+#include "ds4_w15.hpp"
+#include <memory>
+#include <new>
 #include "ds4_cpu_prepare_rows.hpp"
 
 #if defined(MAYA_NATIVE_EXPERTS)
@@ -2690,6 +2693,133 @@ bool own_check(int type) {
 }
 
 #if defined(IQ_X86)
+// q3x stores four consecutive 32-weight chunks in the same 32 bytes,
+// two bits per chunk. Signs stay in natural weight order. XS/S scales
+// keep their packed nibbles, XXS duplicates its one scale across both halves.
+constexpr size_t q3x_bytes = 106;
+
+template <size_t N>
+std::array<uint64_t, N> q3x_table(const uint64_t (&grid)[N]) {
+    std::array<uint64_t, N> table{};
+    for (size_t i = 0; i < N; ++i) table[i] = q4x16_codes(grid[i]);
+    return table;
+}
+
+template <int Type>
+void q3x_convert_row(const uint8_t* src, int n, uint8_t* dst) {
+    static const auto codes = [] {
+        if constexpr (Type == GGML_TYPE_IQ2_XXS) return q3x_table(iq2xxs_grid);
+        else if constexpr (Type == GGML_TYPE_IQ2_XS) return q3x_table(iq2xs_grid);
+        else return q3x_table(iq2s_grid);
+    }();
+    constexpr bool xxs = Type == GGML_TYPE_IQ2_XXS, xs = Type == GGML_TYPE_IQ2_XS;
+    constexpr size_t bb = xxs ? sizeof(block_iq2_xxs) : xs ? sizeof(block_iq2_xs) : sizeof(block_iq2_s);
+    for (int i = 0; i < n / QK_K; ++i, src += bb, dst += q3x_bytes) {
+        std::memcpy(dst + 104, src, 2);
+        for (int h = 0; h < 2; ++h) {
+            uint64_t mag[4]{};
+            for (int j = 0; j < 4; ++j) {
+                const int c = 4 * h + j;
+                const uint8_t* q = src + 2 + (xxs || xs ? 8 : 4) * c;
+                const unsigned hi = xxs ? u32(q + 4) : src[66 + c];
+                dst[96 + c] = xxs ? (hi >> 28) * 17 : xs ? hi : src[74 + c];
+                for (int k = 0; k < 4; ++k) {
+                    unsigned idx, sign;
+                    if constexpr (xxs) {
+                        idx = q[k];
+                        sign = ksigns_iq2xs[(hi >> (7 * k)) & 127];
+                    } else if constexpr (xs) {
+                        const unsigned v = q[2 * k] | (q[2 * k + 1] << 8);
+                        idx = v & 511;
+                        sign = ksigns_iq2xs[v >> 9];
+                    } else {
+                        idx = q[k] | ((hi << (8 - 2 * k)) & 768);
+                        sign = q[32 + k];
+                    }
+                    mag[k] |= codes[idx] << (2 * j);
+                    dst[64 + c * 4 + k] = (uint8_t) sign;
+                }
+            }
+            std::memcpy(dst + 32 * h, mag, sizeof mag);
+        }
+    }
+}
+
+template <int NT>
+IQ_AVX2 void q3x_dot(const uint8_t* w, int nb, const void* const* act, float* const* out, int r0, int r1) {
+    const __m256i lut = _mm256_set1_epi32(0x002b1908);
+    const __m256i mask = _mm256_set1_epi8(3);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* b = w + (size_t) r * nb * q3x_bytes;
+        __m256 acc[NT]{};
+        for (int i = 0; i < nb; ++i, b += q3x_bytes) {
+            __m256i sum[NT]{};
+            for (int h = 0; h < 2; ++h) {
+                __m256i mag = _mm256_loadu_si256((const __m256i*) (b + 32 * h));
+                for (int j = 0; j < 4; ++j) {
+                    const int c = h * 4 + j;
+                    const __m256i m = _mm256_shuffle_epi8(lut, _mm256_and_si256(mag, mask));
+                    mag = _mm256_srli_epi16(mag, 2);
+                    const __m256i v = _mm256_sign_epi8(m, sgn32(u32(b + 64 + 4 * c)));
+                    const int s = b[96 + c];
+                    const __m256i scale = _mm256_set_m128i(_mm_set1_epi16(2 * (s >> 4) + 1),
+                                                            _mm_set1_epi16(2 * (s & 15) + 1));
+                    for (int t = 0; t < NT; ++t) {
+                        const auto* y = (const block_q8_K*) act[t];
+                        const __m256i q = _mm256_loadu_si256((const __m256i*) (y[i].qs + 32 * c));
+                        // abs(-128) is 128 as an unsigned byte. The signed operand is <= 43.
+                        const __m256i d = _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(v, q));
+                        sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(d, scale));
+                        IQ_CHAIN(NT > 1, sum[t]);
+                    }
+                }
+            }
+            const float dx = h2f(b[104] | (b[105] << 8));
+            for (int t = 0; t < NT; ++t) {
+                const float d = dx * ((const block_q8_K*) act[t])[i].d;
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sum[t]), acc[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.125f * hsum_ggml(acc[t]);
+    }
+}
+
+void q3x_scalar(const uint8_t* w, int nb, const void* act, float* out, int r0, int r1) {
+    const auto* y = (const block_q8_K*) act;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* b = w + (size_t) r * nb * q3x_bytes;
+        float a[8]{};
+        for (int i = 0; i < nb; ++i, b += q3x_bytes) {
+            int sum[8]{};
+            for (int k = 0; k < 256; ++k) {
+                const int c = k / 32;
+                const int code = (b[c / 4 * 32 + k % 32] >> (2 * (c % 4))) & 3;
+                const int mag = code == 0 ? 8 : code == 1 ? 25 : 43;
+                const int scale = 2 * ((b[96 + c] >> ((k & 16) ? 4 : 0)) & 15) + 1;
+                sum[k % 32 / 4] += y[i].qs[k] * scale * ((b[64 + k / 8] >> (k % 8)) & 1 ? -mag : mag);
+            }
+            const float d = h2f(b[104] | (b[105] << 8)) * y[i].d;
+            for (int l = 0; l < 8; ++l) a[l] = std::fma(d, (float) sum[l], a[l]);
+        }
+        for (int n = 4; n; n /= 2)
+            for (int l = 0; l < n; ++l) a[l] += a[l + n];
+        out[r - r0] = 0.125f * a[0];
+    }
+}
+
+void q3x_rows(const uint8_t* w, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    const int nb = n / QK_K;
+    if (!isa().avx2) {
+        for (int t = 0; t < nt; ++t) q3x_scalar(w, nb, act[t], out[t], r0, r1);
+        return;
+    }
+    // Broadwell has 16 YMM registers. Limit each pass to four live pairs of sums.
+    for (; nt >= 4; nt -= 4, act += 4, out += 4) q3x_dot<4>(w, nb, act, out, r0, r1);
+    if (nt == 3) q3x_dot<3>(w, nb, act, out, r0, r1);
+    if (nt == 2) q3x_dot<2>(w, nb, act, out, r0, r1);
+    if (nt == 1) q3x_dot<1>(w, nb, act, out, r0, r1);
+}
+
 // the 4-bit rows against ggml-cpu's IQ2_XXS dot, bit for bit: random blocks (a small normal F16 scale), Q8_K
 // activations from ggml's quantizer, up to 16 tokens, 13 rows of 8 blocks - re-coded, then dotted
 bool q4x_check() {
@@ -2733,12 +2863,12 @@ bool q4x_check() {
 // the q4x16 rows against ggml-cpu's IQ2_XS / IQ2_S dot (`type`), bit for bit: random blocks (every grid index, sign
 // and 4-bit scale field drawn; a small normal F16 scale) plus rows of all-extreme fields, Q8_K activations from ggml's
 // quantizer (uniform, and spiky ones: mostly zeros with a few +-127 a block), up to 16 tokens, 13 rows of 8 blocks
-bool q4x16_check(int type) {
+bool q4x16_check(int type, bool q3x = false) {
     ggml_cpu_init();
     const ggml_type t = (ggml_type) type;
     const int n = 2048, rows = 13;
     const size_t rb = ggml_row_size(t, n), bb = ggml_type_size(t), ab = ggml_row_size(GGML_TYPE_Q8_K, n);
-    const size_t qb = q4x16_row_bytes(n);
+    const size_t qb = q3x ? iq_cpu_q3x_row_bytes(type, n) : q4x16_row_bytes(n);
     uint64_t st = 0xD1B54A32D192ED03ull ^ (uint64_t) type;
     auto next = [&st] {
         st ^= st << 13;
@@ -2751,7 +2881,10 @@ bool q4x16_check(int type) {
     std::memset(w.data(), 0xFF, rb);       // (row 0: every field at its maximum - 15 scales, all signs negative)
     std::memset(w.data() + rb, 0x00, rb);  // (row 1: every field 0)
     for (size_t o = 0; o < w.size(); o += bb) put_scale(t, &w[o], ggml_fp32_to_fp16(0.002f + 0.001f * (float) (next() % 16)));
-    for (int r = 0; r < rows; ++r) q4x16_convert_row(type, w.data() + (size_t) r * rb, n, q.data() + (size_t) r * qb);
+    if (q3x) iq_cpu_q3x_convert(type, w.data(), rb, rows, n, q.data());
+    else
+        for (int r = 0; r < rows; ++r)
+            q4x16_convert_row(type, w.data() + (size_t) r * rb, n, q.data() + (size_t) r * qb);
     const auto* q8 = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
     const auto dot = ggml_get_type_traits_cpu(t)->vec_dot;
     for (int spiky = 0; spiky < 2; ++spiky)
@@ -2769,7 +2902,8 @@ bool q4x16_check(int type) {
                 ap[(size_t) k] = a.data() + ab * (size_t) k;
                 op[(size_t) k] = got.data() + (size_t) k * rows;
             }
-            q4x16_rows_n(q.data(), qb, n, ap.data(), nt, op.data(), 0, rows);
+            if (q3x) q3x_rows(q.data(), n, ap.data(), nt, op.data(), 0, rows);
+            else q4x16_rows_n(q.data(), qb, n, ap.data(), nt, op.data(), 0, rows);
             for (int k = 0; k < nt; ++k)
                 for (int r = 0; r < rows; ++r)
                     dot(n, &ref[(size_t) k * rows + r], 0, w.data() + (size_t) r * rb, 0, ap[(size_t) k], 0, 1);
@@ -3854,6 +3988,27 @@ bool lane_rows_check(LaneOptions opt) {
 #endif
 }
 
+static void lane_swiglu(const float* gate, const float* up, float* dst, int n, float limit) {
+#if defined(IQ_X86)
+    if (w15::get(w15::lane_swiglu_avx2) && lane_swiglu_avx2(gate, up, dst, n, limit)) return;
+#endif
+    for (int r = 0; r < n; ++r) {
+        float g = gate[r], u = up[r];
+#ifdef MAYA_LING_SWIGLU
+        if (limit < 0.f) {
+            const float L = -limit;
+            dst[r] = std::fmin(g / (1.f + std::exp(-g)), L) * std::fmin(std::fmax(u, -L), L);
+            continue;
+        }
+#endif
+        if (limit > 0.f) {
+            g = std::fmin(g, limit);
+            u = std::fmin(std::fmax(u, -limit), limit);
+        }
+        dst[r] = (g / (1.f + std::exp(-g))) * u;
+    }
+}
+
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit) {
 #if defined(IQ_X86)
@@ -3867,14 +4022,7 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
             kc::iq_few::rows(f.tg, gate, f.gu_row, f.n_embd, act + t0, c, go, r0, r1, g_iq1_fma, f.lane);
             kc::iq_few::rows(f.tg, up, f.gu_row, f.n_embd, act + t0, c, uo, r0, r1, g_iq1_fma, f.lane);
             for (int t = 0; t < c; ++t)
-                for (int r = 0; r < nr; ++r) {
-                    float g = go[t][r], u = uo[t][r];
-                    if (limit > 0.0f) {
-                        g = std::fmin(g, limit);
-                        u = std::fmin(std::fmax(u, -limit), limit);
-                    }
-                    ff[t0 + t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
-                }
+                lane_swiglu(go[t], uo[t], ff[t0 + t] + r0, nr, limit);
         });
         return;
     }
@@ -3909,21 +4057,7 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
         own_rows(f.tg, gate, f.gu_row, f.n_embd, act, nt, go.data(), r0, r1, f.lane);
         own_rows(f.tg, up, f.gu_row, f.n_embd, act, nt, uo.data(), r0, r1, f.lane);
         for (int t = 0; t < nt; ++t)
-            for (int r = 0; r < nr; ++r) {
-                float g = go[(size_t) t][r], u = uo[(size_t) t][r];
-#ifdef MAYA_LING_SWIGLU   // (maya-ling only: the post-SiLU clamp)
-                if (limit < 0.0f) {
-                    const float L = -limit;
-                    ff[t][r0 + r] = std::fmin(g / (1.f + std::exp(-g)), L) * std::fmin(std::fmax(u, -L), L);
-                    continue;
-                }
-#endif
-                if (limit > 0.0f) {
-                    g = std::fmin(g, limit);
-                    u = std::fmin(std::fmax(u, -limit), limit);
-                }
-                ff[t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
-            }
+            lane_swiglu(go[t], uo[t], ff[t] + r0, nr, limit);
         return;
     }
 #ifdef MAYA_LING_SWIGLU   // (maya-ling only)
@@ -4104,22 +4238,8 @@ void iq_cpu_q4x_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, 
     }
     q4x_rows_n(gate, rb, f.n_embd, act, nt, go.data(), r0, r1);
     q4x_rows_n(up, rb, f.n_embd, act, nt, uo.data(), r0, r1);
-    for (int t = 0; t < nt; ++t)   // (iq_cpu_gate_up's epilogue, on the same values)
-        for (int r = 0; r < nr; ++r) {
-            float g = go[(size_t) t][r], u = uo[(size_t) t][r];
-#ifdef MAYA_LING_SWIGLU   // (maya-ling only: the post-SiLU clamp)
-            if (limit < 0.0f) {
-                const float L = -limit;
-                ff[t][r0 + r] = std::fmin(g / (1.f + std::exp(-g)), L) * std::fmin(std::fmax(u, -L), L);
-                continue;
-            }
-#endif
-            if (limit > 0.0f) {
-                g = std::fmin(g, limit);
-                u = std::fmin(std::fmax(u, -limit), limit);
-            }
-            ff[t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
-        }
+    for (int t = 0; t < nt; ++t)
+        lane_swiglu(go[t], uo[t], ff[t] + r0, nr, limit);
 #else
     (void) f, (void) gate, (void) up, (void) act, (void) nt, (void) ff, (void) r0, (void) r1, (void) limit;
 #endif
@@ -4200,22 +4320,8 @@ void iq_cpu_q4x16_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up
     }
     q4x16_rows_n(gate, rb, f.n_embd, act, nt, go.data(), r0, r1);
     q4x16_rows_n(up, rb, f.n_embd, act, nt, uo.data(), r0, r1);
-    for (int t = 0; t < nt; ++t)   // (iq_cpu_gate_up's epilogue, on the same values)
-        for (int r = 0; r < nr; ++r) {
-            float g = go[(size_t) t][r], u = uo[(size_t) t][r];
-#ifdef MAYA_LING_SWIGLU   // (maya-ling only: the post-SiLU clamp)
-            if (limit < 0.0f) {
-                const float L = -limit;
-                ff[t][r0 + r] = std::fmin(g / (1.f + std::exp(-g)), L) * std::fmin(std::fmax(u, -L), L);
-                continue;
-            }
-#endif
-            if (limit > 0.0f) {
-                g = std::fmin(g, limit);
-                u = std::fmin(std::fmax(u, -limit), limit);
-            }
-            ff[t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
-        }
+    for (int t = 0; t < nt; ++t)
+        lane_swiglu(go[t], uo[t], ff[t] + r0, nr, limit);
 #else
     (void) f, (void) gate, (void) up, (void) act, (void) nt, (void) ff, (void) r0, (void) r1, (void) limit;
 #endif
@@ -4332,14 +4438,7 @@ static void iq1_recode_gate_up(bool lut, const IqCpu& f, const uint8_t* gate, co
         iq1x_rows_n(up, rb, f.n_embd, act, nt, uo.data(), r0, r1);
     }
     for (int t = 0; t < nt; ++t)
-        for (int r = 0; r < nr; ++r) {
-            float g = go[(size_t) t][r], u = uo[(size_t) t][r];
-            if (limit > 0.0f) {
-                g = std::fmin(g, limit);
-                u = std::fmin(std::fmax(u, -limit), limit);
-            }
-            ff[t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
-        }
+        lane_swiglu(go[t], uo[t], ff[t] + r0, nr, std::max(0.f, limit));
 #else
     (void) lut, (void) f, (void) gate, (void) up, (void) act, (void) nt, (void) ff, (void) r0, (void) r1, (void) limit;
 #endif
@@ -4468,5 +4567,306 @@ bool dense_requant(const uint8_t*, int, int, int, std::vector<uint8_t>&, std::st
     return false;
 }
 #endif
+
+#if defined(MAYA_NATIVE_EXPERTS) && defined(IQ_X86)
+size_t iq_cpu_q3x_row_bytes(int type, int n) {
+    if (n <= 0 || n % QK_K || (type != GGML_TYPE_IQ2_XXS && type != GGML_TYPE_IQ2_XS && type != GGML_TYPE_IQ2_S))
+        return 0;
+    return (size_t) (n / QK_K) * q3x_bytes;
+}
+
+bool iq_cpu_q3x_ok(int type) {
+    if (!iq_cpu_q3x_row_bytes(type, QK_K) || !isa().avx2) return false;
+    static std::once_flag once[3];
+    static bool ok[3]{};
+    const int k = type == GGML_TYPE_IQ2_XXS ? 0 : type == GGML_TYPE_IQ2_XS ? 1 : 2;
+    std::call_once(once[k], [=] {
+        ok[k] = (k == 0 ? q4x_grid_ok() : q4x16_grid_ok(type)) && q4x16_check(type, true);
+    });
+    return ok[k];
+}
+
+bool lane_q3x_check() {
+    return iq_cpu_q3x_ok(GGML_TYPE_IQ2_XXS) && iq_cpu_q3x_ok(GGML_TYPE_IQ2_XS) && iq_cpu_q3x_ok(GGML_TYPE_IQ2_S);
+}
+
+void iq_cpu_q3x_convert(int type, const uint8_t* src, size_t src_row, int rows, int n, uint8_t* dst) {
+    const size_t rb = iq_cpu_q3x_row_bytes(type, n);
+    if (!rb || !src || !dst || src_row < ggml_row_size((ggml_type) type, n)) return;
+    for (int r = 0; r < rows; ++r) {
+        const auto* row = src + (size_t) r * src_row;
+        if (type == GGML_TYPE_IQ2_XXS) q3x_convert_row<GGML_TYPE_IQ2_XXS>(row, n, dst);
+        else if (type == GGML_TYPE_IQ2_XS) q3x_convert_row<GGML_TYPE_IQ2_XS>(row, n, dst);
+        else q3x_convert_row<GGML_TYPE_IQ2_S>(row, n, dst);
+        dst += rb;
+    }
+}
+
+void iq_cpu_q3x_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
+                        float* const* ff, int r0, int r1, float limit) {
+    constexpr int tile = 64;
+    alignas(32) float buf[2][kMxCpuMaxN][tile];
+    float *go[kMxCpuMaxN], *uo[kMxCpuMaxN];
+    for (int t = 0; t < kMxCpuMaxN; ++t) go[t] = buf[0][t], uo[t] = buf[1][t];
+    for (int t0 = 0; t0 < nt; t0 += kMxCpuMaxN) {
+        const int c = std::min(kMxCpuMaxN, nt - t0);
+        for (int r = r0; r < r1; r += tile) {
+            const int end = std::min(r1, r + tile);
+            q3x_rows(gate, f.n_embd, act + t0, c, go, r, end);
+            q3x_rows(up, f.n_embd, act + t0, c, uo, r, end);
+            for (int t = 0; t < c; ++t) lane_swiglu(go[t], uo[t], ff[t0 + t] + r, end - r, limit);
+        }
+    }
+}
+
+void iq_cpu_q3x_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
+    for (int t0 = 0; t0 < nt; t0 += kMxCpuMaxN) {
+        const int c = std::min(kMxCpuMaxN, nt - t0);
+        float* o[kMxCpuMaxN];
+        for (int t = 0; t < c; ++t) o[t] = out[t0 + t] + r0;
+        q3x_rows(down, f.n_ff, hq + t0, c, o, r0, r1);
+    }
+}
+#else
+bool iq_cpu_q3x_ok(int) { return false; }
+bool lane_q3x_check() { return false; }
+bool lane_swiglu_check() { return false; }
+bool lane_swiglu_avx2(const float*, const float*, float*, int, float) { return false; }
+size_t iq_cpu_q3x_row_bytes(int, int) { return 0; }
+void iq_cpu_q3x_convert(int, const uint8_t*, size_t, int, int, uint8_t*) {}
+void iq_cpu_q3x_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const void* const*, int, float* const*, int, int,
+                        float) {}
+void iq_cpu_q3x_down(const IqCpu&, const uint8_t*, const void* const*, int, float* const*, int, int) {}
+#endif
+
+namespace {
+// The owner initializes between windows and drains consumers before reset:
+// a lookup borrows the three pointers until the next reset. Producers may
+// still be in flight. They check the epoch at every row and retain their
+// reservation until they leave, even when a reset cancels them.
+struct alignas(64) L3Slot {
+    std::atomic<uint64_t> ready{0};
+    std::atomic<int> expert{-1}, kind{0};
+    std::atomic<const uint8_t*> gate{nullptr}, up{nullptr}, down{nullptr};
+};
+struct L3Socket {
+    std::unique_ptr<uint8_t[]> storage;
+    uint8_t* base = nullptr;
+    L3Slot slots[8];  // P <= 4, with room for smaller IQ1_S experts
+    size_t used = 0;
+    int next = 0, writers = 0;
+    uint64_t epoch = 0;
+};
+struct L3Ring {
+    std::unique_ptr<L3Socket[]> sockets;
+    int count = 0;
+    size_t bytes = 0;
+    std::mutex reserve;
+    std::atomic<uint64_t> epoch{0}, gen{0};
+    std::atomic<int> layer{-1};
+    std::atomic<uint64_t> hits{0}, misses{0};
+
+    uint64_t current(uint64_t g, int l) const {
+        const auto e = epoch.load(std::memory_order_acquire);
+        if ((e & 1) || gen.load(std::memory_order_acquire) != g || layer.load(std::memory_order_acquire) != l) return 0;
+        return e == epoch.load(std::memory_order_acquire) ? e : 0;
+    }
+} l3;
+
+int l3_kind(int type) {
+    if (iq_cpu_q3x_ok(type)) return 4;
+    if (iq_cpu_q4x_ok(type)) return 1;
+    if (iq_cpu_q4x16_ok(type)) return 2;
+    if (iq_cpu_iq1x_ok(type)) return 3;
+    return 0;
+}
+
+#if defined(MAYA_NATIVE_EXPERTS) && defined(IQ_X86)
+size_t l3_stride(int kind, int type, int n) {
+    switch (kind) {
+        case 1: return q4x_row_bytes(n);
+        case 2: return q4x16_row_bytes(n);
+        case 3: return iq1x_row_bytes(n);
+        default: return iq_cpu_q3x_row_bytes(type, n);
+    }
+}
+bool l3_convert(uint64_t epoch, int kind, int type, int n, int rows, const uint8_t* src, size_t rb, uint8_t* dst) {
+    const size_t stride = l3_stride(kind, type, n);
+    for (int r = 0; r < rows; ++r) {
+        if (l3.epoch.load(std::memory_order_acquire) != epoch) return false;
+        switch (kind) {
+            case 1: q4x_convert_row(src, n, dst); break;
+            case 2: q4x16_convert_row(type, src, n, dst); break;
+            case 3: iq1x_convert_row(src, n, dst); break;
+            case 4:
+                if (type == GGML_TYPE_IQ2_XXS) q3x_convert_row<GGML_TYPE_IQ2_XXS>(src, n, dst);
+                else if (type == GGML_TYPE_IQ2_XS) q3x_convert_row<GGML_TYPE_IQ2_XS>(src, n, dst);
+                else q3x_convert_row<GGML_TYPE_IQ2_S>(src, n, dst);
+                break;
+            default: return false;
+        }
+        dst += stride;
+        if (r + 1 < rows) src += rb;
+    }
+    return true;
+}
+#endif
+} // namespace
+
+bool l3_predec_init(int num_sockets, size_t bytes_per_socket, std::string& err) {
+    if (num_sockets < 1 || num_sockets > 4 || bytes_per_socket < 64 || bytes_per_socket > PTRDIFF_MAX) {
+        err = "invalid L3 socket count or capacity";
+        return false;
+    }
+#if defined(MAYA_NATIVE_EXPERTS) && defined(IQ_X86)
+    // Run all checks (including any fallback tuning) before the first speculative job.
+    bool supported = false;
+    for (int type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ1_S})
+        supported |= l3_kind(type) != 0;
+    if (!supported) {
+        err = "no bit-exact L3 recode available";
+        return false;
+    }
+#else
+    err = "L3 pre-decode requires native x86 IQ rows";
+    return false;
+#endif
+    if (l3.count == num_sockets && l3.bytes == (bytes_per_socket & ~size_t(63))) {
+        l3_predec_reset_gen(0, -1);
+        return true;
+    }
+    std::unique_ptr<L3Socket[]> sockets(new (std::nothrow) L3Socket[num_sockets]);
+    if (sockets) {
+        for (int i = 0; i < num_sockets; ++i) {
+            // Leave pages untouched until their socket's producer first writes them.
+            sockets[i].storage.reset(new (std::nothrow) uint8_t[bytes_per_socket + 63]);
+            if (!sockets[i].storage) {
+                sockets.reset();
+                break;
+            }
+            auto* p = sockets[i].storage.get();
+            sockets[i].base = p + ((64 - (uintptr_t(p) & 63)) & 63);
+        }
+    }
+    if (!sockets) {
+        err = "cannot allocate L3 pre-decode scratch";
+        return false;
+    }
+    l3.sockets = std::move(sockets);
+    l3.count = num_sockets;
+    l3.bytes = bytes_per_socket & ~size_t(63);
+    l3.hits = l3.misses = 0;
+    l3_predec_reset_gen(0, -1);
+    return true;
+}
+
+void l3_predec_reset_gen(uint64_t gen, int layer) {
+    std::lock_guard<std::mutex> lock(l3.reserve);
+    l3.epoch.fetch_add(1, std::memory_order_acq_rel);
+    l3.gen.store(gen, std::memory_order_release);
+    l3.layer.store(layer, std::memory_order_release);
+    l3.epoch.fetch_add(1, std::memory_order_release);
+}
+
+bool l3_predec_fill(uint64_t gen, int layer, int expert, int part, int tg, int td, int n_embd, int n_ff,
+                    const uint8_t* gate_src, size_t gate_rb, const uint8_t* up_src, size_t up_rb,
+                    const uint8_t* down_src, size_t down_rb) {
+#if defined(MAYA_NATIVE_EXPERTS) && defined(IQ_X86)
+    const uint64_t epoch = l3.current(gen, layer);
+    if (!epoch || layer < 0 || expert < 0 || part < 0 || part >= l3.count || !gate_src || !up_src || !down_src ||
+        n_embd <= 0 || n_ff <= 0 || n_embd % QK_K || n_ff % QK_K || n_embd % l3.count || n_ff % l3.count) return false;
+    const int gu = l3_kind(tg), dn = l3_kind(td);
+    if (!gu || !dn) return false;
+    const size_t raw = ggml_row_size((ggml_type) tg, n_embd);
+    if (gate_rb < raw || up_rb < raw || down_rb < ggml_row_size((ggml_type) td, n_ff)) return false;
+    // The source is already part-local (ent_part). Split rows, never the dot width.
+    const int gr = n_ff / l3.count, dr = n_embd / l3.count;
+    const auto aligned = [](size_t n) { return (n + 63) & ~size_t(63); };
+    const size_t gb = aligned(l3_stride(gu, tg, n_embd) * gr), db = aligned(l3_stride(dn, td, n_ff) * dr);
+    const size_t need = 2 * gb + db;
+    L3Socket& socket = l3.sockets[part];
+    L3Slot* slot;
+    uint8_t* gate;
+    {
+        std::lock_guard<std::mutex> lock(l3.reserve);
+        if (l3.epoch.load() != epoch) return false;
+        if (socket.epoch != epoch) {
+            if (socket.writers) return false; // a cancelled writer still owns the old bytes
+            socket.epoch = epoch;
+            socket.next = 0;
+            socket.used = 0;
+        }
+        if (socket.next == (int) std::size(socket.slots) || need > l3.bytes - socket.used) return false;
+        slot = &socket.slots[socket.next++];
+        gate = socket.base + socket.used;
+        socket.used += need;
+        ++socket.writers;
+    }
+    auto* up = gate + gb;
+    auto* down = up + gb;
+    const bool done = l3_convert(epoch, gu, tg, n_embd, gr, gate_src, gate_rb, gate) &&
+                      l3_convert(epoch, gu, tg, n_embd, gr, up_src, up_rb, up) &&
+                      l3_convert(epoch, dn, td, n_ff, dr, down_src, down_rb, down);
+    std::lock_guard<std::mutex> lock(l3.reserve);
+    --socket.writers;
+    if (!done || l3.epoch.load() != epoch) return false;
+    slot->gate.store(gate, std::memory_order_release);
+    slot->up.store(up, std::memory_order_release);
+    slot->down.store(down, std::memory_order_release);
+    slot->expert.store(expert, std::memory_order_release);
+    slot->kind.store(gu, std::memory_order_release);
+    slot->ready.store(epoch, std::memory_order_release);
+    return true;
+#else
+    (void) gen, (void) layer, (void) expert, (void) part, (void) tg, (void) td, (void) n_embd, (void) n_ff;
+    (void) gate_src, (void) gate_rb, (void) up_src, (void) up_rb, (void) down_src, (void) down_rb;
+    return false;
+#endif
+}
+
+bool l3_predec_lookup(uint64_t gen, int layer, int expert, int part, L3PreDecEntry& out) {
+    const uint64_t epoch = l3.current(gen, layer);
+    if (!epoch || part < 0 || part >= l3.count) return false;
+    for (const auto& s : l3.sockets[part].slots) {
+        if (s.ready.load(std::memory_order_acquire) != epoch || s.expert.load() != expert) continue;
+        L3PreDecEntry e{layer, expert, part, s.kind.load(), gen, s.gate.load(), s.up.load(), s.down.load()};
+        if (l3.epoch.load(std::memory_order_acquire) != epoch) return false;
+        out = e;
+        return true;
+    }
+    return false;
+}
+
+void l3_predec_gate_up(const IqCpu& f, const L3PreDecEntry& e, const void* const* act, int nt,
+                       float* const* ff, int r0, int r1, float limit) {
+    switch (e.kind) {
+        case 1: return iq_cpu_q4x_gate_up(f, e.gate, e.up, act, nt, ff, r0, r1, limit);
+        case 2: return iq_cpu_q4x16_gate_up(f, e.gate, e.up, act, nt, ff, r0, r1, limit);
+        case 3: return iq_cpu_iq1x_gate_up(f, e.gate, e.up, act, nt, ff, r0, r1, limit);
+        case 4: return iq_cpu_q3x_gate_up(f, e.gate, e.up, act, nt, ff, r0, r1, limit);
+    }
+}
+
+void l3_predec_down(const IqCpu& f, const L3PreDecEntry& e, const void* const* hq, int nt,
+                    float* const* out, int r0, int r1) {
+    // Mixed layers (e.g. IQ1_S gate/up and IQ2_XXS down) select each role independently.
+    switch (f.tg == f.td ? e.kind : l3_kind(f.td)) {
+        case 1: return iq_cpu_q4x_down(f, e.down, hq, nt, out, r0, r1);
+        case 2: return iq_cpu_q4x16_down(f, e.down, hq, nt, out, r0, r1);
+        case 3: return iq_cpu_iq1x_down(f, e.down, hq, nt, out, r0, r1);
+        case 4: return iq_cpu_q3x_down(f, e.down, hq, nt, out, r0, r1);
+    }
+}
+
+void l3_predec_record_stat(bool hit) {
+    (hit ? l3.hits : l3.misses).fetch_add(1, std::memory_order_relaxed);
+}
+
+void l3_predec_report() {
+    const auto hits = l3.hits.exchange(0), misses = l3.misses.exchange(0);
+    std::fprintf(stderr, "ds4: L3 pre-decode hits=%llu misses=%llu hit-rate=%.2f%%\n",
+                 (unsigned long long) hits, (unsigned long long) misses,
+                 hits + misses ? 100.0 * hits / (hits + misses) : 0.0);
+}
 
 }  // namespace maya::ds4::gguf
