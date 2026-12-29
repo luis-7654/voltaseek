@@ -444,6 +444,20 @@ void test_index_wide() {
            "FP32 and DP4A must retain their distinct reduction orders");
 }
 
+void test_pair_schedule() {
+    int different = 0;
+    for (int total = 0; total <= 1024; ++total) {
+        const int c = v2_chunk(total, 16);
+        int covered[16] = {};
+        for (int x = 0; x < 8; ++x)
+            for (int s : {x, x + 8})
+                if (s * c < total) ++covered[s];
+        for (int s = 0; s < 16; ++s) expect(covered[s] == (s * c < total), "split assigned exactly once");
+        different += c != v2_chunk(total, 10);
+    }
+    expect(different > 0 && v2_chunk(640, 16) == 40 && v2_chunk(640, 10) == 64, "fixed logical boundaries");
+}
+
 // TLLX_LIVE_index_v7=3's decode, the formula the device runs (its PRMT as PTX defines it): every codeword against E2M1
 void test_index() {
     constexpr float mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
@@ -481,6 +495,13 @@ void test_check_v2(int mode) {
     sparse_v2_mode_set(mode);
     pass(sparse_v2_check(0, nullptr, kNh, kSel, scr, err), "sparse_v2_check");
     pass(direct_ring_check(0, nullptr, kNh, kSel, scr, err), "direct_ring_check");
+    if (mode == 4) {
+        test_pair_schedule();
+        pass(sparse_v2_check(0, nullptr, kNh, kSel, scr, err, true), "paired splits");
+        expect(!g_sparse_v2_pair.load() && v2_fixed_splits() == 16, "pair check changed live state");
+    } else if (mode == 1 || mode == 5) {
+        pass(sparse_v2_batch_check(0, nullptr, kNh, kSel, scr, err, mode), "single vs batched");
+    }
     expect(g_sparse_v2_mode.load() == mode, "the checks left another sparse v2 mode on");
     sparse_v2_splits_set(0);
 }

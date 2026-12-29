@@ -4209,6 +4209,16 @@ __global__ void __launch_bounds__(kV7Fp16Threads, 2) sparse_v7_fp16_rows_kernel(
     int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
     v7_fp16_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
 }
+template <class W>
+__global__ void __launch_bounds__(kV7Fp16Threads, 2) sparse_v2_pair_kernel(
+    const float* __restrict__ q, W win,
+#if defined(__grid_constant__)
+    __grid_constant__  // Dynamic ckv[z] lookup directly from the launch, no 128-byte private copy.
+#endif
+    const AttnCkv c, const int* __restrict__ sel, int sel_stride,
+    AttnRows ar, int heads, float scale, float* __restrict__ part) {
+    v7_fp16_attention<true>(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, 16, scale, part);
+}
 __global__ void __launch_bounds__(kV7Fp16Threads, 2) sparse_v8_fp16_rows_kernel(
     const float* __restrict__ q, const uint16_t* __restrict__ win, AttnCkv c, const int* __restrict__ sel,
     int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
@@ -8778,6 +8788,9 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
 static std::atomic<int> g_sparse_v2_mode{1};
 void sparse_v2_mode_set(int mode) { g_sparse_v2_mode.store(mode < 1 ? 1 : mode > 5 ? 5 : mode, std::memory_order_relaxed); }
 
+static std::atomic<bool> g_sparse_v2_pair{false};
+void sparse_v2_pair_set(bool on) { g_sparse_v2_pair.store(on, std::memory_order_relaxed); }
+
 static std::atomic<int> g_v2_splits_live{0};
 void sparse_v2_splits_set(int splits) {
     g_v2_splits_live.store(splits >= 1 && splits <= 64 ? splits : 0, std::memory_order_relaxed);
@@ -8808,7 +8821,7 @@ static int v2_blocks() {
     return b;
 }
 // its shared memory (37 KB a block, two a multiprocessor) as the carveout's preference, once a device (a hint; not
-// while a stream captures).  Form: 0 one conversation's window buffer, 1 several's, 2 the rings (direct_ring)
+// while a stream captures).  Form: 0 solo, 1 rows, 2 ring, 3 paired buffer, 4 paired ring
 template <int Form = 0>
 static void v2_prep(cudaStream_t s, int mode = 1) {
     static std::atomic<int> done[64];
@@ -8827,7 +8840,9 @@ static void v2_prep(cudaStream_t s, int mode = 1) {
             (void) cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV7Fp16Smem);
         (void) cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
     };
-    if constexpr (Form == 2) {
+    if constexpr (Form == 4) most(sparse_v2_pair_kernel<RingWin>);
+    else if constexpr (Form == 3) most(sparse_v2_pair_kernel<const uint16_t*>);
+    else if constexpr (Form == 2) {
         if (mode == 5) most(sparse_v8_fp16_ring_kernel);
         else if (mode == 4) most(sparse_v7_fp16_ring_kernel);
         else if (mode == 3) most(sparse_v7_splitk_ring_kernel);
@@ -8850,8 +8865,20 @@ static void v2_prep(cudaStream_t s, int mode = 1) {
     std::fprintf(stderr, "ds4: CUDA%d sparse attention v2 mode=%d (%s, %d blocks%s)\n", dev, mode,
                  mode == 5 ? "Volta FP16-WMMA 2blk/SM prefetched" : mode == 4 ? "Volta FP16-WMMA 2blk/SM"
                  : mode == 3 ? "Volta FP16-WMMA split-K" : mode == 2 ? "256t zero-spill FP32" : "128t FP32",
-                 v2_blocks(), Form == 2 ? ", the window's rows from the rings" : "");
+                 v2_blocks(), Form == 4 ? ", paired ring" : Form == 3 ? ", paired buffer" : Form == 2 ? ", the window's rows from the rings" : "");
     done[dev].fetch_or(bit, std::memory_order_relaxed);
+}
+
+static bool v2_pair(int mode, int S) {
+    return mode == 4 && S == 16 && g_sparse_v2_pair.load(std::memory_order_relaxed) && v2_fixed_splits() == 16;
+}
+
+template <class W>
+static void v2_pair_launch(const float* q, W win, const AttnCkv& c, const int* sel, int sel_stride,
+                           const AttnRows& a, int heads, int T, float scale, float* part, cudaStream_t s) {
+    v2_prep<kV2Ring<W> ? 4 : 3>(s, 4);
+    const dim3 grid(8, (heads + kV2Heads - 1) / kV2Heads, T);
+    pdl_launch(sparse_v2_pair_kernel<W>, grid, kV7Fp16Threads, kV7Fp16Smem, s, q, win, c, sel, sel_stride, a, heads, scale, part);
 }
 #endif
 
@@ -8871,7 +8898,9 @@ static void v2_ring_launch(const float* q, const RingWin& rw, const AttnCkv& c, 
     const int mode = g_sparse_v2_mode.load(std::memory_order_relaxed);
     v2_prep<2>(s, mode);
     const dim3 grid(S, (heads + kV2Heads - 1) / kV2Heads, T);
-    if (mode == 5)
+    if (v2_pair(mode, S))
+        v2_pair_launch(q, rw, c, sel, sel_stride, a, heads, T, scale, part, s);
+    else if (mode == 5)
         pdl_launch(sparse_v8_fp16_ring_kernel, grid, kV7Fp16Threads, kV7Fp16Smem, s, q, rw, c, sel, sel_stride, a, heads, S,
                    scale, part);
     else if (mode == 4)
@@ -8927,10 +8956,11 @@ static bool v2_launch(const float* q, const uint16_t* win, const void* ckv, cons
     const int mode = g_sparse_v2_mode.load(std::memory_order_relaxed);
     float* part = own ? scr->v2 : (float*) scr->rows;
     const dim3 grid(S, (heads + kV2Heads - 1) / kV2Heads, T);
-    if (rw != nullptr) {
-        AttnCkv c;
+    if (rw != nullptr || v2_pair(mode, S)) {
+        AttnCkv c{};
         for (int t = 0; t < T; ++t) c.ckv[t] = ckv;
-        v2_ring_launch(q, *rw, c, sel, sel_stride, a, heads, T, S, scale, part, s);
+        if (rw) v2_ring_launch(q, *rw, c, sel, sel_stride, a, heads, T, S, scale, part, s);
+        else v2_pair_launch(q, win, c, sel, sel_stride, a, heads, T, scale, part, s);
     } else {
         v2_prep<0>(s, mode);
         const uint8_t* rows = (const uint8_t*) ckv;
@@ -9084,6 +9114,8 @@ bool sparse_attn_v2_rows(const float* q, const uint16_t* win, const AttnCkv& c, 
     if (rw == nullptr) v2_prep<1>(s, mode);
     const int gN = (heads + kV2Heads - 1) / kV2Heads;
     if (rw != nullptr) v2_ring_launch(q, *rw, c, sel, sel_stride, a, heads, T, S, scale, scr.v2, s);
+    else if (v2_pair(mode, S))
+        v2_pair_launch(q, win, c, sel, sel_stride, a, heads, T, scale, scr.v2, s);
     else if (mode == 5)
         pdl_launch(sparse_v8_fp16_rows_kernel, dim3(S, gN, T), kV7Fp16Threads, kV7Fp16Smem, s, q, win, c,
                    sel, sel_stride, a, heads, S, scale, scr.v2);
@@ -10318,13 +10350,115 @@ bool route_group_check(int dev, cudaStream_t s, int dim, float route_scale, unsi
     }
     return true;
 }
+// Compare the same queries as independent T=1 calls and as prefixes of
+// three runs. The ext and ring views share the same writes and backups.
+// Called between windows only, like the existing mode-vs-FP32 check.
+static bool sparse_v2_batch_check(int dev, cudaStream_t s, int heads, int stride, const AttnScratch& scr,
+                                  std::string& err, int mode) {
+    struct Restore {
+        int mode = g_sparse_v2_mode.load(), splits = g_v2_splits_live.load();
+        bool pair = g_sparse_v2_pair.load();
+        ~Restore() { sparse_v2_mode_set(mode); sparse_v2_splits_set(splits); sparse_v2_pair_set(pair); }
+    } restore;
+    sparse_v2_mode_set(mode);
+    sparse_v2_splits_set(16);
+    sparse_v2_pair_set(false);
+    const std::string at = "CUDA" + std::to_string(dev) + " sparse v2 mode " + std::to_string(mode);
+    if (!sparse_v2_rows_takes(kWin, heads, scr) || !scr.rows || stride < 1)
+        return err = at + ": fixed 16 splits do not fit", false;
+
+    constexpr int n = 128, d = 512, runs = 3;
+    const size_t rb = kv_row_bytes(kKvFp8, d), cb = kv_row_bytes(kKvFp4, d), width = (size_t) heads * d;
+    const float scale = 1.0f / std::sqrt((float) d);
+    Twins t(s, 0xace15223u);
+    const int x = t.floats(kWin * d, 0.6f), q = t.floats(kWin * width, 0.5f), sink = t.floats(heads, 1.0f);
+    const int out = t.floats(kWin * width, 1.0f, true);
+    size_t i = 0, j = 0;
+    const int ring = t.add<uint8_t>(runs * n * rb, false, [&] {
+        const size_t col = i++ % rb;
+        const uint8_t v = (uint8_t) t.bits();
+        return col >= d ? (uint8_t) (112 + v % 9) : (v & 127) == 127 ? (uint8_t) 0 : v;
+    });
+    const int bak = t.add<uint8_t>(kWin * rb, false, [] { return (uint8_t) 0; });
+    const int ext = t.add<uint16_t>((runs * n + kWin) * d, false, [] { return (uint16_t) 0; });
+    const int ckv = t.add<uint8_t>(runs * kCheckRows * cb, false, [&] {
+        const size_t col = j++ % cb;
+        const uint8_t v = (uint8_t) t.bits();
+        return col >= d / 2 ? (uint8_t) (0x28 + v % 12) : v;
+    });
+    const int sel = t.add<int>((size_t) kWin * stride, false, [&] { return (int) (t.bits() % kCheckRows); });
+    if (!t.ok()) return err = at + ": allocation failed", false;
+    RingRuns rr{};
+    RingWin rw{};
+    AttnRows a{}, b{};
+    AttnCkv ck{};
+    rr.runs = runs;
+    rw.n = n;
+    constexpr int lengths[kWin] = {512, 0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 383, 384, 511, 512};
+    for (int u = 0, r = 0; u < runs; ++u) {
+        rr.p0[u] = u == 1 ? 17 : 1021 + u;
+        rr.e0[u] = u * n + r;
+        rr.T[u] = u == 2 ? 6 : 5;
+        rr.ring[u] = t.at<uint8_t>(ring, 0) + u * n * rb;
+        rr.bak[u] = t.at<uint8_t>(bak, 0) + r * rb;
+        for (int v = 0; v < rr.T[u]; ++v, ++r) {
+            b.win0[r] = std::max(n - (int) rr.p0[u], v + 1);
+            a.win0[r] = rr.e0[u] + b.win0[r];
+            a.nwin[r] = b.nwin[r] = n + v + 1 - b.win0[r];
+            a.nsel[r] = b.nsel[r] = std::min(stride, lengths[r]);
+            ck.ckv[r] = t.at<uint8_t>(ckv, 0) + u * kCheckRows * cb;
+            rw.ring[r] = rr.ring[u], rw.bak[r] = rr.bak[u], rw.rep[r] = rr.T[u], rw.at[r] = (int) (rr.p0[u] % n);
+        }
+    }
+    Finish f;
+    f.quant = 1, f.dst_stride = d, f.dst = t.at<uint16_t>(ext, 0);
+    if (!kv_rows_runs(rr, n, d, t.at<float>(x, 0), f, s)) return err = at + ": KV setup failed", false;
+    const float *qp = t.at<float>(q, 0), *sp = t.at<float>(sink, 0);
+    const int* sl = t.at<int>(sel, 0);
+    for (int r = 0; r < kWin; ++r) {
+        AttnRows one{};
+        one.win0[0] = a.win0[r], one.nwin[0] = a.nwin[r], one.nsel[0] = a.nsel[r];
+        if (!v2_launch(qp + r * width, f.dst, ck.ckv[r], sl + (size_t) r * stride, stride, one, sp, heads, d, 1,
+                       scale, t.at<float>(out, 0) + r * width, s, &scr, nullptr, nullptr, nullptr))
+            return err = at + ": reference refused", false;
+    }
+    // Descend so each already checked suffix remains equal. Poison both
+    // partials and destination before every launch to expose skipped writes.
+    for (int T = kWin; T >= 1; --T) {
+        for (int kind = 0; kind < (mode == 4 ? 4 : 2); ++kind) {
+#if defined(DS4_CUDA_CPU)
+            // Bound WMMA emulation time: both layouts at the extremes and
+            // the first multi-user row, alternating layouts at other widths.
+            if (T != kWin && T != 6 && T != 1 && kind != (mode == 4 ? 2 : 0) + (T & 1)) continue;
+#endif
+            const bool paired = kind >= 2, direct = kind & 1;
+            sparse_v2_pair_set(paired);
+            float* dst = t.at<float>(out, 1);
+            const size_t part = (size_t) T * ((heads + 15) / 16) * 16 * kV2Slot;
+            if (cudaMemsetAsync(scr.v2, 0xff, part * sizeof(float), s) != cudaSuccess ||
+                cudaMemsetAsync(dst, 0xff, T * width * sizeof(float), s) != cudaSuccess)
+                return err = at + ": fill failed", false;
+            const AttnRows& ar = direct ? b : a;
+            const RingWin* ring_view = direct ? &rw : nullptr;
+            const bool took = T == 1 ?
+                v2_launch(qp, f.dst, ck.ckv[0], sl, stride, ar, sp, heads, d, T, scale, dst, s, &scr, nullptr, nullptr, ring_view) :
+                sparse_attn_v2_rows(qp, f.dst, ck, sl, stride, ar, sp, heads, d, T, scale, dst, s, scr, ring_view);
+            if (!took || !t.same())
+                return err = at + " T=" + std::to_string(T) + (paired ? " paired" : " baseline") +
+                    (direct ? " ring" : " buffer") + (!took || !t.ok() ? ": launch or copy failed" : ": other bits than solo"), false;
+        }
+    }
+    return true;
+}
+
 // The mode sparse v2 is set to (2 and up) against mode 1's FP32, on large logits, positive attention sinks and a ring
 // row of a scale that overflows FP16: out of the window buffer and out of the rings, a few selected rows and a full
 // selection.  true: within the mode's tolerance, or mode 1, or no window here takes sparse v2
-bool sparse_v2_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err) {
+bool sparse_v2_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err, bool pair) {
     const OnDevice on(dev);
     err.clear();
     if (!on.ok) return err = "CUDA" + std::to_string(dev) + ": no device", false;
+    if (pair) return sparse_v2_batch_check(dev, s, heads, sel_stride, scr, err, 4);
     constexpr int n = 128, d = 512, kRows = kCheckRows, T = 3;
     constexpr long long p0 = 1021;
     const size_t rb = kv_row_bytes(kKvFp8, d), cb = kv_row_bytes(kKvFp4, d);
@@ -10559,7 +10693,7 @@ bool index_v7_wide_check(int dev, cudaStream_t s, std::string& err, int mode) {
 // cpu-test]
 #else
 bool tiers_check(int, cudaStream_t, std::string&) { return true; }
-bool sparse_v2_check(int, cudaStream_t, int, int, const AttnScratch&, std::string&) { return true; }
+bool sparse_v2_check(int, cudaStream_t, int, int, const AttnScratch&, std::string&, bool pair) { return !pair; }
 bool index_v7_check(int, cudaStream_t, std::string& err) { return err = "CUDA only", false; }
 bool index_v7_wide_check(int, cudaStream_t, std::string& err, int) { return err = "CUDA only", false; }
 bool direct_ring_check(int, cudaStream_t, int, int, const AttnScratch&, std::string& err) { return err = "CUDA only", false; }

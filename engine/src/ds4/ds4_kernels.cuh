@@ -357,6 +357,8 @@ void set_pp_sparse_fp16(bool on);
 void sparse_v2_mode_set(int mode);
 /// (Wave 6, TLLX_LIVE_v2_splits=N): live override for DS4_SPARSE_V2_SPLITS (0 = env default, 1..64 = override).
 void sparse_v2_splits_set(int splits);
+/// TLLX_LIVE_index_v2_pair=1: eight CTAs for mode 4's fixed 16 logical splits.
+void sparse_v2_pair_set(bool on);
 /// (Wave 6, TLLX_LIVE_fly_gpu=1): GPU-side FLy guard (100% bit-identical to fly_guard_host, writes 1 int 0/1 to `out`).
 void fly_guard_gpu(const float* logits, int V, int tok, float temperature, int topk, float min_p, int* out,
                    cudaStream_t s);
@@ -380,7 +382,9 @@ bool sparse_v2_rows_takes(int T, int heads, const AttnScratch& scr);
 bool direct_ring_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err);
 /// (TLLX_LIVE_sparse_v2=2 and up) the mode set now against mode 1's FP32, within the mode's tolerance: the window buffer and
 /// the rings, a few selected rows and 512 of them (true for mode 1, and where no window takes sparse v2)
-bool sparse_v2_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err);
+/// pair: check paired and ordinary 16-split mode 4 byte for byte against solo queries, T=1..16.
+bool sparse_v2_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err,
+                     bool pair = false);
 /// (rw: the window's rows from there, `win` unread - only where sparse_v2_takes said so)
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
