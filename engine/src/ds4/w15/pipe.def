@@ -1,5 +1,5 @@
 // Wave 15/16, the split pipeline, the lane's answer on the GPU and the decode's all-reduce.
 // W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with pipe_, 0 is off and the default
 W15(pipe_gpu0_pub, "TLLX_LIVE_pipe_gpu0_pub", 0, 1, "Allow pub_fold=2 fused routing+grouping on non-publishing GPU0")
-W15(pipe_unsplit_v2, "TLLX_LIVE_pipe_unsplit_v2", 0, 1, "Allow sparse_v2 and direct_ring in unsplit multi-user attn_multi")
+W15(pipe_unsplit_v2, "TLLX_LIVE_pipe_unsplit_v2", 0, 2, "1: sparse_v2+direct_ring+UnsplitPeer on unsplit multi; 2: also unsplit 2-user rounds (keeps 3+ split)")
 W15(pipe_idma_hw, "TLLX_LIVE_pipe_idma_hw", 0, 1, "Pass wait_hw to gg::wait_late in resp_inline_dma")

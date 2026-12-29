@@ -189,10 +189,24 @@ void check_triples() {
     assert(!ma_triple(seq, pos, 5, 1, 128, p));
 }
 
+void check_unsplit_two_user() {
+    // Exhaustively verify ma_plan for all unsplit 2-user windows (pipe_unsplit_v2=2: 1..15 + 1..15 <= 16),
+    // covering 6+6=12, 5+5=10, 4+4=8, 3+3=6 and asymmetric pairs across ring wrap boundaries.
+    int pairs = 0;
+    for (int a = 1; a <= kMaRows - 1; ++a)
+        for (int b = 1; a + b <= kMaRows; ++b) {
+            ++pairs;
+            check_plan({a, b}, {0, 128}, 128, false);
+            check_plan({a, b}, {125, 4095}, 128, false);
+        }
+    assert(pairs == 120);
+}
+
 }  // namespace
 
 int main() {
     check_triples();
+    check_unsplit_two_user();
     const int win = 128;
     // a decode step: one row a conversation, at the start, inside the first window and well past it
     check_plan({1}, {0}, win, false);
