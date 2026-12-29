@@ -426,6 +426,31 @@ static bool layout_check() {
     return true;
 }
 
+static bool half_unpack_check() {
+    // All codes in each of the 32 positions, including both leftover words.
+    for (int base = 0; base < 64; ++base) {
+        int v[32];
+        for (int i = 0; i < 32; ++i) v[i] = (base + i * 19) & 63;
+        uint8_t bytes[24];
+        q6r::encode_sub(v, bytes);
+        uint32_t words[8];
+        q6r::q6r_words(rd32(bytes), rd32(bytes + 4), rd32(bytes + 8), rd32(bytes + 12),
+                       rd32(bytes + 16), rd32(bytes + 20), words);
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t u = q6r::biased_codes(words[i / 4]);
+            const uint32_t pair = i & 2 ? q6r::biased_halves<1>(u) : q6r::biased_halves<0>(u);
+            const float q = h2f((uint16_t) (pair >> (16 * (i & 1)))) - 1056.0f;
+            if (q != v[i] - 32 || f2h_rn(q) != f2h_rn((float) (v[i] - 32))) return false;
+        }
+    }
+    for (int i = 0; i < 256; ++i) {
+        const uint32_t pair = q6r::biased_halves<0>((i | ((255 - i) << 8)) ^ 0x8080u);
+        if (h2f((uint16_t) pair) - 1152 != (int8_t) i ||
+            h2f((uint16_t) (pair >> 16)) - 1152 != (int8_t) (255 - i)) return false;
+    }
+    return true;
+}
+
 static bool dispatch_check() {
     struct Input { int type = 114, k = 5120, ncol = 6; } jobs[8];
     auto ok = [&](int n) { return q6r::can_plane(true, 0, jobs, n, 114); };
@@ -447,6 +472,19 @@ static bool dispatch_check() {
         jobs[0] = {114, 1280, width};
         jobs[1] = {114, 4096, width};
         if (!ok(1) || ok(2) != (width != 12 && width != 13)) return false;
+        q6r::allow_ncol12.store(1);
+        if (!ok(2) || q6r::can_plane(true, 1, jobs, 2, 114)) return false;
+        q6r::allow_ncol12.store(0);
+        struct WmmaJob { int type, k, ncol, n; const float* xf; };
+        float x = 0;
+        WmmaJob job{114, 5120, width, 64, &x};
+        if (q6r::can_wmma(0, &job, 1, 114)) return false;
+        q6r::wmma_fast.store(1);
+        if (q6r::can_wmma(0, &job, 1, 114) != (width >= 8) ||
+            q6r::can_wmma(2, &job, 1, 114) != (width >= 3)) return false;
+        job.xf = nullptr;
+        if (q6r::can_wmma(0, &job, 1, 114)) return false;
+        q6r::wmma_fast.store(0);
         if (!q6r::can_qb8(1, 1280, 16384, width) || q6r::can_qb8(2, 1280, 16384, width) ||
             q6r::can_qb8(1, 4096, 16384, width) || q6r::can_qb8(1, 1280, 70, width)) return false;
     }
@@ -488,6 +526,7 @@ static bool dispatch_check() {
 }
 
 int main(int argc, char** argv) {
+    if (!half_unpack_check()) return std::printf("FP16 unpack mismatch\n"), 1;
     if (!dispatch_check()) return 1;
     if (!layout_check()) return std::printf("the planes' layout is not a permutation of the group's bytes\n"), 1;
     const bool full_qb = argc > 1 && std::strcmp(argv[1], "--full-qb") == 0;

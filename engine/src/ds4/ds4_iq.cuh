@@ -82,7 +82,7 @@ struct Args {
     int act = kActSwiglu;    // the activation (kActOai: MiniMax's)
     int tu = 0;              // the up's type when it is not the gate's (0: tg; any act): gate and up then in two passes,
                              // the gate's sums in h first - each value the same as one pass gives
-    int xq_planar = 0;       // (Wave 10B, unused after Opus R7 revert)
+    int xq_planar = 0;       // reserved ABI slot. On a private decode copy, -3/-4 excludes WMMA groups.
     int hq_planar = 0;       // (Wave 10B, unused after Opus R7 revert)
     const int2* xs = nullptr;   // (Wave 11B) precomputed IQ1_S sub-block sums (-14*sum, -18*sum) from q8k_quant
     const int2* hs = nullptr;   // (Wave 11B) precomputed IQ1_S sub-block sums (-14*sum, -18*sum) for down hq
@@ -223,6 +223,7 @@ void pp_dec_set(int value);
 /// (TLLX_LIVE_q6r_v5, q6r::v5) the plane GEMV that switch adds against the one it replaces on GPU `dev` (s: its idle
 /// stream), bit for bit; the switch itself is left as it was
 bool q6r_v5_check(int dev, cudaStream_t s, std::string& err);
+bool dense_w17_check(int dev, cudaStream_t s, bool wmma, std::string& err);
 /// (Wave 9A/10, TLLX_LIVE_iq_gu_pass=0|1|2) gate_up_planes_kernel rows passes per CTA (0: 1, 1: 2, 2: 4)
 void iq_gu_pass_set(int value);
 /// (Wave 10, TLLX_LIVE_iq_dn_pass=0|1) down_planes_kernel rows passes per CTA (0: 2 = 128 rows, 1: 4 = 256 rows)
