@@ -8,6 +8,7 @@ bool engram_store(const char* path) {
     };
     mix((uint64_t) pk.eg_hd);
     mix((uint64_t) pk.eg_layers);
+    if (pk.eg_layers > 8) mix(2);   // wider layer stride in eg_row_key
     mix(eg_cache_blk);
     for (int li = 0; li < pk.eg_layers; ++li) {
         const std::string p = "layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.";
@@ -55,9 +56,10 @@ bool engram_check_prefix(std::string& why, bool by_row = false, bool join = fals
         EgBatch& dst = *tables[2];
         EgBatch prefix;
         // Keep duplicate destinations separate so we can compare without populating the cache.
-        eg_issue(0, 3, li, all.data(), src, false, false, true, nullptr, ids);
-        eg_issue(0, 2, li, direct.data(), dst, false, false, true, nullptr, ids);
-        std::memcpy(shared.data(), all.data(), shared.size());
+        eg_issue(0, 3, li, all.data(), src, false, false, true, nullptr, ids, 0, true);
+        eg_issue(0, 2, li, direct.data(), dst, false, false, true, nullptr, ids, 0, true);
+        // A warm cache must not turn this into a comparison of zero reads.
+        if (dst.reads.empty()) return why = "Engram check has no physical rows", false;
         for (size_t i = 0; i < dst.reads.size(); ++i) {
             const auto& r = dst.reads[i];
             if (i >= src.reads.size() || src.reads[i].key != r.key) {
@@ -135,7 +137,8 @@ bool engram_check_first(std::string& why) {
 
 bool w15_check_engram(w15::Id id, int value, std::string& why) {
     (void) value;
-    if (id == w15::engram_cut || id == w15::engram_hint) return engram_check_prefix(why);
+    if (id == w15::engram_cut) return engram_check_prefix(why) && engram_check_prefix(why, true);
+    if (id == w15::engram_hint) return engram_check_prefix(why);
     if (id == w15::engram_row) return engram_check_prefix(why, true);
     if (id == w15::engram_join) return engram_check_prefix(why, false, true);
     if (id == w15::engram_first) return engram_check_first(why);

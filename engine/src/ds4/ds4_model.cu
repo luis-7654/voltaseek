@@ -8287,6 +8287,8 @@ struct Model::Impl {
             }
         }
         // the host side of the CPU lane and the Engram rows
+        if (pk.eg_layers > 0 && (pk.eg_ngram < 2 || pk.eg_ngram > 8 || (size_t) pk.eg_layers != g.eg_layers.size()))
+            return err = "unsupported Engram lookback or layer count", false;
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
         if (!halloc(h_x, (size_t) kWin * g.dim, err) || !halloc(h_w, (size_t) kWin * kPicks, err) ||
             !halloc(h_part, (size_t) kWin * g.dim, err) || !halloc(h_idx, (size_t) kWin * kPicks, err) ||
@@ -17253,7 +17255,7 @@ struct Model::Impl {
     //  read ahead before they are fed: eg_ahead_start)
     void eg_issue(int64_t p0, int T, int li, uint8_t* dst, EgBatch& b, bool account = true, bool submit = true,
                   bool defer_dups = false, const WinPlan* rows = nullptr, const int32_t* cts = nullptr,
-                  int64_t cts_p0 = 0) {
+                  int64_t cts_p0 = 0, bool bypass_cache = false) {
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
         const size_t per = (size_t) cols * (hd + hd / 32);
         b.clear();
@@ -17283,12 +17285,8 @@ struct Model::Impl {
                     continue;
                 }
                 int64_t prod[8];
-                bool blocked = false;
-                for (int s = 0; s < pk.eg_ngram; ++s) {   // (the look-back stops at the start and at a picture)
-                    blocked = blocked || p < s || ctat(p - s) < 0;
-                    const int64_t tk = blocked ? pk.eg_pad : ctat(p - s);
-                    prod[s] = tk * pk.eg_mult[(size_t) li * pk.eg_ngram + s];
-                }
+                eg_products(prod, pk.eg_ngram, pk.eg_pad, pk.eg_mult.data() + (size_t) li * pk.eg_ngram,
+                            [&](int s) { return p < s ? -1 : ctat(p - s); });
                 int64_t rolling = prod[0];
                 for (int n = 1; n < pk.eg_ngram; ++n) {
                     rolling ^= prod[n];
@@ -17297,8 +17295,8 @@ struct Model::Impl {
                         const int64_t id = rolling % pk.eg_primes[(size_t) li * cols + c] + pk.eg_off[(size_t) li * cols + c];
                         uint8_t* rd = rd0 + (size_t) c * hd;
                         uint8_t* sd = scales + (size_t) c * (hd / 32);
-                        const uint64_t key = (uint64_t) id * 8 + (uint64_t) li;
-                        if (const uint8_t* hit = eg_cache.find(key)) {
+                        const uint64_t key = eg_row_key(id, li, pk.eg_layers);
+                        if (const uint8_t* hit = bypass_cache ? nullptr : eg_cache.find(key)) {
                             if (eg_cache_blk) {
                                 std::memcpy(rd, hit, eg_cache.row_bytes());
                             } else {
@@ -17371,7 +17369,10 @@ struct Model::Impl {
             const int hd = pk.eg_hd;
             if (!b.shared.empty())
                 eg_io.take_shared(b, eg_cache_blk ? eg_cache.row_bytes() : (size_t) hd, eg_cache_blk ? 0 : (size_t) hd / 32);
-            const int64_t ready = b.time_wait ? now_ns() : 0;
+            const int64_t ready = b.time_wait || o.verbose ? now_ns() : 0;
+            if (account && o.verbose && ready - t0 >= 10000000)
+                std::fprintf(stderr, "ds4: Engram consumer %.2f ms, %zu reads, %zu shared, own I/O %.2f ms\n",
+                             (ready - t0) / 1e6, b.reads.size(), b.shared.size(), (b.t1.load() - b.t0) / 1e6);
             for (const auto& d : b.dups) {
                 const EgRead& r = b.reads[(size_t) d.first];
                 if (b.ok[(size_t) d.first] == 1) {
@@ -17417,9 +17418,11 @@ struct Model::Impl {
             else eg_pf_io_ns += b.t1.load() - b.t0;
             b.live = false;
             b.post.store(2, std::memory_order_release);
+            b.post.notify_all();
         } else {
-            if (b.time_wait) eg_io.wait(b);
-            while (b.post.load(std::memory_order_acquire) != 2) std::this_thread::yield();
+            // The elected rank also resolves shares. A late SSD completion
+            // must not keep the other rank spinning for the whole flight.
+            b.post.wait(1, std::memory_order_acquire);
         }
         if (account) eg_wait_ns += now_ns() - t0;
         else eg_pf_wait_ns += now_ns() - t0;
@@ -17562,9 +17565,11 @@ struct Model::Impl {
         return eg_early >= 4 && pk.eg_layers > 0 && pk.eg_ngram <= 8 && eg_cache.capacity() != 0 && imgs.empty() &&
                !part_srv && !part_link();
     }
-    void eg_fly_issue(const std::vector<EgLook>& toks) {
+    void eg_fly_issue(const std::vector<EgLook>& toks, bool may_cut = false) {
         if (toks.empty() || !eg_fly_on()) return;
-        const bool by_row = w15::get(w15::engram_row);
+        // The verification window can drop an arbitrary suffix per user.
+        // Never gate a retained row on unrelated speculative reads in that flight.
+        const bool by_row = may_cut || w15::get(w15::engram_row);
         const bool measure = w15::get(w15::engram_wait);
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
         for (int li = 0; li < pk.eg_layers; ++li) {
@@ -17583,12 +17588,8 @@ struct Model::Impl {
                 for (const EgLook& k : toks) {
                     if (k.c[0] < 0) continue;
                     int64_t prod[8];
-                    bool blocked = false;
-                    for (int s = 0; s < pk.eg_ngram; ++s) {   // (eg_issue's rows)
-                        blocked = blocked || k.c[s] < 0;
-                        prod[s] = (blocked ? (int64_t) pk.eg_pad : (int64_t) k.c[s]) *
-                                  pk.eg_mult[(size_t) li * pk.eg_ngram + s];
-                    }
+                    eg_products(prod, pk.eg_ngram, pk.eg_pad, pk.eg_mult.data() + (size_t) li * pk.eg_ngram,
+                                [&](int s) { return k.c[s]; });
                     int64_t rolling = prod[0];
                     for (int n = 1; n < pk.eg_ngram; ++n) {
                         rolling ^= prod[n];
@@ -17596,7 +17597,7 @@ struct Model::Impl {
                             const int c = (n - 1) * pk.eg_heads + h;
                             const int64_t id = rolling % pk.eg_primes[(size_t) li * cols + c] +
                                                pk.eg_off[(size_t) li * cols + c];
-                            const uint64_t key = (uint64_t) id * 8 + (uint64_t) li;
+                            const uint64_t key = eg_row_key(id, li, pk.eg_layers);
                             if (eg_cache.find(key) != nullptr || eg_fly.find(key) != nullptr || !mine.insert(key).second)
                                 continue;
                             EgRead r;
@@ -17698,7 +17699,7 @@ struct Model::Impl {
                             const int col = (ng - 1) * pk.eg_heads + h;
                             const int64_t id = rolling % pk.eg_primes[(size_t) li * cols + col] +
                                                pk.eg_off[(size_t) li * cols + col];
-                            const uint64_t key = (uint64_t) id * 8 + (uint64_t) li;
+                            const uint64_t key = eg_row_key(id, li, pk.eg_layers);
                             if (eg_cache.find(key) != nullptr) continue;
                             if (first.find(key) != first.end()) continue;
                             first.emplace(key, (int) b.reads.size());
@@ -17783,7 +17784,7 @@ struct Model::Impl {
                             const int col = (ng - 1) * pk.eg_heads + h;
                             const int64_t id = rolling % pk.eg_primes[(size_t) li * cols + col] +
                                                pk.eg_off[(size_t) li * cols + col];
-                            const uint64_t key = (uint64_t) id * 8 + (uint64_t) li;
+                            const uint64_t key = eg_row_key(id, li, pk.eg_layers);
                             if (eg_cache.find(key) != nullptr || first.find(key) != first.end()) continue;
                             first.emplace(key, (int) b.reads.size());
                             EgRead r;
@@ -27511,7 +27512,7 @@ struct Model::Impl {
                 for (int c = 0; c < n; ++c)
                     for (int m = 1; m <= full[c].count; ++m)
                         toks.push_back(eg_look(sqs[(size_t) sv[c]].ctoks, sqs[(size_t) sv[c]].pos, h_idx + (size_t) c * W, m));
-                eg_fly_issue(toks);
+                eg_fly_issue(toks, full_conf);
             }
             for (int c = 0; c < n; ++c) {
                 const int* ids = h_idx + (size_t) c * W + 1;

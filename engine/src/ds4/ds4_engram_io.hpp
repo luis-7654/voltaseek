@@ -45,6 +45,23 @@ inline int64_t now_ns() {
         .count();
 }
 
+// A flight and a demand read must agree even at a picture or the start
+// of a conversation. Do not fetch any earlier token after either boundary.
+template<class Lookback>
+inline void eg_products(int64_t (&prod)[8], int n, int pad, const int64_t* mult, Lookback at) {
+    bool blocked = false;
+    for (int s = 0; s < n; ++s) {
+        const int64_t token = blocked ? -1 : at(s);
+        blocked = token < 0;
+        prod[s] = (blocked ? pad : token) * mult[s];
+    }
+}
+
+// Preserve existing snapshot keys for models with up to eight tables.
+inline uint64_t eg_row_key(int64_t row, int layer, int layers) {
+    return (uint64_t) row * (uint64_t) std::max(8, layers) + (uint64_t) layer;
+}
+
 /// Rows already fetched: key -> `bytes` of payload, at most `cap` rows (grown on demand in blocks), clock eviction.
 /// Flat power-of-two open-addressed index table (4 B/slot, zero per-entry heap nodes). Not thread-safe (the caller locks).
 class EgRowCache {

@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <random>
 #include <unordered_map>
@@ -224,6 +225,100 @@ bool same(const EgBatch& b) {
     return true;
 }
 
+// Compare a full speculative flight with the verification window fetching
+// only its retained rows. Include shared history, picture boundaries, repeated
+// rows and separate scale bytes. The expected bytes come from the file image.
+void cut_prefix(const char* name) {
+    using namespace maya::ds4;
+    assert(eg_row_key(19, 8, 9) != eg_row_key(20, 0, 9));
+    assert(eg_row_key(19, 3, 4) == 19 * 8 + 3);
+    const int64_t mult[] = {7, 11, 17, 19, 23, 29, 31, 37};
+    const int tokens[] = {3, 7, -1, 3, 7, 1, 7, 1, 7, 1, 7, 1};
+    auto keys = [&](int start, int count) {
+        std::vector<uint64_t> out;
+        for (int p = start; p < start + count; ++p) {
+            if (tokens[p] < 0) continue;
+            int64_t prod[8];
+            eg_products(prod, 8, 13, mult, [&](int s) { return s > p ? -1 : tokens[p - s]; });
+            int64_t roll = 0, expected = 0;
+            bool pad = false;
+            for (int s = 0; s < 8; ++s) {
+                pad = pad || p < s || tokens[p - s] < 0;
+                expected ^= (pad ? 13 : tokens[p - s]) * mult[s];
+                roll ^= prod[s];
+                assert(roll == expected);
+                if (s) out.push_back(eg_row_key(roll % 199 + 199 * s, 2, 4));
+            }
+        }
+        return out;
+    };
+    EgReader rd;
+    rd.start({name}, 2);
+    constexpr size_t codes = 64, scales = 2, stride = codes + scales;
+    const auto row = [](uint64_t key, uint8_t* dst) {
+        EgRead r;
+        r.file = r.file2 = 0;
+        r.key = key;
+        r.off = key * stride;
+        r.off2 = r.off + codes;
+        r.n = codes;
+        r.n2 = scales;
+        r.dst = dst;
+        r.scales = dst ? dst + codes : nullptr;
+        return r;
+    };
+    // A discarded draft is still pending. Its completion must not be a
+    // dependency of the first token. Bound a regression instead of hanging.
+    {
+        EgBatch flight, prefix;
+        uint8_t got[stride]{};
+        flight.by_row = true;
+        flight.reads = {row(1, data.data() + stride), row(2, nullptr)};
+        flight.ok = {1, 0};
+        flight.left.store(1);
+        flight.ready.reset(new std::atomic<int>[2]{});
+        flight.ready[0].store(1, std::memory_order_release);
+        prefix.shared.push_back({&flight, 0, got, got + codes});
+        auto done = std::async(std::launch::async, [&] { rd.take_shared(prefix, codes, scales); });
+        assert(done.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        done.get();
+        assert(flight.left.load() == 1 && !std::memcmp(got, data.data() + stride, stride));
+    }
+    for (bool by_row : {false, true}) {
+        EgFlight fly;
+        auto& f = *fly.take();
+        std::unordered_set<uint64_t> seen;
+        for (auto k : keys(0, 12))
+            if (seen.insert(k).second) f.b.reads.push_back(row(k, nullptr));
+        fly.enter(f, stride, codes);
+        rd.submit(f.b, kEgNext, by_row);
+        for (int keep = 0; keep <= 8; ++keep) {
+            auto retained = keys(0, keep);
+            const auto other = keys(4, 8 - keep);
+            retained.insert(retained.end(), other.begin(), other.end());
+            std::vector<uint8_t> direct(retained.size() * stride, 0xa5), shared(direct.size(), 0x5a);
+            EgBatch cut, full;
+            cut.time_wait = full.time_wait = true;
+            for (size_t j = 0; j < retained.size(); ++j) {
+                const auto* src = fly.find(retained[j]);
+                assert(src);
+                uint8_t* dst = shared.data() + j * stride;
+                full.shared.push_back({src->first, src->second, dst, dst + codes});
+                cut.reads.push_back(row(retained[j], direct.data() + j * stride));
+            }
+            rd.submit(cut);
+            rd.take_shared(full, codes, scales);
+            rd.wait(cut);
+            assert(cut.io_ns(3, 7) == 4 && full.io_ns(3, 7) == 4);
+            assert(shared == direct);
+            for (size_t j = 0; j < retained.size(); ++j)
+                assert(!std::memcmp(shared.data() + j * stride, data.data() + retained[j] * stride, stride));
+        }
+        fly.harvest(true, [&](EgBatch& batch) { rd.wait(batch); });
+    }
+    rd.stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -239,6 +334,7 @@ int main(int argc, char** argv) {
         std::ofstream f(name, std::ios::binary);
         f.write((const char*) data.data(), (std::streamsize) data.size());
     }
+    cut_prefix(name);
     // one thread: a large batch read ahead, then a small one asked for - the small one is done first (it waits for at
     // most the job the thread is on), the large one after it; both the file's bytes
     {
