@@ -4223,12 +4223,21 @@ struct Model::Impl {
         one_stream = one_new;
         if (solo_eager != solo_eager_new) std::fprintf(stderr, "ds4: TLLX_LIVE_solo_eager=%d\n", int(solo_eager_new));
         solo_eager = solo_eager_new;
-        room_new = room_new && room_setup();   // (said there)
-        if (room.on != room_new) {
-            if (!room_new) (void) room_shut();   // (between requests: no window runs)
+        // Apply the incoming settings together. No paced worker may survive
+        // the transition to fixed placement, even with room_cache forced on.
+        const bool fixed_room = w15_new.v[w15::trace_parity] != 0;
+        room_new = room_new && !fixed_room && room_setup();   // (said there)
+        if (!room_new || w15_new.v[w15::vram_room_pace] != w15::get(w15::vram_room_pace))
+            (void) room_shut();   // drain copies and paced waits before changing policy
+        if (room.on != room_new)
             std::fprintf(stderr, "ds4: TLLX_LIVE_room_cache=%d\n", int(room_new));
-        }
+        room.asked = true;   // an explicit live override wins on the first request, too
         room.on = room_new;
+        if (fixed_room && !room.th.empty()) {
+            room.fill.quit();
+            for (auto& t : room.th) t.join();
+            room.th.clear();
+        }
         {   // (w9host; between requests: no window runs)
             const bool pf = pf_new >= 0 ? pf_new != 0 : lane_pf_env();
             if (pf != lane_pf) std::fprintf(stderr, "ds4: TLLX_LIVE_lane_pipefill=%d\n", int(pf));
@@ -4381,7 +4390,8 @@ struct Model::Impl {
     // the last answer left in it
     void begin_request() {
         live_tune_reload();
-        if (!room.asked && !room.on && lane_flag("DS4_ROOM_CACHE")) room.on = room_setup();   // (no live-tune file)
+        if (!room.asked && !room.on && !w15::get(w15::trace_parity) && lane_flag("DS4_ROOM_CACHE"))
+            room.on = room_setup();   // (no live-tune file)
         room.asked = true;
 #if !defined(MAYA_USE_HIP)
         graphs_recaps = 0;   // (MAYA_DS4_GRAPHS: the disarm budget is re-captures in a row, never a process's lifetime)
@@ -7828,20 +7838,11 @@ struct Model::Impl {
                         x.ff0 = tp_auto_unit * before;
                         x.ffn = tp_auto_unit * (*b)[(size_t) m];
                     } else if (const std::vector<int>* w = tp_share(l.grp, l.nm, l.il)) {   // (DS4_TP_SHARES' parts)
-                        int sum = 0, before = 0;
-                        bool pos = true;
-                        for (int j = 0; j < l.nm; ++j) {
-                            pos = pos && (*w)[(size_t) j] > 0;
-                            sum += (*w)[(size_t) j];
-                            if (j < m) before += (*w)[(size_t) j];
-                        }
-                        if (!pos || g.ff % sum != 0 || (g.ff / sum) % tp_blk != 0) {
+                        if (!ds4_room::split_ff(*w, g.ff, tp_blk, m, x.ff0, x.ffn)) {
                             err = "DS4_TP_SHARES: n_ff " + std::to_string(g.ff) + " does not split in these shares in " +
                                   std::to_string(tp_blk) + "-value blocks";
                             return false;
                         }
-                        x.ff0 = g.ff / sum * before;
-                        x.ffn = g.ff / sum * (*w)[(size_t) m];
                     } else
                         splitb(g.ff, tp_blk, l.nm, m, x.ff0, x.ffn, l.il % l.nm);
                 } else if (gguf_x) {
@@ -9235,9 +9236,9 @@ struct Model::Impl {
         for (const auto& pats : tp_shares())   // (DS4_TP_SHARES: the widest share of any group this wide)
             for (const auto& w : pats) {
                 if ((int) w.size() != nm) continue;
-                int sum = 0, most = 0;
-                for (int v : w) sum += v, most = std::max(most, v);
-                if (sum > 0 && g.ff % sum == 0) FF = std::max(FF, g.ff / sum * most);
+                int start = 0, width = 0;
+                for (int m = 0; m < nm; ++m)
+                    if (ds4_room::split_ff(w, g.ff, tp_blk, m, start, width)) FF = std::max(FF, width);
             }
         for (const auto& b : tp_auto)   // (#766: the widest part of any layer a group this wide)
             if ((int) b.size() == nm && nm > 1)
@@ -9494,7 +9495,10 @@ struct Model::Impl {
                         std::fprintf(stderr, "ds4: CUDA%d staging ring (DS4_RING_MB=auto): %.1f GB of VRAM room -> %zu MB\n",
                                      d.id, room / 1e9, mb);
                     }
-                    c.ring_n = std::max(Chunk::kParts, (int) ((mb << 20) / stride) / Chunk::kParts * Chunk::kParts);
+                    c.ring_n = ds4_room::ring_slots_mb(mb, stride, Chunk::kParts);
+                    if (!c.ring_n) return err = "DS4_RING_MB exceeds staging ring limits", false;
+                    std::fprintf(stderr, "ds4: CUDA%d prompt ring: %zu MiB requested, %d slots of %zu bytes, %d per batch\n",
+                                 d.id, mb, c.ring_n, stride, c.ring_n / Chunk::kParts);
                 }
                 if (!dalloc(d, c.ring, (size_t) c.ring_n * stride, err)) return false;
             }
@@ -20199,6 +20203,12 @@ struct Model::Impl {
         };
         const char* why = nullptr;
         if (!room_spans(why)) return no(why);
+        if (!room.stage.empty()) {
+            room.fill.restart();
+            for (size_t k = 0; k < room.stage.size(); ++k)
+                room.th.emplace_back([this, k] { room_loop(room.stage[k]); });
+            return true;
+        }
         size_t widest = 0;
         for (const Layer& l : L)
             for (int m = 0; m < 2 && room_takes(l); ++m) widest = std::max(widest, room_part(l, m));
@@ -20368,7 +20378,7 @@ struct Model::Impl {
     }
     // a window's end: what was copied meanwhile switched on (tick_flush: the tables before the next window)
     void room_tick() {
-        if (!room.on || room.broken.load(std::memory_order_relaxed)) return;
+        if (!room.on || w15::get(w15::trace_parity) || room.broken.load(std::memory_order_relaxed)) return;
         if (!room.open) {
             if (!room.ran || room.ahead || room.lent || lent || lend_broken || lend_held.load(std::memory_order_relaxed)) room.calm = 0;
             else if (++room.calm >= 2) room_open();

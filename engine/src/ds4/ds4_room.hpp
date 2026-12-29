@@ -11,10 +11,37 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstddef>
+#include <limits>
 #include <mutex>
 #include <vector>
 
 namespace ds4_room {
+
+// A TP share must be a positive, whole number of weight blocks. Reject bad
+// weights before adding or multiplying them, including in the scratch sizing pass.
+inline bool split_ff(const std::vector<int>& weights, int ff, int block, int member, int& first, int& count) {
+    if (member < 0 || (size_t) member >= weights.size() || block <= 0 || ff <= 0) return false;
+    int total = 0, before = 0;
+    for (size_t i = 0; i < weights.size(); ++i) {
+        const int w = weights[i];
+        if (w <= 0 || w > ff - total) return false;
+        total += w;
+        if ((int) i < member) before += w;
+    }
+    if (ff % total || (ff / total) % block) return false;
+    first = (ff / total) * before;
+    count = (ff / total) * weights[(size_t) member];
+    return true;
+}
+
+// The staging ring is split into equal batches. An explicit small budget
+// still needs one slot in each batch, and an oversized one must not wrap.
+inline int ring_slots_mb(size_t mb, size_t stride, int parts) {
+    if (!stride || parts <= 0 || mb > (std::numeric_limits<size_t>::max() >> 20)) return 0;
+    const size_t slots = std::max((size_t) parts, (mb << 20) / stride / parts * parts);
+    if (slots > (size_t) std::numeric_limits<int>::max() || slots > std::numeric_limits<size_t>::max() / stride) return 0;
+    return (int) slots;
+}
 
 struct Want {
     float heat;   // how much the expert was used lately
@@ -139,6 +166,12 @@ public:
         n_ = next_;
         idle_.wait(lk, [&] { return busy_ == 0; });
         ready_.clear();
+    }
+    // After end(), quit() and joining all workers, reuse the pinned stages
+    // when a parity run gives the room back to normal decoding.
+    void restart() {
+        std::lock_guard<std::mutex> lk(mu_);
+        quit_ = false;
     }
     // Owner, before it joins the threads.
     void quit() {
