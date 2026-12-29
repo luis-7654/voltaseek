@@ -142,6 +142,7 @@ bool q8r_repack(uint8_t* w, int n, int k);
 /// TLLX_LIVE_q8r_rows: 0 auto (R=2 when grid allows), 1 force R=1 row/warp, 2 force R=2 rows/warp.
 void q8r_rows_mode_set(int mode);
 /// Startup bit-exact verification of q8r_mv_kernel (R=1 and R=2) and q8r_rows_kernel against q8_mv_kernel / q8_rows_kernel.
+bool q8r_wmma_check(int dev, cudaStream_t s, std::string& err);
 bool q8r_xor_check(int dev, cudaStream_t s, std::string& err);
 bool q8r_check(int dev, cudaStream_t s, std::string& err);
 

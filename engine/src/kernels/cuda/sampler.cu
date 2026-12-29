@@ -14,6 +14,10 @@
 // `sampler_kernel` runs the sampled chain as `top_k` block-argmax rounds followed by the top_p / temperature /
 // draw chain (its header says why the selection must be parallel and why the tie rule keeps the semantics).
 #include "maya/kernels/sampler.hpp"
+#if defined(__CUDACC__) && !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+#include "../../ds4/ds4_w15.hpp"
+#include "../../ds4/ds4_kernels.cuh"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -23,6 +27,14 @@
 
 namespace maya::kernels {
 namespace {
+
+static bool sampler_fast() {
+#if defined(__CUDACC__) && !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    return ds4::w15::get(ds4::w15::index_sampler_fast) != 0;
+#else
+    return false;
+#endif
+}
 
 // Philox 4x32-10, the counter-based generator the phase asks for.  Counter-based matters because it makes the
 // stream a function of (seed, position) rather than of how many draws came before - so a batch can be sampled
@@ -90,7 +102,7 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
 /// SMALLER index - the same total order, so `sampler_parity` and C1 see no change.
 __device__ __forceinline__ void greedy_row(int t, const float* __restrict__ logits, int n_vocab,
                                       const int* __restrict__ history, int history_len, const SamplerParams& p,
-                                      int pmin, int plen, int* __restrict__ out) {
+                                      int pmin, int plen, int* __restrict__ out, bool fast) {
     const float* l = logits + (size_t) t * n_vocab;
     (void) pmin;
     const int* hrow = history ? history + (size_t) t * history_len : nullptr;
@@ -128,6 +140,15 @@ __device__ __forceinline__ void greedy_row(int t, const float* __restrict__ logi
     // elements contributes nothing rather than contributing a bogus zero.
     float bv = __int_as_float(0xff800000);   // -inf
     int best = n_vocab;
+#if defined(__CUDACC__) && !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    if (const auto* row = fast ? ds4::SparseHeadRow::view(l, n_vocab) : nullptr) {
+        const int j = threadIdx.x;
+        if (j < 130 && row->id[j] >= 0 && row->score[j] > bv) {
+            best = row->id[j];
+            bv = row->score[j];
+        }
+    } else
+#endif
     for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
         const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
         if (s > bv) { bv = s; best = v; }
@@ -158,8 +179,8 @@ __device__ __forceinline__ void greedy_row(int t, const float* __restrict__ logi
 
 __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab,
                                       const int* __restrict__ history, int history_len, const SamplerParams p,
-                                      int pmin, int plen, int* __restrict__ out) {
-    greedy_row(blockIdx.x, logits, n_vocab, history, history_len, p, pmin, plen, out);
+                                      int pmin, int plen, int* __restrict__ out, bool fast) {
+    greedy_row(blockIdx.x, logits, n_vocab, history, history_len, p, pmin, plen, out, fast);
 }
 
 /// **THE SAMPLED PATH, ONE BLOCK PER TOKEN.**  The kernel below replaced a version that ran the whole chain
@@ -190,7 +211,7 @@ __device__ __forceinline__ void sampler_row(int t, const float* __restrict__ log
                                const int* __restrict__ history, int history_len, const SamplerParams& p,
                                int* __restrict__ out, SpecList* __restrict__ ql, const int* __restrict__ draft,
                                int q_rows = 0, SpecList* __restrict__ tl = nullptr, double* scratch = nullptr,
-                               HeadList* list = nullptr, int first = 0, int guard = -1) {
+                               HeadList* list = nullptr, int first = 0, int guard = -1, bool fast = false) {
     if (t >= n_tokens) return;
     const float* l = logits + (size_t) t * n_vocab;
 
@@ -252,7 +273,7 @@ __device__ __forceinline__ void sampler_row(int t, const float* __restrict__ log
     //                 in the fallback, the byte histogram and the k candidates
     //   [2048, 3072)  the block scan
     constexpr int kBins = 2048, kCap = 1024;   // the coarse histogram: the ordered score's top 11 bits
-    __shared__ unsigned int pool[kBins + 1024];
+    __shared__ __align__(8) unsigned int pool[kBins + 1024];
     unsigned int* coarse = pool;
     unsigned int* ccand_u = pool;
     int* ccand_i = (int*) pool + kCap;
@@ -272,6 +293,31 @@ __device__ __forceinline__ void sampler_row(int t, const float* __restrict__ log
     auto score = [&](int v) -> float {
         return apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
     };
+#if defined(__CUDACC__) && !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    if (const auto* row = fast ? ds4::SparseHeadRow::view(l, n_vocab) : nullptr) {
+        // Merge in parallel. Each shard is already sorted by (score,-id).
+        // Guard entries never enter the top 64. Use the same signed-zero
+        // and tie rules as the radix path.
+        const int i = threadIdx.x;
+        if (i < 128) {
+            const int pos = i % 64, ix = i < 64 ? pos : 65 + pos, other = i < 64 ? 65 : 0;
+            const unsigned u = ordered(row->score[ix]);
+            int lo = 0, hi = 64;
+            while (lo < hi) {
+                const int mid = (lo + hi) / 2;
+                const unsigned v = ordered(row->score[other + mid]);
+                if (v > u || (v == u && row->id[other + mid] < row->id[ix])) lo = mid + 1;
+                else hi = mid;
+            }
+            if (pos + lo < k) {
+                sel_ids[pos + lo] = row->id[ix];
+                sel_logit[pos + lo] = row->score[ix];
+            }
+        }
+        __syncthreads();
+    } else
+#endif
+    {
     for (int b = threadIdx.x; b < kBins; b += blockDim.x) coarse[b] = 0u;
     if (threadIdx.x == 0) sh_ncoarse = 0u;
     __syncthreads();
@@ -406,6 +452,8 @@ __device__ __forceinline__ void sampler_row(int t, const float* __restrict__ log
         __syncthreads();
     }
 
+    }
+
     if constexpr (MODE == 4) {
         if (threadIdx.x < 64) {
             list->id[threadIdx.x] = first + sel_ids[threadIdx.x];
@@ -422,17 +470,36 @@ __device__ __forceinline__ void sampler_row(int t, const float* __restrict__ log
         return;
     }
 
-    // ---- top_p over the top_k list (penalised logits, descending as the selection produced them), then min_p,
-    // then temperature and one Philox draw - llama.cpp's order (issue #53).  Every thread computes the same chain
-    // redundantly over `sel_*` - the arithmetic is the serial kernel's, instruction for instruction - so they
-    // agree on `pick` and thread 0 writes it.
-    // (one thread: the chain is serial and in double precision, which consumer cards run at 1/64 rate - 1024
-    // threads computing it redundantly cost more than the whole selection above)
-    if (threadIdx.x != 0) return;
+    // Exponentials and cut candidates are independent. Keep each FP64
+    // sum left-to-right: a tree sum changes draws at rounding boundaries.
+    // The selection pool is dead after the last block barrier.
+    double* probs = (double*) pool;
+    const int lane = threadIdx.x;
+    if (fast && p.top_p < 1.f) {
+        if (lane < k) probs[lane] = exp((double) sel_logit[lane] - (double) sel_logit[0]);
+        __syncthreads();
+        if (!lane) {
+            double total = 0.;
+            for (int i = 0; i < k; ++i) total += probs[i];
+            probs[KMAX] = total;
+            sh_remaining = k;
+        }
+        __syncthreads();
+        if (lane < k) probs[lane] /= probs[KMAX];
+        __syncthreads();
+        if (lane < k) {
+            double cum = 0.;
+            for (int i = 0; i <= lane; ++i) cum += probs[i];
+            if (cum >= (double) p.top_p) atomicMin(&sh_remaining, (unsigned) lane + 1);
+        }
+        __syncthreads();
+    }
+    if (!fast && lane != 0) return;
     int n_keep = k;
-    float mx = sel_logit[0];
-    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
-    if (p.top_p < 1.0f) {
+    if (fast && p.top_p < 1.0f) n_keep = min(k, max((int) sh_remaining, p.min_keep));
+    if (!fast && p.top_p < 1.0f) {
+        float mx = sel_logit[0];
+        for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
         double sum = 0.0;
         for (int i = 0; i < k; ++i) sum += exp((double) sel_logit[i] - (double) mx);
         double cum = 0.0;
@@ -448,7 +515,7 @@ __device__ __forceinline__ void sampler_row(int t, const float* __restrict__ log
     // token's.  In logit space the threshold is `sel_logit[0] + logf(min_p)` - equivalent to `p >= min_p * p_max`
     // without the overflow an exp of raw logits risks.  0 disables, and the head itself always survives
     // (`expf(0) == 1 >= min_p` for min_p in 0..1), so the count never reaches zero.
-    if (p.min_p > 0.0f) {
+    if (!lane && p.min_p > 0.0f) {
         const float thresh = sel_logit[0] + logf(p.min_p);
         for (int i = 0; i < n_keep; ++i)
             if (sel_logit[i] < thresh) { n_keep = i; break; }
@@ -456,23 +523,36 @@ __device__ __forceinline__ void sampler_row(int t, const float* __restrict__ log
     // temperature only: the penalties were applied once, before the selection (issue #53: they were applied a
     // second time here, after the temperature scaling - llama.cpp's chain has one penalties stage)
     auto scaled = [&](int i) { return sel_logit[i] * inv_t; };
+    if (fast) {
+        if (!lane) sh_remaining = n_keep;
+        __syncthreads();
+        n_keep = (int) sh_remaining;
+        if (lane < n_keep) {
+            float peak = scaled(0);
+            for (int i = 1; i < n_keep; ++i) peak = fmaxf(peak, scaled(i));
+            probs[lane] = exp((double) scaled(lane) - (double) peak);
+        }
+        __syncthreads();
+        if (lane != 0) return;
+    }
     float smx = scaled(0);
-    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, scaled(i));
+    if (!fast) for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, scaled(i));
+    auto mass = [&](int i) { return fast ? probs[i] : exp((double) scaled(i) - (double) smx); };
     double sum = 0.0;
-    for (int i = 0; i < n_keep; ++i) sum += exp((double) scaled(i) - (double) smx);
+    for (int i = 0; i < n_keep; ++i) sum += mass(i);
     if (MODE == 0 || (MODE == 3 && t == n_tokens - 1)) {
         const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
         double cum = 0.0;
         int pick = sel_ids[n_keep - 1];
         for (int i = 0; i < n_keep; ++i) {
-            cum += exp((double) scaled(i) - (double) smx) / sum;
+            cum += mass(i) / sum;
             if ((double) u < cum) { pick = sel_ids[i]; break; }
         }
         if (threadIdx.x == 0) out[t] = pick;
     } else {
         double local_w[BATCH ? 1 : KMAX];
         double* w = BATCH ? scratch : local_w;   // only lane zero needs the probabilities
-        for (int i = 0; i < n_keep; ++i) w[i] = exp((double) scaled(i) - (double) smx) / sum;
+        for (int i = 0; i < n_keep; ++i) w[i] = mass(i) / sum;
         // the plain draw over w with a given uniform (MODE 0's loop)
         auto draw = [&](float u) -> int {
             double cum = 0.0;
@@ -547,9 +627,9 @@ template <int MODE, bool TARGET = false>
 __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
                                const int* __restrict__ history, int history_len, const SamplerParams p,
                                int* __restrict__ out, SpecList* __restrict__ ql, const int* __restrict__ draft,
-                               int q_rows = 0, SpecList* __restrict__ tl = nullptr) {
+                               bool fast, int q_rows = 0, SpecList* __restrict__ tl = nullptr) {
     sampler_row<MODE, TARGET>(blockIdx.x, logits, n_vocab, n_tokens, history, history_len, p,
-                              out, ql, draft, q_rows, tl);
+                              out, ql, draft, q_rows, tl, nullptr, nullptr, 0, -1, fast);
 }
 
 #if !defined(MAYA_USE_HIP)
@@ -561,6 +641,29 @@ __global__ void __launch_bounds__(1024) head_shortlist_kernel(const float* logit
     sampler_row<4>(0, logits + (size_t) t * pitch, width, 1, nullptr, 0, p, nullptr, nullptr, nullptr,
                    0, nullptr, nullptr, lists + t, first, drafts.id[t]);
 }
+
+#if defined(__CUDACC__) && !defined(DS4_CUDA_CPU)
+__global__ void head_compact_kernel(float* logits, int vocab, const HeadList* left, const HeadList* right) {
+    const int t = blockIdx.x, i = threadIdx.x;
+    float* l = logits + (size_t) t * vocab;
+    const auto& list = i < 65 ? left[t] : right[t];
+    const int j = i % 65;
+    // With fewer than 64 numbers, missing NaNs can themselves win ties.
+    // Preserve the full logical NaN row in that exceptional case.
+    if (__syncthreads_or(i < 130 && j < 64 && isnan(list.score[j]))) {
+        for (int v = i; v < vocab; v += blockDim.x) l[v] = __uint_as_float(0xffffffffu);
+        __syncthreads();
+        if (i < 130 && list.id[j] >= 0 && list.id[j] < vocab) l[list.id[j]] = list.score[j];
+        return;
+    }
+    auto* row = (ds4::SparseHeadRow*) l;
+    if (!i) row->mark();
+    if (i < 130) {
+        row->id[i] = list.id[j];
+        row->score[i] = list.id[j] >= 0 ? list.score[j] : __uint_as_float(0xffffffffu);
+    }
+}
+#endif
 
 __global__ void head_restore_kernel(float* logits, int vocab, const HeadList* left, const HeadList* right) {
     const int t = blockIdx.x, i = threadIdx.x % 65;
@@ -576,18 +679,18 @@ __global__ void __launch_bounds__(512) verify_multi_kernel(const float* logits, 
 #else
                                                            const VerifyBatch batch,
 #endif
-                                                           int* out) {
+                                                           int* out, bool fast) {
     __shared__ double scratch[128];
     const auto& r = batch.run[batch.owner[blockIdx.x]];
     const int t = (int) blockIdx.x - r.base;
     logits += (size_t) r.base * vocab;
     out += r.base;
     if (r.p.greedy)
-        greedy_row(t, logits, vocab, r.history, r.history_len, r.p, 0, r.p.penalty_last_n, out);
+        greedy_row(t, logits, vocab, r.history, r.history_len, r.p, 0, r.p.penalty_last_n, out, fast);
     else
         // A compact window simply doesn't launch the last (bonus) block.
         sampler_row<3, false, true>(t, logits, vocab, r.drafts + 1, r.history, r.history_len, r.p, out,
-                       const_cast<SpecList*>(r.q), batch.draft + r.base, r.q_rows, nullptr, scratch);
+                       const_cast<SpecList*>(r.q), batch.draft + r.base, r.q_rows, nullptr, scratch, nullptr, 0, -1, fast);
 }
 #endif
 
@@ -602,6 +705,13 @@ bool head_shortlist(const float* logits, int rows, int pitch, int first, int wid
 }
 
 bool head_restore(float* logits, int rows, int vocab, const HeadList* left, const HeadList* right, void* stream) {
+#if defined(__CUDACC__) && !defined(DS4_CUDA_CPU)
+    if (sampler_fast() && vocab >= (int) (sizeof(ds4::SparseHeadRow) / sizeof(float)) &&
+        ds4::SparseHeadPolicy::allows(logits)) {
+        head_compact_kernel<<<rows, 160, 0, (cudaStream_t) stream>>>(logits, vocab, left, right);
+        return cudaGetLastError() == cudaSuccess;
+    }
+#endif
     // NaN sorts below even -inf and never wins a greedy comparison. Keep
     // original IDs so ties and the residual sampler's q lookup are unchanged.
     if (cudaMemsetAsync(logits, 0xff, (size_t) rows * vocab * sizeof(float), (cudaStream_t) stream) != cudaSuccess)
@@ -615,7 +725,7 @@ bool sample_verify_multi(const float* logits, int rows, int vocab, const VerifyB
     unsigned shared = 0;
     for (const auto& r : batch.run)
         if (r.history_len > 0) shared = (unsigned) ((vocab + 31) / 32) * sizeof(unsigned);
-    verify_multi_kernel<<<rows, 512, shared, (cudaStream_t) stream>>>(logits, vocab, batch, out);
+    verify_multi_kernel<<<rows, 512, shared, (cudaStream_t) stream>>>(logits, vocab, batch, out, sampler_fast());
     return cudaGetLastError() == cudaSuccess;
 }
 #endif
@@ -635,12 +745,12 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
         sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
-            logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
+            logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out, sampler_fast());
     } else {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.
         sampler_kernel<0><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
-            logits, n_vocab, n_tokens, history, history_len, p, out, nullptr, nullptr);
+            logits, n_vocab, n_tokens, history, history_len, p, out, nullptr, nullptr, sampler_fast());
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -675,7 +785,7 @@ void sample_draft(const float* logits, int n_tokens, int n_vocab, const SamplerP
     if (n_tokens <= 0) return;
     spec_check("sample_draft", n_tokens, n_vocab, p);
     sampler_kernel<1><<<(unsigned) n_tokens, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, n_tokens, nullptr, 0,
-                                                                                p, out, q, nullptr);
+                                                                                p, out, q, nullptr, sampler_fast());
     spec_launched("sample_draft", stream);
 }
 
@@ -688,11 +798,11 @@ void sample_verify(const float* logits, int n_tokens, int n_vocab, const Sampler
     if (target)
         sampler_kernel<2, true><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
             logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
-            draft, 0, target);
+            draft, sampler_fast(), 0, target);
     else
         sampler_kernel<2><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
             logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
-            draft);
+            draft, sampler_fast());
     spec_launched("sample_verify", stream);
 }
 
@@ -710,11 +820,11 @@ void sample_verify_window(const float* logits, int n_drafts, int n_vocab, const 
     if (target)
         sampler_kernel<3, true><<<(unsigned) rows, 1024, shmem, (cudaStream_t) stream>>>(
             logits, n_vocab, rows, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
-            draft, q_rows, target);
+            draft, sampler_fast(), q_rows, target);
     else
         sampler_kernel<3><<<(unsigned) rows, 1024, shmem, (cudaStream_t) stream>>>(
             logits, n_vocab, rows, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
-            draft, q_rows);
+            draft, sampler_fast(), q_rows);
     spec_launched("sample_verify_window", stream);
 }
 
