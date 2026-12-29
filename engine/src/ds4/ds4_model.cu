@@ -36024,12 +36024,12 @@ struct Model::Impl {
         // rows the same side of the candidates' cap, and the tensor cores' kernel off (its one base); the rounds
         // that do not their per-run chains, as before, as a non-ix_src layer's always do.
         // Only batch via index_score_rows when it runs the exact same indexer kernel as attn_core's index_score:
-        // when index_v7 > 0 (WMMA or DP4A), index_score_rows silently falls back to FP32 unless index_v7 >= 2
-        // and index_v7_wide != 0, which caused u=3 paired-half divergence vs u=1/u=2.
+        // when index_v7 > 0 (WMMA or DP4A), index_score_rows runs FP32 for wide=0/1 and DP4A only for wide=2,
+        // which caused u=3 paired-half divergence vs u=1/u=2 whenever wide != 2.
         const bool idx_rows_exact =
 #if !defined(MAYA_USE_HIP)
             !(index_v7 > 0 && g.ix_heads == 32 && g.ix_hd == 128) ||
-            (index_v7 >= 2 && w15::get(w15::index_v7_wide) != 0);
+            (index_v7 >= 2 && w15::get(w15::index_v7_wide) == 2);
 #else
             true;
 #endif

@@ -217,6 +217,7 @@ void trace_parity_boot_init() {
     }
     if (eff > 0) {
         w15::g_val[w15::trace_parity].store(eff, std::memory_order_relaxed);
+        std::fprintf(stderr, "ds4: %s=%d\n", w15::kDefs[w15::trace_parity].key, eff);
         std::fprintf(stderr, "ds4: trace_parity=%d active at boot (%s, before prewarm)\n",
                      eff, boot_val > 0 ? "DS4_TRACE_PARITY" : "DS4_LIVE_TUNE");
     }
