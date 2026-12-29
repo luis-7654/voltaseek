@@ -3827,19 +3827,24 @@ bool lane_rows_check(LaneOptions opt) {
                 const uint16_t scale = j == rb ? 1 : (uint16_t) (0x2800 + rnd());
                 std::memcpy(w.data() + j, &scale, 2);
             }
+            // Compare each token against its own single-token invocation.
+            // Comparing packed/unpacked at equal NT misses a common width bug.
+            float ref[8][12]{};
+            for (int t = 0; t < 8; ++t) {
+                float* out = ref[t];
+                if (type == 19) iq1_fast_rows<1>(w.data(), rb, nb, act + t, &out, 1, 12, {});
+                else kc::iq_few::rows(type, w.data(), rb, n, act + t, 1, &out, 1, 12, 0, {});
+            }
             for (int nt = 1; nt <= 8; ++nt) {
-                float y[2][8][12]{};
-                for (int on = 0; on < 2; ++on) {
-                    const auto mode = on ? opt : LaneOptions{};
-                    float* out[8];
-                    for (int t = 0; t < nt; ++t) out[t] = y[on][t];
-                    if (type != 19) kc::iq_few::rows(type, w.data(), rb, n, act, nt, out, 1, 12, 0, mode);
-                    else if (nt == 1) iq1_fast_rows<1>(w.data(), rb, nb, act, out, 1, 12, mode);
-                    else if (nt == 2) iq1_fast_rows<2>(w.data(), rb, nb, act, out, 1, 12, mode);
-                    else if (nt == 3) iq1_fast_rows<3>(w.data(), rb, nb, act, out, 1, 12, mode);
-                    else iq1_fast8_rows(w.data(), rb, n, act, nt, out, 1, 12, mode);
-                }
-                if (std::memcmp(y[0], y[1], sizeof y[0]) != 0) return false;
+                float got[8][12]{};
+                float* out[8];
+                for (int t = 0; t < nt; ++t) out[t] = got[t];
+                if (type != 19) kc::iq_few::rows(type, w.data(), rb, n, act, nt, out, 1, 12, 0, opt);
+                else if (nt == 1) iq1_fast_rows<1>(w.data(), rb, nb, act, out, 1, 12, opt);
+                else if (nt == 2) iq1_fast_rows<2>(w.data(), rb, nb, act, out, 1, 12, opt);
+                else if (nt == 3) iq1_fast_rows<3>(w.data(), rb, nb, act, out, 1, 12, opt);
+                else iq1_fast8_rows(w.data(), rb, n, act, nt, out, 1, 12, opt);
+                if (std::memcmp(ref, got, nt * sizeof ref[0]) != 0) return false;
             }
         }
     }

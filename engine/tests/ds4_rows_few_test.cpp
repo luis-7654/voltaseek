@@ -6,6 +6,7 @@
 // against the rows production takes (its CPU switches set).
 // --hold <type> <tokens> <0|1> <seconds>: one arm alone, over and over - for two processes on one core's two threads.
 #include "../src/ds4/ds4_gguf_cpu.hpp"
+#include "../src/ds4/ds4_lane_bands.hpp"
 
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -35,6 +36,75 @@ static std::vector<uint8_t> weights(int type, int n, int rows) {
         std::memcpy(&w[o], &d, 2);
     }
     return w;
+}
+
+// Production dot lengths, odd band tail and offset, plus the single-pick
+// epilogue and skip_size. Each token has an independent NT=1 reference.
+static int check_nt(int type) {
+    constexpr int E = 5120, FF = 2304, rows = 97, tokens = 8;
+    gg::IqCpu f;
+    std::string err;
+    if (!gg::iq_cpu_fmt(type, type, E, FF, f, err)) return 1;
+    const auto gate = weights(type, E, rows), up = weights(type, E, rows), down = weights(type, FF, rows);
+    std::vector<float> x(E);
+    std::vector<uint8_t> a(tokens * E * 4), h(tokens * FF * 4);
+    const void *ap[tokens], *hp[tokens];
+    std::normal_distribution<float> nd;
+    for (int t = 0; t < tokens; ++t) {
+        for (auto& v : x) v = nd(rng) * (t == 0 ? 1e-20f : t == 1 ? 300.f : 1.f);
+        if (t == 3) std::fill_n(x.begin(), 256, 0.f);
+        auto* ax = a.data() + t * E * 4;
+        auto* hx = h.data() + t * FF * 4;
+        gg::iq_cpu_quant(f.gu_act, x.data(), E, ax);
+        gg::iq_cpu_quant(f.d_act, x.data(), FF, hx);
+        gg::lane_pack_qs(ax, E / 256, 0, E / 256);
+        gg::lane_pack_qs(hx, FF / 256, 0, FF / 256);
+        ap[t] = ax;
+        hp[t] = hx;
+    }
+    float gu[tokens][rows]{}, dn[tokens][rows]{}, sum[tokens][rows]{}, norm[tokens]{};
+    const float weight = -.3721f;
+    gg::iq_cpu_live_set("rows_few", 0);
+    gg::iq_cpu_live_set("rows_wide", 0);
+    for (int t = 0; t < tokens; ++t) {
+        float *g = gu[t], *d = dn[t];
+        gg::iq_cpu_gate_up(f, gate.data(), up.data(), ap + t, 1, &g, 1, rows, 10.f);
+        gg::iq_cpu_down(f, down.data(), hp + t, 1, &d, 1, rows);
+        const float* src = d;
+        gg::lane_sum_rows(sum[t], &src, &weight, 1, 0, rows, false);
+        gg::lane_size_rows(d, rows, 1, norm + t);
+    }
+    for (int mode = 0; mode < 8; ++mode) {
+        f.lane = {bool(mode & 1), bool(mode & 2)};
+        gg::iq_cpu_live_set("rows_few", mode >> 2);
+        gg::iq_cpu_live_set("rows_wide", mode >> 2);
+        for (int nt = 1; nt <= tokens; ++nt) {
+            float g[tokens][rows]{}, d[tokens][rows]{}, single[tokens][rows]{}, sizes[tokens]{};
+            float *gp[tokens], *dp[tokens];
+            for (int t = 0; t < nt; ++t) gp[t] = g[t], dp[t] = d[t];
+            for (bool is_down : {false, true}) {
+                maya::ds4::LaneBands b;
+                maya::ds4::lane_bands_even(b, 1, rows - 1, 32);
+                maya::ds4::lane_bands_cost(b, type, is_down ? FF : E, 19, is_down, &nt);
+                for (int j = b.jobs(); j-- > 0;) {
+                    auto band = b.job(j);
+                    const int lo = 1 + band.r0, hi = 1 + band.r1;
+                    if (!is_down) gg::iq_cpu_gate_up(f, gate.data(), up.data(), ap, nt, gp, lo, hi, 10.f);
+                    else {
+                        gg::iq_cpu_down(f, down.data(), hp, nt, dp, lo, hi);
+                        for (int t = 0; t < nt; ++t)
+                            gg::lane_single_band(single[t], lo, d[t] + lo, weight, hi - lo, false, false);
+                    }
+                }
+            }
+            gg::lane_size_rows(d[0], rows, nt, sizes);
+            for (int t = 0; t < nt; ++t)
+                if (std::memcmp(gu[t], g[t], sizeof g[t]) || std::memcmp(dn[t], d[t], sizeof d[t]) ||
+                    std::memcmp(single[t], sum[t], sizeof sum[t]) || std::memcmp(norm + t, sizes + t, sizeof(float)))
+                    return std::printf("FAIL NT=1 comparison type=%d mode=%d NT=%d token=%d\n", type, mode, nt, t), 1;
+        }
+    }
+    return 0;
 }
 
 static int check(int tg, int td, int E, int FF, int nt) {
@@ -178,6 +248,10 @@ int main(int argc, char** argv) {
     if (!gg::iq_cpu_live_set("rows_few", 0)) return std::printf("FAIL: no rows_few switch\n"), 1;
     int bad = 0;
     if (!gg::iq_cpu_live_set("rows_wide", 0)) return std::printf("FAIL: no rows_wide switch\n"), 1;
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c"))
+        for (int t : types) bad += check_nt(t);
+#endif
     for (int nt = 1; nt <= 17; ++nt) {   // (5 on: rows_wide; 9 and 17: two and three passes)
         for (int t : types)
             for (int u : types) bad += check(t, u, 1024, 512, nt);
