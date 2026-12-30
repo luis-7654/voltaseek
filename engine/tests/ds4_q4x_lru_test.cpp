@@ -1,4 +1,5 @@
-// tests/ds4_q4x_lru_test.cpp - deterministic + multi-threaded unit tests for Wave 19 q4x quiesced LRU & VRAM-reclaim.
+// tests/ds4_q4x_lru_test.cpp - deterministic + multi-threaded unit tests for Wave 19 / 19.1 q4x quiesced LRU,
+// Zero-Thrash LFU hysteresis, VRAM-reclaim, parallel burst reserve/publish, and L20-39 preload balancing.
 #include "ds4_q4x_lru.hpp"
 
 #include <algorithm>
@@ -171,42 +172,307 @@ void test_fill_cancel_on_vram_promotion() {
     CHECK(st.used_bytes == 0 && st.free_bytes == 8 * kMB && st.fill_cancelled == 1);
 }
 
-void test_preload_weighting_l20_39() {
-    constexpr size_t kIq1Need = 4700000;   // ~4.48 MiB/node (iq1_lut + iq1x)
-    constexpr size_t kQ3xNeed = 6800000;   // ~6.48 MiB/node (q3x + q3x)
-    // Legacy weights: 2.5 vs 1.5 (1.67x skew against L20-39).
-    const double leg_iq1 = Q4xLruCache::preload_layer_weight(5, 2, kIq1Need, false);
-    const double leg_q3x = Q4xLruCache::preload_layer_weight(6, 6, kQ3xNeed, false);
-    CHECK(leg_iq1 == 2.5 && leg_q3x == 1.5);
-    // Balanced weights: ratio near ~1.20x instead of 1.67x.
-    const double bal_iq1 = Q4xLruCache::preload_layer_weight(5, 2, kIq1Need, true);
-    const double bal_q3x = Q4xLruCache::preload_layer_weight(6, 6, kQ3xNeed, true);
-    const double ratio = bal_iq1 / bal_q3x;
-    CHECK(ratio > 1.05 && ratio < 1.35);
+void test_request_epoch_min_age_and_hysteresis() {
+    Q4xLruCache c;
+    constexpr size_t kMB = 1024ull * 1024ull;
+    c.init(8 * kMB);
+    // Two preloaded slots initialized at Request-Epoch 1.
+    CHECK(c.register_preloaded(10, 0, 0, 4 * kMB, 5, 2, /*init_use=*/1) >= 0);
+    CHECK(c.register_preloaded(10, 1, 4 * kMB, 4 * kMB, 5, 2, /*init_use=*/1) >= 0);
 
-    // Simulate 40-layer preload with realistic Zipf-like profile across L00-39 and 4 GiB/node slab.
-    struct Cand { double score; int il; size_t need; };
-    std::vector<Cand> cands;
-    for (int il = 0; il < 40; ++il) {
-        const bool is_iq1 = il >= 5 && il < 20;
-        const size_t need = is_iq1 ? kIq1Need : kQ3xNeed;
-        const double w = Q4xLruCache::preload_layer_weight(is_iq1 ? 5 : 6, is_iq1 ? 2 : 6, need, true);
-        for (int e = 0; e < 128; ++e) {
-            const double hits = 1000.0 / (1.0 + 0.15 * e);
-            cands.push_back({hits * w, il, need});
+    uint64_t last_use[8] = {1, 1, 0, 0, 0, 0, 0, 0};
+    uint64_t hits[8] = {10, 10, 0, 0, 0, 0, 0, 0};
+    auto sync_u = [&](int, int e) -> uint64_t { return last_use[e]; };
+    auto sync_h = [&](int, int e) -> uint64_t { return hits[e]; };
+
+    // Requests 1..3 (ep = 2, 3, 4) with min_age = 4: age < 4 protects preloaded slots even against cand_hits = 100.
+    for (uint64_t ep = 2; ep <= 4; ++ep) {
+        int evicted = -1;
+        auto r = c.acquire_fill_hysteresis(
+            10, 2, 4 * kMB, 5, 2, ep, /*min_age=*/4, /*cand_hits=*/100, /*margin=*/1.5, /*hit_bias=*/2,
+            sync_u, sync_h, [] { return true; }, [&](int, int e) { evicted = e; });
+        CHECK(r.status == Q4xLruCache::AcquireStatus::kNoRoom);
+        CHECK(evicted == -1);
+    }
+
+    // Request 4 (ep = 5): age == 4 >= min_age, now LFU hysteresis protects equally hot experts (hits=10 vs cand=10..16).
+    for (uint64_t ch : {uint64_t{10}, uint64_t{12}, uint64_t{16}}) {
+        int evicted = -1;
+        auto r = c.acquire_fill_hysteresis(
+            10, 2, 4 * kMB, 5, 2, /*ep=*/5, /*min_age=*/4, ch, /*margin=*/1.5, /*hit_bias=*/2,
+            sync_u, sync_h, [] { return true; }, [&](int, int e) { evicted = e; });
+        CHECK(r.status == Q4xLruCache::AcquireStatus::kNoRoom);
+        CHECK(evicted == -1);
+    }
+
+    // Ping-pong stress: two candidates with equal heat (10 hits) over 20 requests MUST cause 0 thrash evictions.
+    for (uint64_t ep = 6; ep < 26; ++ep) {
+        auto r = c.acquire_fill_hysteresis(
+            10, (ep & 1) ? 2 : 3, 4 * kMB, 5, 2, ep, /*min_age=*/4, /*cand_hits=*/10, /*margin=*/1.5, /*hit_bias=*/2,
+            sync_u, sync_h, [] { return true; }, [](int, int) {});
+        CHECK(r.status == Q4xLruCache::AcquireStatus::kNoRoom);
+    }
+    CHECK(c.stats().lru_evicted == 0);
+
+    // Give expert 0 higher heat (hits=20) so expert 1 (hits=10) is the colder victim.
+    hits[0] = 20;
+    // Candidate with hits = 17 >= 10 * 1.5 + 2 = 17 MUST evict expert 1 (not expert 0!).
+    int evicted = -1;
+    auto ok = c.acquire_fill_hysteresis(
+        10, 2, 4 * kMB, 5, 2, /*ep=*/26, /*min_age=*/4, /*cand_hits=*/17, /*margin=*/1.5, /*hit_bias=*/2,
+        sync_u, sync_h, [] { return true; }, [&](int, int e) { evicted = e; });
+    CHECK(ok.status == Q4xLruCache::AcquireStatus::kAcquired);
+    CHECK(evicted == 1);
+    CHECK(c.publish_fill(ok.slot_id, 26));
+    hits[2] = 17;
+    last_use[2] = 26;
+    CHECK(c.has_active(10, 0) && c.has_active(10, 2) && !c.has_active(10, 1));
+    CHECK(c.stats().lru_evicted == 1);
+
+    // Simulate gentle decay (h = (h * 3) / 4) cooling down stale expert 0 (20 -> 15 -> 11 -> 8 -> 6 -> 4).
+    for (int step = 0; step < 5; ++step) hits[0] = (hits[0] * 3) / 4;
+    CHECK(hits[0] == 4);
+    // Now a fresh session expert 3 with hits = 8 >= 4 * 1.5 + 2 = 8 cleanly replaces cooled expert 0 (while expert 2 is still young).
+    evicted = -1;
+    auto ok2 = c.acquire_fill_hysteresis(
+        10, 3, 4 * kMB, 5, 2, /*ep=*/28, /*min_age=*/4, /*cand_hits=*/8, /*margin=*/1.5, /*hit_bias=*/2,
+        sync_u, sync_h, [] { return true; }, [&](int, int e) { evicted = e; });
+    CHECK(ok2.status == Q4xLruCache::AcquireStatus::kAcquired);
+    CHECK(evicted == 0);
+    CHECK(c.publish_fill(ok2.slot_id, 28));
+    CHECK(c.has_active(10, 2) && c.has_active(10, 3) && !c.has_active(10, 0));
+}
+
+void test_vram_reclaim_bypasses_hysteresis() {
+    Q4xLruCache c;
+    constexpr size_t kMB = 1024ull * 1024ull;
+    c.init(8 * kMB);
+    CHECK(c.register_preloaded(12, 0, 0, 4 * kMB, 5, 2, 10) >= 0);
+    CHECK(c.register_preloaded(12, 1, 4 * kMB, 4 * kMB, 5, 2, 10) >= 0);
+
+    auto sync_u = [](int, int) -> uint64_t { return 10; };
+    auto sync_h = [](int, int) -> uint64_t { return 50; };
+
+    // Full slab with hot young slots: low-hit candidate (3 hits) cannot evict.
+    auto blocked = c.acquire_fill_hysteresis(
+        12, 2, 4 * kMB, 5, 2, /*ep=*/10, /*min_age=*/4, /*cand_hits=*/3, /*margin=*/1.5, /*hit_bias=*/2,
+        sync_u, sync_h, [] { return true; }, [](int, int) {});
+    CHECK(blocked.status == Q4xLruCache::AcquireStatus::kNoRoom);
+
+    // Promote expert (12, 0) to VRAM -> retired -> reclaimed immediately into free_spans.
+    CHECK(c.retire_expert(12, 0, /*vram_reclaim=*/true, [](int, int) {}));
+    // Even with min_age=100 and cand_hits=1 (and try_acquire_free), the reclaimed span fills immediately!
+    auto free_acq = c.try_acquire_free(12, 2, 4 * kMB, 5, 2, /*ep=*/10, [] { return true; });
+    CHECK(free_acq.status == Q4xLruCache::AcquireStatus::kAcquired);
+    CHECK(free_acq.off == 0 && free_acq.cap == 4 * kMB);
+    CHECK(c.publish_fill(free_acq.slot_id, 10));
+    CHECK(c.has_active(12, 2) && c.has_active(12, 1));
+    CHECK(c.stats().vram_reclaimed == 1 && c.stats().lru_evicted == 0 && c.stats().reused_free == 1);
+
+    // Also verify acquire_fill_hysteresis uses a VRAM-reclaimed span with zero hysteresis/eviction.
+    CHECK(c.retire_expert(12, 1, /*vram_reclaim=*/true, [](int, int) {}));
+    auto hyst_reclaim = c.acquire_fill_hysteresis(
+        12, 3, 4 * kMB, 5, 2, /*ep=*/10, /*min_age=*/100, /*cand_hits=*/1, /*margin=*/10.0, /*hit_bias=*/99,
+        sync_u, sync_h, [] { return true; }, [](int, int) {});
+    CHECK(hyst_reclaim.status == Q4xLruCache::AcquireStatus::kAcquired);
+    CHECK(hyst_reclaim.off == 4 * kMB);
+    CHECK(c.publish_fill(hyst_reclaim.slot_id, 10));
+    CHECK(c.stats().vram_reclaimed == 2 && c.stats().lru_evicted == 0);
+}
+
+void test_parallel_multi_expert_burst_reserve_publish() {
+    // Simulates Wave 19.1 q4x_burst():
+    //   - 12-slot slab (2 NUMA nodes), 8 preloaded (4 hot + 4 cold), 2 VRAM-reclaimed + 2 free = 4 free spans.
+    //   - Reserves 8 candidates in two phases (4 via try_acquire_free, 4 via acquire_fill_hysteresis).
+    //   - Converts all 8 in parallel across 8 threads into disjoint slab spans on both NUMA nodes.
+    //   - Cancels 1 (simulated late VRAM promotion) and publishes 7 atomically.
+    constexpr size_t kSlotBytes = 256;
+    constexpr size_t kSlabBytes = 12 * kSlotBytes;
+    std::vector<uint8_t> slab0(kSlabBytes, 0), slab1(kSlabBytes, 0);
+
+    Q4xLruCache c;
+    c.init(kSlabBytes);
+    uint64_t last_use[32] = {};
+    uint64_t hits[32] = {};
+
+    // Preload 10 experts [0..9] at epoch 1; leave slots [10..11] free (2 free slots).
+    for (int e = 0; e < 10; ++e) {
+        CHECK(c.register_preloaded(20, e, (size_t) e * kSlotBytes, kSlotBytes, 6, 6, /*init_use=*/1) >= 0);
+        last_use[e] = 1;
+        // Experts 0..3 are hot (hits=20, protected); experts 4..7 are cold (hits=0, evictable); 8..9 will be VRAM-reclaimed.
+        hits[e] = (e < 4) ? 20 : 0;
+    }
+    // VRAM-reclaim experts 8 and 9 -> total 4 free/reclaimed spans.
+    CHECK(c.retire_expert(20, 8, true, [](int, int) {}));
+    CHECK(c.retire_expert(20, 9, true, [](int, int) {}));
+    CHECK(c.quiesce_reclaim(true) == 2);
+
+    struct BatchItem {
+        int e = -1;
+        int slot_id = -1;
+        size_t off = 0;
+    };
+    std::vector<BatchItem> batch;
+    const uint64_t ep = 10;
+    auto sync_u = [&](int, int e) -> uint64_t { return last_use[e]; };
+    auto sync_h = [&](int, int e) -> uint64_t { return hits[e]; };
+    auto rzero = []() { return true; };
+    std::vector<int> evicted;
+
+    // Phase 1: try_acquire_free for candidates 16..23 -> must reserve exactly 4 spans (zero evictions).
+    int cand_e = 16;
+    for (; cand_e < 24 && batch.size() < 8; ++cand_e) {
+        auto acq = c.try_acquire_free(20, cand_e, kSlotBytes, 6, 6, ep, rzero);
+        if (acq.status != Q4xLruCache::AcquireStatus::kAcquired) break;
+        batch.push_back({cand_e, acq.slot_id, acq.off});
+    }
+    CHECK(batch.size() == 4);
+    CHECK(c.stats().lru_evicted == 0);
+
+    // Phase 2: acquire_fill_hysteresis for remaining 4 candidates (hits=12) -> evicts cold 4..7, protects hot 0..3.
+    for (; cand_e < 24 && batch.size() < 8; ++cand_e) {
+        auto acq = c.acquire_fill_hysteresis(
+            20, cand_e, kSlotBytes, 6, 6, ep, /*min_age=*/4, /*cand_hits=*/12, /*margin=*/1.5, /*hit_bias=*/2,
+            sync_u, sync_h, rzero, [&](int, int re) { evicted.push_back(re); });
+        CHECK(acq.status == Q4xLruCache::AcquireStatus::kAcquired);
+        batch.push_back({cand_e, acq.slot_id, acq.off});
+    }
+    CHECK(batch.size() == 8);
+    CHECK(evicted.size() == 4);
+    for (int re : evicted) CHECK(re >= 4 && re <= 7);
+
+    // Verify all 8 reserved spans are pairwise disjoint.
+    for (size_t i = 0; i < batch.size(); ++i) {
+        CHECK(batch[i].off + kSlotBytes <= kSlabBytes);
+        for (size_t j = i + 1; j < batch.size(); ++j)
+            CHECK(batch[i].off + kSlotBytes <= batch[j].off || batch[j].off + kSlotBytes <= batch[i].off);
+    }
+
+    // Parallel conversion across 8 threads (each writes a unique byte pattern to both NUMA slabs).
+    std::vector<std::thread> workers;
+    workers.reserve(batch.size());
+    for (size_t i = 0; i < batch.size(); ++i) {
+        workers.emplace_back([&, i] {
+            const uint8_t tag0 = (uint8_t) (0x40u ^ (unsigned) batch[i].e);
+            const uint8_t tag1 = (uint8_t) (0x80u ^ (unsigned) batch[i].e);
+            std::memset(slab0.data() + batch[i].off, (int) tag0, kSlotBytes);
+            std::memset(slab1.data() + batch[i].off, (int) tag1, kSlotBytes);
+        });
+    }
+    for (auto& t : workers) t.join();
+
+    // Cancel batch[7] (e.g. VRAM promotion / budget cutoff) and publish batch[0..6].
+    c.cancel_fill(batch[7].slot_id);
+    for (size_t i = 0; i < 7; ++i) {
+        CHECK(c.publish_fill(batch[i].slot_id, ep));
+        CHECK(c.has_active(20, batch[i].e));
+        const uint8_t tag0 = (uint8_t) (0x40u ^ (unsigned) batch[i].e);
+        const uint8_t tag1 = (uint8_t) (0x80u ^ (unsigned) batch[i].e);
+        for (size_t b = 0; b < kSlotBytes; ++b) {
+            CHECK(slab0[batch[i].off + b] == tag0);
+            CHECK(slab1[batch[i].off + b] == tag1);
         }
     }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.score > b.score; });
-    size_t budget = (size_t) (3.4 * 1024.0 * 1024.0 * 1024.0), used = 0;
-    size_t total = 0, l20_39 = 0;
-    for (const auto& x : cands) {
-        if (used + x.need > budget) continue;
-        used += x.need;
-        ++total;
-        if (x.il >= 20) ++l20_39;
+    CHECK(!c.has_active(20, batch[7].e));
+    // All 4 hot preloaded slots (0..3) MUST remain active.
+    for (int e = 0; e < 4; ++e) CHECK(c.has_active(20, e));
+    const auto st = c.stats();
+    CHECK(st.active_slots == 11 && st.filling_slots == 0 && st.retired_slots == 0);
+    CHECK(st.used_bytes == 11 * kSlotBytes && st.free_bytes == kSlotBytes);
+    CHECK(st.used_bytes + st.free_bytes == st.slab_bytes);
+    CHECK(st.fill_cancelled == 1 && st.vram_reclaimed == 2 && st.lru_evicted == 4);
+}
+
+void test_preload_weighting_l20_39() {
+    // Realistic UD-IQ1_M per-node sizes (2 NUMA nodes -> ~5.2 MiB total for iq1_lut vs ~10.6 MiB total for q3x).
+    constexpr size_t kIq1Node = 2726400;   // ~2.60 MiB/node (5.20 MiB total across 2 nodes)
+    constexpr size_t kQ3xNode = 5557504;   // ~5.30 MiB/node (10.60 MiB total across 2 nodes)
+
+    // Legacy weights stay unchanged (2.5 vs 1.5).
+    CHECK(Q4xLruCache::preload_layer_weight(5, 2, kIq1Node, false) == 2.5);
+    CHECK(Q4xLruCache::preload_layer_weight(6, 6, kQ3xNode, false) == 1.5);
+    // Wave 19.1 balanced weights do NOT penalize q3x by dividing by need_bytes.
+    CHECK(Q4xLruCache::preload_layer_weight(6, 6, kQ3xNode, true) >
+          Q4xLruCache::preload_layer_weight(5, 2, kIq1Node, true));
+
+    // Scenario 1: Realistic 40-layer profile where L05-19 has 3x HIGHER hits than L20-39 (the exact W141 starvation case).
+    std::vector<Q4xLruCache::PreloadCandidate> cands;
+    for (int il = 5; il < 40; ++il) {
+        const bool is_iq1 = il < 20;
+        const size_t need = is_iq1 ? kIq1Node : kQ3xNode;
+        const uint8_t gk = is_iq1 ? 5 : 6;
+        const uint8_t dk = is_iq1 ? 2 : 6;
+        const double mult = is_iq1 ? 3.0 : 1.0;
+        for (int e = 0; e < 128; ++e) {
+            const double prof = mult * (1000.0 / (1.0 + 0.12 * e)) + (double) (40 - il) * 0.01;
+            cands.push_back({il, e, prof, need, gk, dk});
+        }
     }
-    const double share_l20_39 = total > 0 ? (double) l20_39 / (double) total : 0.0;
-    CHECK(share_l20_39 >= 0.35 && share_l20_39 <= 0.55);
+    const size_t cap = (size_t) (4.25 * 1024.0 * 1024.0 * 1024.0);   // 8.5 GiB total across 2 nodes (85% of 10 GiB)
+    const auto picks = Q4xLruCache::plan_preload_balanced(cands, cap, /*l20_pct=*/38);
+    CHECK(!picks.empty());
+    size_t used_total = 0, used_l20 = 0, cnt_l20 = 0, cnt_base = 0;
+    std::vector<uint8_t> chosen_mask(cands.size(), 0);
+    for (size_t idx : picks) {
+        chosen_mask[idx] = 1;
+        used_total += cands[idx].need;
+        if (cands[idx].il >= 20) {
+            used_l20 += cands[idx].need;
+            ++cnt_l20;
+        } else {
+            ++cnt_base;
+        }
+    }
+    CHECK(used_total <= cap);
+    CHECK(cnt_l20 > 200 && cnt_base > 500);
+    const double l20_byte_share = (double) used_l20 / (double) cap;
+    CHECK(l20_byte_share >= 0.37 && l20_byte_share <= 0.39);
+    CHECK((double) used_total / (double) cap > 0.99);
+
+    // Within each band, every picked expert must have prof_score >= every unpicked expert of that band.
+    double min_picked_base = 1e30, max_unpicked_base = -1.0;
+    double min_picked_l20 = 1e30, max_unpicked_l20 = -1.0;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        if (cands[i].il >= 20) {
+            if (chosen_mask[i]) min_picked_l20 = std::min(min_picked_l20, cands[i].prof_score);
+            else max_unpicked_l20 = std::max(max_unpicked_l20, cands[i].prof_score);
+        } else {
+            if (chosen_mask[i]) min_picked_base = std::min(min_picked_base, cands[i].prof_score);
+            else max_unpicked_base = std::max(max_unpicked_base, cands[i].prof_score);
+        }
+    }
+    CHECK(min_picked_base >= max_unpicked_base);
+    CHECK(min_picked_l20 >= max_unpicked_l20);
+
+    // Scenario 2: Spillover when L20-39 has very few candidates -> unused L20 budget falls back to L05-19!
+    std::vector<Q4xLruCache::PreloadCandidate> sparse_l20;
+    for (int e = 0; e < 400; ++e) sparse_l20.push_back({10, e, 1000.0 - e, kIq1Node, 5, 2});
+    for (int e = 0; e < 5; ++e) sparse_l20.push_back({25, e, 500.0 - e, kQ3xNode, 6, 6});
+    const size_t cap2 = 200 * kIq1Node;   // ~520 MiB/node
+    const auto picks2 = Q4xLruCache::plan_preload_balanced(sparse_l20, cap2, /*l20_pct=*/38);
+    size_t u2 = 0, l20_2 = 0;
+    for (size_t idx : picks2) {
+        u2 += sparse_l20[idx].need;
+        if (sparse_l20[idx].il >= 20) ++l20_2;
+    }
+    CHECK(l20_2 == 5);
+    CHECK(u2 <= cap2 && (double) u2 / (double) cap2 > 0.98);
+
+    // Scenario 3: Fallback when one group is completely empty (only L20+ q3x, or only L05-19 iq1_lut).
+    std::vector<Q4xLruCache::PreloadCandidate> only_q3x;
+    for (int e = 0; e < 100; ++e) only_q3x.push_back({25, e, 100.0 - e, kQ3xNode, 6, 6});
+    const auto p_q3 = Q4xLruCache::plan_preload_balanced(only_q3x, 10 * kQ3xNode, /*l20_pct=*/38);
+    CHECK(p_q3.size() == 10);
+
+    std::vector<Q4xLruCache::PreloadCandidate> only_iq1;
+    for (int e = 0; e < 100; ++e) only_iq1.push_back({10, e, 100.0 - e, kIq1Node, 5, 2});
+    const auto p_i1 = Q4xLruCache::plan_preload_balanced(only_iq1, 10 * kIq1Node, /*l20_pct=*/38);
+    CHECK(p_i1.size() == 10);
+
+    // Scenario 4: l20_pct == 0 disables band split (pure prof_score order).
+    const auto p_off = Q4xLruCache::plan_preload_balanced(cands, 20 * kIq1Node, /*l20_pct=*/0);
+    CHECK(p_off.size() == 20);
+    for (size_t idx : p_off) CHECK(cands[idx].il < 20);
 }
 
 void test_multithreaded_quiescence_stress() {
@@ -322,6 +588,9 @@ int main() {
     test_lru_eviction_and_min_age();
     test_size_classes_and_coalescing();
     test_fill_cancel_on_vram_promotion();
+    test_request_epoch_min_age_and_hysteresis();
+    test_vram_reclaim_bypasses_hysteresis();
+    test_parallel_multi_expert_burst_reserve_publish();
     test_preload_weighting_l20_39();
     test_multithreaded_quiescence_stress();
     if (g_failed) {
