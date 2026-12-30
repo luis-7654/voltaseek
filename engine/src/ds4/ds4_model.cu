@@ -36,6 +36,7 @@
 #endif
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
+#include "ds4_draft_cache.hpp"
 #include "ds4_draft_placement.hpp"
 #include "ds4_embedding_f16.hpp"
 
@@ -54,6 +55,7 @@
 #include "ds4_lane_bands.hpp"   // (TLLX_LIVE_lane_tail: which rows a lane ticket computes)
 #include "ds4_lane_wave.hpp"
 #include "ds4_recode_plan.hpp"   // (MAYA_DS4_Q4X_PLAN=gain: the preload's choice by measured time saved per byte)
+#include "ds4_q4x_lru.hpp"       // (Wave 19: MAYA_DS4_Q4X_LRU / TLLX_LIVE_q4x_lru quiesced VRAM-reclaim + LRU slab)
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_peer_vmm.hpp"          // (MAYA_DS4_PEER_VMM: peer access per allocation, not per context)
 #include "ds4_lt.hpp"
@@ -881,6 +883,7 @@ struct Dev {
     uint8_t* mk_share_q8 = nullptr;   // (DS4_MARKOV_Q8: the rows as Q8_0 blocks, in place of mk_share)
     int* mk_ints = nullptr;
     uint64_t* topk_scr = nullptr;     // (Wave 9C, #22, TLLX_LIVE_topk_fast=1: 16*64 uint64 device scratch = 8 KB)
+    DraftPreconfDyn* d_preconf_dyn = nullptr;   // (Wave 19: device copy of per-round seq/MarkSampleParams for cached draft_preconf)
     int mk_v0 = 0, mk_vn = 0;
     uint8_t* hand = nullptr;
     unsigned* hand_flag = nullptr;
@@ -1470,7 +1473,7 @@ namespace {
 // Rebuild the bias from the current table after any swaps. A large prior would round away close scores.
 __global__ void draft_mask_bias(const float* bias, const unsigned long long* table, float* dst, int n) {
     for (int i = threadIdx.x; i < n; i += blockDim.x)
-        dst[i] = table[i] ? bias[i] : -INFINITY;
+        dst[i] = table[i] ? (bias ? bias[i] : 0.0f) : -INFINITY;
 }
 
 // Single writer (rank 1), one mailbox per lane ticket. The real routing
@@ -2852,6 +2855,8 @@ struct Model::Impl {
     // nothing to undo.  Reloadable through DS4_LIVE_TUNE
     int dspark_chain = std::max(0, std::min(2, (int) prompt_env_f("DS4_DSPARK_CHAIN", 0.0f)));
     float dspark_chain_cum = std::max(0.0f, std::min(1.0f, prompt_env_f("DS4_DSPARK_CHAIN_CUM", 0.65f)));
+    const int dspark_chain_boot = dspark_chain;
+    const float dspark_chain_cum_boot = dspark_chain_cum;
     // (DS4_DSPARK_CHAIN=2) the round's phase for the block layers' attn_core: 1 - the first block's KV rows saved into
     // Layer::chain_kv; 2 - the second block's window gets them at the ring rows of positions dchain_base ..
     // dchain_base + dchain_n - 1.  dchain_bad: a save or a lay-over that did not happen - the round drops its second
@@ -3470,6 +3475,7 @@ struct Model::Impl {
         bool iq_act_copy_new = false;                               // (Wave 8+: TLLX_LIVE_iq_act_copy=0|1)
         bool pp_sparse_fp16_new = false;                            // (Wave 7: TLLX_LIVE_pp_sparse_fp16=0|1)
         int q4x_gate_new = -1;                                      // (TLLX_LIVE_q4x_nt_gate=0|1; -1: MAYA_DS4_Q4X_NT_GATE, 1)
+        int q4x_lru_new = -1;                                       // (Wave 19: TLLX_LIVE_q4x_lru=0|1; -1: MAYA_DS4_Q4X_LRU, 1)
         bool direct_ring_new = false;                               // (TLLX_LIVE_direct_ring)
         int ar2_one_new = 0;                                        // (TLLX_LIVE_ar2_one=0..4)
         int iq_gu_pass_new = 0;                                     // (Wave 9A/10, TLLX_LIVE_iq_gu_pass=0|1|2)
@@ -3510,6 +3516,8 @@ struct Model::Impl {
         uint32_t plugin_off_new = 0;      // TLLX_LIVE_plugin_off=mv,gu,dn,set_gu,set_dn (that plugin's slots left out)
         int fat_rows_new = -1, tc_rm_new = 0, rpw_new = 0, expert_rows_new = -1;
         double spec_q_new = -1.0;
+        int dspark_chain_new = dspark_chain_boot;
+        float dspark_chain_cum_new = dspark_chain_cum_boot;
         bool ss_seen = false;   // (DS4_SESSION_SWAP's keys: their own line below, the line before kept as it was)
         while (std::fgets(line, sizeof line, f)) {
             char* eq = std::strchr(line, '=');
@@ -3593,9 +3601,9 @@ struct Model::Impl {
             else if (std::strcmp(k, "DS4_PROMPT_TOPK_TO") == 0 || std::strcmp(k, "MAYA_DS4_PROMPT_TOPK_TO") == 0)
                 prompt_topk_to = std::max(0, std::min(256, std::atoi(v)));
             else if (std::strcmp(k, "DS4_DSPARK_CHAIN") == 0 || std::strcmp(k, "MAYA_DS4_DSPARK_CHAIN") == 0)
-                dspark_chain = std::max(0, std::min(2, std::atoi(v)));
+                dspark_chain_new = std::max(0, std::min(2, std::atoi(v)));
             else if (std::strcmp(k, "DS4_DSPARK_CHAIN_CUM") == 0 || std::strcmp(k, "MAYA_DS4_DSPARK_CHAIN_CUM") == 0)
-                dspark_chain_cum = std::max(0.0f, std::min(1.0f, fin_f(v, 0.65f)));
+                dspark_chain_cum_new = std::max(0.0f, std::min(1.0f, fin_f(v, 0.65f)));
             else if (std::strcmp(k, "DS4_ENGRAM_PREFETCH") == 0 || std::strcmp(k, "MAYA_DS4_ENGRAM_PREFETCH") == 0)
                 eg_prefetch_on = std::atoi(v);
             else if (std::strcmp(k, "DS4_EG_LATE0") == 0 || std::strcmp(k, "MAYA_DS4_EG_LATE0") == 0)
@@ -3751,6 +3759,7 @@ struct Model::Impl {
                 iq_act_copy_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_pp_sparse_fp16") == 0) pp_sparse_fp16_new = std::atoi(v) != 0;
             else if (std::strcmp(k, "TLLX_LIVE_q4x_nt_gate") == 0) q4x_gate_new = std::atoi(v) != 0 ? 1 : 0;
+            else if (std::strcmp(k, "TLLX_LIVE_q4x_lru") == 0) q4x_lru_new = std::atoi(v) != 0 ? 1 : 0;
             else if (std::strcmp(k, "TLLX_LIVE_direct_ring") == 0) direct_ring_new = v[0] == '1';
             else if (std::strcmp(k, "TLLX_LIVE_ar2_one") == 0)
                 ar2_one_new = std::max(0, std::min(kAr2OneMaxBlocks, std::atoi(v)));
@@ -4247,6 +4256,17 @@ struct Model::Impl {
         }
         live_kernels(q6r_v5_new, direct_ring_new, ar2_one_new);   // (after sparse v2's mode: the check is that mode's)
         if (const bool on = q4x_gate_new < 0 ? q4x_nt_gate_env() : q4x_gate_new == 1; q4x_nt_gate.exchange(on) != on) q4x_gate_said();
+        if (q4x_on) {
+            const bool on = q4x_lru_new < 0 ? q4x_lru_boot : q4x_lru_new == 1;
+            if (q4x_lru_live.exchange(on, std::memory_order_acq_rel) != on) {
+                if (on) {
+                    q4x_lru_ever_on.store(true, std::memory_order_release);
+                    q4x_has_room.store(true, std::memory_order_release);
+                    q4x_quiesce_tick();
+                }
+                std::fprintf(stderr, "ds4: TLLX_LIVE_q4x_lru=%d\n", int(on));
+            }
+        }
         if (wait_hw != wait_hw_new) std::fprintf(stderr, "ds4: TLLX_LIVE_wait_hw=%d\n", int(wait_hw_new));
         wait_hw = wait_hw_new;
         if (side_prio != side_prio_new) {   // (between requests: the streams are idle, and are made again below)
@@ -4361,8 +4381,13 @@ struct Model::Impl {
         n8_hc = hc_new;
         n8_pair = pair_new;
         n8_sign = sign_new;
+        dspark_chain = dspark_chain_new;
+        dspark_chain_cum = dspark_chain_cum_new;
         w15_apply(w15_new);
         ++live_tune_gen;
+#if defined(DS4_DRAFT_CONDITIONAL)
+        draft_preconf_cache.clear();
+#endif
         due_reset_gen.fetch_add(1, std::memory_order_release);
         std::fprintf(stderr, "ds4: live_tune #%u: prior=%g ram_skip=%g keep_min=%d topp=%g from=%d to=%d res_k=%d res_w=%g fly=%d conf=%g"
                              " p_prior=%g p_light=%g p_keep=%d cc_max=%d fc_toks=%d fc_rows=%d p_sing=%d p_sw=%g"
@@ -4477,6 +4502,7 @@ struct Model::Impl {
         store_drain();
         late_check(false);   // (#1026: what the requests before allocated after the plan - their restore points ...)
         session_burst();     // (DS4_SESSION_SWAP: the cache's moves the last answer left wanting, while no window runs)
+        q4x_quiesce_tick();  // (Wave 19: reclaim any retired recode slots while no CPU lane reader runs)
         if (!disk_skip_auto) return;
         SkipAuto& a = sk_auto;
         ++a.requests;
@@ -4579,8 +4605,10 @@ struct Model::Impl {
         size_t gu_half = 0, dn_half = 0;                 // aligned recoded bytes per matrix per NUMA half
         std::unique_ptr<std::atomic<uint8_t*>[]> gu_p;   // [n_exp * kMaxNH] -> Gate+Up (2 * gu_half) on node X
         std::unique_ptr<std::atomic<uint8_t*>[]> dn_p;   // [n_exp * kMaxNH] -> Down (dn_half) on node X
-        std::vector<uint16_t> hits;
-        std::vector<uint8_t> enq;
+        std::unique_ptr<std::atomic<uint16_t>[]> hits;
+        std::unique_ptr<std::atomic<uint8_t>[]> enq;
+        std::unique_ptr<std::atomic<uint8_t>[]> in_vram;
+        std::unique_ptr<std::atomic<uint64_t>[]> last_use;
     };
     struct Q4xJob {
         int il = 0, e = 0;
@@ -4589,11 +4617,19 @@ struct Model::Impl {
         std::array<std::vector<uint8_t>, kMaxNH> raw_g, raw_u, raw_d;
     };
     bool q4x_on = false;
+    bool q4x_lru_boot = true;
+    uint64_t q4x_lru_min_age = 64;
     int q4x_hits_thresh = 2;
-    size_t q4x_slab_b = 0, q4x_off = 0, q4x_n_done = 0;
+    size_t q4x_slab_b = 0, q4x_off = 0, q4x_n_done = 0, q4x_dyn_done = 0;
     std::array<uint8_t*, kMaxNH> q4x_slab{};
     std::vector<Q4xLayer> q4x_L;
     std::atomic<bool> q4x_has_room{false};
+    std::atomic<bool> q4x_lru_live{false};
+    std::atomic<bool> q4x_lru_ever_on{false};
+    std::atomic<int> q4x_readers{0};
+    std::atomic<uint64_t> q4x_clock{1};
+    std::mutex q4x_lru_mu;
+    Q4xLruCache q4x_lru;
     bool q4x_stop = false;
     std::mutex q4x_mu;
     std::condition_variable q4x_cv;
@@ -4685,6 +4721,42 @@ struct Model::Impl {
         else gg::iq_cpu_q4x16_down(f, down, hq, nt, out, r0, r1);
     }
 
+    static bool q4x_lru_env() {
+        const char* v = cs_env("Q4X_LRU");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }
+    static uint64_t q4x_lru_age_env() {
+        const char* v = cs_env("Q4X_LRU_AGE");
+        if (v == nullptr || v[0] == '\0') return 64;
+        const long long x = std::atoll(v);
+        return x < 0 ? 0 : (uint64_t) std::min<long long>(x, 1000000);
+    }
+    // Caller holds q4x_lru_mu. Publishes nullptr with seq_cst before the slot enters kRetired (Dekker pair with Q4xReadGuard).
+    void q4x_clear_ptrs_locked(int il, int e) {
+        if (il < 0 || (size_t) il >= q4x_L.size()) return;
+        Q4xLayer& ql = q4x_L[(size_t) il];
+        const size_t base = (size_t) e * kMaxNH;
+        for (int X = 0; X < NH; ++X) {
+            if (ql.gu_p) ql.gu_p[base + (size_t) X].store(nullptr, std::memory_order_seq_cst);
+            if (ql.dn_p) ql.dn_p[base + (size_t) X].store(nullptr, std::memory_order_seq_cst);
+        }
+        if (ql.enq) ql.enq[(size_t) e].store(0, std::memory_order_release);
+        if (ql.hits) ql.hits[(size_t) e].store(0, std::memory_order_relaxed);
+        if (ql.last_use) ql.last_use[(size_t) e].store(0, std::memory_order_relaxed);
+    }
+    void q4x_retire_expert(int il, int e, bool vram_reclaim) {
+        if (!q4x_on || il < 0 || (size_t) il >= q4x_L.size()) return;
+        std::lock_guard<std::mutex> lk(q4x_lru_mu);
+        q4x_lru.retire_expert(il, e, vram_reclaim, [&](int ril, int re) { q4x_clear_ptrs_locked(ril, re); });
+    }
+    void q4x_quiesce_tick() {
+        if (!q4x_on || !q4x_lru_live.load(std::memory_order_relaxed)) return;
+        if (q4x_readers.load(std::memory_order_seq_cst) != 0) return;
+        std::lock_guard<std::mutex> lk(q4x_lru_mu);
+        if (q4x_lru.retired_count() == 0) return;
+        q4x_lru.quiesce_reclaim(q4x_readers.load(std::memory_order_seq_cst) == 0);
+    }
+
     void q4x_loop() {
         const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH;
         for (;;) {
@@ -4696,10 +4768,100 @@ struct Model::Impl {
                 job = std::move(q4x_q.front());
                 q4x_q.pop_front();
             }
-            if (!q4x_has_room.load(std::memory_order_relaxed)) continue;
             Q4xLayer& ql = q4x_L[(size_t) job.il];
             const size_t need = (job.gu_kind ? 2 * ql.gu_half : 0) + (job.dn_kind ? ql.dn_half : 0);
-            if (need == 0) continue;
+            if (need == 0) {
+                ql.enq[(size_t) job.e].store(0, std::memory_order_release);
+                continue;
+            }
+            if (q4x_lru_live.load(std::memory_order_acquire)) {
+                if (ql.in_vram && ql.in_vram[(size_t) job.e].load(std::memory_order_acquire) != 0) {
+                    ql.enq[(size_t) job.e].store(0, std::memory_order_release);
+                    continue;
+                }
+                Q4xLruCache::AcquireResult acq;
+                {
+                    std::lock_guard<std::mutex> lk(q4x_lru_mu);
+                    if (ql.in_vram && ql.in_vram[(size_t) job.e].load(std::memory_order_acquire) != 0) {
+                        ql.enq[(size_t) job.e].store(0, std::memory_order_release);
+                        continue;
+                    }
+                    const uint64_t now_c = q4x_clock.fetch_add(1, std::memory_order_relaxed);
+                    acq = q4x_lru.acquire_fill(
+                        job.il, job.e, need, job.gu_kind, job.dn_kind, now_c, q4x_lru_min_age,
+                        [&](int sil, int se) -> uint64_t {
+                            const Q4xLayer& sl = q4x_L[(size_t) sil];
+                            return sl.last_use ? sl.last_use[(size_t) se].load(std::memory_order_relaxed) : 0;
+                        },
+                        [&]() -> bool { return q4x_readers.load(std::memory_order_seq_cst) == 0; },
+                        [&](int ril, int re) { q4x_clear_ptrs_locked(ril, re); });
+                }
+                if (acq.status != Q4xLruCache::AcquireStatus::kAcquired) {
+                    // Keep hits >= thresh on kDeferred so the next hit immediately retries after quiescence.
+                    if (acq.status != Q4xLruCache::AcquireStatus::kDuplicate)
+                        ql.enq[(size_t) job.e].store(0, std::memory_order_release);
+                    continue;
+                }
+                for (int X = 0; X < NH; ++X) {
+                    uint8_t* dst = q4x_slab[(size_t) X] + acq.off;
+                    if (job.gu_kind) {
+                        q4x_kind_convert(job.gu_kind, job.raw_g[(size_t) X].data(), job.gu_row_b, FFh, E, dst);
+                        q4x_kind_convert(job.gu_kind, job.raw_u[(size_t) X].data(), job.gu_row_b, FFh, E, dst + ql.gu_half);
+                        dst += 2 * ql.gu_half;
+                    }
+                    if (job.dn_kind) {
+                        q4x_kind_convert(job.dn_kind, job.raw_d[(size_t) X].data(), job.dn_row_b, Eh, FF, dst);
+                    }
+                }
+                bool published = false;
+                Q4xLruCache::Stats st_snap{};
+                {
+                    std::lock_guard<std::mutex> lk(q4x_lru_mu);
+                    const bool now_vram = ql.in_vram && ql.in_vram[(size_t) job.e].load(std::memory_order_acquire) != 0;
+                    const uint64_t pub_c = q4x_clock.fetch_add(1, std::memory_order_relaxed);
+                    if (now_vram) {
+                        q4x_lru.cancel_fill(acq.slot_id);
+                        ql.enq[(size_t) job.e].store(0, std::memory_order_release);
+                    } else if (q4x_lru.publish_fill(acq.slot_id, pub_c)) {
+                        if (ql.last_use) ql.last_use[(size_t) job.e].store(pub_c, std::memory_order_relaxed);
+                        for (int X = 0; X < NH; ++X) {
+                            uint8_t* dst = q4x_slab[(size_t) X] + acq.off;
+                            if (job.gu_kind) {
+                                ql.gu_p[(size_t) job.e * kMaxNH + (size_t) X].store(dst, std::memory_order_release);
+                                dst += 2 * ql.gu_half;
+                            }
+                            if (job.dn_kind) {
+                                ql.dn_p[(size_t) job.e * kMaxNH + (size_t) X].store(dst, std::memory_order_release);
+                            }
+                        }
+                        published = true;
+                        st_snap = q4x_lru.stats();
+                    } else {
+                        ql.enq[(size_t) job.e].store(0, std::memory_order_release);
+                    }
+                }
+                if (published) {
+                    ++q4x_n_done;
+                    ++q4x_dyn_done;
+                    if (q4x_dyn_done == 1 || q4x_dyn_done % 128 == 0) {
+                        std::fprintf(stderr,
+                                     "ds4: recode cache (LRU): active=%zu dyn=%zu vram_reclaimed=%llu lru_evicted=%llu "
+                                     "reused=%llu deferred=%llu used=%.2f/%.2f GiB\n",
+                                     st_snap.active_slots, q4x_dyn_done, (unsigned long long) st_snap.vram_reclaimed,
+                                     (unsigned long long) st_snap.lru_evicted, (unsigned long long) st_snap.reused_free,
+                                     (unsigned long long) st_snap.deferred_evicts,
+                                     (double) st_snap.used_bytes * (double) NH / (1024.0 * 1024.0 * 1024.0),
+                                     (double) st_snap.slab_bytes * (double) NH / (1024.0 * 1024.0 * 1024.0));
+                    }
+                }
+                continue;
+            }
+            if (q4x_lru_ever_on.load(std::memory_order_acquire)) {
+                // Live-paused after LRU mode was already active: never revert to stale bump offset.
+                ql.enq[(size_t) job.e].store(0, std::memory_order_release);
+                continue;
+            }
+            if (!q4x_has_room.load(std::memory_order_relaxed)) continue;
             if (q4x_off + need > q4x_slab_b) {
                 q4x_has_room.store(false, std::memory_order_release);
                 std::fprintf(stderr, "ds4: recode cache (iq1x/q4x/q4x16) full: %zu experts recoded (%.2f GiB across %d NUMA nodes)\n",
@@ -4722,6 +4884,12 @@ struct Model::Impl {
                     q4x_kind_convert(job.dn_kind, job.raw_d[(size_t) X].data(), job.dn_row_b, Eh, FF, dst);
                     ql.dn_p[(size_t) job.e * kMaxNH + (size_t) X].store(dst, std::memory_order_release);
                 }
+            }
+            {
+                std::lock_guard<std::mutex> lk(q4x_lru_mu);
+                const uint64_t c = q4x_clock.fetch_add(1, std::memory_order_relaxed);
+                q4x_lru.register_preloaded(job.il, job.e, off, need, job.gu_kind, job.dn_kind, c);
+                if (ql.last_use) ql.last_use[(size_t) job.e].store(c, std::memory_order_relaxed);
             }
             ++q4x_n_done;
         }
@@ -4788,8 +4956,17 @@ struct Model::Impl {
                 for (size_t i = 0; i < cnt; ++i) ql.dn_p[i].store(nullptr, std::memory_order_relaxed);
                 count_kind(ql.dn_kind, n_dn_q4, n_dn_i1, n_dn_q16, n_dn_q3);
             }
-            ql.hits.assign((size_t) l.n_exp, 0);
-            ql.enq.assign((size_t) l.n_exp, 0);
+            ql.hits.reset(new std::atomic<uint16_t>[(size_t) l.n_exp]);
+            ql.enq.reset(new std::atomic<uint8_t>[(size_t) l.n_exp]);
+            ql.in_vram.reset(new std::atomic<uint8_t>[(size_t) l.n_exp]);
+            ql.last_use.reset(new std::atomic<uint64_t>[(size_t) l.n_exp]);
+            for (int e = 0; e < l.n_exp; ++e) {
+                ql.hits[(size_t) e].store(0, std::memory_order_relaxed);
+                ql.enq[(size_t) e].store(0, std::memory_order_relaxed);
+                const bool res = (size_t) e < l.slot.size() && l.slot[(size_t) e] >= 0;
+                ql.in_vram[(size_t) e].store(res ? 1 : 0, std::memory_order_relaxed);
+                ql.last_use[(size_t) e].store(0, std::memory_order_relaxed);
+            }
         }
         if (n_gu_lut + n_gu_q4 + n_dn_q4 + n_gu_i1 + n_dn_i1 + n_gu_q16 + n_dn_q16 + n_gu_q3 + n_dn_q3 == 0) { q4x_L.clear(); return; }
         recode_plan::GainTable table = recode_plan::GainTable::builtin();
@@ -4838,12 +5015,16 @@ struct Model::Impl {
             return;
         }
         if (const char* h = cs_env("Q4X_HITS")) q4x_hits_thresh = std::max(1, std::atoi(h));
+        q4x_lru_boot = q4x_lru_env();
+        q4x_lru_min_age = q4x_lru_age_env();
+        q4x_lru.init(q4x_slab_b);
+        q4x_lru_live.store(q4x_lru_boot, std::memory_order_release);
+        q4x_lru_ever_on.store(q4x_lru_boot, std::memory_order_release);
         q4x_on = true;
         q4x_has_room.store(true, std::memory_order_release);
-        // Pre-recode top hottest CPU-lane experts from expert-profile.bin in parallel (default 85% of slab, prioritizing
-        // iq1x 2.5x; q4x / q4x16 1.0x).  MAYA_DS4_Q4X_PLAN=gain (off by default) instead takes the roles (gate+up, down) whose
-        // copies save the most measured lane time a byte (src/ds4/ds4_recode_plan.hpp; MAYA_DS4_Q4X_GAIN=<csv>): the same
-        // slab cap, a pick may hold one role only (gu_p / dn_p are served independently).  Runtime promotion is unchanged.
+        // Pre-recode top hottest CPU-lane experts from expert-profile.bin in parallel (default 85% of slab).
+        // MAYA_DS4_Q4X_LRU=1 (default) balances L20-39 q3x by time-saved-per-byte alongside L05-19 iq1_lut/iq1x
+        // and keeps the slab dynamically evicting cold / VRAM-promoted slots; MAYA_DS4_Q4X_LRU=0 preserves legacy bump.
         int preload_pct = 85;
         if (const char* pp = cs_env("Q4X_PRELOAD")) preload_pct = std::max(0, std::min(100, std::atoi(pp)));
         if (preload_pct > 0 && copy_mode) {
@@ -4856,8 +5037,8 @@ struct Model::Impl {
                 if (l.mtp || l.il < 0 || (size_t) l.il >= q4x_L.size() || l.ram.empty()) continue;
                 const Q4xLayer& ql = q4x_L[(size_t) l.il];
                 if (!ql.gu_kind && !ql.dn_kind) continue;
-                const double w = (ql.gu_kind == 2 || ql.gu_kind == 5 || ql.dn_kind == 2) ? 2.5
-                               : (q3x_kind_type(ql.gu_kind) || q3x_kind_type(ql.dn_kind)) ? 1.5 : 1.0;
+                const size_t layer_need = (ql.gu_kind ? 2 * ql.gu_half : 0) + (ql.dn_kind ? ql.dn_half : 0);
+                const double w = Q4xLruCache::preload_layer_weight(ql.gu_kind, ql.dn_kind, layer_need, q4x_lru_boot);
                 for (int e = 0; e < l.n_exp; ++e) {
                     if (l.ram[(size_t) e] < 0) continue;
                     const size_t pidx = (size_t) l.il * (size_t) g.n_exp + (size_t) e;
@@ -4912,10 +5093,22 @@ struct Model::Impl {
                 if (need == 0 || q4x_off + need > cap) continue;
                 it.off = q4x_off;
                 q4x_off += need;
-                ql.enq[(size_t) it.e] = 1;
+                ql.enq[(size_t) it.e].store(1, std::memory_order_relaxed);
                 chosen.push_back(it);
             }
             if (!chosen.empty()) {
+                size_t pre_l20_39 = 0;
+                for (size_t idx = 0; idx < chosen.size(); ++idx) {
+                    const PreItem& it = chosen[idx];
+                    Q4xLayer& ql = q4x_L[(size_t) it.il];
+                    const size_t need = (ql.gu_kind && it.gu ? 2 * ql.gu_half : 0) + (ql.dn_kind && it.dn ? ql.dn_half : 0);
+                    const uint64_t init_use = (uint64_t) (chosen.size() - idx);
+                    q4x_lru.register_preloaded(it.il, it.e, it.off, need,
+                                               it.gu ? ql.gu_kind : 0, it.dn ? ql.dn_kind : 0, init_use);
+                    ql.last_use[(size_t) it.e].store(init_use, std::memory_order_relaxed);
+                    if (it.il >= 20) ++pre_l20_39;
+                }
+                q4x_clock.store((uint64_t) chosen.size() + q4x_lru_min_age + 1, std::memory_order_relaxed);
                 const double tp0 = now_ms();
                 const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH;
                 std::atomic<size_t> next{0};
@@ -4949,17 +5142,20 @@ struct Model::Impl {
                 }
                 for (auto& wt : workers) wt.join();
                 q4x_n_done += chosen.size();
-                if (q4x_off + (16ull << 20) >= q4x_slab_b) q4x_has_room.store(false, std::memory_order_release);
-                std::fprintf(stderr, "ds4: recode cache preloaded: %zu hottest CPU experts (%.2f GiB) in %.0f ms from expert-profile\n",
-                             chosen.size(), (double) q4x_off * (double) NH / (1024.0 * 1024.0 * 1024.0), now_ms() - tp0);
+                if (!q4x_lru_boot && q4x_off + (16ull << 20) >= q4x_slab_b)
+                    q4x_has_room.store(false, std::memory_order_release);
+                std::fprintf(stderr, "ds4: recode cache preloaded: %zu hottest CPU experts (L20+: %zu, %.2f GiB) in %.0f ms from expert-profile (lru=%d)\n",
+                             chosen.size(), pre_l20_39, (double) q4x_off * (double) NH / (1024.0 * 1024.0 * 1024.0),
+                             now_ms() - tp0, int(q4x_lru_boot));
             }
         }
         q4x_th = std::thread([this] { q4x_loop(); });
         std::fprintf(stderr,
                      "ds4: recode cache ready: %.2f GiB across %d NUMA nodes (iq1x: %d GU / %d DN layers; q3x: %d GU / %d DN layers; "
-                     "q4x: %d GU / %d DN layers; q4x16: %d GU / %d DN layers; iq1_lut: %d GU layers; promote >= %d hits)\n",
+                     "q4x: %d GU / %d DN layers; q4x16: %d GU / %d DN layers; iq1_lut: %d GU layers; promote >= %d hits; lru=%d, min_age=%llu)\n",
                      (double) q4x_slab_b * (double) NH / (1024.0 * 1024.0 * 1024.0), NH,
-                     n_gu_i1, n_dn_i1, n_gu_q3, n_dn_q3, n_gu_q4, n_dn_q4, n_gu_q16, n_dn_q16, n_gu_lut, q4x_hits_thresh);
+                     n_gu_i1, n_dn_i1, n_gu_q3, n_dn_q3, n_gu_q4, n_dn_q4, n_gu_q16, n_dn_q16, n_gu_lut, q4x_hits_thresh,
+                     int(q4x_lru_boot), (unsigned long long) q4x_lru_min_age);
         q4x_gate_said();
     }
     // the gate's start value: on, unless MAYA_DS4_Q4X_NT_GATE=0
@@ -5003,17 +5199,34 @@ struct Model::Impl {
     }
 
     void q4x_note(const Layer& l, const std::vector<LaneEnt>& ents) {
-        if (!q4x_on || !q4x_has_room.load(std::memory_order_relaxed) || (size_t) l.il >= q4x_L.size()) return;
+        if (!q4x_on || (size_t) l.il >= q4x_L.size()) return;
         Q4xLayer& ql = q4x_L[(size_t) l.il];
         if (!ql.gu_kind && !ql.dn_kind) return;
+        const bool lru_on = q4x_lru_live.load(std::memory_order_relaxed);
+        const bool can_enqueue = lru_on || (!q4x_lru_ever_on.load(std::memory_order_relaxed) &&
+                                            q4x_has_room.load(std::memory_order_relaxed));
         const int FFh = g.ff / NH, Eh = g.dim / NH;
+        bool queued_one = false;
         for (const LaneEnt& en : ents) {
-            if (ql.enq[(size_t) en.e]) continue;
+            const size_t e = (size_t) en.e;
+            const bool has_rc =
+                (ql.gu_kind && ql.gu_p[e * kMaxNH].load(std::memory_order_relaxed) != nullptr) ||
+                (ql.dn_kind && ql.dn_p[e * kMaxNH].load(std::memory_order_relaxed) != nullptr);
+            if (has_rc) {
+                if (lru_on && ql.last_use)
+                    ql.last_use[e].store(q4x_clock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+                continue;
+            }
+            if (!can_enqueue || queued_one) continue;
+            if (lru_on && ql.in_vram && ql.in_vram[e].load(std::memory_order_relaxed) != 0) continue;
+            if (ql.enq[e].load(std::memory_order_relaxed) != 0) continue;
             if (!q4x_use_gu(&ql, en.n) && !q4x_use_dn(&ql, en.n)) continue;   // (no copy would serve this call)
-            if (ql.hits[(size_t) en.e] < 65535) ++ql.hits[(size_t) en.e];
-            if (ql.hits[(size_t) en.e] < (uint16_t) q4x_hits_thresh) continue;
+            uint16_t h = ql.hits[e].load(std::memory_order_relaxed);
+            if (h < 65535) ql.hits[e].store(++h, std::memory_order_relaxed);
+            if (h < (uint16_t) q4x_hits_thresh) continue;
             std::unique_lock<std::mutex> lk(q4x_mu, std::try_to_lock);
             if (!lk.owns_lock() || q4x_q.size() >= 4) continue;
+            if (ql.enq[e].exchange(1, std::memory_order_acq_rel) != 0) continue;
             Q4xJob job;
             job.il = l.il;
             job.e = en.e;
@@ -5035,11 +5248,10 @@ struct Model::Impl {
                     std::memcpy(job.raw_d[(size_t) X].data(), ent_part(l, en, 2, X), dn_b);
                 }
             }
-            ql.enq[(size_t) en.e] = 1;
             q4x_q.push_back(std::move(job));
             lk.unlock();
             q4x_cv.notify_one();
-            break;   // at most 1 enqueue per layer step (~0.1ms memcpy)
+            queued_one = true;   // at most 1 enqueue per layer step (~0.1ms memcpy); keep touching remaining hits
         }
     }
     // MAYA_DS4_COPY_SWAP=1 (copy mode, opt-in, DS4_COPY_SWAP too): the copies follow the routes, as the RAM tier's do. DISK_SKIP_W never computes
@@ -5518,6 +5730,9 @@ struct Model::Impl {
 #if !defined(MAYA_USE_HIP)
         for (auto& w : gwins) drop_graph(w);
 #endif
+#if defined(DS4_DRAFT_CONDITIONAL)
+        draft_preconf_cache.clear();
+#endif
         for (size_t i = 0; i < chunks.size(); ++i)
             if (chunks[i] && chunks[i]->blas) {
                 cudaSetDevice(devs[i].id);
@@ -5565,6 +5780,15 @@ struct Model::Impl {
         }
         q4x_cv.notify_all();
         if (q4x_th.joinable()) q4x_th.join();
+        if (q4x_on && q4x_lru_ever_on.load(std::memory_order_relaxed)) {
+            const Q4xLruCache::Stats st_snap = q4x_lru.stats();
+            std::fprintf(stderr,
+                         "ds4: recode cache (LRU) final: active=%zu dyn=%zu vram_reclaimed=%llu lru_evicted=%llu "
+                         "reused=%llu deferred=%llu\n",
+                         st_snap.active_slots, q4x_dyn_done, (unsigned long long) st_snap.vram_reclaimed,
+                         (unsigned long long) st_snap.lru_evicted, (unsigned long long) st_snap.reused_free,
+                         (unsigned long long) st_snap.deferred_evicts);
+        }
         for (int X = 0; X < kMaxNH; ++X) {
             if (q4x_slab[(size_t) X] != nullptr) os::anon_free(q4x_slab[(size_t) X], q4x_slab_b);
             if (c_aq_n[(size_t) X] != nullptr) os::anon_free(c_aq_n[(size_t) X], c_aq_nb);
@@ -11853,6 +12077,7 @@ struct Model::Impl {
         }
         if (!pump()) return false;
         const float lim = g.lim;
+        Q4xReadGuard q4x_guard(q4x_on ? &q4x_readers : nullptr);
         const Q4xLayer* q4l = (q4x_on && (size_t) l.il < q4x_L.size()) ? &q4x_L[(size_t) l.il] : nullptr;
         constexpr int RB = 64, RD = 64;   // rows a job: gate / up, down
         const int GB = (FFh + RB - 1) / RB, DB = (Eh + RD - 1) / RD;
@@ -13201,7 +13426,13 @@ struct Model::Impl {
             all += mroom[(size_t) m] + sh[(size_t) m];
         }
         const double after = std::min(want, total / nm);
-        if (now >= want || all <= 0 || after - now < mean) return;
+        const double min_gain = vmm_arena ? std::max(0.5 * mean, (double) weight_block) : mean;
+        if (now >= want || all <= 0 || after - now < min_gain) {
+            if (o.verbose && now < want && all > 0 && after > now)
+                std::fprintf(stderr, "ds4: tp_auto_plan(g%d): skipped (gain %.1f MiB < threshold %.1f MiB; mean=%.1f MiB)\n",
+                             gi, (after - now) / 1048576.0, min_gain / 1048576.0, mean / 1048576.0);
+            return;
+        }
         std::vector<double> f((size_t) nm), carry((size_t) nm, 0.0);
         for (int m = 0; m < nm; ++m) f[(size_t) m] = (mroom[(size_t) m] + sh[(size_t) m]) / all;
         if (tp_auto.size() < L.size()) tp_auto.resize(L.size());
@@ -18616,6 +18847,7 @@ struct Model::Impl {
                     cached[i][part] = batch.find(ents[i].e, part);
                     gg::l3_predec_record_stat(cached[i][part] != nullptr);
                 }
+        Q4xReadGuard q4x_guard(q4x_on ? &q4x_readers : nullptr);
         q4x_note(l, ents);
         const Q4xLayer* q4l = (q4x_on && (size_t) l.il < q4x_L.size()) ? &q4x_L[(size_t) l.il] : nullptr;
         {   // (the anatomy's recode share: rows the recoded forms serve, part 0's pointer as the entry's)
@@ -21007,8 +21239,19 @@ struct Model::Impl {
                 const size_t base = (size_t) l.il * g.n_exp;
                 trace_place.moved(base + sw.in, base + sw.out);
             }
+            if (q4x_on && !l.mtp && (size_t) l.il < q4x_L.size()) {
+                Q4xLayer& ql = q4x_L[(size_t) l.il];
+                if (ql.in_vram) {
+                    ql.in_vram[(size_t) sw.in].store(1, std::memory_order_release);
+                    ql.in_vram[(size_t) sw.out].store(0, std::memory_order_release);
+                    ql.hits[(size_t) sw.out].store(0, std::memory_order_relaxed);
+                }
+                if (q4x_lru_live.load(std::memory_order_relaxed))
+                    q4x_retire_expert(l.il, sw.in, /*vram_reclaim=*/true);
+            }
             ++st.swaps;
         }
+        q4x_quiesce_tick();
     }
     // the next moves: per layer the hottest CPU-lane expert the windows used, in place of the coldest VRAM one (and of
     // the RAM tier's coldest)
@@ -27694,7 +27937,7 @@ struct Model::Impl {
         for (int c = 0; c < n; ++c) h_idx[(size_t) c * W] = ys[c];
 #if defined(DS4_DRAFT_CONDITIONAL)
         if (gated) {
-            if (!draft_preconf(*draft_round, full, ys, n, hg, err)) return false;
+            if (!draft_preconf(*draft_round, full, ys, n, hg, err, early_first ? &first_read : nullptr)) return false;
         } else
 #endif
         if (mk) {   // (over the group, as draft_(): each member its rows of the bias, every member the global pick)
@@ -37117,11 +37360,12 @@ struct Model::Impl {
                     err = "the fused router stage: a launch did not go in";
                     return false;
                 }
-            } else if (route_solo_fuse && route_fuse && rf_t && !l.mtp && !wp.draft_vram &&
-                       (publish || (w15::get(w15::pipe_gpu0_pub) != 0 && pub_fold == 2 && pub_fold_ok &&
-                                    graphs::t_mode == graphs::Mode::kEager && T >= 2 && nm >= 2 && !rh_mir() &&
-                                    d.pub_cnt != nullptr && d.grp_ptr != nullptr)) &&
-                       eff_ahead == 0 && !self_answer &&
+            } else if (route_fuse && rf_t && !l.mtp && !wp.draft_vram &&
+                       ((publish && route_solo_fuse && eff_ahead == 0) ||
+                        (!publish && w15::get(w15::pipe_gpu0_pub) != 0 && pub_fold == 2 && pub_fold_ok &&
+                         graphs::t_mode == graphs::Mode::kEager && T >= 2 && nm >= 2 && !rh_mir() &&
+                         d.pub_cnt != nullptr && d.grp_ptr != nullptr)) &&
+                       !self_answer &&
                        !(mi == 0 && sq == 0 && host_free(l)) && l.gate_w != nullptr && l.n_exp >= 1 && l.n_exp <= 1024 &&
                        l.k_exp >= 1 && l.k_exp <= kPicks && D >= 4 && D % 4 == 0 && D <= kMaxDim) {
                 // (Wave 8, TLLX_LIVE_route_solo_fuse=1; Wave 16A, TLLX_LIVE_pipe_gpu0_pub=1):

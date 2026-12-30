@@ -49,6 +49,13 @@ struct MkDrawBatch {
     int row[3], token[3], embed[3], list[3];
 };
 
+// Per-round dynamic parameters read indirectly by cached draft_preconf conditional graphs (Wave 19).
+struct DraftPreconfDyn {
+    unsigned seq = 0;
+    unsigned pad = 0;
+    MarkSampleParams mp[3][5];
+};
+
 DS4_MK_HD unsigned int mk_ordered(float x) {
     unsigned int b = 0u;
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)

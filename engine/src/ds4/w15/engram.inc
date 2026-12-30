@@ -91,10 +91,20 @@ bool engram_check_prefix(std::string& why, bool by_row = false, bool join = fals
 // A sampled pick is broadcast, a greedy pick isn't. Both are in column one.
 struct EngramFirst {
     cudaEvent_t ready = nullptr;
-    ~EngramFirst() { if (ready) cudaEventDestroy(ready); }
+    int dev = -1;
+    ~EngramFirst() {
+        if (!ready) return;
+        if (dev >= 0) {
+            check::OnDevice on(dev);
+            if (on.ok) cudaEventDestroy(ready);
+        } else {
+            cudaEventDestroy(ready);
+        }
+    }
     cudaError_t issue(int* host, const int* device, int n, int stride, cudaStream_t stream) {
         const size_t pitch = (size_t) stride * sizeof(int);
-        auto rc = cudaEventCreateWithFlags(&ready, cudaEventDisableTiming);
+        auto rc = cudaGetDevice(&dev);
+        if (rc == cudaSuccess) rc = cudaEventCreateWithFlags(&ready, cudaEventDisableTiming);
         if (rc == cudaSuccess)
             rc = cudaMemcpy2DAsync(host + 1, pitch, device + 1, pitch, sizeof(int), (size_t) n,
                                    cudaMemcpyDeviceToHost, stream);

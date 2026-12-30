@@ -853,15 +853,16 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         std::vector<int> drafts;
         std::vector<float> conf;
         const double td = now_ms();
-        if (qcal.cal && qcal.apply && temperature > 0) {   // (MAYA_DS4_DSPARK_QCAL: from earlier rounds only)
-            float scales[maya::ds4::FullDraft::kScales] = {};
-            for (int t = 0; t < m.draft_limit() && t < maya::ds4::FullDraft::kScales; ++t)
-                scales[t] = qcal.cal->choose(t, qcal.min_obs);
-            m.set_draft_scales(scales, maya::ds4::FullDraft::kScales);
-        }
         const int block = m.draft_block();
         const bool chain = w15::get(w15::draft_chain_full) && cap >= block && m.draft_limit() == block &&
                            2 * block + 1 <= std::min(room, m.verify_max());
+        if (qcal.cal && qcal.apply && temperature > 0) {   // (MAYA_DS4_DSPARK_QCAL: from earlier rounds only)
+            float scales[maya::ds4::FullDraft::kScales] = {};
+            const int n_scales = std::min(chain ? 2 * block : m.draft_limit(), maya::ds4::FullDraft::kScales);
+            for (int t = 0; t < n_scales; ++t)
+                scales[t] = qcal.cal->choose(t, qcal.min_obs);
+            m.set_draft_scales(scales, maya::ds4::FullDraft::kScales);
+        }
         if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter,
                      chain ? 2 * block : m.draft_limit(), 0, 0, 0, {}, true)) return false;
         if (chain && (int) drafts.size() > block) cap = (int) drafts.size();

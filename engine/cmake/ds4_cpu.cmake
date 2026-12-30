@@ -221,6 +221,18 @@ add_executable(ds4_reader_cpus_test tests/ds4_reader_cpus_test.cpp)
 target_include_directories(ds4_reader_cpus_test PRIVATE src)
 add_test(NAME ds4_reader_cpus_test COMMAND ds4_reader_cpus_test)
 
+# Wave 19: persistent draft_preconf conditional graph cache & quiesced q4x LRU + VRAM-reclaim allocator (CPU only).
+add_executable(ds4_draft_cache_test tests/ds4_draft_cache_test.cpp)
+target_include_directories(ds4_draft_cache_test PRIVATE src/ds4)
+add_test(NAME ds4_draft_cache COMMAND ds4_draft_cache_test)
+set_tests_properties(ds4_draft_cache PROPERTIES TIMEOUT 60)
+
+add_executable(ds4_q4x_lru_test tests/ds4_q4x_lru_test.cpp)
+target_include_directories(ds4_q4x_lru_test PRIVATE src/ds4)
+target_link_libraries(ds4_q4x_lru_test PRIVATE Threads::Threads)
+add_test(NAME ds4_q4x_lru COMMAND ds4_q4x_lru_test)
+set_tests_properties(ds4_q4x_lru PROPERTIES TIMEOUT 60)
+
 # The production line's host-side checks (Dec 19, 2026; no GPU, no model, header code only, a few seconds in all).
 # They use assert(): built without NDEBUG whatever the build type.
 #  - ds4_q6k_repack_cpu_test (w3q6k, DS4_Q6K_REPACK): the repacked Q6_K layout and the q6r kernels' arithmetic,

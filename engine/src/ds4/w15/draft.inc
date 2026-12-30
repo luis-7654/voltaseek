@@ -1,8 +1,9 @@
 // Reserve a bonus row per request before extending a single complete prefix.
 // The proposal probabilities are already stored at their original offsets.
-static int draft_winner(int n, int block, int win, const int* keep, const int* rooms, const float* products) {
+static int draft_winner(int n, int block, int win, const int* keep, const int* rooms, const float* products,
+                        float min_cum = .65f) {
     int used = n, winner = -1;
-    float best = .65f;
+    float best = min_cum;
     for (int c = 0; c < n; ++c) {
         used += keep[c];
         if (keep[c] == block && rooms[c] >= 2 * block + 1 && products[c] >= best)
@@ -324,12 +325,161 @@ bool draft_release_projection(std::string& err) {
     return true;
 }
 
+#if defined(DS4_DRAFT_CONDITIONAL)
+int* draft_active = nullptr;                // pinned UVA, one write per row, stream-ordered across ranks
+DraftPreconfDyn* h_preconf_dyn = nullptr;   // pinned host mirror for cached draft_preconf graphs, owned by host_allocs
+struct DraftStage {
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cudaGraphNode_t last = nullptr;
+    int device = -1;
+    DraftStage() = default;
+    DraftStage(const DraftStage&) = delete;
+    DraftStage& operator=(const DraftStage&) = delete;
+    DraftStage(DraftStage&& o) noexcept : graph(o.graph), exec(o.exec), last(o.last), device(o.device) {
+        o.graph = nullptr;
+        o.exec = nullptr;
+        o.last = nullptr;
+        o.device = -1;
+    }
+    DraftStage& operator=(DraftStage&& o) noexcept {
+        if (this != &o) {
+            reset();
+            graph = o.graph;
+            exec = o.exec;
+            last = o.last;
+            device = o.device;
+            o.graph = nullptr;
+            o.exec = nullptr;
+            o.last = nullptr;
+            o.device = -1;
+        }
+        return *this;
+    }
+    void reset() noexcept {
+        if (!graph && !exec) return;
+        check::OnDevice on(device);
+        if (exec) cudaGraphExecDestroy(exec);
+        if (graph) cudaGraphDestroy(graph);
+        graph = nullptr;
+        exec = nullptr;
+        last = nullptr;
+        device = -1;
+    }
+    ~DraftStage() { reset(); }
+    // Serialize the per-slot bodies: the ordinary kernels share temporary
+    // storage and perform a two-rank rendezvous in request order.
+    template<class Body>
+    bool add(cudaStream_t s, const int* active, Body body, std::string& err) {
+        if (!graph) {
+            CK(cudaGetDevice(&device));
+            CK(cudaGraphCreate(&graph, 0));
+        }
+        cudaGraphConditionalHandle h;
+        CK(cudaGraphConditionalHandleCreate(&h, graph, 0, 0));
+        void* args[] = {&h, &active};
+        cudaKernelNodeParams pred{};
+        pred.func = (void*) draft_condition_kernel;
+        pred.gridDim = pred.blockDim = dim3(1);
+        pred.kernelParams = args;
+        cudaGraphNode_t test;
+        CK(cudaGraphAddKernelNode(&test, graph, last ? &last : nullptr, last ? 1 : 0, &pred));
+        cudaGraphNodeParams node{};
+        node.type = cudaGraphNodeTypeConditional;
+        node.conditional.handle = h;
+        node.conditional.type = cudaGraphCondTypeIf;
+        node.conditional.size = 1;
+        CK(cudaGraphAddNode(&last, graph, &test, 1, &node));
+        CK(cudaStreamBeginCaptureToGraph(s, node.conditional.phGraph_out[0], nullptr, nullptr, 0,
+                                         cudaStreamCaptureModeRelaxed));
+        const bool ok = body();
+        cudaGraph_t captured = nullptr;
+        CK(cudaStreamEndCapture(s, &captured));
+        return ok;
+    }
+};
+struct DraftPreconfEntry {
+    DraftStage stages[2][ConfVerify::width];
+};
+DraftPreconfCache<DraftPreconfEntry, 6> draft_preconf_cache;
+
+bool draft_preconf_dyn_check(Dev& d, std::string& why) {
+    check::OnDevice on(d.id);
+    if (!on.ok) return why = "DSpark preconf dyn device", false;
+    using List = maya::kernels::SpecList;
+    constexpr int nm = 2, vn = 2049, R = 256;
+    constexpr unsigned seq = 29u;
+    for (int fast : {0, 1}) {
+        check::Twins t(d.st);
+        MarkSampleParams mp{};
+        mp.seed = 456u;
+        mp.counter = (1ull << 33) + 7u;
+        mp.top_k = fast ? 64 : 20;
+        mp.top_p = 0.95f;
+        mp.min_p = 0.01f;
+        mp.temperature = 0.65f;
+        mp.min_keep = 1;
+        DraftPreconfDyn dyn_val{};
+        dyn_val.seq = seq;
+        dyn_val.mp[1][2] = mp;
+        int dyn = t.add<DraftPreconfDyn>(1, false, [&] { return dyn_val; });
+        int logits = t.add<float>(nm * vn, false, [&] { return t.noise(1.5f); });
+        int gslots = t.add<unsigned>(nm * 4, true, [] { return 0u; });
+        int tslots = t.add<MkTopkSlot>(nm, true, [] { return MkTopkSlot{}; });
+        int bcast = t.add<unsigned>(nm * 4, true, [] { return 0u; });
+        int scr = t.add<uint64_t>(16 * kMkTopkMax, false, [] { return 0ull; });
+        int lists = t.add<List>(1, true, [] { return List{}; });
+        int embed = t.add<uint16_t>(nm * vn * R, false, [&] { return (uint16_t) t.bits(); });
+        int erow_g = t.add<uint16_t>(R, true, [] { return uint16_t{}; });
+        int erow_s = t.add<uint16_t>(R, true, [] { return uint16_t{}; });
+        int erow_f = t.add<uint16_t>(R, true, [] { return uint16_t{}; });
+        int tok_g = t.add<int>(1, true, [] { return -1; });
+        int tok_s = t.add<int>(1, true, [] { return -1; });
+        int tok_f = t.add<int>(1, true, [] { return -1; });
+        if (!t.ok()) return why = "DSpark preconf dyn buffers", false;
+        const auto* d_dyn = t.at<DraftPreconfDyn>(dyn, 1);
+        for (int m = 0; m < nm; ++m) {
+            argmax_share(t.at<float>(logits, 0) + (size_t) m * vn, vn, m * vn, t.at<unsigned>(gslots, 0) + m * 4,
+                         seq, d.st);
+            argmax_share_dyn(t.at<float>(logits, 1) + (size_t) m * vn, vn, m * vn, t.at<unsigned>(gslots, 1) + m * 4,
+                             &d_dyn->seq, d.st);
+            topk_share(t.at<float>(logits, 0) + (size_t) m * vn, vn, m * vn, mp.top_k, t.at<MkTopkSlot>(tslots, 0) + m,
+                       seq, d.st, fast ? t.at<uint64_t>(scr, 0) : nullptr);
+            topk_share_dyn(t.at<float>(logits, 1) + (size_t) m * vn, vn, m * vn, mp.top_k,
+                           t.at<MkTopkSlot>(tslots, 1) + m, &d_dyn->seq, d.st, fast ? t.at<uint64_t>(scr, 1) : nullptr);
+        }
+        markov_pick(t.at<unsigned>(gslots, 0), nm, seq, t.at<int>(tok_g, 0), t.at<uint16_t>(embed, 0),
+                    t.at<uint16_t>(erow_g, 0), R, d.st);
+        markov_pick_dyn(t.at<unsigned>(gslots, 1), nm, &d_dyn->seq, t.at<int>(tok_g, 1), t.at<uint16_t>(embed, 1),
+                        t.at<uint16_t>(erow_g, 1), R, d.st);
+        markov_sample_pick(t.at<MkTopkSlot>(tslots, 0), nm, seq, mp, t.at<List>(lists, 0), t.at<int>(tok_s, 0),
+                           t.at<unsigned>(bcast, 0), t.at<uint16_t>(embed, 0), t.at<uint16_t>(erow_s, 0), R, d.st);
+        markov_sample_pick_dyn(t.at<MkTopkSlot>(tslots, 1), nm, &d_dyn->seq, &d_dyn->mp[1][2], t.at<List>(lists, 1),
+                               t.at<int>(tok_s, 1), t.at<unsigned>(bcast, 1), t.at<uint16_t>(embed, 1),
+                               t.at<uint16_t>(erow_s, 1), R, d.st);
+        markov_follow(t.at<unsigned>(bcast, 0), seq, t.at<int>(tok_f, 0), t.at<uint16_t>(embed, 0),
+                      t.at<uint16_t>(erow_f, 0), R, d.st);
+        markov_follow_dyn(t.at<unsigned>(bcast, 1), &d_dyn->seq, t.at<int>(tok_f, 1), t.at<uint16_t>(embed, 1),
+                          t.at<uint16_t>(erow_f, 1), R, d.st);
+        if (cudaGetLastError() != cudaSuccess || !t.same())
+            return why = "DSpark preconf dyn kernel mismatch on GPU " + std::to_string(d.id), false;
+    }
+    return true;
+}
+#endif
+
 bool w15_check_draft(w15::Id id, int value, std::string& why) {
     if (id == w15::draft_preconf_stop && value) {
 #if defined(DS4_DRAFT_CONDITIONAL)
         if (!mk_split || head_nm() != 2 || !pk.gguf || g.d_block != ConfVerify::width)
             return why = "requires a split TP2 GGUF head and five draft rows", false;
         if (!draft_active && !hmap(draft_active, kWin, why)) return false;
+        if (!h_preconf_dyn && !halloc(h_preconf_dyn, 1, why)) return false;
+        for (Dev& d : devs) {
+            if (!d.d_preconf_dyn && !dalloc(d, d.d_preconf_dyn, 1, why)) return false;
+            if (!draft_preconf_dyn_check(d, why)) return false;
+        }
+        std::fprintf(stderr, "ds4: %s=%d verified on every GPU (graph cache enabled)\n", w15::kDefs[id].key, value);
 #else
         return why = "requires CUDA 12.4 conditional graphs", false;
 #endif
@@ -365,6 +515,16 @@ void w15_applied_draft(w15::Id id, int value) {
         std::fprintf(stderr, "ds4: draft_vram_steps=%llu\n", (unsigned long long) draft_vram_steps);
         draft_vram_steps = 0;
     }
+#if defined(DS4_DRAFT_CONDITIONAL)
+    if (id == w15::draft_preconf_stop && !value) {
+        std::fprintf(stderr, "ds4: draft_preconf_cache hits=%llu misses=%llu evictions=%llu\n",
+                     (unsigned long long) draft_preconf_cache.hits(),
+                     (unsigned long long) draft_preconf_cache.misses(),
+                     (unsigned long long) draft_preconf_cache.evictions());
+        draft_preconf_cache.clear();
+        draft_preconf_cache.reset_stats();
+    }
+#endif
 }
 
 // Keep q contiguous per request, including the second block. Move the
@@ -386,7 +546,7 @@ bool draft_second(DraftRound& round, const FullDraft* full, int n, std::vector<s
         products[c] = 1.f;
         for (float v : conf[c]) products[c] *= v;
     }
-    const int winner = draft_winner(n, block, kWin, keep, round.rooms, products);
+    const int winner = draft_winner(n, block, kWin, keep, round.rooms, products, dspark_chain_cum);
     if (winner < 0) return true;
     Dev& hd = devs[head_dev];
     CK(cudaSetDevice(hd.id));
@@ -430,56 +590,17 @@ bool draft_second(DraftRound& round, const FullDraft* full, int n, std::vector<s
 }
 
 #if defined(DS4_DRAFT_CONDITIONAL)
-int* draft_active = nullptr;  // pinned UVA, one write per row, stream-ordered across ranks
-struct DraftStage {
-    cudaGraph_t graph = nullptr;
-    cudaGraphExec_t exec = nullptr;
-    cudaGraphNode_t last = nullptr;
-    int device = -1;
-    ~DraftStage() {
-        if (!graph) return;
-        check::OnDevice on(device);
-        if (exec) cudaGraphExecDestroy(exec);
-        if (graph) cudaGraphDestroy(graph);
-    }
-    // Serialize the per-slot bodies: the ordinary kernels share temporary
-    // storage and perform a two-rank rendezvous in request order.
-    template<class Body>
-    bool add(cudaStream_t s, const int* active, Body body, std::string& err) {
-        if (!graph) {
-            CK(cudaGetDevice(&device));
-            CK(cudaGraphCreate(&graph, 0));
-        }
-        cudaGraphConditionalHandle h;
-        CK(cudaGraphConditionalHandleCreate(&h, graph, 0, 0));
-        void* args[] = {&h, &active};
-        cudaKernelNodeParams pred{};
-        pred.func = (void*) draft_condition_kernel;
-        pred.gridDim = pred.blockDim = dim3(1);
-        pred.kernelParams = args;
-        cudaGraphNode_t test;
-        CK(cudaGraphAddKernelNode(&test, graph, last ? &last : nullptr, last ? 1 : 0, &pred));
-        cudaGraphNodeParams node{};
-        node.type = cudaGraphNodeTypeConditional;
-        node.conditional.handle = h;
-        node.conditional.type = cudaGraphCondTypeIf;
-        node.conditional.size = 1;
-        CK(cudaGraphAddNode(&last, graph, &test, 1, &node));
-        CK(cudaStreamBeginCaptureToGraph(s, node.conditional.phGraph_out[0], nullptr, nullptr, 0,
-                                         cudaStreamCaptureModeRelaxed));
-        const bool ok = body();
-        cudaGraph_t captured = nullptr;
-        CK(cudaStreamEndCapture(s, &captured));
-        return ok;
-    }
-};
-
 bool draft_preconf(const DraftRound& round, const FullDraft* full, const int* ys, int n,
-                   const std::vector<int>& hg, std::string& err) {
+                   const std::vector<int>& hg, std::string& err, EngramFirst* first_read = nullptr) {
     constexpr int T = ConfVerify::width, W = T + 1, nm = 2;
     const int D = g.dim, V = g.vocab, R = g.d_rank;
     Dev& hd = devs[hg[0]];
     Dev& peer = devs[hg[1]];
+    if (!h_preconf_dyn && !halloc(h_preconf_dyn, 1, err)) return false;
+    for (int m = 0; m < nm; ++m) {
+        Dev& e = devs[hg[m]];
+        if (!e.d_preconf_dyn && !dalloc(e, e.d_preconf_dyn, 1, err)) return false;
+    }
     DraftBins bins{};
     bins.least = round.least;
     for (int t = 0; t < 2; ++t)
@@ -489,7 +610,58 @@ bool draft_preconf(const DraftRound& round, const FullDraft* full, const int* ys
         }
     for (int c = 0; c < n; ++c) bins.think[c] = round.thinking[c];
     const unsigned seq = ++mk_seq;
-    auto draw = [&](Dev& e, int m, int c, int i) {
+    // Populate per-round dynamic parameters once in pinned host memory; previous round synced hd.st after peer.ev_out.
+    h_preconf_dyn->seq = seq;
+    for (int c = 0; c < n; ++c) {
+        const FullDraft& q = full[c];
+        if (!q.sampled()) continue;
+        for (int i = 0; i < T; ++i) {
+            MarkSampleParams mp{};
+            mp.top_k = q.top_k;
+            mp.top_p = q.top_p;
+            mp.min_p = q.min_p;
+            mp.temperature = q.temperature * (q.qs[i] > 0.f ? q.qs[i] : q_temp_scale > 0.f ? q_temp_scale : 1.f);
+            mp.min_keep = 1;
+            mp.seed = q.seed;
+            mp.counter = q.counter + (uint64_t) i;
+            h_preconf_dyn->mp[c][i] = mp;
+        }
+    }
+    DraftPreconfKey key{};
+    key.n = n;
+    key.dev_id[0] = hd.id;
+    key.dev_id[1] = peer.id;
+    key.live_gen = live_tune_gen;
+    key.markov_q8 = markov_q8 ? 1u : 0u;
+    key.topk_fast = topk_fast_live ? 1u : 0u;
+    key.head_cols_gguf = head_cols_gguf;
+    key.draft_active = (uintptr_t) draft_active;
+    key.d_specq = (uintptr_t) d_specq;
+    key.h_mk_embed = (uintptr_t) h_mk_embed;
+    key.mk_slots = (uintptr_t) mk_slots;
+    key.mk_topk_slots = (uintptr_t) mk_topk_slots;
+    for (int c = 0; c < n; ++c) {
+        if (full[c].sampled()) {
+            key.sampled_mask |= (uint8_t) (1u << c);
+            key.keff[c] = mk_effective_k(full[c].top_k, V);
+            key.q_offset[c] = full[c].offset;
+        }
+    }
+    for (int m = 0; m < nm; ++m) {
+        Dev& e = devs[hg[m]];
+        auto& rk = key.rank[m];
+        rk.ao = (uintptr_t) e.ao;
+        rk.head_raw = (uintptr_t) e.head.raw;
+        rk.logits = (uintptr_t) (m ? e.logits_part : hd.logits);
+        rk.mk_erow = (uintptr_t) e.mk_erow;
+        rk.mk_ints = (uintptr_t) e.mk_ints;
+        rk.mk_share = (uintptr_t) (markov_q8 ? (const void*) e.mk_share_q8 : (const void*) e.mk_share);
+        rk.topk_scr = (uintptr_t) (topk_fast_live ? e.topk_scr : nullptr);
+        rk.dyn = (uintptr_t) e.d_preconf_dyn;
+        rk.mk_v0 = e.mk_v0;
+        rk.mk_vn = e.mk_vn;
+    }
+    auto draw = [&](Dev& e, int m, int c, int i, bool indirect) {
         const int r = c * T + i;
         float* row = m ? e.logits_part + (size_t) r * e.mk_vn : hd.logits + (size_t) r * V;
         auto* erow = e.mk_erow + (size_t) c * R;
@@ -499,47 +671,56 @@ bool draft_preconf(const DraftRound& round, const FullDraft* full, const int* ys
         else markov_share(row, e.mk_share, erow, e.mk_vn, R, e.st);
         const FullDraft& q = full[c];
         if (!q.sampled()) {
-            argmax_share(row, e.mk_vn, e.mk_v0, slot + m * 4, seq, e.st);
-            markov_pick(slot, nm, seq, tok, h_mk_embed, erow, R, e.st);
+            if (indirect) {
+                argmax_share_dyn(row, e.mk_vn, e.mk_v0, slot + m * 4, &e.d_preconf_dyn->seq, e.st);
+                markov_pick_dyn(slot, nm, &e.d_preconf_dyn->seq, tok, h_mk_embed, erow, R, e.st);
+            } else {
+                argmax_share(row, e.mk_vn, e.mk_v0, slot + m * 4, seq, e.st);
+                markov_pick(slot, nm, seq, tok, h_mk_embed, erow, R, e.st);
+            }
         } else {
             auto* top = mk_topk_slots + r * nm;
-            topk_share(row, e.mk_vn, e.mk_v0, mk_effective_k(q.top_k, V), top + m, seq, e.st,
-                       topk_fast_live ? e.topk_scr : nullptr);
-            if (m) markov_follow(slot, seq, tok, h_mk_embed, erow, R, e.st);
-            else {
-                MarkSampleParams mp{};
-                mp.top_k = q.top_k;
-                mp.top_p = q.top_p;
-                mp.min_p = q.min_p;
-                mp.temperature = q.temperature * (q.qs[i] > 0.f ? q.qs[i] : q_temp_scale > 0.f ? q_temp_scale : 1.f);
-                mp.min_keep = 1;
-                mp.seed = q.seed;
-                mp.counter = q.counter + i;
-                markov_sample_pick(top, nm, seq, mp, d_specq + q.offset + i, tok, slot, h_mk_embed, erow, R, e.st);
+            const int keff = mk_effective_k(q.top_k, V);
+            uint64_t* scr = topk_fast_live ? e.topk_scr : nullptr;
+            if (indirect) {
+                topk_share_dyn(row, e.mk_vn, e.mk_v0, keff, top + m, &e.d_preconf_dyn->seq, e.st, scr);
+                if (m) markov_follow_dyn(slot, &e.d_preconf_dyn->seq, tok, h_mk_embed, erow, R, e.st);
+                else markov_sample_pick_dyn(top, nm, &e.d_preconf_dyn->seq, &e.d_preconf_dyn->mp[c][i],
+                                            d_specq + q.offset + i, tok, slot, h_mk_embed, erow, R, e.st);
+            } else {
+                topk_share(row, e.mk_vn, e.mk_v0, keff, top + m, seq, e.st, scr);
+                if (m) markov_follow(slot, seq, tok, h_mk_embed, erow, R, e.st);
+                else markov_sample_pick(top, nm, seq, h_preconf_dyn->mp[c][i], d_specq + q.offset + i, tok, slot,
+                                        h_mk_embed, erow, R, e.st);
             }
         }
         return true;
     };
-    // Finish building both ranks before submitting any inter-rank waits.
+    DraftPreconfEntry* entry = draft_preconf_cache.find(key);
+    DraftPreconfEntry built;
+    // Finish per-rank setup (and lazy graph capture on cache miss) before submitting any inter-rank waits.
     // Stage 0 is the optional head tail. The first draw itself is mandatory.
-    DraftStage stages[nm][T];
     for (int m = 0; m < nm; ++m) {
         Dev& e = devs[hg[m]];
         CK(cudaSetDevice(e.id));
+        CK(cudaMemcpyAsync(e.d_preconf_dyn, h_preconf_dyn, sizeof(DraftPreconfDyn), cudaMemcpyHostToDevice, e.st));
         CK(cudaMemsetAsync(e.mk_ints, 0, n * W * sizeof(int), e.st));
         for (int c = 0; c < n; ++c) {
             CK(cudaMemcpyAsync(e.mk_ints + c * W, h_idx + c * W, sizeof(int), cudaMemcpyHostToDevice, e.st));
             CK(cudaMemcpyAsync(e.mk_erow + c * R, h_mk_embed + (size_t) ys[c] * R, R * 2, cudaMemcpyHostToDevice, e.st));
         }
-        for (int i = 0; i < T; ++i) {
-            auto& stage = stages[m][i];
-            for (int c = 0; c < n; ++c)
-                if (!stage.add(e.st, draft_active + c * T + i, [&] {
-                    return i ? draw(e, m, c, i) : head_share(e, m, e.ao, T - 1, err, false, c * T + 1);
-                }, err)) return false;
-            CK(cudaGraphInstantiateWithFlags(&stage.exec, stage.graph, 0));
+        if (!entry) {
+            for (int i = 0; i < T; ++i) {
+                auto& stage = built.stages[m][i];
+                for (int c = 0; c < n; ++c)
+                    if (!stage.add(e.st, draft_active + c * T + i, [&] {
+                        return i ? draw(e, m, c, i, true) : head_share(e, m, e.ao, T - 1, err, false, c * T + 1);
+                    }, err)) return false;
+                CK(cudaGraphInstantiateWithFlags(&stage.exec, stage.graph, 0));
+            }
         }
     }
+    if (!entry) entry = &draft_preconf_cache.insert(key, std::move(built));
     for (int i = 0; i < T; ++i) {
         CK(cudaSetDevice(hd.id));
         for (int c = 0; c < n; ++c)
@@ -554,11 +735,15 @@ bool draft_preconf(const DraftRound& round, const FullDraft* full, const int* ys
             if (!i)
                 for (int c = 0; c < n; ++c)
                     if (!head_share(e, m, e.ao, 1, err, false, c * T)) return false;
-            CK(cudaGraphLaunch(stages[m][i].exec, e.st));
-            if (!i) for (int c = 0; c < n; ++c) draw(e, m, c, 0);
+            CK(cudaGraphLaunch(entry->stages[m][i].exec, e.st));
+            if (!i) for (int c = 0; c < n; ++c) draw(e, m, c, 0, false);
+        }
+        if (!i && first_read) {
+            CK(cudaSetDevice(hd.id));
+            CK(first_read->issue(h_idx, d_ints, n, W, hd.st));
         }
     }
-    // Reuse the mask only after the follower has consumed the last column.
+    // Reuse the mask and h_preconf_dyn only after the follower has consumed the last column.
     CK(cudaSetDevice(peer.id));
     CK(cudaEventRecord(peer.ev_out, peer.st));
     CK(cudaSetDevice(hd.id));

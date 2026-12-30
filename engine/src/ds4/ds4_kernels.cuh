@@ -766,6 +766,17 @@ void markov_sample_pick(const MkTopkSlot* slots, int nm, unsigned seq, const Mar
 /// (TLLX_LIVE_mk_sample) non-lead member waits on bcast_slot, writes *tok, and loads E[pick] into erow.
 void markov_follow(const unsigned* bcast_slot, unsigned seq, int* tok, const uint16_t* E, uint16_t* erow,
                    int R, cudaStream_t s);
+/// (Wave 19) Indirect-parameter variants for cached draft_preconf conditional graphs (bit-identical to direct kernels).
+void argmax_share_dyn(const float* row, int vn, int v0, unsigned* slot, const unsigned* p_seq, cudaStream_t s);
+void markov_pick_dyn(const unsigned* slots, int nm, const unsigned* p_seq, int* tok, const uint16_t* E,
+                     uint16_t* erow, int R, cudaStream_t s);
+void topk_share_dyn(const float* row, int vn, int v0, int k, MkTopkSlot* slot, const unsigned* p_seq,
+                    cudaStream_t s, uint64_t* scratch = nullptr);
+void markov_sample_pick_dyn(const MkTopkSlot* slots, int nm, const unsigned* p_seq, const MarkSampleParams* p_mp,
+                            void* ql_spec_list, int* tok, unsigned* bcast_slot, const uint16_t* E, uint16_t* erow,
+                            int R, cudaStream_t s);
+void markov_follow_dyn(const unsigned* bcast_slot, const unsigned* p_seq, int* tok, const uint16_t* E,
+                       uint16_t* erow, int R, cudaStream_t s);
 /// The DSpark confidence: out[t] = sigmoid(w . [x[t] | E[tok[t]]]) (x rows dim floats, w F32 [dim + R]).
 void confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out,
                 cudaStream_t s);
