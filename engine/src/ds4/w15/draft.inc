@@ -333,7 +333,8 @@ struct DraftStage {
     cudaGraphExec_t exec = nullptr;
     cudaGraphNode_t last = nullptr;
     int device = -1;
-    DraftStage() = default;
+    // Explicit empty ctor (not `= default`): avoids EDG/cudafe++ C++20 flushing Model::Impl NSDMIs early.
+    DraftStage() noexcept {}
     DraftStage(const DraftStage&) = delete;
     DraftStage& operator=(const DraftStage&) = delete;
     DraftStage(DraftStage&& o) noexcept : graph(o.graph), exec(o.exec), last(o.last), device(o.device) {
