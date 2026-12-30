@@ -27,21 +27,30 @@ Same [HPE DL380 Gen9](docs/HARDWARE.md), same DeepSeek V4.1 Flash 1214 weights (
 These December 2026 measurements used different workloads and routing settings.
 The early Maya build already included local CPU optimizations. Voltaseek decoded Python
 code in the solo test. The cold prompts were about 3,700 tokens for Maya and 13,280 for Voltaseek.
-Both Voltaseek values use the settings production runs.
+Both Voltaseek values use the Dec 26 production settings.
 
 ## Current speed
 
-Production runs [`d64bc02`](https://github.com/luis-7654/voltaseek/commit/d64bc02) since Dec 26, 15:03 UTC.
-Output tokens/s **per user**, measured with production's settings:
+The [Dec 30 power limit test](docs/data/2026-12-30-power150/) used Wave 19.1 (`b2d8131`).
+Both cards returned to 250 W. The short proxy requests below use a different workload from the Dec 26 suite.
 
-| | Dec 23 | Dec 25 | **Now** | Goal |
+| Dec 30 · single client | 250 W per GPU | 150 W per GPU |
+|---|---:|---:|
+| Short requests · decode tok/s | 79.67 | 78.19 |
+| Cold input · prefill tok/s | 1,867 | 1,766 |
+
+### Earlier production suite
+
+Output tokens/s **per user** on the Dec 26 build [`d64bc02`](https://github.com/luis-7654/voltaseek/commit/d64bc02) and its predecessors
+
+| | Dec 23 | Dec 25 | **Dec 26** | Goal |
 |---|---:|---:|---:|---:|
 | Solo code | 83.5 | 92.3 | **96.9** | 100 |
 | Solo reasoning | 57.0 | 61.8 | **69.4** | 100 |
 | Two users, each | 44.5 | 45.4 | **46.0** | 45 |
 | Three users, each | 31.7 | 37.2 | **36.6** ¹ | 40–50 |
 
-Complete solo edits copy unchanged text and reached 162.1 tok/s on Dec 25. They were not measured on the current build.
+Complete solo edits copy unchanged text and reached 162.1 tok/s on Dec 25. They were not measured on the Dec 26 build.
 
 | New prompt, nothing cached | Read rate | First token |
 |---|---:|---:|

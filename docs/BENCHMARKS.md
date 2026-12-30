@@ -1,6 +1,10 @@
 # Benchmarks
 
-**Dec 26** · [Current production speed](data/2026-12-26-production/) · **Dec 25, evening** · [Wave 8](data/2026-12-25-wave8/) · **Dec 23, evening** · [Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
+**Dec 30** · [250 W vs 150 W per V100](data/2026-12-30-power150/) on Wave 19.1.
+Measured GPU energy together with both CPU packages and DRAM. See the [request counters](data/2026-12-30-power150/runs.csv)
+and [paired results](data/2026-12-30-power150/results.txt) for cache exclusions, throughput and uncertainty.
+
+**Dec 26** · [Production speed](data/2026-12-26-production/) · **Dec 25, evening** · [Wave 8](data/2026-12-25-wave8/) · **Dec 23, evening** · [Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
 ## Production, Dec 26 (`w135`, `w137`)
 

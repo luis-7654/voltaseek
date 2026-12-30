@@ -1,7 +1,13 @@
 # Production configuration
 
-What the production box runs, read on **27 December 2026**. The build is `d64bc02`, live since 26 December, 15:03 UTC, and how to build the engine binary. Keys,
-tokens and other secrets are left out on purpose. Update this file with every production change.
+On Dec 30, the [power limit comparison](data/2026-12-30-power150/) ran on [Wave 19.1](https://github.com/luis-7654/voltaseek/commit/b2d81311a48c901b417066d5e4b0d98a7c7e5089).
+Both V100s returned to 250 W. The test changed no persistent setting.
+The engine SHA256 was `047de64c04eb7f5609d0e4b30e614679f05fbe5ef3f466444186045b1f42f9fa`.
+The Python server SHA256 was `42274eed90cf602c83044d63c85a0061689bf35ff6d0b8cdbce7e1002ff9ef12`.
+
+## Historical deployment on 27 December 2026
+
+This snapshot describes the earlier `d64bc02` deployment and its build procedure.
 
 ## Box
 

@@ -2,6 +2,10 @@
 
 Times in UTC, 2026.
 
+**Dec 30.** [Power limit test](data/2026-12-30-power150/) on the running Wave 19.1 engine.
+We alternated 250 W and 150 W per V100 during synthetic single-client requests.
+Both cards returned to 250 W after each capped request. Admission stayed open throughout.
+
 **Dec 26, 23:43 to Dec 27, 00:14 UTC.** Closed to measure the [KL against exact routing](data/2026-12-26-production/#quality),
 **0.082**. The first restart failed. After 1,006 expert exchanges the engine had to reload 8.5 GB, above the limit of
 8,192 MB, and [refused to start](BUGS.md) (B13). It came back with an expert profile that puts the missing experts on the GPUs.
