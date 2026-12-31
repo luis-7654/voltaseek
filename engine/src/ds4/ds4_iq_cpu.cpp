@@ -3076,7 +3076,7 @@ struct Q3xScaleTable {
 };
 static constexpr Q3xScaleTable kQ3xScaleLut{};
 
-static constexpr alignas(32) uint8_t kQ3xSgnShuf[32] = {
+alignas(32) static constexpr uint8_t kQ3xSgnShuf[32] = {
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
     2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
 };
