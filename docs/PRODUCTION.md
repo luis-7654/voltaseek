@@ -1,5 +1,7 @@
 # Production configuration
 
+**Dec 31** · [W145](data/2026-12-31-w145/) used eight slots only for isolated tests. Production expects three slots across the engine, bridge, health check and backend.
+
 **Dec 31** · [W143–W144](data/2026-12-31-w143-w144/) used Wave 19.1 (`b2d8131`) as the production reference, three slots, 150 W per GPU, `DS4_ENGRAM_CACHE_MB=0` and `MAYA_DS4_Q4X_GB=8`. The detailed snapshot below is historical.
 
 ## December 27 snapshot

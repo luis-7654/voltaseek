@@ -31,6 +31,8 @@ Both Voltaseek values use the settings production runs.
 
 ## Current speed
 
+[W145 scaling tests](docs/data/2026-12-31-w145/) reached 23.3 code and 12.4 reasoning tokens/s per slot at eight concurrent users with ping-pong enabled on the isolated bridge.
+
 [Dec 31 production reference](docs/data/2026-12-31-w143-w144/) on Wave 19.1
 (`b2d8131`, 150 W per V100, three slots, 0 MiB Engram, 8 GiB recode).
 Output tokens/s **per user**. W144 used short answers capped at 128 tokens.

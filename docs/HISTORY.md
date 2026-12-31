@@ -2,6 +2,8 @@
 
 Times in UTC, 2026.
 
+**Dec 31, 21:14 UTC.** [W145](data/2026-12-31-w145/) tested cfaf707 with GPU1 seeding off. Eight clients completed synthetic tests through the isolated bridge. The production backend rejected the eight-slot identity.
+
 **Dec 31, 20:24–20:48 UTC.** [W143](data/2026-12-31-w143-w144/) measured the Engram cache and live switch groups. The Wave 20 projection check stopped startup. W144 started with GPU1 seeding disabled and stopped during the first concurrent warm-up at 20:56 UTC. Wave 19.1 was serving again at 21:01 UTC.
 
 **Dec 26, 23:43 to Dec 27, 00:14 UTC.** Closed to measure the [KL against exact routing](data/2026-12-26-production/#quality),
