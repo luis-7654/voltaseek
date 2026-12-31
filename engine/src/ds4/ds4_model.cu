@@ -21332,6 +21332,7 @@ struct Model::Impl {
     // run of chunks found them before.  false: a device failed - lend_broken, no later request runs
     // Wave 20 (TLLX_LIVE_vram_room_partial=1): retain upper top-down packed room_cache experts during a short/busy
     // chunk run (Z < chunk) by clearing only [c.own, c.own + need) + ring and disabling tail-ring expansion.
+    struct Run;
     bool room_shut_partial(const Run& run, bool lm, bool part_run) {
         room.calm = 0;
         if (!room.open) return true;
@@ -26485,9 +26486,7 @@ struct Model::Impl {
             if (tp2s.last_has[parity][m] && tp2s.pull[m] != nullptr) {
                 volatile const unsigned* done = &tp2s.pull[m][tp2s.last_seq[parity] % kRing].done;
                 while (*done != tp2s.last_seq[parity] && !quit.load(std::memory_order_relaxed)) {
-#if defined(__x86_64__) || defined(_M_X64)
-                    _mm_pause();
-#endif
+                    cpu_relax();
                 }
             }
             tp2s.last_has[parity][m] = false;
@@ -38315,7 +38314,7 @@ struct Model::Impl {
                     x3::WinArgs wa2 = wa;
                     wa2.plan_ptr = tp2s.plan[mi];
                     wa2.lay = L0.lay;
-                    wa2.mix = nullptr;
+                    wa2.mix = x3::MixedLayouts{};
                     wa2.n_ff = g.ff;
                     wa2.do_combine = false;
                     wa2.wait_ptr = nullptr;

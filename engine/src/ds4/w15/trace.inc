@@ -149,10 +149,11 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
         check::Twins pair(d.st);
         why = "trace event or byte check on device " + std::to_string(d.id);
         if (!device.ok || !r.allocate(d.id, 1)) return false;
-        int in = pair.floats(257, 1), out = pair.floats(257, 0, true);
+        constexpr size_t probe_words = (kWin * kPicks * sizeof(*trace_experts.data) + sizeof(float) - 1) / sizeof(float);
+        int in = pair.floats(probe_words, 1), out = pair.floats(probe_words, 0, true);
         auto copy = [&](int side) {
             return pair.ok() && cudaMemcpyAsync(pair.at<float>(out, side), pair.at<float>(in, side),
-                        257 * sizeof(float), cudaMemcpyDeviceToDevice, d.st) == cudaSuccess;
+                        probe_words * sizeof(float), cudaMemcpyDeviceToDevice, d.st) == cudaSuccess;
         };
         if (!copy(0)) return false;
         r.mark(r.events[0], d.st);
@@ -160,10 +161,10 @@ bool w15_check_trace(w15::Id id, int value, std::string& why) {
         if (id == w15::trace_experts) {
             auto* target = trace_experts.plan(int(&d-devs.data()), g.nl-1, true);
             constexpr size_t bytes = kWin * kPicks * sizeof(*target);
-            static_assert(bytes <= 257 * sizeof(float));
+            static_assert(bytes <= probe_words * sizeof(float));
             if (cudaMemcpyAsync(target, pair.at<float>(out, 1), bytes, cudaMemcpyDeviceToHost, d.st) != cudaSuccess ||
                 cudaStreamSynchronize(d.st) != cudaSuccess) return false;
-            float reference[257];
+            float reference[probe_words];
             if (cudaMemcpyAsync(reference, pair.at<float>(out, 0), bytes, cudaMemcpyDeviceToHost, d.st) != cudaSuccess ||
                 cudaStreamSynchronize(d.st) != cudaSuccess || std::memcmp(reference, target, bytes)) return false;
         }
