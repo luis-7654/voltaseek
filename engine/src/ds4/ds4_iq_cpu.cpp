@@ -1596,8 +1596,10 @@ inline float mul_exact(float a, float b) {   // a * b rounded on its own (never 
 // blend assembly and prefetching the next row were no faster)
 #if defined(IQ_X86) && (defined(__GNUC__) || defined(__clang__))
 #define IQ_F16C __attribute__((target("avx2,fma,f16c")))
+#define IQ_F16C_IL __attribute__((always_inline, target("avx2,fma,f16c")))
 #else
 #define IQ_F16C IQ_AVX2
+#define IQ_F16C_IL
 #endif
 
 // PFD > 0 (MAYA_DS4_IQ1_PF, PFD = 2): each block also prefetches the two lines it spans of the row PFD rows on. The
@@ -1767,37 +1769,59 @@ IQ_F16C void iq1x_convert_row(const uint8_t* src, int n, uint8_t* dst) {
     }
 }
 
-// PFD > 0 (MAYA_DS4_IQ1X_PF, PFD = 1): as iq1s_rows_avx2's. The recode is DRAM bound already at one token (80 B a block,
-// ~36 GB/s from 8 threads): -2 % there, -3.5 / -4 / -6 % at 2 / 3 / 4 tokens on 14 threads, nothing from 6. Distance
-// 2 / 3 were no better. E5-2699 v3.
-template <int NT, int PFD, bool DIRECT, bool PAIR>
+static constexpr struct Iq1ScShufTable {
+    alignas(64) uint8_t v[8][32];
+    alignas(64) uint8_t v2[8][32];
+    constexpr Iq1ScShufTable() : v{}, v2{} {
+        for (int k = 0; k < 8; ++k)
+            for (int b = 0; b < 32; ++b) {
+                v[k][b] = (uint8_t) k;
+                v2[k][b] = (uint8_t) (2 * k);
+            }
+    }
+} kIq1ScShuf{};
+
+// PFD > 0 (MAYA_DS4_IQ1X_PF): as iq1s_rows_avx2's. Wave 21: keep accf on stack for NT >= 4 to eliminate
+// Broadwell YMM register spilling (NT=7,8 cliff), support zero-copy opt.packed, and vectorize bsums delta 4x.
+template <int NT, int PFD, bool DIRECT, bool PAIR, bool PACKED = false>
 IQ_F16C void iq1x_rows_core(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
                            int r1, const uint8_t* up, float* const* up_out) {
+    if (r1 <= r0) return;
+    constexpr int G = (NT + 3) / 4;
     const bool fa = (g_iq1x_fma & 1) != 0, ff = (g_iq1x_fma & 2) != 0;
     const __m256i m_c0 = _mm256_set1_epi8((char) 0xC0);
+    const __m256i one16 = _mm256_set1_epi16(1);
     thread_local std::vector<int16_t> pbuf;
+    thread_local std::vector<float> ydbuf;
     pbuf.resize((size_t) 8 * NT * nb);
-    int16_t* P = pbuf.data();
-    for (int t = 0; t < NT; ++t)
-        for (int i = 0; i < nb; ++i)
-            _mm_storeu_si128((__m128i*) (P + 8 * (t * nb + i)),
+    ydbuf.assign((size_t) 4 * G * nb, 0.0f);
+    int16_t* const P = pbuf.data();
+    float* const yd = ydbuf.data();
+    for (int i = 0; i < nb; ++i) {
+        for (int t = 0; t < NT; ++t) {
+            yd[(size_t) i * 4 * G + t] = y[t][i].d;
+            _mm_storeu_si128((__m128i*) (P + 8 * (i * NT + t)),
                              _mm_hadd_epi16(_mm_loadu_si128((const __m128i*) y[t][i].bsums),
                                             _mm_loadu_si128((const __m128i*) (y[t][i].bsums + 8))));
-    // At most three Q8 pointers stay live in the direct loop. Skip
-    // copying 5 KiB per token and job for the 5120-wide gate and up.
-    const auto* buf = DIRECT ? nullptr : iq_pack_chunks<NT>(y, nb, _mm256_setzero_si256());
-    // Both matrices have the same K, activations, scales and row bounds.
-    // Reuse the two scratch arrays only inside this call.
+        }
+    }
+    const int8_t* packed[NT];
+    if constexpr (PACKED)
+        for (int t = 0; t < NT; ++t) packed[t] = kc::iq_few::packed_qs(y[t], nb);
+    const auto* buf = (DIRECT || PACKED) ? nullptr : iq_pack_chunks<NT>(y, nb, _mm256_setzero_si256());
     for (int pass = 0; pass < (PAIR ? 2 : 1); ++pass) {
         if (pass) w = up, out = up_out;
         for (int r = r0; r < r1; ++r) {
             const BlockIq1x* x = (const BlockIq1x*) (w + (size_t) r * rb);
-            __m256 accf[NT];
-            float acc1[NT];
-            for (int t = 0; t < NT; ++t) {
-                accf[t] = _mm256_setzero_ps();
-                acc1[t] = 0.0f;
+            alignas(32) float accf_m[NT][8];
+            __m256 accf[NT <= 3 ? NT : 1];
+            __m128 acc1[G];
+            if constexpr (NT <= 3) {
+                for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+            } else {
+                std::memset(accf_m, 0, sizeof accf_m);
             }
+            for (int g = 0; g < G; ++g) acc1[g] = _mm_setzero_ps();
             [[maybe_unused]] const bool pf = PFD > 0 && r + PFD < r1;
             for (int i = 0; i < nb; ++i) {
                 if constexpr (PFD > 0) {
@@ -1809,42 +1833,81 @@ IQ_F16C void iq1x_rows_core(const uint8_t* w, size_t rb, int nb, const block_q8_
                 }
                 const BlockIq1x& b = x[i];
                 const __m128i sl16 = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*) b.sl));
-                // Accumulate scaled pairs as int16, then widen once.
-                // Even the sum of all 8 chunks fits: 8 * 2 * 128 * 15 = 30720.
+                // Accumulate scaled pairs as int16, then widen once: 8 * 2 * 128 * 15 = 30720 < 32767.
                 const __m256i mag = _mm256_abs_epi8(_mm256_broadcastsi128_si256(_mm_loadl_epi64((const __m128i*) b.sl)));
-                __m256i pairs[NT] = {};
-#pragma GCC unroll 2
-                for (int h = 0; h < 2; ++h) {
+                __m256i pairs[NT];
+                for (int t = 0; t < NT; ++t) pairs[t] = _mm256_setzero_si256();
+                const auto half_step = [&](int h) IQ_F16C_IL {
                     __m256i bits = _mm256_loadu_si256((const __m256i*) (b.w2 + h * 32));
-#pragma GCC unroll 4
-                    for (int j = 0; j < 4; ++j) {
+                    const auto chunk = [&](int j) IQ_F16C_IL {
                         const int k = h * 4 + j;
-                        // Extract each ternary sign independently of the
-                        // previous chunk, leaving the signed dot unchanged.
-                        const __m256i g = _mm256_and_si256(DIRECT ? _mm256_slli_epi16(bits, 2 * j) : bits, m_c0);
-                        if constexpr (!DIRECT) bits = _mm256_slli_epi16(bits, 2);
-                        const __m256i scale = _mm256_shuffle_epi8(mag, _mm256_set1_epi8((char) k));
+                        const __m256i g = _mm256_and_si256(bits, m_c0);
+                        bits = _mm256_slli_epi16(bits, 2);
+                        const __m256i scale = _mm256_shuffle_epi8(mag, _mm256_load_si256((const __m256i*) kIq1ScShuf.v[k]));
                         for (int t = 0; t < NT; ++t) {
-                            const __m256i q = DIRECT ? _mm256_loadu_si256((const __m256i*) (y[t][i].qs + k * 32))
-                                                     : buf[i * 8 + k].q[t];
+                            __m256i q;
+                            if constexpr (PACKED)
+                                q = _mm256_load_si256((const __m256i*) (packed[t] + (size_t) i * 256 + (size_t) k * 32));
+                            else if constexpr (DIRECT)
+                                q = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + k * 32));
+                            else
+                                q = buf[i * 8 + k].q[t];
                             const __m256i dot = _mm256_maddubs_epi16(scale, _mm256_sign_epi8(q, g));
                             pairs[t] = _mm256_add_epi16(pairs[t], dot);
-                            IQ_CHAIN(NT > 3, pairs[t]);
                         }
+                    };
+                    if constexpr (NT <= 3) {
+#pragma GCC unroll 4
+                        for (int j = 0; j < 4; ++j) chunk(j);
+                    } else {
+#pragma GCC unroll 1
+                        for (int j = 0; j < 4; ++j) chunk(j);
+                    }
+                };
+#pragma GCC unroll 1
+                for (int h = 0; h < 2; ++h) half_step(h);
+
+                alignas(16) float ds[4 * G];
+                for (int g = 0; g < G; ++g) {
+                    __m128i ps[4] = {};
+                    for (int u = 0; u < 4 && 4 * g + u < NT; ++u)
+                        ps[u] = _mm_madd_epi16(sl16, _mm_loadu_si128((const __m128i*) (P + 8 * (i * NT + 4 * g + u))));
+                    __m128 corr;
+                    if constexpr (NT == 1) {
+                        const __m128i p = _mm_add_epi32(ps[0], _mm_shuffle_epi32(ps[0], 0x4E));
+                        corr = _mm_cvtepi32_ps(_mm_add_epi32(p, _mm_shuffle_epi32(p, 0xB1)));
+                    } else {
+                        corr = _mm_cvtepi32_ps(_mm_hadd_epi32(_mm_hadd_epi32(ps[0], ps[1]), _mm_hadd_epi32(ps[2], ps[3])));
+                    }
+                    const __m128 dv = _mm_mul_ps(_mm_set1_ps(b.d), _mm_loadu_ps(yd + (size_t) i * 4 * G + 4 * g));
+                    _mm_store_ps(ds + 4 * g, dv);
+                    if (fa) acc1[g] = _mm_fmadd_ps(dv, corr, acc1[g]);
+                    else {
+                        alignas(16) float prod[4] = {}, c[4];
+                        _mm_store_ps(c, corr);
+                        for (int u = 0; u < 4 && 4 * g + u < NT; ++u) prod[u] = mul_exact(ds[4 * g + u], c[u]);
+                        acc1[g] = _mm_add_ps(acc1[g], _mm_load_ps(prod));
                     }
                 }
                 for (int t = 0; t < NT; ++t) {
-                    const __m256i tot = _mm256_madd_epi16(pairs[t], _mm256_set1_epi16(1));
-                    __m128i ps = _mm_madd_epi16(sl16, _mm_loadu_si128((const __m128i*) (P + 8 * (t * nb + i))));
-                    ps = _mm_add_epi32(ps, _mm_shuffle_epi32(ps, 0x4E));
-                    ps = _mm_add_epi32(ps, _mm_shuffle_epi32(ps, 0xB1));
-                    const float s1v = (float) _mm_cvtsi128_si32(ps), d = y[t][i].d * b.d;
-                    accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(tot), accf[t]);
-                    acc1[t] = fa ? std::fma(d, s1v, acc1[t]) : acc1[t] + mul_exact(d, s1v);
+                    const __m256i tot = _mm256_madd_epi16(pairs[t], one16);
+                    if constexpr (NT <= 3) {
+                        accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(ds[t]), _mm256_cvtepi32_ps(tot), accf[t]);
+                    } else {
+                        const __m256 a = _mm256_fmadd_ps(_mm256_set1_ps(ds[t]), _mm256_cvtepi32_ps(tot),
+                                                         _mm256_load_ps(accf_m[t]));
+                        _mm256_store_ps(accf_m[t], a);
+                    }
                 }
             }
-            for (int t = 0; t < NT; ++t)
-                out[t][r - r0] = ff ? std::fma(IQ1S_DELTA, acc1[t], hsum_ggml(accf[t])) : hsum_ggml(accf[t]) + mul_exact(IQ1S_DELTA, acc1[t]);
+            alignas(16) float delta[4 * G];
+            for (int g = 0; g < G; ++g) _mm_store_ps(delta + 4 * g, acc1[g]);
+            for (int t = 0; t < NT; ++t) {
+                float s;
+                if constexpr (NT <= 3) s = hsum_ggml(accf[t]);
+                else s = hsum_ggml(_mm256_load_ps(accf_m[t]));
+                out[t][r - r0] = ff ? std::fma(IQ1S_DELTA, delta[t], s) : s + mul_exact(IQ1S_DELTA, delta[t]);
+            }
         }
     }
 }
@@ -1852,24 +1915,84 @@ IQ_F16C void iq1x_rows_core(const uint8_t* w, size_t rb, int nb, const block_q8_
 template <int NT, int PFD = 0, bool DIRECT = false>
 IQ_F16C void iq1x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
                            int r1) {
-    iq1x_rows_core<NT, PFD, DIRECT, false>(w, rb, nb, y, out, r0, r1, nullptr, nullptr);
+    iq1x_rows_core<NT, PFD, DIRECT, false, false>(w, rb, nb, y, out, r0, r1, nullptr, nullptr);
+}
+
+template <int NT, bool PAIR>
+static void iq1x_dispatch_one(const uint8_t* w0, const uint8_t* w1, size_t rb, int nb, const block_q8_K* const* y,
+                              float* const* out0, float* const* out1, int r0, int r1, bool pf, bool direct, bool packed) {
+    if (packed) {
+        if (pf) iq1x_rows_core<NT, 2, false, PAIR, true>(w0, rb, nb, y, out0, r0, r1, w1, out1);
+        else iq1x_rows_core<NT, 0, false, PAIR, true>(w0, rb, nb, y, out0, r0, r1, w1, out1);
+    } else if (direct && NT <= 3) {
+        if (pf) iq1x_rows_core<NT, 2, true, PAIR, false>(w0, rb, nb, y, out0, r0, r1, w1, out1);
+        else iq1x_rows_core<NT, 0, true, PAIR, false>(w0, rb, nb, y, out0, r0, r1, w1, out1);
+    } else {
+        if (pf) iq1x_rows_core<NT, 2, false, PAIR, false>(w0, rb, nb, y, out0, r0, r1, w1, out1);
+        else iq1x_rows_core<NT, 0, false, PAIR, false>(w0, rb, nb, y, out0, r0, r1, w1, out1);
+    }
 }
 
 template <int NT>
 static void iq1x_pair(const uint8_t* gate, const uint8_t* up, size_t rb, int nb, const void* const* act,
-                      float* const* go, float* const* uo, int r0, int r1) {
+                      float* const* go, float* const* uo, int r0, int r1, LaneOptions opt = {}) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
-    if (iq_cpu_iq1_variant(kIq1xPf))
-        iq1x_rows_core<NT, 1, false, true>(gate, rb, nb, y, go, r0, r1, up, uo);
-    else
-        iq1x_rows_core<NT, 0, false, true>(gate, rb, nb, y, go, r0, r1, up, uo);
+    iq1x_dispatch_one<NT, true>(gate, up, rb, nb, y, go, uo, r0, r1, iq_cpu_iq1_variant(kIq1xPf), false, opt.packed);
+}
+
+static void iq1x_pair_n(const uint8_t* gate, const uint8_t* up, size_t rb, int n, const void* const* act, int nt,
+                        float* const* go, float* const* uo, int r0, int r1, LaneOptions opt) {
+    const int nb = n / QK_K;
+    const int passes = (nt + 7) / 8;
+    for (int p = 0, t0 = 0; p < passes; ++p) {
+        const int c = nt / passes + (p < nt % passes ? 1 : 0);
+        switch (c) {
+            case 1: iq1x_pair<1>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 2: iq1x_pair<2>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 3: iq1x_pair<3>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 4: iq1x_pair<4>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 5: iq1x_pair<5>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 6: iq1x_pair<6>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 7: iq1x_pair<7>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            default: iq1x_pair<8>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+        }
+        t0 += c;
+    }
+}
+
+static void iq1x_rows_opt(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out,
+                          int r0, int r1, LaneOptions opt) {
+    const int nb = n / QK_K;
+    const bool pf = iq_cpu_iq1_variant(kIq1xPf);
+    bool direct = false;
+    if (nt == 1 && !opt.packed) {
+        static const bool env = iq_switch("MAYA_DS4_IQ1X_DIRECT", "DS4_IQ1X_DIRECT");
+        const int live = live_iq1x_direct.load(std::memory_order_relaxed);
+        direct = live < 0 ? env : live != 0;
+    }
+    const int max_w = iq_wide_enabled(nt) || nt <= 6 ? 8 : 6;
+    const int passes = (nt + max_w - 1) / max_w;
+    for (int p = 0, t0 = 0; p < passes; ++p) {
+        const int c = nt / passes + (p < nt % passes ? 1 : 0);
+        const block_q8_K* y[8];
+        for (int i = 0; i < c; ++i) y[i] = (const block_q8_K*) act[t0 + i];
+        switch (c) {
+            case 1: iq1x_dispatch_one<1, false>(w, nullptr, rb, nb, y, out + t0, nullptr, r0, r1, pf, direct, opt.packed); break;
+            case 2: iq1x_dispatch_one<2, false>(w, nullptr, rb, nb, y, out + t0, nullptr, r0, r1, pf, false, opt.packed); break;
+            case 3: iq1x_dispatch_one<3, false>(w, nullptr, rb, nb, y, out + t0, nullptr, r0, r1, pf, false, opt.packed); break;
+            case 4: iq1x_dispatch_one<4, false>(w, nullptr, rb, nb, y, out + t0, nullptr, r0, r1, pf, false, opt.packed); break;
+            case 5: iq1x_dispatch_one<5, false>(w, nullptr, rb, nb, y, out + t0, nullptr, r0, r1, pf, false, opt.packed); break;
+            case 6: iq1x_dispatch_one<6, false>(w, nullptr, rb, nb, y, out + t0, nullptr, r0, r1, pf, false, opt.packed); break;
+            case 7: iq1x_dispatch_one<7, false>(w, nullptr, rb, nb, y, out + t0, nullptr, r0, r1, pf, false, opt.packed); break;
+            default: iq1x_dispatch_one<8, false>(w, nullptr, rb, nb, y, out + t0, nullptr, r0, r1, pf, false, opt.packed); break;
+        }
+        t0 += c;
+    }
 }
 
 // DS4_IQ1_FAST=1 / MAYA_DS4_IQ1_FAST=1 (off by default): IQ1_S decode rows for 1-4 tokens that pack each call's
-// Q8_K activations by chunk once and accumulate the delta of up to four tokens in one register.  One token: only the
-// 5120-wide gate / up rows (they won consistently, the 2304-wide down rows did not); rows beyond one 20-block segment
-// and the iq1x recode (no gain measured) keep their kernels.
+// Q8_K activations by chunk once and accumulate the delta of up to four tokens in one register.
 bool iq1_fast_enabled() {
     tllx_live_poll();
     static const bool enabled = [] {
@@ -1881,121 +2004,271 @@ bool iq1_fast_enabled() {
     return live < 0 ? enabled : live != 0;
 }
 
-// The same signed byte products and int16 sums as iq1s_rows_avx2. Keep the eight float lanes per token in their
-// original order. Only the integer reduction of the delta is horizontal across registers.
-template <int NT, bool Packed = false>
-IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* const* act, float* const* out, int r0,
-                           int r1, LaneOptions opt = {}) {
-    if constexpr (!Packed)
-        if (opt.packed) return iq1_fast_rows<NT, true>(w, rb, nb, act, out, r0, r1, opt);
-    static_assert(NT >= 1 && NT <= 8, "iq1_fast_rows: 1-8 tokens");
-    constexpr int G = (NT + 3) / 4;   // groups of four tokens: the delta sums of each in one register
+inline bool iq1_tab4_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("DS4_IQ1_TAB4");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+inline bool iq1_tile_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("DS4_IQ1_TILE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+template <bool TAB4>
+IQ_F16C_IL inline __m256i iq1_grid4(const uint16_t* p) {
+    if constexpr (TAB4) {
+        const auto bq = [](const uint64_t* ptr) IQ_F16C_IL {
+            return _mm256_castpd_si256(_mm256_broadcast_sd((const double*) ptr));
+        };
+        const __m256i ab = _mm256_blend_epi32(bq(iq1s_grid + p[0]), bq(iq1s_grid + p[1]), 0x0C);
+        const __m256i cd = _mm256_blend_epi32(bq(iq1s_grid + p[2]), bq(iq1s_grid + p[3]), 0xC0);
+        return _mm256_blend_epi32(ab, cd, 0xF0);
+    } else {
+        return _mm256_set_epi64x(iq1s_grid[p[3]], iq1s_grid[p[2]], iq1s_grid[p[1]], iq1s_grid[p[0]]);
+    }
+}
+
+// The same signed byte products and int16 sums as iq1s_rows_avx2. Wave 21: keep Act compact (3.2 KB), share across
+// gate+up (PAIR), keep acc on stack and avoid unrolling at NT>=5 (zero YMM spills, inside Broadwell's DSB),
+// prefetch r+2, optional 16x4 L1d strip-mining (DS4_IQ1_TILE) and 0-Port-5 grid load (DS4_IQ1_TAB4).
+template <int NT, bool TAB4, bool PAIR>
+IQ_F16C void iq1_fast_core(const uint8_t* w0, const uint8_t* w1, size_t rb, int nb, const void* const* act,
+                           float* const* out0, float* const* out1, int r0, int r1, LaneOptions opt) {
+    if (r1 <= r0) return;
+    static_assert(NT >= 1 && NT <= 8, "iq1_fast_core: 1-8 tokens");
+    constexpr int G = (NT + 3) / 4;
+    constexpr int kMaxNb = 20;
     const int fm = g_iq1_fma;
-    const bool fa = fm & 1, ff = fm & 2;
-    struct alignas(32) Act {
-        __m256i q[8][NT];
+    const bool fa = (fm & 1) != 0, ff = (fm & 2) != 0;
+    struct alignas(32) ActMeta {
         __m128i p[NT];
-        alignas(16) float d[4 * G];   // (unused lanes zero-initialized by resize)
+        alignas(16) float d[4 * G];
     };
-    thread_local std::vector<Act> buf;
-    buf.resize(nb);
-    Act* a = buf.data();
-    const int8_t* packed[NT];
-    if constexpr (Packed)
-        for (int t = 0; t < NT; ++t) packed[t] = kc::iq_few::packed_qs(act[t], nb);
+    alignas(32) ActMeta a[kMaxNb]{};
+    alignas(64) int8_t local[NT][kMaxNb * 256];
+    const int8_t* qs[NT];
+    for (int t = 0; t < NT; ++t) qs[t] = opt.packed ? kc::iq_few::packed_qs(act[t], nb) : local[t];
     for (int i = 0; i < nb; ++i) {
         for (int t = 0; t < NT; ++t) {
             const auto& b = ((const block_q8_K*) act[t])[i];
             a[i].d[t] = b.d;
             a[i].p[t] = _mm_hadd_epi16(_mm_loadu_si128((const __m128i*) b.bsums),
                                        _mm_loadu_si128((const __m128i*) (b.bsums + 8)));
-            if constexpr (!Packed) for (int j = 0; j < 8; ++j) a[i].q[j][t] = _mm256_loadu_si256((const __m256i*) (b.qs + 32 * j));
+            if (!opt.packed) std::memcpy(local[t] + (size_t) i * 256, b.qs, 256);
         }
     }
     const __m256i ca = _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3,
                                         4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7);
+    const __m256i ca8 = _mm256_add_epi8(ca, _mm256_set1_epi8(8));
     const __m256i mul = _mm256_setr_epi16(512, 64, 8, 1, 512, 64, 8, 1, 512, 64, 8, 1, 512, 64, 8, 1);
-    const __m128i k1 = _mm_set1_epi16(1);
-    for (int r = r0; r < r1; ++r) {
-        const auto* raw = (const block_iq1_s*) (w + r * rb);
-        __m256 acc[NT] = {};
-        __m128 acc1[G];
-        for (int g = 0; g < G; ++g) acc1[g] = _mm_setzero_ps();
-        alignas(32) uint16_t ix[20 * 32];
-        {   // (as in iq1s_rows_avx2, one segment: nb <= 20)
-            for (int i = 0; i < nb; ++i) {
-                const auto& b = raw[i];
-                const __m256i h = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) b.qh));
-                for (int j = 0; j < 2; ++j) {
-                    const auto v = _mm256_shuffle_epi8(h, _mm256_add_epi8(ca, _mm256_set1_epi8(8 * j)));
-                    const auto hi = _mm256_and_si256(_mm256_mullo_epi16(v, mul), _mm256_set1_epi16(0xe00));
-                    const auto lo = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*) (b.qs + j * 16)));
-                    _mm256_store_si256((__m256i*) (ix + 32 * i + 16 * j), _mm256_or_si256(lo, _mm256_srli_epi16(hi, 1)));
-                }
+    const __m256i me00 = _mm256_set1_epi16(0x0e00);
+    const __m256i one16 = _mm256_set1_epi16(1);
+    const __m128i k1 = _mm_set1_epi16(1), k14 = _mm_set1_epi16(14);
+
+    const auto decode_ix = [&](const block_iq1_s& b, uint16_t* dst) IQ_F16C_IL {
+        const __m256i h = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) b.qh));
+        const __m256i v0 = _mm256_shuffle_epi8(h, ca);
+        const __m256i hi0 = _mm256_and_si256(_mm256_mullo_epi16(v0, mul), me00);
+        const __m256i lo0 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*) b.qs));
+        _mm256_store_si256((__m256i*) dst, _mm256_or_si256(lo0, _mm256_srli_epi16(hi0, 1)));
+        const __m256i v1 = _mm256_shuffle_epi8(h, ca8);
+        const __m256i hi1 = _mm256_and_si256(_mm256_mullo_epi16(v1, mul), me00);
+        const __m256i lo1 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*) (b.qs + 16)));
+        _mm256_store_si256((__m256i*) (dst + 16), _mm256_or_si256(lo1, _mm256_srli_epi16(hi1, 1)));
+    };
+    const auto dot_blk = [&](const block_iq1_s& blk, const uint16_t* ix_b, int i, __m256i* sums, float* ds,
+                             __m128* acc1) IQ_F16C_IL {
+        const __m128i h = _mm_loadu_si128((const __m128i*) blk.qh);
+        const __m128i ls = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(h, 11), k14), k1);
+        const __m128i sl = _mm_sign_epi16(ls, _mm_or_si128(h, k1));
+        const __m256i mag = _mm256_broadcastsi128_si256(ls);
+        const float dx = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(blk.d)));
+        for (int t = 0; t < NT; ++t) sums[t] = _mm256_setzero_si256();
+        const auto chunk = [&](int c) IQ_F16C_IL {
+            const __m256i g = iq1_grid4<TAB4>(ix_b + 4 * c);
+            const __m256i s = _mm256_shuffle_epi8(mag, _mm256_load_si256((const __m256i*) kIq1ScShuf.v2[c]));
+            for (int t = 0; t < NT; ++t) {
+                const __m256i q = _mm256_load_si256((const __m256i*) (qs[t] + (size_t) i * 256 + (size_t) c * 32));
+                const __m256i v = _mm256_sign_epi8(q, g);
+                sums[t] = _mm256_add_epi16(sums[t], _mm256_maddubs_epi16(s, v));
+                if constexpr (NT > 1 && NT <= 4) IQ_CHAIN(true, sums[t]);
+            }
+        };
+        if constexpr (NT == 1) {
+#pragma GCC unroll 4
+            for (int c = 0; c < 8; ++c) chunk(c);
+        } else if constexpr (NT <= 4) {
+#pragma GCC unroll 2
+            for (int c = 0; c < 8; ++c) chunk(c);
+        } else {
+#pragma GCC unroll 1
+            for (int c = 0; c < 8; ++c) chunk(c);
+        }
+        for (int g = 0; g < G; ++g) {
+            __m128i ps[4] = {};
+            for (int t = 0; t < 4 && 4 * g + t < NT; ++t) ps[t] = _mm_madd_epi16(sl, a[i].p[4 * g + t]);
+            __m128 corr;
+            if constexpr (NT == 1) {
+                const __m128i p = _mm_add_epi32(ps[0], _mm_shuffle_epi32(ps[0], 0x4e));
+                corr = _mm_cvtepi32_ps(_mm_add_epi32(p, _mm_shuffle_epi32(p, 0xb1)));
+            } else {
+                corr = _mm_cvtepi32_ps(_mm_hadd_epi32(_mm_hadd_epi32(ps[0], ps[1]), _mm_hadd_epi32(ps[2], ps[3])));
+            }
+            const __m128 d = _mm_mul_ps(_mm_set1_ps(dx), _mm_load_ps(a[i].d + 4 * g));
+            _mm_store_ps(ds + 4 * g, d);
+            if (fa) acc1[g] = _mm_fmadd_ps(d, corr, acc1[g]);
+            else {
+                alignas(16) float prod[4] = {}, c[4];
+                _mm_store_ps(c, corr);
+                for (int t = 0; t < 4 && 4 * g + t < NT; ++t) prod[t] = mul_exact(ds[4 * g + t], c[t]);
+                acc1[g] = _mm_add_ps(acc1[g], _mm_load_ps(prod));
             }
         }
-        for (int i = 0; i < nb; ++i) {
-            constexpr size_t stride = sizeof(block_iq1_s);
-            if (r + 1 < r1) _mm_prefetch((const char*) (w + (r + 1) * rb + stride * i), _MM_HINT_T0);
-            const auto h = _mm_loadu_si128((const __m128i*) raw[i].qh);
-            const auto ls = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(h, 11), _mm_set1_epi16(14)), k1);
-            const __m128i sl = _mm_sign_epi16(ls, _mm_or_si128(h, k1));
-            const __m256i mag = _mm256_broadcastsi128_si256(ls);
-            const float dx = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(raw[i].d)));
-            __m256i sums[NT] = {};
-#pragma GCC unroll 4
-            for (int j = 0; j < 4; ++j) {
-                const auto* p = ix + 32 * i + 8 * j;
-                const __m256i g[2] = {
-                    _mm256_set_epi64x(iq1s_grid[p[3]], iq1s_grid[p[2]], iq1s_grid[p[1]], iq1s_grid[p[0]]),
-                    _mm256_set_epi64x(iq1s_grid[p[7]], iq1s_grid[p[6]], iq1s_grid[p[5]], iq1s_grid[p[4]])};
-                for (int k = 0; k < 2; ++k) {
-                    const int c = j * 2 + k;
-                    const auto s = _mm256_shuffle_epi8(mag, _mm256_set1_epi8(2 * c));
+    };
+
+    const bool use_tile = (NT >= 5) && nb >= 8 && iq1_tile_enabled();
+    for (int pass = 0; pass < (PAIR ? 2 : 1); ++pass) {
+        const uint8_t* const w = pass == 0 ? w0 : w1;
+        float* const* const out = pass == 0 ? out0 : out1;
+        if (use_tile) {
+            constexpr int kTileR = 16;
+            alignas(32) uint16_t ix[4 * 32];
+            alignas(32) float acc_t[kTileR][NT][8];
+            alignas(16) float acc1_t[kTileR][4 * G];
+            for (int rb0 = r0; rb0 < r1; rb0 += kTileR) {
+                const int nr = r1 - rb0 < kTileR ? r1 - rb0 : kTileR;
+                std::memset(acc_t, 0, (size_t) nr * NT * 8 * sizeof(float));
+                std::memset(acc1_t, 0, (size_t) nr * 4 * G * sizeof(float));
+                for (int i0 = 0; i0 < nb; i0 += 4) {
+                    const int ne = nb - i0 < 4 ? nb - i0 : 4;
+                    for (int rr = 0; rr < nr; ++rr) {
+                        const auto* raw = (const block_iq1_s*) (w + (size_t) (rb0 + rr) * rb) + i0;
+                        if (rr + 2 < nr) {
+                            const char* const pf = (const char*) (w + (size_t) (rb0 + rr + 2) * rb) + (size_t) i0 * sizeof(block_iq1_s);
+                            const size_t bytes = (size_t) ne * sizeof(block_iq1_s);
+                            for (size_t j = 0; j < bytes; j += 64) _mm_prefetch(pf + j, _MM_HINT_T0);
+                        }
+                        for (int k = 0; k < ne; ++k) decode_ix(raw[k], ix + 32 * k);
+                        __m128 acc1[G];
+                        for (int g = 0; g < G; ++g) acc1[g] = _mm_load_ps(acc1_t[rr] + 4 * g);
+                        for (int k = 0; k < ne; ++k) {
+                            __m256i sums[NT];
+                            alignas(16) float ds[4 * G];
+                            dot_blk(raw[k], ix + 32 * k, i0 + k, sums, ds, acc1);
+                            for (int t = 0; t < NT; ++t) {
+                                const __m256i dot = _mm256_madd_epi16(sums[t], one16);
+                                const __m256 av = _mm256_fmadd_ps(_mm256_set1_ps(ds[t]), _mm256_cvtepi32_ps(dot),
+                                                                  _mm256_load_ps(acc_t[rr][t]));
+                                _mm256_store_ps(acc_t[rr][t], av);
+                            }
+                        }
+                        for (int g = 0; g < G; ++g) _mm_store_ps(acc1_t[rr] + 4 * g, acc1[g]);
+                    }
+                }
+                for (int rr = 0; rr < nr; ++rr)
                     for (int t = 0; t < NT; ++t) {
-                        const auto q = Packed ? _mm256_load_si256((const __m256i*) (packed[t] + i * 256 + c * 32))
-                                                  : a[i].q[c][t];
-                        const auto v = _mm256_sign_epi8(q, g[k]);
-                        sums[t] = _mm256_add_epi16(sums[t], _mm256_maddubs_epi16(s, v));
-                        IQ_CHAIN(NT > 1, sums[t]);
+                        const float s = hsum_ggml(_mm256_load_ps(acc_t[rr][t]));
+                        out[t][rb0 + rr - r0] = ff ? std::fma(IQ1S_DELTA, acc1_t[rr][t], s) : s + mul_exact(IQ1S_DELTA, acc1_t[rr][t]);
+                    }
+            }
+            continue;
+        }
+        alignas(32) uint16_t ix[kMaxNb * 32];
+        for (int r = r0; r < r1; ++r) {
+            const auto* raw = (const block_iq1_s*) (w + (size_t) r * rb);
+            alignas(32) float acc_m[NT][8];
+            __m256 acc[NT <= 4 ? NT : 1];
+            __m128 acc1[G];
+            if constexpr (NT <= 4) {
+                for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+            } else {
+                std::memset(acc_m, 0, sizeof acc_m);
+            }
+            for (int g = 0; g < G; ++g) acc1[g] = _mm_setzero_ps();
+            for (int i = 0; i < nb; ++i) decode_ix(raw[i], ix + 32 * i);
+            const char* next = (const char*) raw + (r + 2 < r1 ? 2 * rb : 0);
+            if (opt.lines && r + 2 < r1) {
+                const size_t bytes = (size_t) nb * sizeof(block_iq1_s);
+                _mm_prefetch(next, _MM_HINT_T0);
+                for (size_t j = 64 - ((uintptr_t) next & 63); j < bytes; j += 64)
+                    _mm_prefetch(next + j, _MM_HINT_T0);
+            }
+            for (int i = 0; i < nb; ++i, next += sizeof(block_iq1_s)) {
+                if (!opt.lines && r + 2 < r1) _mm_prefetch(next, _MM_HINT_T0);
+                __m256i sums[NT];
+                alignas(16) float ds[4 * G];
+                dot_blk(raw[i], ix + 32 * i, i, sums, ds, acc1);
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i dot = _mm256_madd_epi16(sums[t], one16);
+                    if constexpr (NT <= 4) {
+                        acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(ds[t]), _mm256_cvtepi32_ps(dot), acc[t]);
+                    } else {
+                        const __m256 av = _mm256_fmadd_ps(_mm256_set1_ps(ds[t]), _mm256_cvtepi32_ps(dot),
+                                                          _mm256_load_ps(acc_m[t]));
+                        _mm256_store_ps(acc_m[t], av);
                     }
                 }
             }
-            // Each token's eight signed scales times its eight bsums pairs. The two hadd levels leave one
-            // integer sum per token, so the scalar FMAs across blocks can run together without reassociation.
-            alignas(16) float ds[4 * G];
-            for (int g = 0; g < G; ++g) {
-                __m128i ps[4] = {};
-                for (int t = 0; t < 4 && 4 * g + t < NT; ++t) ps[t] = _mm_madd_epi16(sl, a[i].p[4 * g + t]);
-                __m128 corr;
-                if constexpr (NT == 1) {
-                    const auto p = _mm_add_epi32(ps[0], _mm_shuffle_epi32(ps[0], 0x4e));
-                    corr = _mm_cvtepi32_ps(_mm_add_epi32(p, _mm_shuffle_epi32(p, 0xb1)));
-                } else {
-                    corr = _mm_cvtepi32_ps(_mm_hadd_epi32(_mm_hadd_epi32(ps[0], ps[1]), _mm_hadd_epi32(ps[2], ps[3])));
-                }
-                const auto d = _mm_mul_ps(_mm_set1_ps(dx), _mm_load_ps(a[i].d + 4 * g));
-                _mm_store_ps(ds + 4 * g, d);
-                if (fa) acc1[g] = _mm_fmadd_ps(d, corr, acc1[g]);
-                else {
-                    alignas(16) float prod[4] = {}, c[4];
-                    _mm_store_ps(c, corr);
-                    for (int t = 0; t < 4 && 4 * g + t < NT; ++t) prod[t] = mul_exact(ds[4 * g + t], c[t]);
-                    acc1[g] = _mm_add_ps(acc1[g], _mm_load_ps(prod));
-                }
-            }
+            alignas(16) float delta[4 * G];
+            for (int g = 0; g < G; ++g) _mm_store_ps(delta + 4 * g, acc1[g]);
             for (int t = 0; t < NT; ++t) {
-                const auto dot = _mm256_madd_epi16(sums[t], _mm256_set1_epi16(1));
-                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(ds[t]), _mm256_cvtepi32_ps(dot), acc[t]);
+                float s;
+                if constexpr (NT <= 4) s = hsum_ggml(acc[t]);
+                else s = hsum_ggml(_mm256_load_ps(acc_m[t]));
+                out[t][r - r0] = ff ? std::fma(IQ1S_DELTA, delta[t], s) : s + mul_exact(IQ1S_DELTA, delta[t]);
             }
-        }
-        alignas(16) float delta[4 * G];
-        for (int g = 0; g < G; ++g) _mm_store_ps(delta + 4 * g, acc1[g]);
-        for (int t = 0; t < NT; ++t) {
-            const float s = hsum_ggml(acc[t]);
-            out[t][r - r0] = ff ? std::fma(IQ1S_DELTA, delta[t], s) : s + mul_exact(IQ1S_DELTA, delta[t]);
         }
     }
+}
+
+template <int NT, bool Packed = false>
+IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* const* act, float* const* out, int r0,
+                           int r1, LaneOptions opt = {}) {
+    if constexpr (Packed) opt.packed = true;
+    if (iq1_tab4_enabled()) iq1_fast_core<NT, true, false>(w, nullptr, rb, nb, act, out, nullptr, r0, r1, opt);
+    else iq1_fast_core<NT, false, false>(w, nullptr, rb, nb, act, out, nullptr, r0, r1, opt);
+}
+
+template <int NT>
+IQ_F16C void iq1_fast_pair(const uint8_t* gate, const uint8_t* up, size_t rb, int nb, const void* const* act,
+                           float* const* go, float* const* uo, int r0, int r1, LaneOptions opt = {}) {
+    if (iq1_tab4_enabled()) iq1_fast_core<NT, true, true>(gate, up, rb, nb, act, go, uo, r0, r1, opt);
+    else iq1_fast_core<NT, false, true>(gate, up, rb, nb, act, go, uo, r0, r1, opt);
+}
+
+static bool iq1_fast_pair_n(const uint8_t* gate, const uint8_t* up, size_t rb, int n, const void* const* act, int nt,
+                            float* const* go, float* const* uo, int r0, int r1, LaneOptions opt) {
+    if (n > 20 * QK_K || nt < 1 || nt > 16) return false;
+    bool use = false;
+    if (nt <= 4 && (nt > 1 || n == 5120) && iq1_fast_enabled()) use = true;
+    else if (nt >= 5 && nt <= 16 && iq_cpu_iq1_variant(kIq1Fast8)) use = true;
+    else if (nt == 1 && n == 5120 && iq_cpu_iq1_variant(kIq1Pf)) {
+        static const bool env = iq_switch("MAYA_DS4_IQ1_ONE", "DS4_IQ1_ONE");
+        const int live = live_iq1_one.load(std::memory_order_relaxed);
+        use = live < 0 ? env : live != 0;
+    }
+    if (!use) return false;
+    const int nb = n / QK_K, passes = (nt + 7) / 8;
+    for (int p = 0, t0 = 0; p < passes; ++p) {
+        const int c = nt / passes + (p < nt % passes ? 1 : 0);
+        switch (c) {
+            case 1: iq1_fast_pair<1>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 2: iq1_fast_pair<2>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 3: iq1_fast_pair<3>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 4: iq1_fast_pair<4>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 5: iq1_fast_pair<5>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 6: iq1_fast_pair<6>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 7: iq1_fast_pair<7>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            default: iq1_fast_pair<8>(gate, up, rb, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+        }
+        t0 += c;
+    }
+    return true;
 }
 
 // MAYA_DS4_IQ1_FAST8: iq1_fast_rows for 5-16 tokens, in the fewest passes of up to eight tokens (9 -> 5 + 4, 13 -> 7 + 6),
@@ -2044,24 +2317,7 @@ void iq1x_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act,
 }
 
 void iq1x_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
-    if (nt == 1) {
-        static const bool env = iq_switch("MAYA_DS4_IQ1X_DIRECT", "DS4_IQ1X_DIRECT");
-        const int live = live_iq1x_direct.load(std::memory_order_relaxed);
-        if (live < 0 ? env : live != 0) {
-            if (iq_cpu_iq1_variant(kIq1xPf)) return iq1x_short_rows_t<1, true>(w, rb, n, act, nt, out, r0, r1);
-            return iq1x_short_rows_t<0, true>(w, rb, n, act, nt, out, r0, r1);
-        }
-    }
-    if (iq_cpu_iq1_variant(kIq1xPf)) {
-        if (iq_wide_enabled(nt))
-            return iq_wide_passes<iq1x_rows_avx2<7, 1>, iq1x_rows_avx2<8, 1>, iq1x_short_rows_t<1>>(
-                w, rb, n, act, nt, out, r0, r1);
-        return iq1x_short_rows_t<1>(w, rb, n, act, nt, out, r0, r1);
-    }
-    if (iq_wide_enabled(nt))
-        return iq_wide_passes<iq1x_rows_avx2<7>, iq1x_rows_avx2<8>, iq1x_short_rows>(
-            w, rb, n, act, nt, out, r0, r1);
-    iq1x_short_rows(w, rb, n, act, nt, out, r0, r1);
+    iq1x_rows_opt(w, rb, n, act, nt, out, r0, r1, {});
 }
 
 bool iq1x_check() {
@@ -2820,71 +3076,161 @@ struct Q3xScaleTable {
 };
 static constexpr Q3xScaleTable kQ3xScaleLut{};
 
-template <int NT>
-IQ_F16C void q3x_dot_v2(const uint8_t* w, int nb, const void* const* act, float* const* out, int r0, int r1) {
+static constexpr alignas(32) uint8_t kQ3xSgnShuf[32] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+};
+
+// Wave 21 Broadwell q3x v3: unsigned m + vpsignb(q, neg) (zero bias Port-0 uops, bit-exact to ggml even on -128),
+// 3-op sign expand, 64B-aligned qs (zero-copy when opt.packed, else single copy shared across gate+up PAIR),
+// acc_m on stack at NT>=5 (zero YMM spills, inside Broadwell's DSB/LSD), r+2 prefetch.
+template <int NT, bool PAIR>
+IQ_F16C void q3x_dot_v3(const uint8_t* w0, const uint8_t* w1, int nb, const void* const* act,
+                        float* const* out0, float* const* out1, int r0, int r1, LaneOptions opt) {
+    if (r1 <= r0) return;
+    constexpr int kNb = kc::iq_few::kMaxN / QK_K;
     const __m256i lut = _mm256_set1_epi32(0x002b1908);
     const __m256i mask = _mm256_set1_epi8(3);
-    const __m256i c80 = _mm256_set1_epi8((char) 0x80);
+    const __m256i bitsel = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
+    const __m256i k7f = _mm256_set1_epi8(0x7F);
+    const __m256i sgn_shuf = _mm256_load_si256((const __m256i*) kQ3xSgnShuf);
+
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
+    alignas(64) int8_t local[NT][kNb * 256];
+    alignas(32) float yd_st[NT][kNb];
+    thread_local std::vector<int8_t> heap_qs;
+    thread_local std::vector<float> heap_yd;
+    const int8_t* qs[NT];
+    float* yd[NT];
+    if (nb <= kNb) {
+        for (int t = 0; t < NT; ++t) {
+            qs[t] = opt.packed ? kc::iq_few::packed_qs(y[t], nb) : local[t];
+            yd[t] = yd_st[t];
+            for (int i = 0; i < nb; ++i) {
+                yd[t][i] = y[t][i].d;
+                if (!opt.packed) std::memcpy(local[t] + (size_t) i * 256, y[t][i].qs, 256);
+            }
+        }
+    } else {
+        heap_yd.resize((size_t) NT * nb);
+        const size_t stride = (size_t) nb * 256;
+        if (!opt.packed) heap_qs.resize((size_t) NT * stride + 64);
+        int8_t* const base = opt.packed ? nullptr
+            : reinterpret_cast<int8_t*>((reinterpret_cast<uintptr_t>(heap_qs.data()) + 63) & ~uintptr_t(63));
+        for (int t = 0; t < NT; ++t) {
+            qs[t] = opt.packed ? kc::iq_few::packed_qs(y[t], nb) : (base + (size_t) t * stride);
+            yd[t] = heap_yd.data() + (size_t) t * nb;
+            for (int i = 0; i < nb; ++i) {
+                yd[t][i] = y[t][i].d;
+                if (!opt.packed) std::memcpy(base + (size_t) t * stride + (size_t) i * 256, y[t][i].qs, 256);
+            }
+        }
+    }
+
     const size_t row_b = (size_t) nb * q3x_bytes;
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t* b = w + (size_t) r * row_b;
-        if (r + 1 < r1) _mm_prefetch((const char*) (b + row_b), _MM_HINT_T0);
-        alignas(32) __m256 acc[NT]{};
-        for (int i = 0; i < nb; ++i, b += q3x_bytes) {
-            if (i + 2 < nb) _mm_prefetch((const char*) (b + 2 * q3x_bytes), _MM_HINT_T0);
-            __m256i sum[NT]{};
-            __m256i bias = _mm256_setzero_si256();
-            for (int h = 0; h < 2; ++h) {
-                __m256i mag = _mm256_loadu_si256((const __m256i*) (b + 32 * h));
-                for (int j = 0; j < 4; ++j) {
-                    const int c = h * 4 + j;
-                    const __m256i m = _mm256_shuffle_epi8(lut, _mm256_and_si256(mag, mask));
-                    mag = _mm256_srli_epi16(mag, 2);
-                    const __m256i v = _mm256_sign_epi8(m, sgn32(u32(b + 64 + 4 * c)));
-                    const __m256i scale = _mm256_load_si256((const __m256i*) kQ3xScaleLut.v[b[96 + c]]);
-                    // Exact for all int8_t q in [-128, 127]: (q^0x80) = (uint8_t)(q + 128), |v| <= 43 -> max 2*255*43 = 21930 < 32767.
-                    bias = _mm256_add_epi32(bias, _mm256_madd_epi16(_mm256_maddubs_epi16(c80, v), scale));
-                    for (int t = 0; t < NT; ++t) {
-                        const __m256i qu = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * c)), c80);
-                        const __m256i d = _mm256_maddubs_epi16(qu, v);
-                        sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(d, scale));
-                        IQ_CHAIN(NT > 1, sum[t]);
+    for (int pass = 0; pass < (PAIR ? 2 : 1); ++pass) {
+        const uint8_t* const w = pass == 0 ? w0 : w1;
+        float* const* const out = pass == 0 ? out0 : out1;
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* b = w + (size_t) r * row_b;
+            const char* pf = (const char*) (w + (size_t) (r + 2 < r1 ? r + 2 : r) * row_b);
+            if (opt.lines && r + 2 < r1) {
+                _mm_prefetch(pf, _MM_HINT_T0);
+                for (size_t j = 64 - ((uintptr_t) pf & 63); j < row_b; j += 64)
+                    _mm_prefetch(pf + j, _MM_HINT_T0);
+            }
+            alignas(32) float acc_m[NT][8];
+            __m256 acc[NT <= 4 ? NT : 1];
+            if constexpr (NT <= 4) {
+                for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+            } else {
+                std::memset(acc_m, 0, sizeof acc_m);
+            }
+            for (int i = 0; i < nb; ++i, b += q3x_bytes, pf += q3x_bytes) {
+                if (!opt.lines && r + 2 < r1) {
+                    _mm_prefetch(pf, _MM_HINT_T0);
+                    _mm_prefetch(pf + 64, _MM_HINT_T0);
+                }
+                __m256i sum[NT];
+                for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_si256();
+                const auto half_step = [&](int h) IQ_F16C_IL {
+                    __m256i mag = _mm256_loadu_si256((const __m256i*) (b + 32 * h));
+                    const auto chunk = [&](int j) IQ_F16C_IL {
+                        const int c = h * 4 + j;
+                        const __m256i m = _mm256_shuffle_epi8(lut, _mm256_and_si256(mag, mask));
+                        if (NT > 4 || j < 3) mag = _mm256_srli_epi16(mag, 2);
+                        const __m256i sb = _mm256_castps_si256(_mm256_broadcast_ss((const float*) (const void*) (b + 64 + 4 * c)));
+                        const __m256i neg = _mm256_add_epi8(_mm256_and_si256(_mm256_shuffle_epi8(sb, sgn_shuf), bitsel), k7f);
+                        const __m256i scale = _mm256_load_si256((const __m256i*) kQ3xScaleLut.v[b[96 + c]]);
+                        for (int t = 0; t < NT; ++t) {
+                            const __m256i sq = _mm256_sign_epi8(
+                                _mm256_load_si256((const __m256i*) (qs[t] + (size_t) i * 256 + (size_t) c * 32)), neg);
+                            const __m256i d = _mm256_maddubs_epi16(m, sq);
+                            sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(d, scale));
+                            if constexpr (NT > 1 && NT <= 4) IQ_CHAIN(true, sum[t]);
+                        }
+                    };
+                    if constexpr (NT <= 4) {
+#pragma GCC unroll 4
+                        for (int j = 0; j < 4; ++j) chunk(j);
+                    } else {
+#pragma GCC unroll 1
+                        for (int j = 0; j < 4; ++j) chunk(j);
+                    }
+                };
+                if constexpr (NT <= 2) {
+#pragma GCC unroll 2
+                    for (int h = 0; h < 2; ++h) half_step(h);
+                } else {
+#pragma GCC unroll 1
+                    for (int h = 0; h < 2; ++h) half_step(h);
+                }
+                uint16_t raw_h;
+                std::memcpy(&raw_h, b + 104, 2);
+                const float dx = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) raw_h)));
+                for (int t = 0; t < NT; ++t) {
+                    const float d = dx * yd[t][i];
+                    if constexpr (NT <= 4) {
+                        acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sum[t]), acc[t]);
+                    } else {
+                        const __m256 av = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sum[t]),
+                                                          _mm256_load_ps(acc_m[t]));
+                        _mm256_store_ps(acc_m[t], av);
                     }
                 }
             }
-            uint16_t raw_h;
-            std::memcpy(&raw_h, b + 104, 2);
-            const float dx = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) raw_h)));
             for (int t = 0; t < NT; ++t) {
-                const float d = dx * y[t][i].d;
-                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_sub_epi32(sum[t], bias)), acc[t]);
+                if constexpr (NT <= 4) out[t][r - r0] = 0.125f * hsum_ggml(acc[t]);
+                else out[t][r - r0] = 0.125f * hsum_ggml(_mm256_load_ps(acc_m[t]));
             }
         }
-        for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.125f * hsum_ggml(acc[t]);
     }
 }
 
 void q3x_rows(const uint8_t* w, int n, const void* const* act, int nt, float* const* out, int r0, int r1,
-              int force_v2 = -1) {
+              int force_v2 = -1, LaneOptions opt = {}) {
     const int nb = n / QK_K;
     if (!isa().avx2) {
         for (int t = 0; t < nt; ++t) q3x_scalar(w, nb, act[t], out[t], r0, r1);
         return;
     }
-    const bool use_v2 = isa().f16c && (force_v2 >= 0 ? force_v2 != 0 : maya::ds4::w15::get(maya::ds4::w15::lane_q3x) >= 2);
-    if (use_v2) {
-        for (; nt >= 8; nt -= 8, act += 8, out += 8) q3x_dot_v2<8>(w, nb, act, out, r0, r1);
-        switch (nt) {
-            case 7: q3x_dot_v2<7>(w, nb, act, out, r0, r1); break;
-            case 6: q3x_dot_v2<6>(w, nb, act, out, r0, r1); break;
-            case 5: q3x_dot_v2<5>(w, nb, act, out, r0, r1); break;
-            case 4: q3x_dot_v2<4>(w, nb, act, out, r0, r1); break;
-            case 3: q3x_dot_v2<3>(w, nb, act, out, r0, r1); break;
-            case 2: q3x_dot_v2<2>(w, nb, act, out, r0, r1); break;
-            case 1: q3x_dot_v2<1>(w, nb, act, out, r0, r1); break;
-            default: break;
+    const bool use_v3 = isa().f16c && (force_v2 >= 0 ? force_v2 != 0 : maya::ds4::w15::get(maya::ds4::w15::lane_q3x) >= 2);
+    if (use_v3) {
+        const int passes = (nt + 7) / 8;
+        for (int p = 0, t0 = 0; p < passes; ++p) {
+            const int c = nt / passes + (p < nt % passes ? 1 : 0);
+            switch (c) {
+                case 1: q3x_dot_v3<1, false>(w, nullptr, nb, act + t0, out + t0, nullptr, r0, r1, opt); break;
+                case 2: q3x_dot_v3<2, false>(w, nullptr, nb, act + t0, out + t0, nullptr, r0, r1, opt); break;
+                case 3: q3x_dot_v3<3, false>(w, nullptr, nb, act + t0, out + t0, nullptr, r0, r1, opt); break;
+                case 4: q3x_dot_v3<4, false>(w, nullptr, nb, act + t0, out + t0, nullptr, r0, r1, opt); break;
+                case 5: q3x_dot_v3<5, false>(w, nullptr, nb, act + t0, out + t0, nullptr, r0, r1, opt); break;
+                case 6: q3x_dot_v3<6, false>(w, nullptr, nb, act + t0, out + t0, nullptr, r0, r1, opt); break;
+                case 7: q3x_dot_v3<7, false>(w, nullptr, nb, act + t0, out + t0, nullptr, r0, r1, opt); break;
+                default: q3x_dot_v3<8, false>(w, nullptr, nb, act + t0, out + t0, nullptr, r0, r1, opt); break;
+            }
+            t0 += c;
         }
         return;
     }
@@ -2893,6 +3239,26 @@ void q3x_rows(const uint8_t* w, int n, const void* const* act, int nt, float* co
     if (nt == 3) q3x_dot<3>(w, nb, act, out, r0, r1);
     if (nt == 2) q3x_dot<2>(w, nb, act, out, r0, r1);
     if (nt == 1) q3x_dot<1>(w, nb, act, out, r0, r1);
+}
+
+void q3x_rows_pair(const uint8_t* gate, const uint8_t* up, int n, const void* const* act, int nt,
+                   float* const* go, float* const* uo, int r0, int r1, LaneOptions opt) {
+    const int nb = n / QK_K;
+    const int passes = (nt + 7) / 8;
+    for (int p = 0, t0 = 0; p < passes; ++p) {
+        const int c = nt / passes + (p < nt % passes ? 1 : 0);
+        switch (c) {
+            case 1: q3x_dot_v3<1, true>(gate, up, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 2: q3x_dot_v3<2, true>(gate, up, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 3: q3x_dot_v3<3, true>(gate, up, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 4: q3x_dot_v3<4, true>(gate, up, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 5: q3x_dot_v3<5, true>(gate, up, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 6: q3x_dot_v3<6, true>(gate, up, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            case 7: q3x_dot_v3<7, true>(gate, up, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+            default: q3x_dot_v3<8, true>(gate, up, nb, act + t0, go + t0, uo + t0, r0, r1, opt); break;
+        }
+        t0 += c;
+    }
 }
 
 // the 4-bit rows against ggml-cpu's IQ2_XXS dot, bit for bit: random blocks (a small normal F16 scale), Q8_K
@@ -4094,8 +4460,7 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
         iq_few_passes(nt, [&](int t0, int c) {
             float *go[kc::iq_few::kMaxNt], *uo[kc::iq_few::kMaxNt];
             for (int t = 0; t < c; ++t) go[t] = buf.data() + (size_t) t * nr, uo[t] = buf.data() + (size_t) (c + t) * nr;
-            kc::iq_few::rows(f.tg, gate, f.gu_row, f.n_embd, act + t0, c, go, r0, r1, g_iq1_fma, f.lane);
-            kc::iq_few::rows(f.tg, up, f.gu_row, f.n_embd, act + t0, c, uo, r0, r1, g_iq1_fma, f.lane);
+            kc::iq_few::rows_pair(f.tg, gate, up, f.gu_row, f.n_embd, act + t0, c, go, uo, r0, r1, g_iq1_fma, f.lane);
             for (int t = 0; t < c; ++t)
                 lane_swiglu(go[t], uo[t], ff[t0 + t] + r0, nr, limit);
         });
@@ -4129,8 +4494,15 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
             go[(size_t) t] = buf.data() + (size_t) t * nr;
             uo[(size_t) t] = buf.data() + (size_t) (nt + t) * nr;
         }
-        own_rows(f.tg, gate, f.gu_row, f.n_embd, act, nt, go.data(), r0, r1, f.lane);
-        own_rows(f.tg, up, f.gu_row, f.n_embd, act, nt, uo.data(), r0, r1, f.lane);
+        bool done = false;
+#if defined(IQ_X86)
+        if (f.tg == GGML_TYPE_IQ1_S)
+            done = iq1_fast_pair_n(gate, up, f.gu_row, f.n_embd, act, nt, go.data(), uo.data(), r0, r1, f.lane);
+#endif
+        if (!done) {
+            own_rows(f.tg, gate, f.gu_row, f.n_embd, act, nt, go.data(), r0, r1, f.lane);
+            own_rows(f.tg, up, f.gu_row, f.n_embd, act, nt, uo.data(), r0, r1, f.lane);
+        }
         for (int t = 0; t < nt; ++t)
             lane_swiglu(go[t], uo[t], ff[t] + r0, nr, limit);
         return;
@@ -4500,17 +4872,19 @@ static void iq1_recode_gate_up(bool lut, const IqCpu& f, const uint8_t* gate, co
         go[(size_t) t] = buf.data() + (size_t) t * nr;
         uo[(size_t) t] = buf.data() + (size_t) (nt + t) * nr;
     }
-    static const bool pair_env = iq_switch("MAYA_DS4_IQ1X_PAIR", "DS4_IQ1X_PAIR");
+    static const bool pair_env = [] {
+        const char* v = std::getenv("MAYA_DS4_IQ1X_PAIR");
+        if (!v) v = std::getenv("DS4_IQ1X_PAIR");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
     const int pair = live_iq1x_pair.load(std::memory_order_relaxed);
     if (lut) {
         iq1_lut_rows(gate, up, f.n_embd, act, nt, go.data(), uo.data(), r0, r1);
-    } else if ((nt == 2 || nt == 3) && (pair < 0 ? pair_env : pair != 0)) {
-        const int nb = f.n_embd / QK_K;
-        if (nt == 2) iq1x_pair<2>(gate, up, rb, nb, act, go.data(), uo.data(), r0, r1);
-        else iq1x_pair<3>(gate, up, rb, nb, act, go.data(), uo.data(), r0, r1);
+    } else if (pair < 0 ? pair_env : pair != 0) {
+        iq1x_pair_n(gate, up, rb, f.n_embd, act, nt, go.data(), uo.data(), r0, r1, f.lane);
     } else {
-        iq1x_rows_n(gate, rb, f.n_embd, act, nt, go.data(), r0, r1);
-        iq1x_rows_n(up, rb, f.n_embd, act, nt, uo.data(), r0, r1);
+        iq1x_rows_opt(gate, rb, f.n_embd, act, nt, go.data(), r0, r1, f.lane);
+        iq1x_rows_opt(up, rb, f.n_embd, act, nt, uo.data(), r0, r1, f.lane);
     }
     for (int t = 0; t < nt; ++t)
         lane_swiglu(go[t], uo[t], ff[t] + r0, nr, std::max(0.f, limit));
@@ -4536,7 +4910,7 @@ void iq_cpu_iq1x_down(const IqCpu& f, const uint8_t* down, const void* const* hq
     thread_local std::vector<float*> o;
     o.resize((size_t) nt);
     for (int t = 0; t < nt; ++t) o[(size_t) t] = out[t] + r0;
-    iq1x_rows_n(down, iq1x_row_bytes(f.n_ff), f.n_ff, hq, nt, o.data(), r0, r1);
+    iq1x_rows_opt(down, iq1x_row_bytes(f.n_ff), f.n_ff, hq, nt, o.data(), r0, r1, f.lane);
 #else
     (void) f, (void) down, (void) hq, (void) nt, (void) out, (void) r0, (void) r1;
 #endif
@@ -4681,16 +5055,20 @@ void iq_cpu_q3x_convert(int type, const uint8_t* src, size_t src_row, int rows, 
 void iq_cpu_q3x_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                         float* const* ff, int r0, int r1, float limit) {
     constexpr int max_tile = 64;
-    const int tile = (maya::ds4::w15::get(maya::ds4::w15::lane_q3x) >= 2 && isa().f16c) ? 16 : max_tile;
+    const bool use_v3 = maya::ds4::w15::get(maya::ds4::w15::lane_q3x) >= 2 && isa().avx2 && isa().f16c;
     alignas(32) float buf[2][kMxCpuMaxN][max_tile];
     float *go[kMxCpuMaxN], *uo[kMxCpuMaxN];
     for (int t = 0; t < kMxCpuMaxN; ++t) go[t] = buf[0][t], uo[t] = buf[1][t];
     for (int t0 = 0; t0 < nt; t0 += kMxCpuMaxN) {
         const int c = std::min(kMxCpuMaxN, nt - t0);
-        for (int r = r0; r < r1; r += tile) {
-            const int end = std::min(r1, r + tile);
-            q3x_rows(gate, f.n_embd, act + t0, c, go, r, end);
-            q3x_rows(up, f.n_embd, act + t0, c, uo, r, end);
+        for (int r = r0; r < r1; r += max_tile) {
+            const int end = std::min(r1, r + max_tile);
+            if (use_v3) {
+                q3x_rows_pair(gate, up, f.n_embd, act + t0, c, go, uo, r, end, f.lane);
+            } else {
+                q3x_rows(gate, f.n_embd, act + t0, c, go, r, end, -1, f.lane);
+                q3x_rows(up, f.n_embd, act + t0, c, uo, r, end, -1, f.lane);
+            }
             for (int t = 0; t < c; ++t) lane_swiglu(go[t], uo[t], ff[t0 + t] + r, end - r, limit);
         }
     }
@@ -4701,7 +5079,7 @@ void iq_cpu_q3x_down(const IqCpu& f, const uint8_t* down, const void* const* hq,
         const int c = std::min(kMxCpuMaxN, nt - t0);
         float* o[kMxCpuMaxN];
         for (int t = 0; t < c; ++t) o[t] = out[t0 + t] + r0;
-        q3x_rows(down, f.n_ff, hq + t0, c, o, r0, r1);
+        q3x_rows(down, f.n_ff, hq + t0, c, o, r0, r1, -1, f.lane);
     }
 }
 #else

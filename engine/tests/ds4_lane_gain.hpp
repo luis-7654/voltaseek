@@ -20,7 +20,7 @@ namespace maya::ds4::replay {
 namespace rp = maya::ds4::recode_plan;
 
 inline int gain_calibrate_main(int argc, char** argv) {
-    std::string out_path, only;
+    std::string out_path, only, w15_arg;
     int threads = 14, reps = 11;
     bool iq1s_rows = false;
     double mb = 96.0;
@@ -39,11 +39,23 @@ inline int gain_calibrate_main(int argc, char** argv) {
         else if (a == "--reps") reps = std::max(3, std::atoi(val().c_str()));
         else if (a == "--only") only = "," + val() + ",";
         else if (a == "--mb") mb = std::max(8.0, std::atof(val().c_str()));
+        else if (a == "--w15") w15_arg = val();
         else {
             std::fprintf(stderr, "gain-calibrate: unknown argument %s\n", a.c_str());
             return 2;
         }
     }
+    reset_w15_switches();
+    if (!w15_arg.empty()) {
+        std::vector<std::pair<std::string, int>> kv;
+        std::string err;
+        if (!parse_w15_list(w15_arg, kv, err)) {
+            std::fprintf(stderr, "gain-calibrate: --w15 %s\n", err.c_str());
+            return 2;
+        }
+    }
+    std::printf("gain-calibrate: w15 lane_q3x=%d lane_pack=%d lane_lines=%d lane_swiglu_avx2=%d\n",
+                w15::get(w15::lane_q3x), w15::get(w15::lane_pack), w15::get(w15::lane_lines), w15::get(w15::lane_swiglu_avx2));
     constexpr int NH = 2, FFh = FF / NH, Eh = E / NH, kJob = 64;
     std::vector<int> cpus = physical_cpus(-1);
     if ((int) cpus.size() < threads) cpus = allowed_cpus();
@@ -86,6 +98,8 @@ inline int gain_calibrate_main(int argc, char** argv) {
                 std::printf("  %s kind %d: skipped (%s)\n", gu ? "gu" : "dn", kind, err.c_str());
                 continue;
             }
+            fm.lane.packed = w15::get(w15::lane_pack) != 0;
+            fm.lane.lines = w15::get(w15::lane_lines) != 0;
             gg::iq_cpu_prepare_rows(ty);
             const int k = gu ? E : FF, rows = gu ? FFh : Eh;
             const size_t rb = gu ? fm.gu_row : fm.d_row;
@@ -118,8 +132,11 @@ inline int gain_calibrate_main(int argc, char** argv) {
                                  rc.data() + (size_t) e * rc_entry + (size_t) m * half);
             const int actt = gu ? fm.gu_act : fm.d_act;
             std::vector<uint8_t> act((size_t) kMaxTok * E * 4, 0);
-            for (int t = 0; t < kMaxTok; ++t)
-                gg::iq_cpu_quant(actt, gu ? xs.data() + (size_t) t * E : hs.data() + (size_t) t * FF, k, act.data() + (size_t) t * E * 4);
+            for (int t = 0; t < kMaxTok; ++t) {
+                uint8_t* dst = act.data() + (size_t) t * E * 4;
+                gg::iq_cpu_quant(actt, gu ? xs.data() + (size_t) t * E : hs.data() + (size_t) t * FF, k, dst);
+                if (fm.lane.packed) gg::lane_pack_qs(dst, k / 256, 0, k / 256);
+            }
             std::vector<float> outb((size_t) M * kMaxTok * rows);
             const int NB = (rows + kJob - 1) / kJob;
             for (int nt = 1; nt <= kMaxTok; ++nt) {

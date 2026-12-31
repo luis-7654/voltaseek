@@ -46,6 +46,7 @@
 #include "../src/ds4/ds4_os.hpp"
 #include "../src/ds4/ds4_pool.hpp"
 #include "../src/ds4/ds4_recode_plan.hpp"
+#include "../src/ds4/ds4_w15.hpp"
 #include "../src/ds4/ds4_wave17_hooks.hpp"
 
 #include <algorithm>
@@ -555,7 +556,9 @@ struct Exec {
     void call(const CallPlan& cp, bool rc_on, CallRec& rec, std::vector<EntRec>* er, Exposure& jobs) {
         const LayerRun& lr = (*layers)[(size_t) cp.layer];
         const Pair& pr = (*pairs)[(size_t) lr.pair];
-        const gg::IqCpu& fm = pr.fm;
+        gg::IqCpu fm = pr.fm;
+        fm.lane.packed = w15::get(w15::lane_pack) != 0;
+        fm.lane.lines = w15::get(w15::lane_lines) != 0;
         const int NH = lane->NH, FFh = FF / NH, Eh = E / NH, ne = (int) cp.ents.size();
         const int RB = rows_gu > 0 ? rows_gu : lane_rows(FFh, ne, 8, 4, 96), RD = rows_dn > 0 ? rows_dn : lane_rows(Eh, ne, 8, 8, 96);   // rows a job: gate / up, down
         const int GB = (FFh + RB - 1) / RB, DB = (Eh + RD - 1) / RD;
@@ -574,7 +577,10 @@ struct Exec {
         uint8_t* a = aq.data();
         auto xrow = [&](int t) { return bank.data() + (size_t) ((cp.xseed + (uint32_t) t * 7u) % 64u) * E; };
         const double c0 = now_ms();
-        for (int t = 0; t < ntok; ++t) gg::iq_cpu_quant(fm.gu_act, xrow(t), E, a + (size_t) t * E * 4);   // (each token's x once)
+        for (int t = 0; t < ntok; ++t) {
+            gg::iq_cpu_quant(fm.gu_act, xrow(t), E, a + (size_t) t * E * 4);   // (each token's x once)
+            if (fm.lane.packed) gg::lane_pack_qs(a + (size_t) t * E * 4, E / 256, 0, E / 256);
+        }
         if (aq_n1 != nullptr) std::memcpy(aq_n1, a, (size_t) ntok * E * 4);   // (--act-local: node 1's copy of the x rows, counted as x-quant)
         const double c1 = now_ms();
         rec.xq = c1 - c0;
@@ -619,9 +625,11 @@ struct Exec {
         const double h0 = now_ms();
         for (int j = 0; j < ne; ++j) {
             const int ei = ord[(size_t) j];
-            for (int i = 0; i < cp.ents[(size_t) ei].n; ++i)
-                gg::iq_cpu_quant(fm.d_act, xhd.data() + (size_t) (slot0[(size_t) ei] + i) * FF, FF,
-                                 a + (size_t) (kMaxTok + slot0[(size_t) ei] + i) * E * 4);
+            for (int i = 0; i < cp.ents[(size_t) ei].n; ++i) {
+                uint8_t* dst = a + (size_t) (kMaxTok + slot0[(size_t) ei] + i) * E * 4;
+                gg::iq_cpu_quant(fm.d_act, xhd.data() + (size_t) (slot0[(size_t) ei] + i) * FF, FF, dst);
+                if (fm.lane.packed) gg::lane_pack_qs(dst, FF / 256, 0, FF / 256);
+            }
         }
         if (aq_n1 != nullptr) {   // (--act-local: node 1's copy of the h rows: slots' rows past the window)
             int slots = 0;
@@ -698,6 +706,47 @@ struct Segment {
     double total_ms = 0;
 };
 
+inline bool w15_live_id(const std::string& name, w15::Id& out) {
+    if (name == "lane_q3x") return out = w15::lane_q3x, true;
+    if (name == "lane_pack") return out = w15::lane_pack, true;
+    if (name == "lane_lines") return out = w15::lane_lines, true;
+    if (name == "lane_swiglu_avx2") return out = w15::lane_swiglu_avx2, true;
+    return false;
+}
+inline bool set_w15_switch(const std::string& name, int v) {
+    w15::Id id = w15::kNone;
+    if (!w15_live_id(name, id)) return false;
+    if (v < w15::kDefs[id].lo || v > w15::kDefs[id].hi) return false;
+    w15::g_val[id].store(v, std::memory_order_relaxed);
+    return true;
+}
+inline bool parse_w15_list(const std::string& s, std::vector<std::pair<std::string, int>>& out, std::string& err) {
+    std::stringstream ss(s);
+    for (std::string kv; std::getline(ss, kv, ',');) {
+        if (kv.empty()) continue;
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos) {
+            err = "w15 entry '" + kv + "' is not name=value";
+            return false;
+        }
+        const std::string name = kv.substr(0, eq);
+        const int v = std::atoi(kv.c_str() + eq + 1);
+        if (!set_w15_switch(name, v)) {
+            err = "unknown w15 switch or value: " + kv;
+            return false;
+        }
+        out.push_back({name, v});
+    }
+    return true;
+}
+inline void reset_w15_switches(const std::vector<std::pair<std::string, int>>& base = {}) {
+    w15::g_val[w15::lane_q3x].store(0, std::memory_order_relaxed);
+    w15::g_val[w15::lane_pack].store(0, std::memory_order_relaxed);
+    w15::g_val[w15::lane_lines].store(0, std::memory_order_relaxed);
+    w15::g_val[w15::lane_swiglu_avx2].store(0, std::memory_order_relaxed);
+    for (const auto& kv : base) set_w15_switch(kv.first, kv.second);
+}
+
 inline bool parse_arm(const std::string& s, std::vector<std::pair<std::string, int>>& out, std::string& err) {
     std::stringstream ss(s);
     for (std::string kv; std::getline(ss, kv, ',');) {
@@ -709,7 +758,7 @@ inline bool parse_arm(const std::string& s, std::vector<std::pair<std::string, i
         }
         const std::string name = kv.substr(0, eq);
         const int v = std::atoi(kv.c_str() + eq + 1);
-        if (!gg::iq_cpu_live_set(name.c_str(), v)) {
+        if (!gg::iq_cpu_live_set(name.c_str(), v) && !set_w15_switch(name, v)) {
             err = "unknown live switch or value: " + kv;
             return false;
         }
@@ -717,8 +766,9 @@ inline bool parse_arm(const std::string& s, std::vector<std::pair<std::string, i
     }
     return true;
 }
-inline void reset_live() {
+inline void reset_live(const std::vector<std::pair<std::string, int>>& w15_base = {}) {
     for (int i = 0; i < gg::iq_cpu_live_count(); ++i) gg::iq_cpu_live_set(gg::iq_cpu_live_name(i), -1);
+    reset_w15_switches(w15_base);
 }
 
 inline std::string json_str(const std::string& s) {
@@ -729,7 +779,7 @@ inline std::string json_str(const std::string& s) {
 
 // ---- main ----
 inline int replay_main(int argc, char** argv) {
-    std::string profile_path, abba, json_path, recode = "none", rc_policy = "prof", rc_gain, job_rows;
+    std::string profile_path, abba, json_path, recode = "none", rc_policy = "prof", rc_gain, job_rows, w15_arg;
     uint64_t seed = 1, plan_seed = 0;
     bool have_plan_seed = false;
     int steps = 100, layers_max = 0, P = 0, parts = 1, threads = 0, rounds = 1, spin_us = 20000;
@@ -758,6 +808,7 @@ inline int replay_main(int argc, char** argv) {
         else if (a == "--recode-gain") rc_gain = val();
         else if (a == "--recode-horizon") rc_horizon = std::atof(val().c_str());
         else if (a == "--job-rows") job_rows = val();
+        else if (a == "--w15") w15_arg = val();
         else if (a == "--act-local") act_local = true;
         else if (a == "--spin-us") spin_us = std::atoi(val().c_str());
         else {
@@ -775,10 +826,16 @@ inline int replay_main(int argc, char** argv) {
         std::fprintf(stderr, "replay: --parts is 1 or 2\n");
         return 2;
     }
-    if (recode != "none" && recode != "iq1x" && recode != "iq1_lut") {
-        std::fprintf(stderr, "replay: --recode is iq1x, iq1_lut or none\n");
+    if (recode != "none" && recode != "iq1x" && recode != "iq1_lut" && recode != "q3x_iq1x" && recode != "only_q3x") {
+        std::fprintf(stderr, "replay: --recode is iq1x, iq1_lut, q3x_iq1x, only_q3x or none\n");
         return 2;
     }
+    std::vector<std::pair<std::string, int>> w15_base;
+    if (!w15_arg.empty() && !parse_w15_list(w15_arg, w15_base, err)) {
+        std::fprintf(stderr, "replay: --w15 %s\n", err.c_str());
+        return 2;
+    }
+    reset_w15_switches(w15_base);
     const int NH = parts;
     if (!have_plan_seed) plan_seed = seed;
 
@@ -923,11 +980,19 @@ inline int replay_main(int argc, char** argv) {
     // the recode cache's forms: kinds by format (Q4xLayer's), the copies by the policy within --recode-mb
     if (recode != "none") {
         for (Pair& pr : pairs) {
-            const int mg = pr.tg == 19 ? (recode == "iq1x" ? 2 : 5) : pr.tg == 16 ? 1 : pr.tg == 17 ? 3 : pr.tg == 22 ? 4 : 0;
-            const int md = pr.td == 16 ? 1 : pr.td == 17 ? 3 : pr.td == 22 ? 4 : 0;
-            const bool g_ok = mg == 2 ? gg::iq_cpu_iq1x_ok(pr.tg) : mg == 5 ? gg::iq_cpu_iq1_lut_ok(pr.tg) : mg == 1 ? gg::iq_cpu_q4x_ok(pr.tg)
+            const bool use_q3x = recode == "q3x_iq1x" || recode == "only_q3x";
+            const int mg = use_q3x
+                ? (pr.tg == 19 ? (recode == "q3x_iq1x" ? 2 : 0) : pr.tg == 16 ? 6 : pr.tg == 17 ? 7 : pr.tg == 22 ? 8 : 0)
+                : (pr.tg == 19 ? (recode == "iq1x" ? 2 : 5) : pr.tg == 16 ? 1 : pr.tg == 17 ? 3 : pr.tg == 22 ? 4 : 0);
+            const int md = use_q3x
+                ? (pr.td == 19 ? (recode == "q3x_iq1x" ? 2 : 0) : pr.td == 16 ? 6 : pr.td == 17 ? 7 : pr.td == 22 ? 8 : 0)
+                : (pr.td == 16 ? 1 : pr.td == 17 ? 3 : pr.td == 22 ? 4 : 0);
+            const bool g_ok = q3x_kind_type(mg) ? gg::iq_cpu_q3x_ok(pr.tg)
+                            : mg == 2 ? gg::iq_cpu_iq1x_ok(pr.tg) : mg == 5 ? gg::iq_cpu_iq1_lut_ok(pr.tg) : mg == 1 ? gg::iq_cpu_q4x_ok(pr.tg)
                             : (mg == 3 || mg == 4) ? gg::iq_cpu_q4x16_ok(pr.tg) : false;
-            const bool d_ok = md == 1 ? gg::iq_cpu_q4x_ok(pr.td) : (md == 3 || md == 4) ? gg::iq_cpu_q4x16_ok(pr.td) : false;
+            const bool d_ok = q3x_kind_type(md) ? gg::iq_cpu_q3x_ok(pr.td)
+                            : md == 2 ? gg::iq_cpu_iq1x_ok(pr.td) : md == 1 ? gg::iq_cpu_q4x_ok(pr.td)
+                            : (md == 3 || md == 4) ? gg::iq_cpu_q4x16_ok(pr.td) : false;
             pr.gu_kind = g_ok ? mg : 0, pr.dn_kind = d_ok ? md : 0;
             const int FFh = FF / NH, Eh = E / NH;
             if (pr.gu_kind) {
@@ -1095,7 +1160,7 @@ inline int replay_main(int argc, char** argv) {
         arm_s = {""};
     }
     auto set_arm = [&](int a) {
-        reset_live();
+        reset_live(w15_base);
         std::vector<std::pair<std::string, int>> kv;
         std::string e2;
         if (!parse_arm(arm_s[(size_t) a], kv, e2)) {
@@ -1110,7 +1175,7 @@ inline int replay_main(int argc, char** argv) {
             return 2;
         }
     }
-    reset_live();
+    reset_live(w15_base);
 
     // one segment: the whole sequence once
     auto run_seg = [&](int arm, int round, bool rc_on, bool keep) {

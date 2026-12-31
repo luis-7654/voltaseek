@@ -17324,6 +17324,7 @@ struct Model::Impl {
             cudaStreamSynchronize(d.st);
         }
         pos = c.pos;
+        kv_trim(sq_bound, pos);
         swa = c.swa;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
@@ -17651,6 +17652,7 @@ struct Model::Impl {
                 off += 2 * cb;
             }
         }
+        kv_trim(sq_bound, n_pos);
         if (!kv_ensure(sq_bound, n_pos, err)) return false;
         for (const Src& s : srcs) {
             uint64_t rows = 0;
@@ -19458,7 +19460,10 @@ struct Model::Impl {
                 alignas(64) float tmp[gg::kMxCpuMaxN][256];
                 for (int i = 0; i < en.n; ++i)
                     yp[i] = direct->target[en.slot0 + i] >= 0 ? tmp[i] : yp[i] + b.r0;
-                gg::iq_cpu_down(fm, ent_part(l, en, 2, X) + (size_t) b.r0 * fm.d_row, hp, en.n, yp, 0, r1 - r0);
+                if (q4d != nullptr)
+                    q4x_kind_down(q4l->dn_kind, fm, q4d + (size_t) b.r0 * q4x_kind_rb(q4l->dn_kind, FF), hp, en.n, yp, 0, r1 - r0);
+                else
+                    gg::iq_cpu_down(fm, ent_part(l, en, 2, X) + (size_t) b.r0 * fm.d_row, hp, en.n, yp, 0, r1 - r0);
                 for (int i = 0; i < en.n; ++i) {
                     const int k = direct->target[en.slot0 + i];
                     if (k >= 0) gg::lane_single_band(direct->part[k], r0, tmp[i], direct->w[k][0], r1 - r0,
@@ -19566,7 +19571,7 @@ struct Model::Impl {
         int singles = 0;
         if (ls && ls->single) {
             // FP16 conversion uses F16C on complete 16-element groups only.
-            ls->single = !flow_check && !q4l && E == 5120;
+            ls->single = !flow_check && E == 5120;
             for (int j = 0; ls->single && j < J2; ++j) {
                 const auto band = dn_b.job(j);
                 if (band.r1 - band.r0 > 256 || (ls->half && (band.r1 - band.r0) % 16)) ls->single = false;

@@ -21,5 +21,7 @@ bool has(int type);
 /// kMaxN) in rb bytes, act[t] n values as Q8_K.  fma: IQ1_S's last two float steps as ggml-cpu's build has them (bit 0:
 /// the delta sum by FMA, bit 1: the final step)
 void rows(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1, int fma, Options opt = {});
+/// Fused gate+up pair: prepares activation scales and (when !opt.packed) aligned qs once for both matrices.
+void rows_pair(int type, const uint8_t* gate, const uint8_t* up, size_t rb, int n, const void* const* act, int nt, float* const* go, float* const* uo, int r0, int r1, int fma, Options opt = {});
 
 }  // namespace maya::kernels::cpu::iq_few
