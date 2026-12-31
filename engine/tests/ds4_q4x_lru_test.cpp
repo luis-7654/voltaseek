@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -519,9 +520,27 @@ void test_multithreaded_quiescence_stress() {
     std::atomic<uint64_t> reads_ok{0};
     std::atomic<uint64_t> uaf_errors{0};
 
+    // Give reclamation an actual grace period even on oversubscribed runners.
+    // Readers park outside their guard and race the writer between checkpoints.
+    std::atomic<bool> pause{false};
+    std::atomic<int> parked{0};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    auto wait_for = [&](auto ready) {
+        while (!ready()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::yield();
+        }
+        return true;
+    };
     auto reader_fn = [&](int tid) {
         uint64_t rng = 0x9e3779b97f4a7c15ull ^ (uint64_t) (tid + 1) * 0x1000193ull;
         while (!stop.load(std::memory_order_relaxed)) {
+            if (pause.load()) {
+                ++parked;
+                while (pause.load() && !stop.load()) std::this_thread::yield();
+                --parked;
+                continue;
+            }
             Q4xReadGuard guard(&readers);
             for (int step = 0; step < 8; ++step) {
                 rng = rng * 6364136223846793005ull + 1442695040888963407ull;
@@ -549,6 +568,19 @@ void test_multithreaded_quiescence_stress() {
     uint64_t rng = 0x123456789abcdef0ull;
     int published = 0;
     for (int iter = 0; iter < 4000; ++iter) {
+        if (iter % 256 == 0) {
+            pause.store(true);
+            if (!wait_for([&] { return parked.load() == 4; })) { CHECK(false); break; }
+            CHECK(readers.load() == 0);
+            cache.quiesce_reclaim(true);
+        } else if (iter % 256 == 32) {
+            const auto before = reads_ok.load();
+            pause.store(false);
+            if (!wait_for([&] { return parked.load() == 0 && reads_ok.load() >= before + 80; })) {
+                CHECK(false);
+                break;
+            }
+        }
         rng = rng * 6364136223846793005ull + 1442695040888963407ull;
         const int e = (int) ((rng >> 32) % kExp);
         if (iter % 7 == 0) {
