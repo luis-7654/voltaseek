@@ -38,9 +38,10 @@ struct DraftPreconfKey {
     uint8_t sampled_mask = 0;
     uint8_t markov_q8 = 0;
     uint8_t topk_fast = 0;
+    uint8_t batched = 0;
     int head_cols_gguf = 0;
-    int keff[3] = {0, 0, 0};
-    int q_offset[3] = {0, 0, 0};
+    int keff[8] = {};
+    int q_offset[8] = {};
     uintptr_t draft_active = 0;
     uintptr_t d_specq = 0;
     uintptr_t h_mk_embed = 0;
@@ -49,13 +50,13 @@ struct DraftPreconfKey {
     RankPtrs rank[2] = {};
 
     bool operator==(const DraftPreconfKey& o) const noexcept {
+        for (int i = 0; i < 8; ++i)
+            if (keff[i] != o.keff[i] || q_offset[i] != o.q_offset[i]) return false;
         return n == o.n && dev_id[0] == o.dev_id[0] && dev_id[1] == o.dev_id[1] && live_gen == o.live_gen &&
                sampled_mask == o.sampled_mask && markov_q8 == o.markov_q8 && topk_fast == o.topk_fast &&
-               head_cols_gguf == o.head_cols_gguf && keff[0] == o.keff[0] && keff[1] == o.keff[1] &&
-               keff[2] == o.keff[2] && q_offset[0] == o.q_offset[0] && q_offset[1] == o.q_offset[1] &&
-               q_offset[2] == o.q_offset[2] && draft_active == o.draft_active && d_specq == o.d_specq &&
-               h_mk_embed == o.h_mk_embed && mk_slots == o.mk_slots && mk_topk_slots == o.mk_topk_slots &&
-               rank[0] == o.rank[0] && rank[1] == o.rank[1];
+               batched == o.batched && head_cols_gguf == o.head_cols_gguf && draft_active == o.draft_active &&
+               d_specq == o.d_specq && h_mk_embed == o.h_mk_embed && mk_slots == o.mk_slots &&
+               mk_topk_slots == o.mk_topk_slots && rank[0] == o.rank[0] && rank[1] == o.rank[1];
     }
     bool operator!=(const DraftPreconfKey& o) const noexcept { return !(*this == o); }
 };

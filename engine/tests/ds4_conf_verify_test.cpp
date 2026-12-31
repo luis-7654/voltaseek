@@ -114,6 +114,15 @@ static void check_exact() {
 
 int main() {
     assert(LiveVerify::check());
+    // Wave 20: LiveVerify fast prior (verify_conf=2) + users=4..8 scaling.
+    {
+        LiveVerify lv;
+        assert(std::abs(lv.row_ms(true) - 1.5) < 1e-9);
+        assert(lv.need(6, true) >= 0.10 && lv.need(6, true) <= 0.75);
+        for (int i = 0; i < 60; ++i) lv.round(6, 20 + (i % 10), 18, 28.0 + 1.1 * (20 + (i % 10)), true);
+        assert(std::abs(lv.row_ms(true) - 1.1) < 0.25);
+        assert(lv.need(8, true) >= 0.10 && lv.need(8, true) <= 0.75);
+    }
     check_threshold();
     check_choice();
     check_exact();

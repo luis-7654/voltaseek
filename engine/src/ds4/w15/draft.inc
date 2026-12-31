@@ -595,12 +595,18 @@ bool draft_preconf(const DraftRound& round, const FullDraft* full, const int* ys
                    const std::vector<int>& hg, std::string& err, EngramFirst* first_read = nullptr) {
     constexpr int T = ConfVerify::width, W = T + 1, nm = 2;
     const int D = g.dim, V = g.vocab, R = g.d_rank;
+    const bool batched = w15::get(w15::draft_preconf_stop) >= 2;
     Dev& hd = devs[hg[0]];
     Dev& peer = devs[hg[1]];
     if (!h_preconf_dyn && !halloc(h_preconf_dyn, 1, err)) return false;
     for (int m = 0; m < nm; ++m) {
         Dev& e = devs[hg[m]];
         if (!e.d_preconf_dyn && !dalloc(e, e.d_preconf_dyn, 1, err)) return false;
+        if (batched) {
+            if (!e.d_head_ao && !dalloc(e, e.d_head_ao, (size_t) kWin * D, err)) return false;
+            if (!e.d_tail_slot && !dalloc(e, e.d_tail_slot, 8, err)) return false;
+            if (!e.d_tail_mask && !dalloc(e, e.d_tail_mask, 8, err)) return false;
+        }
     }
     DraftBins bins{};
     bins.least = round.least;
@@ -635,6 +641,7 @@ bool draft_preconf(const DraftRound& round, const FullDraft* full, const int* ys
     key.live_gen = live_tune_gen;
     key.markov_q8 = markov_q8 ? 1u : 0u;
     key.topk_fast = topk_fast_live ? 1u : 0u;
+    key.batched = batched ? 1u : 0u;
     key.head_cols_gguf = head_cols_gguf;
     key.draft_active = (uintptr_t) draft_active;
     key.d_specq = (uintptr_t) d_specq;
@@ -662,9 +669,10 @@ bool draft_preconf(const DraftRound& round, const FullDraft* full, const int* ys
         rk.mk_v0 = e.mk_v0;
         rk.mk_vn = e.mk_vn;
     }
-    auto draw = [&](Dev& e, int m, int c, int i, bool indirect) {
+    auto draw = [&](Dev& e, int m, int c, int i, bool indirect, int logit_row = -1) {
         const int r = c * T + i;
-        float* row = m ? e.logits_part + (size_t) r * e.mk_vn : hd.logits + (size_t) r * V;
+        const int lr = logit_row >= 0 ? logit_row : r;
+        float* row = m ? e.logits_part + (size_t) lr * e.mk_vn : hd.logits + (size_t) lr * V;
         auto* erow = e.mk_erow + (size_t) c * R;
         auto* tok = e.mk_ints + c * W + i + 1;
         auto* slot = mk_slots + r * nm * 4;
@@ -713,10 +721,26 @@ bool draft_preconf(const DraftRound& round, const FullDraft* full, const int* ys
         if (!entry) {
             for (int i = 0; i < T; ++i) {
                 auto& stage = built.stages[m][i];
-                for (int c = 0; c < n; ++c)
-                    if (!stage.add(e.st, draft_active + c * T + i, [&] {
-                        return i ? draw(e, m, c, i, true) : head_share(e, m, e.ao, T - 1, err, false, c * T + 1);
-                    }, err)) return false;
+                if (batched && i == 0) {
+                    // Wave 20: one batched LM-head pass for all k surviving tails (j = 1..n), then in-place reverse scatter.
+                    float* out = m ? e.logits_part : hd.logits;
+                    const size_t ld = m ? (size_t) e.mk_vn : (size_t) V;
+                    for (int j = 0; j < n; ++j)
+                        if (!stage.add(e.st, e.d_tail_mask + j, [&] {
+                            const int k = j + 1;
+                            if (!head_share(e, m, e.d_head_ao, k * (T - 1), err, false, 0)) return false;
+                            const int blocks = (e.mk_vn + 255) / 256;
+                            for (int c = n - 1; c >= 0; --c)
+                                for (int s = T - 1; s >= 1; --s)
+                                    draft_move_row_kernel<<<blocks, 256, 0, e.st>>>(out, ld, e.mk_vn, e.d_tail_slot, c, s, T);
+                            return true;
+                        }, err)) return false;
+                } else {
+                    for (int c = 0; c < n; ++c)
+                        if (!stage.add(e.st, draft_active + c * T + i, [&] {
+                            return i ? draw(e, m, c, i, true) : head_share(e, m, e.ao, T - 1, err, false, c * T + 1);
+                        }, err)) return false;
+                }
                 CK(cudaGraphInstantiateWithFlags(&stage.exec, stage.graph, 0));
             }
         }
@@ -729,19 +753,44 @@ bool draft_preconf(const DraftRound& round, const FullDraft* full, const int* ys
                        d_conf, 1, D, R, d_confv + c * T + i, hd.st);
         draft_active_kernel<<<1, n, 0, hd.st>>>(bins, d_confv, i, draft_active);
         CK(cudaEventRecord(hd.ev_out, hd.st));
-        for (int m = 1; m >= 0; --m) {
-            Dev& e = devs[hg[m]];
-            CK(cudaSetDevice(e.id));
-            if (m) CK(cudaStreamWaitEvent(e.st, hd.ev_out, 0));
-            if (!i)
-                for (int c = 0; c < n; ++c)
-                    if (!head_share(e, m, e.ao, 1, err, false, c * T)) return false;
-            CK(cudaGraphLaunch(entry->stages[m][i].exec, e.st));
-            if (!i) for (int c = 0; c < n; ++c) draw(e, m, c, 0, false);
-        }
-        if (!i && first_read) {
-            CK(cudaSetDevice(hd.id));
-            CK(first_read->issue(h_idx, d_ints, n, W, hd.st));
+        if (batched && i == 0) {
+            // Mandatory step-0 logits: 1 batched LM-head pass for all n conversations, then draw(0) frees out[0..n-1].
+            for (int m = 1; m >= 0; --m) {
+                Dev& e = devs[hg[m]];
+                CK(cudaSetDevice(e.id));
+                if (m) CK(cudaStreamWaitEvent(e.st, hd.ev_out, 0));
+                draft_pack_head0_kernel<<<dim3((D + 255) / 256, n), 256, 0, e.st>>>(e.ao, e.d_head_ao, n, T, D);
+                if (!head_share(e, m, e.d_head_ao, n, err, false, 0)) return false;
+                for (int c = 0; c < n; ++c) draw(e, m, c, 0, false, c);
+            }
+            if (first_read) {
+                CK(cudaSetDevice(hd.id));
+                CK(first_read->issue(h_idx, d_ints, n, W, hd.st));
+            }
+            // Surviving tail logits (i = 1..T-1): compact active rows, then 1 batched LM-head pass via conditional graph.
+            for (int m = 1; m >= 0; --m) {
+                Dev& e = devs[hg[m]];
+                CK(cudaSetDevice(e.id));
+                draft_tail_plan_kernel<<<1, 1, 0, e.st>>>(draft_active, n, T, e.d_tail_slot, e.d_tail_mask);
+                draft_pack_tail_rows_kernel<<<dim3((D + 255) / 256, n * (T - 1)), 256, 0, e.st>>>(
+                    e.ao, e.d_head_ao, e.d_tail_slot, n, T, D);
+                CK(cudaGraphLaunch(entry->stages[m][0].exec, e.st));
+            }
+        } else {
+            for (int m = 1; m >= 0; --m) {
+                Dev& e = devs[hg[m]];
+                CK(cudaSetDevice(e.id));
+                if (m) CK(cudaStreamWaitEvent(e.st, hd.ev_out, 0));
+                if (!i)
+                    for (int c = 0; c < n; ++c)
+                        if (!head_share(e, m, e.ao, 1, err, false, c * T)) return false;
+                CK(cudaGraphLaunch(entry->stages[m][i].exec, e.st));
+                if (!i) for (int c = 0; c < n; ++c) draw(e, m, c, 0, false);
+            }
+            if (!i && first_read) {
+                CK(cudaSetDevice(hd.id));
+                CK(first_read->issue(h_idx, d_ints, n, W, hd.st));
+            }
         }
     }
     // Reuse the mask and h_preconf_dyn only after the follower has consumed the last column.

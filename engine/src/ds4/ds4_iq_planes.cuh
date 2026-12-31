@@ -449,7 +449,8 @@ __device__ __forceinline__ V gpuexp_read(const V* p) {
 #endif
     return __ldg(p);
 }
-template <int T, int NE, int kDnP, bool LEAN, int Threads, bool Ticket, class B = typename BookOf<T, LEAN>::type>
+template <int T, int NE, int kDnP, bool LEAN, int Threads, bool Ticket, class B = typename BookOf<T, LEAN>::type,
+          bool Preload = kPreload<NE>>
 __device__ __forceinline__ void down_planes_block(const Args& a, int grp, int bx, uint32_t* tab) {
     __shared__ uint32_t lane_at[LEAN ? 32 : 1];   // (LeanGrid: a lane's copy of the grid, in bytes)
     __shared__ int2 sums[Book<T>::kSums ? NE * kDnSubs : 1];
@@ -484,7 +485,7 @@ __device__ __forceinline__ void down_planes_block(const Args& a, int grp, int bx
 #pragma unroll
             for (int i = 0; i < NE; ++i) ad[0][i] = ad[1][i] = 0.0f;
             Raw1 pd, ahead;
-            if constexpr (kPreload<NE>) at.load(d, lane, pd);
+            if constexpr (Preload) at.load(d, lane, pd);
             if constexpr (Ticket) at.load(d, lane + 8, ahead);
             for (int k0 = lane; k0 < nsb; k0 += 16) {
 #pragma unroll
@@ -492,7 +493,7 @@ __device__ __forceinline__ void down_planes_block(const Args& a, int grp, int bx
                     const int kb = k0 + 8 * h;
                     if (h == 1 && kb >= nsb) break;
                     Raw1 nd;
-                    if constexpr (kPreload<NE>) {
+                    if constexpr (Preload) {
                         if constexpr (Ticket) {
                             nd = ahead;
                             if (kb + 16 < nsb) at.load(d, kb + 16, ahead);
@@ -502,7 +503,7 @@ __device__ __forceinline__ void down_planes_block(const Args& a, int grp, int bx
                     }
                     Code c;
                     B::get(pd, tab, lk, c);
-                    if constexpr (kPreload<NE>) pd = nd;
+                    if constexpr (Preload) pd = nd;
 #pragma unroll
                     for (int i = 0; i < NE; ++i)
                         if (i == 0 || i < ne) {

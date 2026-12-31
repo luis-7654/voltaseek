@@ -138,13 +138,15 @@ static void check(ggml_type tg, ggml_type td) {
             for (int r = 3; r < D - 1; ++r)
                 ddot(FF, &dref[t][r], 0, down.data() + r * f.d_row, 0, hp[t], 0, 1);
         }
-        for (int mode = 0; mode <= (q3 ? 2 : 0); ++mode) {
+        for (int mode = 0; mode <= (q3 ? 3 : 0); ++mode) {
             float got[N][G]{}, dgot[N][D]{};
             float *gp[N], *dp[N];
             for (int t = 0; t < nt; ++t) gp[t] = got[t], dp[t] = dgot[t];
-            if (mode == 1) {
+            if (mode == 1 || mode == 3) {
+                w15::g_val[w15::lane_q3x] = (mode == 3 ? 2 : 1);
                 gg::iq_cpu_q3x_gate_up(f, cg.data(), cu.data(), ap, nt, gp, 1, G - 2, limit);
                 gg::iq_cpu_q3x_down(f, cd.data(), hp, nt, dp, 3, D - 1);
+                w15::g_val[w15::lane_q3x] = 0;
             } else {
                 const auto& entry = mode == 2 ? fallback : e;
                 gg::l3_predec_gate_up(f, entry, ap, nt, gp, 1, G - 2, limit);

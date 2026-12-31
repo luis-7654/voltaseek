@@ -45,15 +45,15 @@ struct MarkSampleParams {
 // One position, one block per independent conversation. The packed logit row,
 // logical token and proposal list can all have different strides.
 struct MkDrawBatch {
-    MarkSampleParams params[3];
-    int row[3], token[3], embed[3], list[3];
+    MarkSampleParams params[8];
+    int row[8], token[8], embed[8], list[8];
 };
 
-// Per-round dynamic parameters read indirectly by cached draft_preconf conditional graphs (Wave 19).
+// Per-round dynamic parameters read indirectly by cached draft_preconf conditional graphs (Wave 19/20).
 struct DraftPreconfDyn {
     unsigned seq = 0;
     unsigned pad = 0;
-    MarkSampleParams mp[3][5];
+    MarkSampleParams mp[8][5];
 };
 
 DS4_MK_HD unsigned int mk_ordered(float x) {

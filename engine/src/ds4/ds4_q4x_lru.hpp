@@ -363,20 +363,18 @@ public:
             return cands[a].e < cands[b].e;
         };
         std::vector<size_t> grp_l20, grp_base;
-        bool has_iq1 = false;
         for (size_t i = 0; i < cands.size(); ++i) {
             if (cands[i].need == 0 || cands[i].need > cap) continue;
             if (cands[i].il >= 20 && !is_iq1_kind(cands[i].gu_kind, cands[i].dn_kind)) {
                 grp_l20.push_back(i);
             } else {
-                if (is_iq1_kind(cands[i].gu_kind, cands[i].dn_kind)) has_iq1 = true;
                 grp_base.push_back(i);
             }
         }
         std::sort(grp_l20.begin(), grp_l20.end(), cmp);
         std::sort(grp_base.begin(), grp_base.end(), cmp);
 
-        if (pct <= 0 || !has_iq1 || grp_l20.empty() || grp_base.empty()) {
+        if (pct <= 0 || grp_l20.empty() || grp_base.empty()) {
             std::vector<size_t> all;
             all.reserve(grp_l20.size() + grp_base.size());
             all.insert(all.end(), grp_base.begin(), grp_base.end());

@@ -211,6 +211,27 @@ gpuexp_ne4_kernel(const Args a) {
     gate_up_planes_block<T, 4, 2, lean, true>(a, blockIdx.y, blockIdx.x, tab, true);
 }
 
+// Wave 20: fused 4-way replicated SMEM LUT + NE=4 + preload for IQ1_S gate/up (40 KiB SMEM, 2 blocks/SM on Volta).
+__global__ void __launch_bounds__(256, 2) gpuexp_iq1_lut4_ne4_kernel(const Args a) {
+    using B = Book<kIQ1_SR, 4>;
+    pdl_wait();
+    pdl_trigger();
+    __shared__ __align__(16) uint32_t tab[B::kWords];
+    gate_up_planes_block<kIQ1_SR, 4, 2, false, true, B>(a, blockIdx.y, blockIdx.x, tab, true);
+}
+
+// Wave 20: NE=4 + preload Down kernel (Book<kIQ1_SR, 4> for IQ1_S; Lean<T> for IQ2_*; 0-B spill on sm_70).
+template <int T, bool Lut4 = false>
+__global__ void __launch_bounds__(Book<T>::kBlock, 512 / Book<T>::kBlock)
+gpuexp_dn_ne4_kernel(const Args a) {
+    pdl_wait();
+    pdl_trigger();
+    constexpr bool lean = T != kIQ1_SR;
+    using B = std::conditional_t<T == kIQ1_SR && Lut4, Book<kIQ1_SR, 4>, typename BookOf<T, lean>::type>;
+    __shared__ __align__(16) uint32_t tab[B::kWords];
+    down_planes_block<T, 4, 2, lean, Book<T>::kBlock, false, B, true>(a, blockIdx.y, blockIdx.x, tab);
+}
+
 template <int T>
 void gpuexp_ne4_t(const Args& a, int groups, cudaStream_t s) {
     const dim3 grid(a.n_ff / (2 * kGuRows<T, 2>), groups);
@@ -218,10 +239,24 @@ void gpuexp_ne4_t(const Args& a, int groups, cudaStream_t s) {
     pdl_launch(gpuexp_ne4_kernel<T>, grid, Book<T>::kBlock, 0, s, a);
 }
 
-bool gpuexp_gate(const Args& a, int groups, int entries, cudaStream_t s, bool iq1, bool wide) {
+template <int T, bool Lut4 = false>
+void gpuexp_dn_ne4_t(const Args& a, int groups, cudaStream_t s) {
+    const dim3 grid((a.n_embd + kDnRows<T, 2> - 1) / kDnRows<T, 2>, groups);
+    iq_max_shared<gpuexp_dn_ne4_kernel<T, Lut4>>(s);
+    pdl_launch(gpuexp_dn_ne4_kernel<T, Lut4>, grid, Book<T>::kBlock, 0, s, a);
+}
+
+bool gpuexp_gate(const Args& a, int groups, int entries, cudaStream_t s, bool iq1, int wide, bool lut4 = false) {
     if (wide && entries >= 2) {
-        if (a.tg == kIQ1_SR) gpuexp_ne4_t<kIQ1_SR>(a, groups, s);
-        else if (!g_iq_lean.load(std::memory_order_relaxed)) return false;
+        if (a.tg == kIQ1_SR) {
+            if (wide >= 2 || lut4) {
+                const dim3 grid(a.n_ff / (2 * kGuRows<kIQ1_SR, 2>), groups);
+                iq_max_shared<gpuexp_iq1_lut4_ne4_kernel>(s);
+                pdl_launch(gpuexp_iq1_lut4_ne4_kernel, grid, 256, 0, s, a);
+            } else {
+                gpuexp_ne4_t<kIQ1_SR>(a, groups, s);
+            }
+        } else if (!g_iq_lean.load(std::memory_order_relaxed)) return false;
         else if (a.tg == kIQ2_XXSR) gpuexp_ne4_t<kIQ2_XXSR>(a, groups, s);
         else if (a.tg == kIQ2_XSR) gpuexp_ne4_t<kIQ2_XSR>(a, groups, s);
         else return false;
@@ -234,6 +269,20 @@ bool gpuexp_gate(const Args& a, int groups, int entries, cudaStream_t s, bool iq
         return true;
     }
     return false;
+}
+
+bool gpuexp_down(const Args& a, int groups, int entries, cudaStream_t s, int wide) {
+    if (wide < 2 || entries < 2) return false;
+    if (a.td == kIQ1_SR) {
+        gpuexp_dn_ne4_t<kIQ1_SR, true>(a, groups, s);
+        return true;
+    }
+    if (!g_iq_lean.load(std::memory_order_relaxed)) return false;
+    if (a.td == kIQ2_XXSR) gpuexp_dn_ne4_t<kIQ2_XXSR>(a, groups, s);
+    else if (a.td == kIQ2_XSR) gpuexp_dn_ne4_t<kIQ2_XSR>(a, groups, s);
+    else if (a.td == kIQ2_SR) gpuexp_dn_ne4_t<kIQ2_SR>(a, groups, s);
+    else return false;
+    return true;
 }
 
 // One expert shared by the test groups. Groups of sizes
@@ -281,11 +330,13 @@ std::string gpuexp_twins_t(cudaStream_t s, int ff, int id) {
         if (!side) {
             launch_planes_ne<true, T, 2, 2>(a, G + 3, s);
             gguf::act_q8k(a.h, N, ff, t.at<int8_t>(hq, side), t.at<float>(hd, side), t.at<int2>(hs, side), s);
-            if (ticket) launch_planes_ne<false, TD, 2, 2>(a, G + 3, s);
+            if (ticket || id == w15::gpuexp_ne4) launch_planes_ne<false, TD, 2, 2>(a, G + 3, s);
             ref = a;
         } else if (id == w15::gpuexp_iq1cta || id == w15::gpuexp_ne4) {
-            if (!gpuexp_gate(a, G + 3, 2, s, id == w15::gpuexp_iq1cta, id == w15::gpuexp_ne4)) return "gate refused";
+            const int ne4_mode = id == w15::gpuexp_ne4 ? 2 : 0;
+            if (!gpuexp_gate(a, G + 3, 2, s, id == w15::gpuexp_iq1cta, ne4_mode, ne4_mode >= 2)) return "gate refused";
             gguf::act_q8k(a.h, N, ff, t.at<int8_t>(hq, side), t.at<float>(hd, side), t.at<int2>(hs, side), s);
+            if (id == w15::gpuexp_ne4 && !gpuexp_down(a, G + 3, 2, s, ne4_mode)) return "down refused";
         } else if (ticket) {
             unsigned* state = t.at<unsigned>(counters, side);
             const int reps = T == kIQ1_SR && TD == kIQ2_XXSR && ff == 1280 ? 1000 : 2;
@@ -343,7 +394,7 @@ bool gpuexp_twins(cudaStream_t s, int id, std::string& err) {
                                  gpuexp_twins_t<kIQ1_SR, kIQ2_XXSR>, gpuexp_twins_t<kIQ2_XXSR, kIQ2_XSR>,
                                  gpuexp_twins_t<kIQ2_XXSR, kIQ2_SR>};
     for (int ff : {768, 1024, 1280})
-        for (int j = 0; j < (id == w15::gpuexp_ticket ? 6 : id == w15::gpuexp_iq1cta ? 1 : 3); ++j) {
+        for (int j = 0; j < (id == w15::gpuexp_ticket || id == w15::gpuexp_ne4 ? 6 : id == w15::gpuexp_iq1cta ? 1 : 3); ++j) {
             auto run = runs[j];
             err = run(s, ff, id);
             if (!err.empty()) return err = "FF " + std::to_string(ff) + ": " + err, false;

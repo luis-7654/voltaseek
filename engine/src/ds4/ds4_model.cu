@@ -884,6 +884,9 @@ struct Dev {
     int* mk_ints = nullptr;
     uint64_t* topk_scr = nullptr;     // (Wave 9C, #22, TLLX_LIVE_topk_fast=1: 16*64 uint64 device scratch = 8 KB)
     DraftPreconfDyn* d_preconf_dyn = nullptr;   // (Wave 19: device copy of per-round seq/MarkSampleParams for cached draft_preconf)
+    float* d_head_ao = nullptr;                 // (Wave 20: compacted normed rows for batched draft_preconf LM-head)
+    int* d_tail_slot = nullptr;                 // (Wave 20: [8] active conversation -> compact tail index)
+    int* d_tail_mask = nullptr;                 // (Wave 20: [8] one-hot active count mask for conditional graph)
     int mk_v0 = 0, mk_vn = 0;
     uint8_t* hand = nullptr;
     unsigned* hand_flag = nullptr;
@@ -1511,7 +1514,7 @@ __global__ void spec_route(const float* logits, const unsigned long long* table,
 #define DS4_DRAFT_CONDITIONAL 1
 struct DraftBins {
     double delta[2][8], least;
-    int think[3];
+    int think[8];
 };
 // ConfVerify::choose, including equality at the bin edges, NaN and the
 // strict threshold. Compute the bin corrections once on the planning CPU.
@@ -1533,6 +1536,34 @@ __global__ void draft_active_kernel(DraftBins bins, const float* confidence, int
 }
 __global__ void draft_condition_kernel(cudaGraphConditionalHandle handle, const int* active) {
     cudaGraphSetConditional(handle, *active != 0);
+}
+// Wave 20 (TLLX_LIVE_draft_preconf_stop=2): compact mandatory step-0 and surviving tail rows for batched LM-head.
+__global__ void draft_pack_head0_kernel(const float* __restrict__ ao, float* __restrict__ dst, int n, int T, int D) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    const int c = blockIdx.y;
+    if (c < n && e < D) dst[(size_t) c * D + e] = ao[(size_t) (c * T) * D + e];
+}
+__global__ void draft_tail_plan_kernel(const int* __restrict__ active, int n, int T, int* __restrict__ tail_slot,
+                                       int* __restrict__ tail_mask) {
+    int k = 0;
+    for (int c = 0; c < n; ++c) tail_slot[c] = active[c * T] != 0 ? k++ : -1;
+    for (int j = 0; j < n; ++j) tail_mask[j] = (k == j + 1) ? 1 : 0;
+}
+__global__ void draft_pack_tail_rows_kernel(const float* __restrict__ ao, float* __restrict__ dst,
+                                            const int* __restrict__ tail_slot, int n, int T, int D) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    const int c = row / (T - 1), j = row % (T - 1);
+    if (c >= n || e >= D) return;
+    const int slot = tail_slot[c];
+    if (slot >= 0) dst[(size_t) (slot * (T - 1) + j) * D + e] = ao[(size_t) (c * T + j + 1) * D + e];
+}
+__global__ void draft_move_row_kernel(float* __restrict__ logits, size_t ld, int vn, const int* __restrict__ tail_slot,
+                                      int c, int i, int T) {
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    const int slot = tail_slot[c];
+    if (slot >= 0 && v < vn)
+        logits[(size_t) (c * T + i) * ld + v] = logits[(size_t) (slot * (T - 1) + (i - 1)) * ld + v];
 }
 #endif
 
@@ -4812,7 +4843,13 @@ struct Model::Impl {
         if (w15::get(w15::trace_parity)) return;   // consistent with session_burst(): freeze dynamic mutations during parity
         if (quit.load(std::memory_order_relaxed)) return;
         if (q4x_burst_max <= 0 || !(q4x_burst_ms > 0.0)) return;
-        if (q4x_readers.load(std::memory_order_seq_cst) != 0) return;
+        // Wave 20: allow Phase 1 (pure free-span refill, zero eviction) even while readers are active so the slab
+        // never starves under multi-user load; Phase 2 eviction and quiesce_reclaim remain strictly readers_zero().
+        const bool quiet0 = q4x_readers.load(std::memory_order_seq_cst) == 0;
+        if (!quiet0) {
+            std::lock_guard<std::mutex> lk(q4x_lru_mu);
+            if (!q4x_lru.has_free_span()) return;
+        }
 
         const uint64_t ep = q4x_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
         const uint64_t burst_idx = ++q4x_burst_calls;
@@ -4883,21 +4920,24 @@ struct Model::Impl {
             };
             auto on_retire = [&](int ril, int re) { q4x_clear_ptrs_locked(ril, re); };
 
+            const size_t max_wave = q4x_burst_max > 8 ? 16 : 8;
             while (total_added < (size_t) q4x_burst_max && now_ms() < deadline && !quit.load(std::memory_order_relaxed)) {
-                const size_t wave_cap = std::min<size_t>(8, (size_t) q4x_burst_max - total_added);
+                const size_t wave_cap = std::min<size_t>(max_wave, (size_t) q4x_burst_max - total_added);
                 std::vector<BurstItem> batch;
                 batch.reserve(wave_cap);
                 {
                     std::lock_guard<std::mutex> lk(q4x_lru_mu);
-                    if (!readers_zero()) break;
-                    q4x_lru.quiesce_reclaim(true);
+                    const bool quiet = readers_zero();
+                    if (quiet) q4x_lru.quiesce_reclaim(true);
                     // Phase 1: fill free / VRAM-reclaimed spans immediately without eviction hysteresis.
+                    // Safe with active readers because free_spans_ holds only fully quiesced or never-published memory.
                     if (q4x_lru.has_free_span()) {
+                        auto no_reclaim = [&]() -> bool { return quiet && readers_zero(); };
                         for (size_t i = 0; i < cands.size() && batch.size() < wave_cap; ++i) {
                             if (done_cand[i]) continue;
                             const BurstCand& c = cands[i];
                             const Q4xLruCache::AcquireResult acq =
-                                q4x_lru.try_acquire_free(c.il, c.e, c.need, c.gu_kind, c.dn_kind, ep, readers_zero);
+                                q4x_lru.try_acquire_free(c.il, c.e, c.need, c.gu_kind, c.dn_kind, ep, no_reclaim);
                             if (acq.status == Q4xLruCache::AcquireStatus::kAcquired) {
                                 done_cand[i] = 1;
                                 Q4xLayer& ql = q4x_L[(size_t) c.il];
@@ -4909,24 +4949,26 @@ struct Model::Impl {
                             }
                         }
                     }
-                    // Phase 2: remaining wave slots evict only cold victims passing min_age + LFU hysteresis.
-                    for (size_t i = 0; i < cands.size() && batch.size() < wave_cap; ++i) {
-                        if (done_cand[i]) continue;
-                        const BurstCand& c = cands[i];
-                        const Q4xLruCache::AcquireResult acq = q4x_lru.acquire_fill_hysteresis(
-                            c.il, c.e, c.need, c.gu_kind, c.dn_kind, ep, q4x_lru_min_age, (uint64_t) c.hits,
-                            q4x_lru_margin, /*hit_bias=*/2, sync_last_use, sync_hits, readers_zero, on_retire);
-                        done_cand[i] = 1;
-                        if (acq.status == Q4xLruCache::AcquireStatus::kAcquired) {
-                            Q4xLayer& ql = q4x_L[(size_t) c.il];
-                            if (ql.enq) ql.enq[(size_t) c.e].store(1, std::memory_order_relaxed);
-                            batch.push_back({c.il, c.e, c.slot, acq.slot_id, acq.off, c.gu_kind, c.dn_kind, false});
+                    // Phase 2: remaining wave slots evict only cold victims passing min_age + LFU hysteresis (readers == 0).
+                    if (quiet) {
+                        for (size_t i = 0; i < cands.size() && batch.size() < wave_cap; ++i) {
+                            if (done_cand[i]) continue;
+                            const BurstCand& c = cands[i];
+                            const Q4xLruCache::AcquireResult acq = q4x_lru.acquire_fill_hysteresis(
+                                c.il, c.e, c.need, c.gu_kind, c.dn_kind, ep, q4x_lru_min_age, (uint64_t) c.hits,
+                                q4x_lru_margin, /*hit_bias=*/2, sync_last_use, sync_hits, readers_zero, on_retire);
+                            done_cand[i] = 1;
+                            if (acq.status == Q4xLruCache::AcquireStatus::kAcquired) {
+                                Q4xLayer& ql = q4x_L[(size_t) c.il];
+                                if (ql.enq) ql.enq[(size_t) c.e].store(1, std::memory_order_relaxed);
+                                batch.push_back({c.il, c.e, c.slot, acq.slot_id, acq.off, c.gu_kind, c.dn_kind, false});
+                            }
                         }
                     }
                 }
                 if (batch.empty()) break;
 
-                // Parallel read-only zero-copy conversion from ram_part (all CPU cores are idle in begin_request()).
+                // Parallel read-only zero-copy conversion from ram_part.
                 std::atomic<size_t> next{0};
                 auto worker = [&] {
                     for (size_t idx; (idx = next.fetch_add(1, std::memory_order_relaxed)) < batch.size();) {
@@ -4951,7 +4993,7 @@ struct Model::Impl {
                         bi.converted = true;
                     }
                 };
-                const int nth = std::min<int>(8, (int) batch.size());
+                const int nth = std::min<int>((int) max_wave, (int) batch.size());
                 if (nth <= 1) {
                     worker();
                 } else {
@@ -5084,17 +5126,19 @@ struct Model::Impl {
         const char* v = cs_env("Q4X_GB");
         if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) return;
         if (!pk.gguf || g.dim % 256 != 0 || g.ff % 256 != 0 || g.dim % NH != 0 || g.ff % NH != 0) return;
-        // (both / all / unset: every form; q3x / iq1x_q3x: compact 3-bit q3x for IQ2_* + iq1x for IQ1_S;
-        //  only_q3x: q3x alone; iq1x, q4x or q4x16: that form alone)
+        // (both / all / unset: every form; q3x / iq1x_q3x: compact 3-bit q3x for IQ2_* + iq1x/iq1_lut for IQ1_S;
+        //  q3x_iq1x: q3x + iq1x without iq1_lut; only_q3x: q3x alone; iq1x, q4x or q4x16: that form alone)
         const char* ms = cs_env("Q4X_MODE");
         const bool mode_q3x = ms != nullptr && (std::strcmp(ms, "q3x") == 0 || std::strcmp(ms, "iq1x_q3x") == 0);
+        const bool mode_q3x_iq1x = ms != nullptr && std::strcmp(ms, "q3x_iq1x") == 0;
         const bool only_q3x = ms != nullptr && std::strcmp(ms, "only_q3x") == 0;
         const bool only_iq1x = ms != nullptr && std::strcmp(ms, "iq1x") == 0;
         const bool only_q4x = ms != nullptr && std::strcmp(ms, "q4x") == 0;
         const bool only_q4x16 = ms != nullptr && std::strcmp(ms, "q4x16") == 0;
-        const bool allow_q3x = mode_q3x || only_q3x;
+        const bool allow_q3x = mode_q3x || mode_q3x_iq1x || only_q3x;
         const bool allow_q4x = !allow_q3x && !only_iq1x && !only_q4x16;
         const bool allow_iq1x = !only_q3x && !only_q4x && !only_q4x16;
+        const bool allow_iq1_lut = !mode_q3x_iq1x;
         const bool allow_q4x16 = !allow_q3x && !only_iq1x && !only_q4x;
         int n_gu_lut = 0;
         int n_gu_q4 = 0, n_dn_q4 = 0, n_gu_i1 = 0, n_dn_i1 = 0, n_gu_q16 = 0, n_dn_q16 = 0, n_gu_q3 = 0, n_dn_q3 = 0;
@@ -5120,7 +5164,7 @@ struct Model::Impl {
             Q4xLayer& ql = q4x_L[(size_t) l.il];
             const int t0 = gg::expert_type(l.lay, 0), t1 = gg::expert_type(l.lay, 1), t2 = gg::expert_type(l.lay, 2);
             if (t0 == t1) ql.gu_kind = pick_kind(t0, g.dim);
-            if (ql.gu_kind == 2 && gg::iq_cpu_iq1_lut_enabled() && gg::iq_cpu_iq1_lut_ok(t0))
+            if (allow_iq1_lut && ql.gu_kind == 2 && gg::iq_cpu_iq1_lut_enabled() && gg::iq_cpu_iq1_lut_ok(t0))
                 ql.gu_kind = 5;
             ql.dn_kind = pick_kind(t2, g.ff);
             if (!ql.gu_kind && !ql.dn_kind) continue;
@@ -18266,7 +18310,8 @@ struct Model::Impl {
         return k;
     }
     bool eg_fly_on() const {
-        return eg_early >= 4 && pk.eg_layers > 0 && pk.eg_ngram <= 8 && eg_cache.capacity() != 0 && imgs.empty() &&
+        const bool has_cache = eg_cache.capacity() != 0 || w15::get(w15::engram_fly_nocache) != 0;
+        return eg_early >= 4 && pk.eg_layers > 0 && pk.eg_ngram <= 8 && has_cache && imgs.empty() &&
                !part_srv && !part_link();
     }
     void eg_fly_issue(const std::vector<EgLook>& toks, bool may_cut = false) {
@@ -18347,7 +18392,9 @@ struct Model::Impl {
     }
     // a decode window's own batches (rows: a multi step's), the first Engram layer's first
     void eg_fly_window(int64_t p0, int T, const WinPlan* rows) {
-        eg_fly_reap(false);
+        // When eg_cache is disabled (engram_fly_nocache=1), keep completed flights alive until eg_issue()
+        // shares their buffers; otherwise harvesting drops them before eg_issue() can read them.
+        if (eg_cache.capacity() != 0) eg_fly_reap(false);
         for (int li = 0; li < pk.eg_layers; ++li)
             if (li >= (int) g.eg_layers.size() || !away(g.eg_layers[(size_t) li]))
                 eg_issue(p0, T, li, nullptr, *eg_win[(size_t) li], true, true, false, rows);
@@ -20827,7 +20874,7 @@ struct Model::Impl {
             uint8_t* half[2] = {nullptr, nullptr};   // pinned, near its GPU
             cudaStream_t st[2] = {nullptr, nullptr};
         };
-        bool on = false, asked = false, open = false, full = false;
+        bool on = false, asked = false, open = false, full = false, partial_keep = false;
         bool ahead = false;              // (the serve loop) a prompt is being read: its next piece needs the room
         bool ran = false, lent = false;  // a run of chunks has been, a picture has the room
         int calm = 0;                    // windows since the room was last needed
@@ -21088,8 +21135,10 @@ struct Model::Impl {
         size_t rings[2] = {};
         if (mode == 2)
             for (int m = 0; m < 2; ++m) rings[m] = chunks[(size_t) room.dev[m]]->ring_base_bytes();
+        const bool top_down = w15::get(w15::vram_room_partial) != 0;
         room.plan = ds4_room::pack(room_wants(), room.bytes, [&](int il, int m) { return room_part(L[(size_t) il], m); },
-                                  mode == 2 ? rings : nullptr);
+                                  mode == 2 ? rings : nullptr, top_down);
+        room.partial_keep = false;
         if (mode) {
             for (const auto& p : room.plan)
                 for (int m = 0; m < 2; ++m)
@@ -21112,6 +21161,11 @@ struct Model::Impl {
         if (!room.open) {
             if (!room.ran || room.ahead || room.lent || lent || lend_broken || lend_held.load(std::memory_order_relaxed)) room.calm = 0;
             else if (++room.calm >= 2) room_open();
+            return;
+        }
+        if (room.partial_keep) {
+            if (room.ahead || room.lent || lent || lend_broken || lend_held.load(std::memory_order_relaxed)) room.calm = 0;
+            else if (++room.calm >= 2 && room_shut()) room_open();
             return;
         }
         for (size_t i : room.fill.ready()) {
@@ -21137,6 +21191,91 @@ struct Model::Impl {
     }
     // the room back to the prompts (no window runs): no copy under way, no table entry into it, its bytes cleared as a
     // run of chunks found them before.  false: a device failed - lend_broken, no later request runs
+    // Wave 20 (TLLX_LIVE_vram_room_partial=1): retain upper top-down packed room_cache experts during a short/busy
+    // chunk run (Z < chunk) by clearing only [c.own, c.own + need) + ring and disabling tail-ring expansion.
+    bool room_shut_partial(const Run& run, bool lm, bool part_run) {
+        room.calm = 0;
+        if (!room.open) return true;
+        int Z = 0;
+        for (int t : run.T) Z = std::max(Z, t);
+        if (!w15::get(w15::vram_room_partial) || run.xw || lm || part_run || vis_room != nullptr ||
+            lend_held.load(std::memory_order_relaxed) || Z <= 0 || Z >= chunk)
+            return room_shut();
+        size_t need[2] = {};
+        for (int m = 0; m < 2; ++m) {
+            Chunk* c = chunks[(size_t) room.dev[m]].get();
+            if (!c || !c->own || c->room != c->own || c->borrow || c->tp_lend) return room_shut();
+            need[m] = align256(lay_chunk(*c, Z, nullptr, 3, chunk));
+            if (need[m] >= c->room_bytes) return room_shut();
+        }
+        room.stopping.store(true, std::memory_order_release);
+        room.fill.end();
+        room.stopping.store(false, std::memory_order_release);
+        std::vector<size_t> kept, evict;
+        kept.reserve(room.live.size());
+        for (size_t i : room.live) {
+            const ds4_room::Put& p = room.plan[i];
+            const Layer& l = L[(size_t) p.layer];
+            bool ok_keep = true;
+            for (int m = 0; m < 2 && ok_keep; ++m) {
+                if (room_part(l, m) == 0) continue;
+                Chunk& c = *chunks[(size_t) room.dev[m]];
+                if (p.at[m] >= room.bytes[m]) {
+                    ok_keep = false;   // ring will be used by c.rr_base during prefill
+                } else {
+                    const uint8_t* addr = room.base[m] + p.at[m];
+                    if (addr < c.own + need[m]) ok_keep = false;
+                }
+            }
+            if (ok_keep) kept.push_back(i);
+            else evict.push_back(i);
+        }
+        if (kept.empty()) return room_shut();
+        if (!evict.empty()) {
+            tick_begin();
+            for (size_t i : evict) {
+                const ds4_room::Put& p = room.plan[i];
+                Layer& l = L[(size_t) p.layer];
+                l.slot[(size_t) p.expert] = -1;
+                if ((size_t) p.expert < l.room_mark.size()) l.room_mark[(size_t) p.expert] = 0;
+                for (int m = 0; m < 2; ++m) {
+                    if (room_part(l, m) == 0) continue;
+                    const Layer& x = room_layer(l, m);
+                    tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + p.expert));
+                    tick_upd[(size_t) x.dev].push_back(0ull);
+                }
+            }
+            tick_flush();
+        }
+        room.live.swap(kept);
+        room.full = false;
+        room.partial_keep = true;
+        bool ok = true;
+        for (int m = 0; m < 2; ++m) {
+            const Dev& d = devs[(size_t) room.dev[m]];
+            Chunk& c = *chunks[(size_t) room.dev[m]];
+            ok = cudaSetDevice(d.id) == cudaSuccess && cudaMemsetAsync(c.own, 0, need[m], d.st) == cudaSuccess &&
+                 (!room.extra[m] || cudaMemsetAsync(room.ring[m], 0, room.extra[m], d.st) == cudaSuccess) && ok;
+            room.extra[m] = 0;
+            room.ring[m] = nullptr;
+            lay_chunk(c, Z, c.own, 3, chunk);
+            c.lay_rows = Z;
+            c.w4_zero = false;
+        }
+        for (int m = 0; m < 2; ++m) {
+            const Dev& d = devs[(size_t) room.dev[m]];
+            ok = cudaSetDevice(d.id) == cudaSuccess && cudaStreamSynchronize(d.st) == cudaSuccess && ok;
+        }
+        if (!ok) {
+            lend_broken = true;
+            std::fprintf(stderr, "ds4: room cache: partial room handback failed\n");
+            return false;
+        }
+        if (o.verbose)
+            std::fprintf(stderr, "ds4: vram_room_partial: Z=%d kept %zu/%zu room experts (cleared %.1f + %.1f MB)\n",
+                         Z, room.live.size(), room.live.size() + evict.size(), need[0] / 1e6, need[1] / 1e6);
+        return true;
+    }
     bool room_shut() {
         room.calm = 0;
         if (!room.open) return true;
@@ -21160,13 +21299,21 @@ struct Model::Impl {
         for (Layer& l : L) l.room_mark.clear();
         room.live.clear();
         room.open = false;
+        const bool was_partial = room.partial_keep;
+        room.partial_keep = false;
         bool ok = true;
         for (int m = 0; m < 2; ++m) {
             const Dev& d = devs[(size_t) room.dev[m]];
+            Chunk& c = *chunks[(size_t) room.dev[m]];
             ok = cudaSetDevice(d.id) == cudaSuccess && cudaMemsetAsync(room.base[m], 0, room.bytes[m], d.st) == cudaSuccess &&
                  (!room.extra[m] || cudaMemsetAsync(room.ring[m], 0, room.extra[m], d.st) == cudaSuccess) && ok;
             room.extra[m] = 0;
             room.ring[m] = nullptr;
+            if (was_partial && c.lay_rows != 0) {
+                lay_chunk(c, chunk, c.own, 3);
+                c.lay_rows = 0;
+                c.w4_zero = false;
+            }
         }
         for (int m = 0; m < 2; ++m) {
             const Dev& d = devs[(size_t) room.dev[m]];
@@ -28144,9 +28291,10 @@ struct Model::Impl {
         const bool any_sampled = full && std::any_of(full, full + n, [](const FullDraft& r) { return r.sampled(); });
         const bool mk = mk_split && (!any_sampled || (mk_sample && mk_topk_slots != nullptr && (int) hg.size() <= 4));
 #if defined(DS4_DRAFT_CONDITIONAL)
+        const int preconf_mode = w15::get(w15::draft_preconf_stop);
         const bool gated = mk && full_conf && full && !packed && draft_round && draft_round->book &&
-                           w15::get(w15::draft_preconf_stop) && draft_active && hg.size() == 2 &&
-                           T == ConfVerify::width && n <= 3;
+                           preconf_mode && draft_active && hg.size() == 2 &&
+                           T == ConfVerify::width && n <= (preconf_mode >= 2 ? 8 : 3);
 #else
         constexpr bool gated = false;
 #endif
@@ -31031,7 +31179,7 @@ struct Model::Impl {
             c.rr_base = c.ring;
             c.rr_bytes = c.ring_base_bytes();
             bool tail = false;
-            if (c.rv && w4.tail && !c.borrow && !c.tp_lend && c.own != nullptr && c.room == c.own && Z > 0 && Z < chunk &&
+            if (c.rv && w4.tail && !room.partial_keep && !c.borrow && !c.tp_lend && c.own != nullptr && c.room == c.own && Z > 0 && Z < chunk &&
                 vis_room == nullptr) {
                 const size_t used = align256(lay_chunk(c, Z, nullptr, 3, chunk));
                 if (used < c.room_bytes) {
@@ -31091,7 +31239,7 @@ struct Model::Impl {
                     c.pf = true;
                 }
             }
-            if (!tail && c.lay_rows != 0) {   // (back to the load's layout)
+            if (!tail && !room.partial_keep && c.lay_rows != 0) {   // (back to the load's layout)
                 lay_chunk(c, chunk, c.own, 3);
                 c.lay_rows = 0;
                 c.tail_used = 0;
@@ -33326,7 +33474,7 @@ struct Model::Impl {
             std::fprintf(stderr, "opt15 heat reused=%d seed=%d settle=%d\n", (int) prompt_reused, (int) seed_heat, (int) settle);
         if (settle || seed_heat) prof_run0 = prof;
         if (w4.tp_prefetch) hybrid_profile = o.expert_cache ? prof : prof_load;
-        if (!room_shut()) {   // (MAYA_DS4_ROOM_CACHE: the experts out of the room before anything of the run goes in)
+        if (!room_shut_partial(run, false, part_link())) {   // (MAYA_DS4_ROOM_CACHE: hand back needed prompt room)
             err = kLendBroken;
             return false;
         }

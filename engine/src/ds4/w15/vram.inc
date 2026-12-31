@@ -61,11 +61,18 @@ bool w15_check_vram(w15::Id id, int value, std::string& why) {
         if (std::memcmp(expected, got, sizeof(got))) return why = "swap priority", false;
     }
     if (id == w15::vram_room) return vram_room_check(value, why);
+    if (id == w15::vram_room_partial) {
+        const size_t bytes[2] = {512, 512};
+        auto size = [](int, int) -> size_t { return 256; };
+        const auto plan = ds4_room::pack({{4, 0, 0}, {3, 0, 1}}, bytes, size, nullptr, true);
+        if (plan.size() != 2 || plan[0].at[0] != 256 || plan[1].at[0] != 0)
+            return why = "top-down room packing order", false;
+    }
     return true;
 }
 void w15_applied_vram(w15::Id id, int) {
     if (id == w15::vram_rank) vram_wait.clear();
-    if (id == w15::vram_heat) (void) room_shut();
+    if (id == w15::vram_heat || id == w15::vram_room_partial) (void) room_shut();
     if (id == w15::vram_room) {
         const char* why = nullptr;
         if (room_shut() && !room_spans(why)) room.on = false;

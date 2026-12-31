@@ -875,7 +875,7 @@ public:
 /// harvest(), which the caller runs only while no window's batch is open (its shares taken).
 class EgFlight {
 public:
-    static constexpr int kBatches = 24;   // (a round issues two to six; more in flight: that round reads no further ahead)
+    static constexpr int kBatches = 32;   // (a round issues two to six; more in flight: that round reads no further ahead)
     struct Fly {
         EgBatch b;
         std::vector<uint8_t> buf;

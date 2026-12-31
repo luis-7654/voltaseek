@@ -57,7 +57,8 @@ struct Put {
 // a multiple of the slots' alignment. A layer can give one GPU twice the other's share, so one room may fill first:
 // smaller parts further down still go in, until 64 in a row find no place.
 template<class Size>
-std::vector<Put> pack(std::vector<Want> want, const size_t (&room)[2], Size size, const size_t* ring = nullptr) {
+std::vector<Put> pack(std::vector<Want> want, const size_t (&room)[2], Size size, const size_t* ring = nullptr,
+                      bool top_down = false) {
     std::vector<Put> out;
     const auto worth = [&](const Want& w) {
         return (double) w.heat * (double) w.cost / (double) (size(w.layer, 0) + size(w.layer, 1));
@@ -76,7 +77,7 @@ std::vector<Put> pack(std::vector<Want> want, const size_t (&room)[2], Size size
             Put p{w.layer, w.expert, {}};
             bool fits = true;
             for (int m = 0; m < 2; ++m) {
-                if (s[m] <= room[m] - used[m]) p.at[m] = used[m];
+                if (s[m] <= room[m] - used[m]) p.at[m] = top_down ? room[m] - used[m] - s[m] : used[m];
                 else if (s[m] <= ring[m] - extra[m]) p.at[m] = room[m] + extra[m];
                 else fits = false;
             }
@@ -90,7 +91,9 @@ std::vector<Put> pack(std::vector<Want> want, const size_t (&room)[2], Size size
             continue;
         }
         misses = 0;
-        out.push_back({w.layer, w.expert, {used[0], used[1]}});
+        const size_t at0 = top_down ? room[0] - used[0] - s[0] : used[0];
+        const size_t at1 = top_down ? room[1] - used[1] - s[1] : used[1];
+        out.push_back({w.layer, w.expert, {at0, at1}});
         used[0] += s[0];
         used[1] += s[1];
     }

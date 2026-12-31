@@ -473,6 +473,27 @@ void test_preload_weighting_l20_39() {
     const auto p_off = Q4xLruCache::plan_preload_balanced(cands, 20 * kIq1Node, /*l20_pct=*/0);
     CHECK(p_off.size() == 20);
     for (size_t idx : p_off) CHECK(cands[idx].il < 20);
+
+    // Scenario 5 (Wave 20 fix): only_q3x mode (L05-19 DOWN-only gu_kind=0, dn_kind=6 with 4x raw profile counts,
+    // L20-39 full GU+DN gu_kind=6, dn_kind=6). Even with !has_iq1, l20_pct must still reserve its share for L20-39!
+    std::vector<Q4xLruCache::PreloadCandidate> only_q3x_mixed;
+    const size_t kQ3xDnOnly = 2u << 20;
+    for (int il = 5; il < 20; ++il)
+        for (int e = 0; e < 120; ++e)
+            only_q3x_mixed.push_back({il, e, 4000.0 / (1.0 + 0.08 * e), kQ3xDnOnly, 0, 6});
+    for (int il = 20; il < 40; ++il)
+        for (int e = 0; e < 120; ++e)
+            only_q3x_mixed.push_back({il, e, 1000.0 / (1.0 + 0.08 * e), kQ3xNode, 6, 6});
+    const size_t cap5 = 3400ull << 20;   // ~3.4 GiB/node (85% of 8 GiB total)
+    const auto p_mix = Q4xLruCache::plan_preload_balanced(only_q3x_mixed, cap5, /*l20_pct=*/70);
+    size_t u5_l20 = 0, c5_l20 = 0, c5_base = 0;
+    for (size_t idx : p_mix) {
+        if (only_q3x_mixed[idx].il >= 20) { u5_l20 += only_q3x_mixed[idx].need; ++c5_l20; }
+        else ++c5_base;
+    }
+    const double l20_share5 = (double) u5_l20 / (double) cap5;
+    CHECK(c5_l20 > 350 && c5_base > 300);
+    CHECK(l20_share5 >= 0.69 && l20_share5 <= 0.71);
 }
 
 void test_multithreaded_quiescence_stress() {

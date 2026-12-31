@@ -122,25 +122,27 @@ struct LiveVerify {
     ConfVerify::Round pending[ConfVerify::kLate];
     long long rounds = 0, trimmed = 0;
 
-    double row_ms() const {
-        constexpr double prior = 3.7, weight = 24;   // (81.4 - 44.5) / (16 - 6)
+    double row_ms(bool fast = false) const {
+        const double prior = fast ? 1.5 : 3.7, weight = fast ? 12.0 : 24.0;   // legacy (81.4-44.5)/(16-6); fast=unsplit
+        const double lo = fast ? 0.25 : 0.5;
         if (!r.n) return prior;
         const double xx = r.xx - r.x * r.x / r.n, xy = r.xy - r.x * r.y / r.n;
-        return std::clamp((xy + weight * prior) / (xx + weight), 0.5, 10.0);
+        return std::clamp((xy + weight * prior) / (xx + weight), lo, 10.0);
     }
-    double need(int users) const {
-        const double rate = users == 1 ? .089 : users == 2 ? .095 : .113;
-        return std::clamp(row_ms() * (r.tok + 800 * rate) / (r.ms + 800), .15, .75);
+    double need(int users, bool fast = false) const {
+        const double rate = users == 1 ? .089 : users == 2 ? .095 : users == 3 ? .113 : .113 + 0.015 * (users - 3);
+        const double floor = fast ? .10 : .15;
+        return std::clamp(row_ms(fast) * (r.tok + 800 * rate) / (r.ms + 800), floor, .75);
     }
-    int choose(int users, bool think, const float* conf, int count, double fixed = 0) {
-        const int n = confidence.choose(users, think, conf, count, fixed > 0 ? fixed : need(users));
+    int choose(int users, bool think, const float* conf, int count, double fixed = 0, bool fast = false) {
+        const int n = confidence.choose(users, think, conf, count, fixed > 0 ? fixed : need(users, fast));
         trimmed += count - n;
         return n;
     }
-    void round(int users, int rows, int tokens, double ms) {
+    void round(int users, int rows, int tokens, double ms, bool fast = false) {
         if (rows < users || tokens < users || !(ms > 0) || !std::isfinite(ms)) return;
-        const double typical = r.n >= 8 ? std::max(5., (r.y - row_ms() * r.x) / r.n + row_ms() * rows)
-                                         : 24 + 3.7 * rows;
+        const double typical = r.n >= 8 ? std::max(5., (r.y - row_ms(fast) * r.x) / r.n + row_ms(fast) * rows)
+                                         : (fast ? 20.0 + 1.5 * rows : 24.0 + 3.7 * rows);
         ConfVerify::Round q{users, rows, tokens, std::clamp(ms, .5 * typical, 2 * typical)};
         std::swap(q, pending[rounds++ % ConfVerify::kLate]);
         if (!q.users) return;

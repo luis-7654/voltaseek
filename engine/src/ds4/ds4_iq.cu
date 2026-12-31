@@ -3441,14 +3441,19 @@ bool gate_up(const Args& input, int groups, int ne_max, cudaStream_t s) {
 #if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
     const int tc = w15::get(w15::gpuexp_decode_tc);
     if (tc && tc_ok()) split_decode<true>(a, groups, s, tc);
-    if (a.tg == kIQ1_SR && w15::get(w15::gpuexp_iq1_lut4) && a.act == kActSwiglu &&
+    const int ne4 = w15::get(w15::gpuexp_ne4);
+    const bool lut4 = w15::get(w15::gpuexp_iq1_lut4) != 0;
+    if (ne4 >= 2 && a.grp_ptr && a.act == kActSwiglu && (a.tu == 0 || a.tu == a.tg) && a.n_embd == 5120 &&
+        (a.n_ff == 768 || a.n_ff == 1024 || a.n_ff == 1280) &&
+        gpuexp_gate(a, groups, ne_max, s, false, ne4, true)) return true;
+    if (a.tg == kIQ1_SR && lut4 && a.act == kActSwiglu &&
         (!a.tu || a.tu == a.tg) && iqr::takes(true, a.n_ff, a.n_embd)) {
         launch_lut4<true>(a, groups, s);
         return true;
     }
     if (a.grp_ptr && a.act == kActSwiglu && (a.tu == 0 || a.tu == a.tg) && a.n_embd == 5120 &&
         (a.n_ff == 768 || a.n_ff == 1024 || a.n_ff == 1280) &&
-        gpuexp_gate(a, groups, ne_max, s, w15::get(w15::gpuexp_iq1cta), w15::get(w15::gpuexp_ne4))) return true;
+        gpuexp_gate(a, groups, ne_max, s, w15::get(w15::gpuexp_iq1cta), ne4, lut4)) return true;
 #endif
     if (iqr::packed(a.tg))
         return a.act == kActSwiglu && (a.tu == 0 || a.tu == a.tg) && launch_planes<true>(a, groups, ne_max, s);
@@ -3492,6 +3497,9 @@ bool down(const Args& input, int groups, int ne_max, cudaStream_t s) {
 #if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
     const int tc = w15::get(w15::gpuexp_decode_tc);
     if (tc && tc_ok()) split_decode<false>(a, groups, s, tc);
+    const int ne4 = w15::get(w15::gpuexp_ne4);
+    if (ne4 >= 2 && a.grp_ptr && a.n_embd == 5120 && (a.n_ff == 768 || a.n_ff == 1024 || a.n_ff == 1280) &&
+        iqr::takes(false, a.n_embd, a.n_ff) && gpuexp_down(a, groups, ne_max, s, ne4)) return true;
     if (a.td == kIQ1_SR && w15::get(w15::gpuexp_iq1_lut4) && iqr::takes(false, a.n_embd, a.n_ff)) {
         launch_lut4<false>(a, groups, s);
         return true;

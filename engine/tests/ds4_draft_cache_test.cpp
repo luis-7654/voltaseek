@@ -110,13 +110,16 @@ void test_key_sensitivity() {
     mut([](auto& k) { k.sampled_mask = 0x1; });
     mut([](auto& k) { k.markov_q8 = 0; });
     mut([](auto& k) { k.topk_fast = 0; });
+    mut([](auto& k) { k.batched = 1; });
     mut([](auto& k) { k.head_cols_gguf = 4; });
     mut([](auto& k) { k.keff[0] = 64; });
     mut([](auto& k) { k.keff[1] = 20; });
     mut([](auto& k) { k.keff[2] = 10; });
+    mut([](auto& k) { k.keff[7] = 32; });
     mut([](auto& k) { k.q_offset[0] = 1; });
     mut([](auto& k) { k.q_offset[1] = 10; });
     mut([](auto& k) { k.q_offset[2] = 15; });
+    mut([](auto& k) { k.q_offset[7] = 35; });
     mut([](auto& k) { k.draft_active = 0x1004; });
     mut([](auto& k) { k.d_specq = 0x9999; });   // draft_second swaps d_specq <-> chain_q
     mut([](auto& k) { k.h_mk_embed = 0x3004; });

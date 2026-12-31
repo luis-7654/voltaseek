@@ -71,6 +71,20 @@ static void packing() {
         const auto pc = pack(cw, one_slot, sz);
         EXPECT(pc.size() == 1 && pc[0].layer == 1 && pc[0].expert == 0);
     }
+    // Wave 20: top-down packing places hottest experts at highest offsets in room[m] with zero overlap.
+    {
+        const size_t td_room[2] = {1024, 1024}, td_ring[2] = {512, 512};
+        const auto sz = [](int, int) -> size_t { return 256; };
+        std::vector<Want> tw = {{10.f, 0, 0}, {9.f, 0, 1}, {8.f, 0, 2}, {7.f, 0, 3}, {6.f, 0, 4}, {5.f, 0, 5}};
+        const auto pt = pack(tw, td_room, sz, td_ring, /*top_down=*/true);
+        EXPECT(pt.size() == 6);
+        EXPECT(pt[0].expert == 0 && pt[0].at[0] == 768 && pt[0].at[1] == 768);
+        EXPECT(pt[1].expert == 1 && pt[1].at[0] == 512 && pt[1].at[1] == 512);
+        EXPECT(pt[2].expert == 2 && pt[2].at[0] == 256 && pt[2].at[1] == 256);
+        EXPECT(pt[3].expert == 3 && pt[3].at[0] == 0 && pt[3].at[1] == 0);
+        EXPECT(pt[4].expert == 4 && pt[4].at[0] == 1024 && pt[4].at[1] == 1024);
+        EXPECT(pt[5].expert == 5 && pt[5].at[0] == 1280 && pt[5].at[1] == 1280);
+    }
 }
 
 static void filling() {

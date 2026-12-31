@@ -2807,10 +2807,85 @@ void q3x_scalar(const uint8_t* w, int nb, const void* act, float* out, int r0, i
     }
 }
 
-void q3x_rows(const uint8_t* w, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+struct Q3xScaleTable {
+    alignas(64) int16_t v[256][16];
+    constexpr Q3xScaleTable() : v{} {
+        for (int s = 0; s < 256; ++s) {
+            const int16_t lo = (int16_t) (2 * (s & 15) + 1);
+            const int16_t hi = (int16_t) (2 * (s >> 4) + 1);
+            for (int k = 0; k < 8; ++k) v[s][k] = lo;
+            for (int k = 8; k < 16; ++k) v[s][k] = hi;
+        }
+    }
+};
+static constexpr Q3xScaleTable kQ3xScaleLut{};
+
+template <int NT>
+IQ_F16C void q3x_dot_v2(const uint8_t* w, int nb, const void* const* act, float* const* out, int r0, int r1) {
+    const __m256i lut = _mm256_set1_epi32(0x002b1908);
+    const __m256i mask = _mm256_set1_epi8(3);
+    const __m256i c80 = _mm256_set1_epi8((char) 0x80);
+    const block_q8_K* y[NT];
+    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
+    const size_t row_b = (size_t) nb * q3x_bytes;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* b = w + (size_t) r * row_b;
+        if (r + 1 < r1) _mm_prefetch((const char*) (b + row_b), _MM_HINT_T0);
+        alignas(32) __m256 acc[NT]{};
+        for (int i = 0; i < nb; ++i, b += q3x_bytes) {
+            if (i + 2 < nb) _mm_prefetch((const char*) (b + 2 * q3x_bytes), _MM_HINT_T0);
+            __m256i sum[NT]{};
+            __m256i bias = _mm256_setzero_si256();
+            for (int h = 0; h < 2; ++h) {
+                __m256i mag = _mm256_loadu_si256((const __m256i*) (b + 32 * h));
+                for (int j = 0; j < 4; ++j) {
+                    const int c = h * 4 + j;
+                    const __m256i m = _mm256_shuffle_epi8(lut, _mm256_and_si256(mag, mask));
+                    mag = _mm256_srli_epi16(mag, 2);
+                    const __m256i v = _mm256_sign_epi8(m, sgn32(u32(b + 64 + 4 * c)));
+                    const __m256i scale = _mm256_load_si256((const __m256i*) kQ3xScaleLut.v[b[96 + c]]);
+                    // Exact for all int8_t q in [-128, 127]: (q^0x80) = (uint8_t)(q + 128), |v| <= 43 -> max 2*255*43 = 21930 < 32767.
+                    bias = _mm256_add_epi32(bias, _mm256_madd_epi16(_mm256_maddubs_epi16(c80, v), scale));
+                    for (int t = 0; t < NT; ++t) {
+                        const __m256i qu = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * c)), c80);
+                        const __m256i d = _mm256_maddubs_epi16(qu, v);
+                        sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(d, scale));
+                        IQ_CHAIN(NT > 1, sum[t]);
+                    }
+                }
+            }
+            uint16_t raw_h;
+            std::memcpy(&raw_h, b + 104, 2);
+            const float dx = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) raw_h)));
+            for (int t = 0; t < NT; ++t) {
+                const float d = dx * y[t][i].d;
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_sub_epi32(sum[t], bias)), acc[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.125f * hsum_ggml(acc[t]);
+    }
+}
+
+void q3x_rows(const uint8_t* w, int n, const void* const* act, int nt, float* const* out, int r0, int r1,
+              int force_v2 = -1) {
     const int nb = n / QK_K;
     if (!isa().avx2) {
         for (int t = 0; t < nt; ++t) q3x_scalar(w, nb, act[t], out[t], r0, r1);
+        return;
+    }
+    const bool use_v2 = isa().f16c && (force_v2 >= 0 ? force_v2 != 0 : maya::ds4::w15::get(maya::ds4::w15::lane_q3x) >= 2);
+    if (use_v2) {
+        for (; nt >= 8; nt -= 8, act += 8, out += 8) q3x_dot_v2<8>(w, nb, act, out, r0, r1);
+        switch (nt) {
+            case 7: q3x_dot_v2<7>(w, nb, act, out, r0, r1); break;
+            case 6: q3x_dot_v2<6>(w, nb, act, out, r0, r1); break;
+            case 5: q3x_dot_v2<5>(w, nb, act, out, r0, r1); break;
+            case 4: q3x_dot_v2<4>(w, nb, act, out, r0, r1); break;
+            case 3: q3x_dot_v2<3>(w, nb, act, out, r0, r1); break;
+            case 2: q3x_dot_v2<2>(w, nb, act, out, r0, r1); break;
+            case 1: q3x_dot_v2<1>(w, nb, act, out, r0, r1); break;
+            default: break;
+        }
         return;
     }
     // Broadwell has 16 YMM registers. Limit each pass to four live pairs of sums.
@@ -2863,7 +2938,7 @@ bool q4x_check() {
 // the q4x16 rows against ggml-cpu's IQ2_XS / IQ2_S dot (`type`), bit for bit: random blocks (every grid index, sign
 // and 4-bit scale field drawn; a small normal F16 scale) plus rows of all-extreme fields, Q8_K activations from ggml's
 // quantizer (uniform, and spiky ones: mostly zeros with a few +-127 a block), up to 16 tokens, 13 rows of 8 blocks
-bool q4x16_check(int type, bool q3x = false) {
+bool q4x16_check(int type, bool q3x = false, int q3x_v2 = 0) {
     ggml_cpu_init();
     const ggml_type t = (ggml_type) type;
     const int n = 2048, rows = 13;
@@ -2902,7 +2977,7 @@ bool q4x16_check(int type, bool q3x = false) {
                 ap[(size_t) k] = a.data() + ab * (size_t) k;
                 op[(size_t) k] = got.data() + (size_t) k * rows;
             }
-            if (q3x) q3x_rows(q.data(), n, ap.data(), nt, op.data(), 0, rows);
+            if (q3x) q3x_rows(q.data(), n, ap.data(), nt, op.data(), 0, rows, q3x_v2);
             else q4x16_rows_n(q.data(), qb, n, ap.data(), nt, op.data(), 0, rows);
             for (int k = 0; k < nt; ++k)
                 for (int r = 0; r < rows; ++r)
@@ -4581,7 +4656,8 @@ bool iq_cpu_q3x_ok(int type) {
     static bool ok[3]{};
     const int k = type == GGML_TYPE_IQ2_XXS ? 0 : type == GGML_TYPE_IQ2_XS ? 1 : 2;
     std::call_once(once[k], [=] {
-        ok[k] = (k == 0 ? q4x_grid_ok() : q4x16_grid_ok(type)) && q4x16_check(type, true);
+        ok[k] = (k == 0 ? q4x_grid_ok() : q4x16_grid_ok(type)) && q4x16_check(type, true, 0) &&
+                (!isa().f16c || q4x16_check(type, true, 1));
     });
     return ok[k];
 }
@@ -4604,8 +4680,9 @@ void iq_cpu_q3x_convert(int type, const uint8_t* src, size_t src_row, int rows, 
 
 void iq_cpu_q3x_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                         float* const* ff, int r0, int r1, float limit) {
-    constexpr int tile = 64;
-    alignas(32) float buf[2][kMxCpuMaxN][tile];
+    constexpr int max_tile = 64;
+    const int tile = (maya::ds4::w15::get(maya::ds4::w15::lane_q3x) >= 2 && isa().f16c) ? 16 : max_tile;
+    alignas(32) float buf[2][kMxCpuMaxN][max_tile];
     float *go[kMxCpuMaxN], *uo[kMxCpuMaxN];
     for (int t = 0; t < kMxCpuMaxN; ++t) go[t] = buf[0][t], uo[t] = buf[1][t];
     for (int t0 = 0; t0 < nt; t0 += kMxCpuMaxN) {
