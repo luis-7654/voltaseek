@@ -1,5 +1,9 @@
 # Production configuration
 
+**Dec 31** · [W143–W144](data/2026-12-31-w143-w144/) used Wave 19.1 (`b2d8131`) as the production reference, three slots, 150 W per GPU, `DS4_ENGRAM_CACHE_MB=0` and `MAYA_DS4_Q4X_GB=8`. The detailed snapshot below is historical.
+
+## December 27 snapshot
+
 What the production box runs, read on **27 December 2026**. The build is `d64bc02`, live since 26 December, 15:03 UTC, and how to build the engine binary. Keys,
 tokens and other secrets are left out on purpose. Update this file with every production change.
 

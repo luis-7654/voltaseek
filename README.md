@@ -31,17 +31,22 @@ Both Voltaseek values use the settings production runs.
 
 ## Current speed
 
-Production runs [`d64bc02`](https://github.com/luis-7654/voltaseek/commit/d64bc02) since Dec 26, 15:03 UTC.
-Output tokens/s **per user**, measured with production's settings:
+[Dec 31 production reference](docs/data/2026-12-31-w143-w144/) on Wave 19.1
+(`b2d8131`, 150 W per V100, three slots, 0 MiB Engram, 8 GiB recode).
+Output tokens/s **per user**. W144 used short answers capped at 128 tokens.
+Solo medians cover two requests each. Concurrent medians cover four groups each,
+using the mean slot rate while all requested slots were active.
 
-| | Dec 23 | Dec 25 | **Now** | Goal |
-|---|---:|---:|---:|---:|
-| Solo code | 83.5 | 92.3 | **96.9** | 100 |
-| Solo reasoning | 57.0 | 61.8 | **69.4** | 100 |
-| Two users, each | 44.5 | 45.4 | **46.0** | 45 |
-| Three users, each | 31.7 | 37.2 | **36.6** ¹ | 40–50 |
+| | Dec 23 | Dec 25 | Dec 26 | **Dec 31** | Goal |
+|---|---:|---:|---:|---:|---:|
+| Solo code | 83.5 | 92.3 | 96.9 | **99.4** | 100 |
+| Solo reasoning | 57.0 | 61.8 | 69.4 | **68.7** | 100 |
+| Two users, each | 44.5 | 45.4 | 46.0 | **46.0** | 45 |
+| Three users, each | 31.7 | 37.2 | 36.6 ¹ | **38.9** | 40–50 |
 
-Complete solo edits copy unchanged text and reached 162.1 tok/s on Dec 25. They were not measured on the current build.
+### Earlier measurements through Dec 26
+
+Complete solo edits copy unchanged text and reached 162.1 tok/s on Dec 25. They were not measured in W144.
 
 | New prompt, nothing cached | Read rate | First token |
 |---|---:|---:|

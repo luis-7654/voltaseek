@@ -2,6 +2,8 @@
 
 Times in UTC, 2026.
 
+**Dec 31, 20:24–20:48 UTC.** [W143](data/2026-12-31-w143-w144/) measured the Engram cache and live switch groups. The Wave 20 projection check stopped startup. W144 started with GPU1 seeding disabled and stopped during the first concurrent warm-up at 20:56 UTC. Wave 19.1 was serving again at 21:01 UTC.
+
 **Dec 26, 23:43 to Dec 27, 00:14 UTC.** Closed to measure the [KL against exact routing](data/2026-12-26-production/#quality),
 **0.082**. The first restart failed. After 1,006 expert exchanges the engine had to reload 8.5 GB, above the limit of
 8,192 MB, and [refused to start](BUGS.md) (B13). It came back with an expert profile that puts the missing experts on the GPUs.

@@ -1,5 +1,7 @@
 # Benchmarks
 
+**Dec 31** · [W143–W144, Engram and Wave 20](data/2026-12-31-w143-w144/). Three long input pairs took 1.8–2.4% less read time with 1 GiB Engram. One sample per length and setting. Both Wave 20 attempts stopped before scaling measurements.
+
 **Dec 26** · [Current production speed](data/2026-12-26-production/) · **Dec 25, evening** · [Wave 8](data/2026-12-25-wave8/) · **Dec 23, evening** · [Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
 ## Production, Dec 26 (`w135`, `w137`)
