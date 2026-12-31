@@ -281,8 +281,18 @@ bool draft_seed_check(std::string& err) {
                 finish(dst, n, D, D, f, d.st);
                 return true;
             };
-            if (!run(0, 0, 1) || !run(0, 1, 2) || !run(0, 3, 4) || !run(0, 7, 8) || !run(0, 15, 1) ||
-                !run(1, 0, kWin)) return false;
+            // Cover every reference row, including the tail of wide verify windows.
+            // Retain the single-row and power-of-two GEMV checks in each tile.
+            for (int base = 0; base < kWin; base += 16) {
+                int first = base;
+                for (int width : {1, 2, 4, 8, 1}) {
+                    if (first >= kWin) break;
+                    const int count = std::min(width, kWin - first);
+                    if (!run(0, first, count)) return false;
+                    first += count;
+                }
+            }
+            if (!run(1, 0, kWin)) return false;
             if (cudaGetLastError() != cudaSuccess || !t.same()) return err = "DSpark projection width mismatch", false;
             CK(cudaMemcpyAsync(di ? draft_stage : back.data(), t.at<float>(y, 1), bytes, cudaMemcpyDeviceToHost, d.st));
             CK(cudaStreamSynchronize(d.st));
