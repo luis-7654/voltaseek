@@ -232,5 +232,19 @@ int main() {
     check_layout();
     check_solo();
     check_prefixes();
+    // Wave 20: wide decode window (win=48) packs up to 8 users in one single group (each 5 drafts + 1 bonus = 48 rows).
+    for (int n = 1; n <= 8; ++n) {
+        assert(draft_group(n, 5, 48) == n);
+        FullDraft g8[8];
+        for (int i = 0; i < n; ++i) g8[i] = {i, .7f, .95f, .01f, 20, 100u + i, 50u + i, 5};
+        assert(draft_layout(g8, n, 5, 48, 0));
+        int tot = 0;
+        for (int i = 0; i < n; ++i) {
+            assert(g8[i].rows == 6 && g8[i].offset == i * 5);
+            tot += g8[i].rows;
+        }
+        assert(tot == n * 6 && tot <= 48);
+    }
+    assert(draft_group(9, 5, 48) == 7);   // avoids singleton tail for 9 users -> 7 + 2
     std::puts("ds4_full_draft_test: ok");
 }

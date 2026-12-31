@@ -68,7 +68,7 @@ struct SparseHeadRow {
 };
 #endif
 
-constexpr int kWin = 16;      // tokens a window takes at most (the EXL3 GEMV's activations per job)
+constexpr int kWin = 48;      // tokens a window takes at most (Wave 20: up to 8 slots x 6 rows)
 constexpr int kPicks = 8;     // routed experts a token can take at most
 
 /// The caches' rows: DeepSeek's own roundings kept as codes and scales - lossless, the values are on those grids already
@@ -381,8 +381,9 @@ void cand_blocks(const float* score, long long stride, int T, const Rows& r, int
 struct AttnScratch {
     uint16_t* rows = nullptr;   // [max_t * cap][512] BF16
     int max_t = 0, cap = 0;     // queries, rows a query (at least the sel_stride)
-    float* v2 = nullptr;        // (DS4_SPARSE_V2_SPLITS) sparse v2's partials for the fixed split count at kWin queries
+    float* v2 = nullptr;        // (DS4_SPARSE_V2_SPLITS) sparse v2's partials for the fixed split count at win_cap queries
     size_t v2_floats = 0;
+    int v2_max_t = 16;
 };
 constexpr int kAttnScratchT = 7;   // (the staged kernel wins from 8 queries: V100, Sun)
 // heads_per_block kAttnWmma (a prompt chunk's queries): on RDNA 3/4 (gfx11/gfx12), 16 heads a block on matrix cores - the
@@ -579,6 +580,10 @@ struct Combine {
     float w[kWin][kPicks];
     int cpu[kWin];
 };
+static_assert(sizeof(Combine) <= 4096, "Combine kernel arg must fit CUDA 4 KB parameter limit");
+static_assert(sizeof(Gather) <= 4096, "Gather kernel arg must fit CUDA 4 KB parameter limit");
+static_assert(sizeof(RingWin) <= 4096, "RingWin kernel arg must fit CUDA 4 KB parameter limit");
+static_assert(sizeof(RingRuns) <= 4096, "RingRuns kernel arg must fit CUDA 4 KB parameter limit");
 void combine(const float* ed, const float* cpu, const float* sh, const Combine& c, int T, int dim, float* out,
              cudaStream_t s);
 
@@ -742,8 +747,8 @@ void markov_share_q8(float* logits, const uint8_t* Hq, const uint16_t* erow, int
 void markov_dp4a_set(bool on);
 /// (TLLX_LIVE_mk_sample) batched markov_share_q8 over 1..4 conversations at once: each Q8_0 block of Hq read once.
 struct MkMultiArgs {
-    float* logits[4] = {};
-    const uint16_t* erow[4] = {};
+    float* logits[8] = {};
+    const uint16_t* erow[8] = {};
     int na = 0;
 };
 void markov_share_q8_multi(const MkMultiArgs& a, const uint8_t* Hq, int vn, int R, cudaStream_t s);

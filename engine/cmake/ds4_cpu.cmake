@@ -233,6 +233,11 @@ target_link_libraries(ds4_q4x_lru_test PRIVATE Threads::Threads)
 add_test(NAME ds4_q4x_lru COMMAND ds4_q4x_lru_test)
 set_tests_properties(ds4_q4x_lru PROPERTIES TIMEOUT 60)
 
+add_executable(ds4_vmm_kv_test tests/ds4_vmm_kv_test.cpp)
+target_include_directories(ds4_vmm_kv_test PRIVATE src/ds4)
+add_test(NAME ds4_vmm_kv COMMAND ds4_vmm_kv_test)
+set_tests_properties(ds4_vmm_kv PROPERTIES TIMEOUT 60)
+
 # The production line's host-side checks (Dec 19, 2026; no GPU, no model, header code only, a few seconds in all).
 # They use assert(): built without NDEBUG whatever the build type.
 #  - ds4_q6k_repack_cpu_test (w3q6k, DS4_Q6K_REPACK): the repacked Q6_K layout and the q6r kernels' arithmetic,

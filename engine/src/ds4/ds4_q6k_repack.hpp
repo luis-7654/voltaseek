@@ -82,7 +82,7 @@ inline bool can_wmma(int mode, const Job* jobs, int count, int repacked_type) {
     if (mode <= 0 && !wmma_fast.load(std::memory_order_relaxed)) return false;
     const int min_c = mode <= 0 ? 8 : mode == 2 ? 3 : mode == 3 ? 6 : 4;
     for (int j = 0; j < count; ++j)
-        if (jobs[j].type != repacked_type || jobs[j].ncol < min_c || jobs[j].ncol > 16 ||
+        if (jobs[j].type != repacked_type || jobs[j].ncol < min_c || jobs[j].ncol > 48 ||
             jobs[j].k < 256 || jobs[j].k % 256 != 0 || jobs[j].n < 16 || jobs[j].xf == nullptr)
             return false;
     return true;

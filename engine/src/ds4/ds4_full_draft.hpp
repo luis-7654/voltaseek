@@ -70,7 +70,7 @@ struct TripleHead {
 // Avoid a singleton tail for e.g. four or seven active slots when possible.
 inline int draft_group(int left, int block, int win) {
     if (block < 1 || block > win || left < 1) return 0;
-    const int n = std::min({left, win / block, (win + 2) / (block + 1)});
+    const int n = std::min({left, 8, win / block, (win + 2) / (block + 1)});
     return n >= 3 && left == n + 1 ? n - 1 : n;
 }
 

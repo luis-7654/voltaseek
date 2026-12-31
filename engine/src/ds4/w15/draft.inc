@@ -603,7 +603,7 @@ bool draft_preconf(const DraftRound& round, const FullDraft* full, const int* ys
         Dev& e = devs[hg[m]];
         if (!e.d_preconf_dyn && !dalloc(e, e.d_preconf_dyn, 1, err)) return false;
         if (batched) {
-            if (!e.d_head_ao && !dalloc(e, e.d_head_ao, (size_t) kWin * D, err)) return false;
+            if (!e.d_head_ao && !dalloc(e, e.d_head_ao, (size_t) win_cap * D, err)) return false;
             if (!e.d_tail_slot && !dalloc(e, e.d_tail_slot, 8, err)) return false;
             if (!e.d_tail_mask && !dalloc(e, e.d_tail_mask, 8, err)) return false;
         }

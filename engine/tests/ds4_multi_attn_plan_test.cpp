@@ -145,10 +145,11 @@ void check_spans(const MaPlan& p, const int* cls, int max_rows) {
 }
 
 void check_triples() {
+    constexpr int kTri = 16;
     int widths = 0;
-    for (int a = 1; a <= kMaRows - 2; ++a)
-        for (int b = 1; b <= kMaRows - a - 1; ++b)
-            for (int c = 1; c <= kMaRows - a - b; ++c) {
+    for (int a = 1; a <= kTri - 2; ++a)
+        for (int b = 1; b <= kTri - a - 1; ++b)
+            for (int c = 1; c <= kTri - a - b; ++c) {
                 ++widths;
                 const int lens[] = {a, b, c}, slots[] = {2, 0, 1};
                 const int64_t start[] = {127, 65535, 3};
@@ -192,14 +193,21 @@ void check_triples() {
 void check_unsplit_two_user() {
     // Exhaustively verify ma_plan for all unsplit 2-user windows (pipe_unsplit_v2=2: 1..15 + 1..15 <= 16),
     // covering 6+6=12, 5+5=10, 4+4=8, 3+3=6 and asymmetric pairs across ring wrap boundaries.
+    constexpr int kPair = 16;
     int pairs = 0;
-    for (int a = 1; a <= kMaRows - 1; ++a)
-        for (int b = 1; a + b <= kMaRows; ++b) {
+    for (int a = 1; a <= kPair - 1; ++a)
+        for (int b = 1; a + b <= kPair; ++b) {
             ++pairs;
             check_plan({a, b}, {0, 128}, 128, false);
             check_plan({a, b}, {125, 4095}, 128, false);
         }
     assert(pairs == 120);
+    // Wave 20: 6-user and 8-user wide decode windows (up to kMaRows=48) + compact ma_rows_cap bound.
+    check_plan({6, 6, 6, 6, 6, 6}, {10, 200, 125, 4096, 8192, 65535}, 128, false);
+    check_plan({6, 6, 6, 6, 6, 6, 6, 6}, {0, 5, 127, 128, 129, 2048, 32768, 99999}, 128, false);
+    check_plan({5, 5, 5, 5, 5, 5, 5, 5}, {127, 128, 129, 255, 256, 512, 1024, 2048}, 128, true);
+    assert(ma_rows_cap(512, 48, 8) == 8 * 512 + 48);
+    assert(ma_rows_cap(512, 16, 3) == 3 * 512 + 16);
 }
 
 }  // namespace

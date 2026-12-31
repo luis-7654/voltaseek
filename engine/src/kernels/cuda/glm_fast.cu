@@ -8869,13 +8869,14 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
 // ---------------------------------------------------------------- a verify window's experts, each once
 namespace {
 constexpr int kWinEnt = kMaxWinTokens * 8;
+constexpr int kWinEntMax = 48 * 8;
 
 // the entries grouped by expert slot (in order of first appearance), each group's members in entry order (t * 8 + i)
 // (the tables in shared memory: as locals they were a 2.6 KB stack a thread, which the driver reserves for every thread
 // the device can hold - ~420 MB on a V100 - and a launch failed "out of memory" once the expert pool had the rest)
 __global__ void moe_win_group_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
-    __shared__ unsigned long long gp[kWinEnt], pp[kWinEnt];
-    __shared__ int cnt[kWinEnt], gof[kWinEnt], fill[kWinEnt + 1];
+    __shared__ unsigned long long gp[kWinEntMax], pp[kWinEntMax];
+    __shared__ int cnt[kWinEntMax], gof[kWinEntMax], fill[kWinEntMax + 1];
     // the plan read by every thread at once (one thread's loads, one after another, took most of the kernel's time)
     for (int e = threadIdx.x; e < w.T * 8; e += blockDim.x) pp[e] = (e & 7) < w.k ? w.plan_ptr[e] : 0ull;
     __syncthreads();
@@ -8908,40 +8909,44 @@ __global__ void moe_win_group_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
     *w.n_groups = ng;
 }
 
-// moe_win_group_kernel's grouping with a thread an entry (MAYA_GLM_ROWS_SMALL): the same groups in the same order (by
-// each plan's first entry), the same members in entry order - every array it writes, value for value
-__global__ void __launch_bounds__(kWinEnt) moe_win_group_par_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
-    __shared__ unsigned long long sp[kWinEnt];
-    __shared__ int first[kWinEnt];
-    const int e = threadIdx.x, ne = w.T * 8;
-    unsigned long long p = 0ull;
-    if (e < ne && (e & 7) < w.k) p = w.plan_ptr[e];
-    sp[e] = p;
+// moe_win_group_kernel's grouping with parallel entries (up to kWinEntMax = 48 * 8 entries).
+__global__ void __launch_bounds__(256) moe_win_group_par_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
+    __shared__ unsigned long long sp[kWinEntMax];
+    __shared__ int first[kWinEntMax];
+    const int ne = w.T * 8;
+    for (int e = threadIdx.x; e < ne; e += blockDim.x)
+        sp[e] = (e & 7) < w.k ? w.plan_ptr[e] : 0ull;
     __syncthreads();
-    int f = -1;   // the entry's group: its plan's first entry
-    if (p != 0ull) {
-        f = e;
-        for (int j = 0; j < e; ++j)
-            if (sp[j] == p) {
-                f = j;
-                break;
-            }
+    for (int e = threadIdx.x; e < ne; e += blockDim.x) {
+        const unsigned long long p = sp[e];
+        int f = -1;
+        if (p != 0ull) {
+            f = e;
+            for (int j = 0; j < e; ++j)
+                if (sp[j] == p) {
+                    f = j;
+                    break;
+                }
+        }
+        first[e] = f;
     }
-    first[e] = f;
     __syncthreads();
-    if (f >= 0) {
-        int start = 0, pos = 0;   // the entries of the groups before this one; this one's members before it
-        for (int j = 0; j < ne; ++j) start += first[j] >= 0 && first[j] < f;
-        for (int j = 0; j < e; ++j) pos += first[j] == f;
-        w.grp_ent[start + pos] = e;
-        if (f == e) {
-            int g = 0;
-            for (int j = 0; j < e; ++j) g += first[j] == j;
-            w.grp_ptr[g] = p;
-            w.grp_start[g] = start;
+    for (int e = threadIdx.x; e < ne; e += blockDim.x) {
+        const int f = first[e];
+        if (f >= 0) {
+            int start = 0, pos = 0;
+            for (int j = 0; j < ne; ++j) start += first[j] >= 0 && first[j] < f;
+            for (int j = 0; j < e; ++j) pos += first[j] == f;
+            w.grp_ent[start + pos] = e;
+            if (f == e) {
+                int g = 0;
+                for (int j = 0; j < e; ++j) g += first[j] == j;
+                w.grp_ptr[g] = sp[e];
+                w.grp_start[g] = start;
+            }
         }
     }
-    if (e == 0) {
+    if (threadIdx.x == 0) {
         int ng = 0, tot = 0;
         for (int j = 0; j < ne; ++j) {
             ng += first[j] == j;
@@ -9081,6 +9086,7 @@ extern "C" void glmf_install_launch_hook(void (*h)(const void*, dim3, dim3, size
 }
 
 void moe_win_group(const MoeWin& w, cudaStream_t s, bool par) {
+    const unsigned par_threads = w.T <= 16 ? (unsigned) kWinEnt : 256u;
     if (glmf_launch_hook != nullptr) {
         const void* kp = nullptr;
         if (par) {
@@ -9090,8 +9096,8 @@ void moe_win_group(const MoeWin& w, cudaStream_t s, bool par) {
             auto k = &moe_win_group_kernel;
             std::memcpy(&kp, &k, sizeof kp);
         }
-        glmf_launch_hook(kp, 1, par ? kWinEnt : 32, 0, s, &w, (int) sizeof(MoeWin));
-    } else if (par) moe_win_group_par_kernel<<<1, kWinEnt, 0, s>>>(w);
+        glmf_launch_hook(kp, 1, par ? par_threads : 32u, 0, s, &w, (int) sizeof(MoeWin));
+    } else if (par) moe_win_group_par_kernel<<<1, par_threads, 0, s>>>(w);
     else moe_win_group_kernel<<<1, 32, 0, s>>>(w);
     launch_check("moe_win_group");
 }

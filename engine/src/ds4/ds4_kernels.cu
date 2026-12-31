@@ -5174,7 +5174,7 @@ __global__ void __launch_bounds__(kThreads) markov_share_q8_multi_kernel(const M
     const int v = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
     if (v >= vn) return;
     const uint8_t* hr = Hq + (size_t) v * (size_t) (R / 32) * 34;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[8] = {};
     for (int c = lane * 8; c < R; c += 32 * 8) {
         const uint8_t* blk = hr + (size_t) (c >> 5) * 34;
         const float d = __half2float(__ushort_as_half(*(const uint16_t*) blk));
@@ -5269,7 +5269,7 @@ __global__ void __launch_bounds__(kThreads) markov_share_q8_multi_dp4a_kernel(co
     const int v = (int) blockIdx.x * (kThreads / 32) + wid;
     if (v >= vn) return;
     const uint8_t* hr = Hq + (size_t) v * (size_t) nb * 34;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[8] = {};
     for (int c = lane * 8; c < R; c += 32 * 8) {
         const int b = c >> 5;
         const uint8_t* blk = hr + (size_t) b * 34;
@@ -6193,16 +6193,16 @@ __device__ __forceinline__ void route_pair_arrive_group(const RoutePair& a) {
     }
     __syncthreads();
     if (!last) return;
-    const int e = threadIdx.x, ne = a.T * kPicks;
-    const bool in = e < ne;
-    unsigned long long p = 0ull;
-    if (in) {
+    const int ne = a.T * kPicks;
+    for (int e = threadIdx.x; e < ne; e += blockDim.x) {
+        unsigned long long p = 0ull;
         if (e % kPicks < a.k) p = ((const volatile unsigned long long*) a.plan_ptr)[e];
         sp[e] = p;
     }
     __syncthreads();
-    int f = -1;   // the entry's group: its plan's first entry
-    if (in) {
+    for (int e = threadIdx.x; e < ne; e += blockDim.x) {
+        const unsigned long long p = sp[e];
+        int f = -1;   // the entry's group: its plan's first entry
         if (p != 0ull) {
             f = e;
             for (int j = 0; j < e; ++j)
@@ -6214,17 +6214,20 @@ __device__ __forceinline__ void route_pair_arrive_group(const RoutePair& a) {
         first[e] = f;
     }
     __syncthreads();
-    if (f >= 0) {
-        int start = 0, pos = 0, g = 0;   // the entries of the groups before this one, its members before e, its number
-        for (int j = 0; j < ne; ++j) start += first[j] >= 0 && first[j] < f;
-        for (int j = 0; j < e; ++j) pos += first[j] == f, g += first[j] == j;
-        a.grp_ent[start + pos] = e;
-        if (f == e) {
-            a.grp_ptr[g] = p;
-            a.grp_start[g] = start;
+    for (int e = threadIdx.x; e < ne; e += blockDim.x) {
+        const int f = first[e];
+        if (f >= 0) {
+            int start = 0, pos = 0, g = 0;   // the entries of the groups before this one, its members before e, its number
+            for (int j = 0; j < ne; ++j) start += first[j] >= 0 && first[j] < f;
+            for (int j = 0; j < e; ++j) pos += first[j] == f, g += first[j] == j;
+            a.grp_ent[start + pos] = e;
+            if (f == e) {
+                a.grp_ptr[g] = sp[e];
+                a.grp_start[g] = start;
+            }
         }
     }
-    if (e == 0) {
+    if (threadIdx.x == 0) {
         int ng = 0, tot = 0;
         for (int j = 0; j < ne; ++j) {
             ng += first[j] == j;
@@ -8216,7 +8219,7 @@ static void gemv_f32_t(const TW* W, const float* x, int n, int k, int T, float* 
     if (x_copied != nullptr) *x_copied = xc;
     float* xd = xc ? xdst : nullptr;
     if (T >= 2 && T <= kWin && rows_env == 3) {
-        const int nt = T <= 8 ? T : (T <= 16 && w15::get(w15::index_router_t16) ? 16 : 8);
+        const int nt = T <= 8 ? T : (w15::get(w15::index_router_t16) ? 16 : 8);
         const dim3 grid(cdiv(n, kThreads / 32) + bx, cdiv(T, nt));
         switch (nt) {
         case 2: pdl_launch(gemv_f32_nt_kernel<TW, 2>, grid, kThreads, 0, s, W, x, n, k, T, y, ldy, xd, xpitch, xfp); break;
@@ -8434,7 +8437,8 @@ bool index_v7_tc_check(int dev, cudaStream_t s, std::string& err) {
         const auto* cd = gather ? t.at<int>(c, 0) : nullptr;
         KeyRows rows{};
         Rows lim{};
-        if (T > kWin) {
+        const bool prefill_case = T > 16;
+        if (prefill_case) {
             lim.gen = gather ? 2 : 1;
             lim.R = 4, lim.p0 = keys * 4 - T, lim.blk = blk, lim.kcap = 64, lim.ccap = st;
         } else for (int r = 0; r < T; ++r) {
@@ -8444,12 +8448,12 @@ bool index_v7_tc_check(int dev, cudaStream_t s, std::string& err) {
         }
         for (int r = 0; r < T; ++r) {
             Rows one = lim;
-            if (T > kWin) one.p0 += r;
+            if (prefill_case) one.p0 += r;
             else one.n[0] = lim.n[r], one.k[0] = lim.k[r];
-            index_score_ref(qr + r * 4096, wr + r * 64, T > kWin ? base : rows.p[r], 32, 1, n,
+            index_score_ref(qr + r * 4096, wr + r * 64, prefill_case ? base : rows.p[r], 32, 1, n,
                             cd ? cd + r * st : nullptr, st, blk, one, t.at<float>(y, 0) + r * pitch, pitch, s);
         }
-        index_v7_tc_launch(qr, wr, T > kWin ? base : nullptr, rows, T, n, cd, st, blk, lim, t.at<float>(y, 1), pitch, s);
+        index_v7_tc_launch(qr, wr, prefill_case ? base : nullptr, rows, T, n, cd, st, blk, lim, t.at<float>(y, 1), pitch, s);
         if (cudaGetLastError() != cudaSuccess || !t.same()) return err = "index WMMA: score or mask mismatch", false;
     }
     return true;
@@ -8563,7 +8567,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #if !defined(MAYA_USE_HIP)
     const int iv7 = g_index_v7.load(std::memory_order_relaxed);
     const int wide = g_index_v7_wide.load(std::memory_order_relaxed);
-    if (wide && iv7 >= 2 && kfmt == kKvFp4p && heads == 32 && T > kWin && lim.gen != 0) {
+    if (wide && iv7 >= 2 && kfmt == kKvFp4p && heads == 32 && lim.gen != 0) {
         index_score_wide(wide, q, w, k, KeyRows{}, T, n, cand, cand_stride, blk, lim, out, out_stride, s);
         return;
     }
@@ -9711,7 +9715,7 @@ void markov_share_q8(float* logits, const uint8_t* Hq, const uint16_t* erow, int
                erow, vn, R);
 }
 void markov_share_q8_multi(const MkMultiArgs& a, const uint8_t* Hq, int vn, int R, cudaStream_t s) {
-    if (a.na <= 0 || a.na > 4) return;
+    if (a.na <= 0 || a.na > 8) return;
 #if !defined(MAYA_USE_HIP)
     if (g_markov_dp4a.load(std::memory_order_relaxed) && R >= 32 && R % 32 == 0) {
         const size_t smem = (((size_t) a.na * (size_t) R + 15) / 16 * 16) + (size_t) a.na * (size_t) (R / 32) * sizeof(float);
@@ -10819,30 +10823,31 @@ static bool sparse_v2_batch_check(int dev, cudaStream_t s, int heads, int stride
     sparse_v2_mode_set(mode);
     sparse_v2_splits_set(16);
     sparse_v2_pair_set(false);
+    constexpr int kChk = 16;
     const std::string at = "CUDA" + std::to_string(dev) + " sparse v2 mode " + std::to_string(mode);
-    if (!sparse_v2_rows_takes(kWin, heads, scr) || !scr.rows || stride < 1)
+    if (!sparse_v2_rows_takes(kChk, heads, scr) || !scr.rows || stride < 1)
         return err = at + ": fixed 16 splits do not fit", false;
 
     constexpr int n = 128, d = 512, runs = 3;
     const size_t rb = kv_row_bytes(kKvFp8, d), cb = kv_row_bytes(kKvFp4, d), width = (size_t) heads * d;
     const float scale = 1.0f / std::sqrt((float) d);
     Twins t(s, 0xace15223u);
-    const int x = t.floats(kWin * d, 0.6f), q = t.floats(kWin * width, 0.5f), sink = t.floats(heads, 1.0f);
-    const int out = t.floats(kWin * width, 1.0f, true);
+    const int x = t.floats(kChk * d, 0.6f), q = t.floats(kChk * width, 0.5f), sink = t.floats(heads, 1.0f);
+    const int out = t.floats(kChk * width, 1.0f, true);
     size_t i = 0, j = 0;
     const int ring = t.add<uint8_t>(runs * n * rb, false, [&] {
         const size_t col = i++ % rb;
         const uint8_t v = (uint8_t) t.bits();
         return col >= d ? (uint8_t) (112 + v % 9) : (v & 127) == 127 ? (uint8_t) 0 : v;
     });
-    const int bak = t.add<uint8_t>(kWin * rb, false, [] { return (uint8_t) 0; });
-    const int ext = t.add<uint16_t>((runs * n + kWin) * d, false, [] { return (uint16_t) 0; });
+    const int bak = t.add<uint8_t>(kChk * rb, false, [] { return (uint8_t) 0; });
+    const int ext = t.add<uint16_t>((runs * n + kChk) * d, false, [] { return (uint16_t) 0; });
     const int ckv = t.add<uint8_t>(runs * kCheckRows * cb, false, [&] {
         const size_t col = j++ % cb;
         const uint8_t v = (uint8_t) t.bits();
         return col >= d / 2 ? (uint8_t) (0x28 + v % 12) : v;
     });
-    const int sel = t.add<int>((size_t) kWin * stride, false, [&] { return (int) (t.bits() % kCheckRows); });
+    const int sel = t.add<int>((size_t) kChk * stride, false, [&] { return (int) (t.bits() % kCheckRows); });
     if (!t.ok()) return err = at + ": allocation failed", false;
     RingRuns rr{};
     RingWin rw{};
@@ -10850,7 +10855,7 @@ static bool sparse_v2_batch_check(int dev, cudaStream_t s, int heads, int stride
     AttnCkv ck{};
     rr.runs = runs;
     rw.n = n;
-    constexpr int lengths[kWin] = {512, 0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 383, 384, 511, 512};
+    constexpr int lengths[kChk] = {512, 0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 383, 384, 511, 512};
     for (int u = 0, r = 0; u < runs; ++u) {
         rr.p0[u] = u == 1 ? 17 : 1021 + u;
         rr.e0[u] = u * n + r;
@@ -10871,7 +10876,7 @@ static bool sparse_v2_batch_check(int dev, cudaStream_t s, int heads, int stride
     if (!kv_rows_runs(rr, n, d, t.at<float>(x, 0), f, s)) return err = at + ": KV setup failed", false;
     const float *qp = t.at<float>(q, 0), *sp = t.at<float>(sink, 0);
     const int* sl = t.at<int>(sel, 0);
-    for (int r = 0; r < kWin; ++r) {
+    for (int r = 0; r < kChk; ++r) {
         AttnRows one{};
         one.win0[0] = a.win0[r], one.nwin[0] = a.nwin[r], one.nsel[0] = a.nsel[r];
         if (!v2_launch(qp + r * width, f.dst, ck.ckv[r], sl + (size_t) r * stride, stride, one, sp, heads, d, 1,
@@ -10880,12 +10885,12 @@ static bool sparse_v2_batch_check(int dev, cudaStream_t s, int heads, int stride
     }
     // Descend so each already checked suffix remains equal. Poison both
     // partials and destination before every launch to expose skipped writes.
-    for (int T = kWin; T >= 1; --T) {
+    for (int T = kChk; T >= 1; --T) {
         for (int kind = 0; kind < (mode == 4 ? 4 : 2); ++kind) {
 #if defined(DS4_CUDA_CPU)
             // Bound WMMA emulation time: both layouts at the extremes and
             // the first multi-user row, alternating layouts at other widths.
-            if (T != kWin && T != 6 && T != 1 && kind != (mode == 4 ? 2 : 0) + (T & 1)) continue;
+            if (T != kChk && T != 6 && T != 1 && kind != (mode == 4 ? 2 : 0) + (T & 1)) continue;
 #endif
             const bool paired = kind >= 2, direct = kind & 1;
             sparse_v2_pair_set(paired);
@@ -11093,7 +11098,7 @@ bool index_v7_wide_check(int dev, cudaStream_t s, std::string& err, int mode) {
     for (const Case& c : cases) {
         const int T = c.T, n = c.blocks ? c.blocks * blk : c.keys;
         const int st = c.blocks + 3, os = n + 37;
-        const bool prefill = T > kWin;
+        const bool prefill = T > 16;
         Twins t(s, 0x51a7b3c9u);
         // Unrounded queries exercise real FP32 rounding boundaries, including
         // close scores that passed the previous relative tolerance check.

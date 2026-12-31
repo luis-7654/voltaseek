@@ -10,7 +10,7 @@
 
 namespace maya::ds4 {
 
-constexpr int kMaRows = 16;   // a multi step's rows at most (kWin)
+constexpr int kMaRows = 48;   // a multi step's rows at most (kWin)
 
 struct MaRun {
     int seq = 0, r0 = 0, n = 0;   // the conversation, its first row, its rows
@@ -95,6 +95,9 @@ inline bool ma_triple(const int* seq, const int64_t* pos, int rows, int cut, int
 
 // the shared buffer's rows a step of up to kMaRows rows can take (each row a run of its own)
 constexpr int ma_rows_max(int win) { return kMaRows * (win + 1); }
+constexpr int ma_rows_cap(int win, int cap, int seqs = 0) {
+    return seqs > 0 ? std::min(cap, seqs) * win + cap : cap * (win + 1);
+}
 
 // a sparse-attention launch's runs: run0 .. run0 + nrun - 1, rows r0 .. r0 + n - 1, all of class cls
 struct MaSpan {

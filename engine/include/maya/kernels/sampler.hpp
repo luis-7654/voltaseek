@@ -91,7 +91,7 @@ struct alignas(16) HeadList {
     float score[65];
     int id[65];
 };
-struct HeadDrafts { int id[16]; };
+struct HeadDrafts { int id[48]; };
 bool head_shortlist(const float* logits, int rows, int pitch, int first, int width, HeadDrafts drafts,
                     HeadList* lists, void* stream);
 bool head_restore(float* logits, int rows, int vocab, const HeadList* left, const HeadList* right, void* stream);
@@ -104,8 +104,8 @@ struct VerifyBatch {
         const int* history;
         const SpecList* q;
         int base, drafts, q_rows, history_len;
-    } run[3];
-    int owner[16], draft[16];
+    } run[8];
+    int owner[48], draft[48];
 };
 bool sample_verify_multi(const float* logits, int rows, int vocab, const VerifyBatch& batch, int* out, void* stream);
 

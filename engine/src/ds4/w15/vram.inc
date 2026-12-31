@@ -253,7 +253,7 @@ bool vram_eg_alloc(std::string& err) {
             if (x.eg >= 0 && !x.eg_sharded) vram_sharded = false;
         }
     for (Dev& d : devs)
-        if (!dalloc(d, d.eg_kv, kWin * vram_eg_width(), err)) return false;
+        if (!dalloc(d, d.eg_kv, (size_t) win_cap * vram_eg_width(), err)) return false;
     std::fprintf(stderr, "ds4: DS4_VRAM_SCRATCH: eg_kv %zu floats per row, sharded=%d\n",
                  vram_eg_width(), int(vram_sharded));
     return true;

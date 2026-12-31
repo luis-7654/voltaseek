@@ -4352,6 +4352,28 @@ bool mv_q6r_wmma(const MvJob* jobs, int n, cudaStream_t s) {
 }
 
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
+    // Wave 20: slice >16-column non-WMMA batches cleanly into <=16-column passes.
+    int top_c = 1;
+    for (int i = 0; i < n; ++i) top_c = std::max(top_c, jobs[i].ncol);
+    if (top_c > 16) {
+        if (n > 64) return false;
+        for (int c0 = 0; c0 < top_c; c0 += 16) {
+            MvJob sub[64];
+            int sn = 0;
+            for (int i = 0; i < n; ++i) {
+                if (c0 >= jobs[i].ncol) continue;
+                MvJob b = jobs[i];
+                b.ncol = std::min(16, b.ncol - c0);
+                if (b.xq) b.xq += (size_t) c0 * b.k;
+                if (b.xd) b.xd += (size_t) c0 * (b.k / 32);
+                if (b.xf) b.xf += (size_t) c0 * b.xf_cs;
+                b.y += (size_t) c0 * b.ycs;
+                sub[sn++] = b;
+            }
+            if (sn > 0 && !mv(sub, sn, s)) return false;
+        }
+        return true;
+    }
     // the jobs by type, up to kMaxJobs a launch
     bool done[64] = {};
     if (n > 64) return false;
@@ -4398,7 +4420,19 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
 }
 bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t xd_stride, size_t y_stride,
               cudaStream_t s) {
-    if (H <= 0 || b.n <= 0 || b.k % block_values(b.type) != 0 || b.ncol < 1 || b.ncol > 16) return false;
+    if (H <= 0 || b.n <= 0 || b.k % block_values(b.type) != 0 || b.ncol < 1 || b.ncol > 48) return false;
+    if (b.ncol > 16) {
+        for (int c0 = 0; c0 < b.ncol; c0 += 16) {
+            MvJob sub = b;
+            sub.ncol = std::min(16, b.ncol - c0);
+            if (sub.xq) sub.xq += (size_t) c0 * b.k;
+            if (sub.xd) sub.xd += (size_t) c0 * (b.k / 32);
+            if (sub.xf) sub.xf += (size_t) c0 * b.xf_cs;
+            sub.y += (size_t) c0 * b.ycs;
+            if (!mv_heads(sub, H, w_stride, xq_stride, xd_stride, y_stride, s)) return false;
+        }
+        return true;
+    }
     const bool wide = b.type == kQ8_0 && q8_wide() && ((uintptr_t) b.w & 3u) == 0 && w_stride % 4 == 0 && b.k % 64 == 0 &&
                       b.ld == (size_t) b.k / 32 * 34;
 #define MVH_(T) mv_heads_nc<T>(b, H, w_stride, xq_stride, xd_stride, y_stride, s, wide)

@@ -51,7 +51,8 @@ void fail(const char* what) {
 }
 
 constexpr int kWarps = 8, kThreads = kWarps * 32;
-constexpr int kMaxEnt = 16;   // a group's entries in one pass (a window's tokens at most)
+constexpr int kMaxEnt = 48;   // a group's entries in one pass (a window's tokens at most)
+constexpr int kDs4MaxMvCols = 48;   // activations a GGUF mv job takes at most (Wave 20: 6-8 slots)
 
 __device__ __forceinline__ float warp_sum(float v) {
 #if defined(MAYA_USE_HIP) && defined(__gfx906__)
@@ -937,6 +938,102 @@ __global__ void __launch_bounds__(256) q8r_wmma_kernel(BfJobs jobs) {
         const float v2 = dot[2][tid] + dot[6][tid], v3 = dot[3][tid] + dot[7][tid];
         const float v = (v0 + v2) + (v1 + v3);
         b.y[(size_t) c * b.ycs + r] = b.alpha * v + (b.bias ? b.bias[r] : 0.f);
+    }
+#endif
+}
+// Wave 20: Fused Wide-M Q8_0_R WMMA (MT=2 -> 17..32 cols, MT=3 -> 33..48 cols).
+// Unpacks 16 weight rows ONCE per K-block into ab_w, then runs MT x 16 token tiles (24 KiB SMEM, 0 B spills).
+template <int MT>
+__global__ void __launch_bounds__(256) q8r_wmma_wide_kernel(BfJobs jobs) {
+    pdl_wait();
+    pdl_trigger();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    namespace wm = nvcuda::wmma;
+    __shared__ __align__(32) __half ab_w[8][16][32];
+    __shared__ __align__(32) __half ab_x[8][16][32];
+    __shared__ __align__(32) float dot[8][256];
+    const BfJob& b = jobs.j[blockIdx.y];
+    const int row = blockIdx.x * 16, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (row >= b.n) return;
+    const int nb = b.k / 32;
+    const uint8_t* W = (const uint8_t*) b.w + (size_t) row * b.ld;
+    float acc[MT][8] = {};
+    for (int kb = warp; kb < nb; kb += 8) {
+        float dw_lane = 0.f;
+        if (lane < 16) {
+            const int r = min(lane, b.n - row - 1);
+            const uint8_t* src = W + (size_t) r * b.ld;
+            const uint32_t* bytes = (const uint32_t*) (src + (size_t) kb * 32);
+            dw_lane = __half2float(__ushort_as_half(((const uint16_t*) (src + b.k))[kb]));
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t v = bytes[j] ^ 0x80808080u;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const unsigned u = v >> (16 * i);
+                    const __half2 f = __halves2half2(__ushort_as_half(0x6400 | (u & 255)),
+                                                     __ushort_as_half(0x6400 | ((u >> 8) & 255)));
+                    *(__half2*) &ab_w[warp][lane][4 * j + 2 * i] = __hsub2(f, __float2half2_rn(1152.f));
+                }
+            }
+        }
+        const float dw = __shfl_sync(0xffffffffu, dw_lane, lane & 15);
+        wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> a0, a1;
+        __syncwarp();
+        wm::load_matrix_sync(a0, &ab_w[warp][0][0], 32);
+        wm::load_matrix_sync(a1, &ab_w[warp][0][16], 32);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            float dx_lane = 0.f;
+            if (lane >= 16) {
+                const int c = min(mt * 16 + (lane & 15), b.ncol - 1);
+                const uint8_t* src = (const uint8_t*) b.xq + (size_t) c * b.k;
+                const uint32_t* bytes = (const uint32_t*) (src + (size_t) kb * 32);
+                dx_lane = b.xd[(size_t) c * nb + kb];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t v = bytes[j] ^ 0x80808080u;
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const unsigned u = v >> (16 * i);
+                        const __half2 f = __halves2half2(__ushort_as_half(0x6400 | (u & 255)),
+                                                         __ushort_as_half(0x6400 | ((u >> 8) & 255)));
+                        *(__half2*) &ab_x[warp][lane & 15][4 * j + 2 * i] = __hsub2(f, __float2half2_rn(1152.f));
+                    }
+                }
+            }
+            __syncwarp();
+            wm::fragment<wm::accumulator, 16, 16, 16, float> sum;
+            wm::fill_fragment(sum, 0.f);
+            wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> x0, x1;
+            wm::load_matrix_sync(x0, &ab_x[warp][0][0], 32);
+            wm::mma_sync(sum, a0, x0, sum);
+            wm::load_matrix_sync(x1, &ab_x[warp][0][16], 32);
+            wm::mma_sync(sum, a1, x1, sum);
+            wm::store_matrix_sync(dot[warp], sum, 16, wm::mem_col_major);
+            __syncwarp();
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float dx = __shfl_sync(0xffffffffu, dx_lane, 16 + 2 * i + lane / 16);
+                acc[mt][i] = fmaf(dw * dx, dot[warp][32 * i + lane], acc[mt][i]);
+            }
+            __syncwarp();
+        }
+    }
+    const int r = row + tid % 16;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) dot[warp][32 * i + lane] = acc[mt][i];
+        __syncthreads();
+        const int c = mt * 16 + tid / 16;
+        if (r < b.n && c < b.ncol) {
+            const float v0 = dot[0][tid] + dot[4][tid], v1 = dot[1][tid] + dot[5][tid];
+            const float v2 = dot[2][tid] + dot[6][tid], v3 = dot[3][tid] + dot[7][tid];
+            const float v = (v0 + v2) + (v1 + v3);
+            b.y[(size_t) c * b.ycs + r] = b.alpha * v + (b.bias ? b.bias[r] : 0.f);
+        }
+        __syncthreads();
     }
 #endif
 }
@@ -1870,7 +1967,7 @@ Scratch* scratch(cudaStream_t s) {
     if (it != g_scratch.end()) return &it->second;
     Scratch sc;
     const size_t nx = (size_t) kMaxEnt * kMaxEmbd, nh = (size_t) kMaxEnt * 8 * kMaxEmbd,
-                 nm = (size_t) x3::kMaxMvJobs * x3::kMaxMvCols * kMaxQK;
+                 nm = (size_t) x3::kMaxMvJobs * kDs4MaxMvCols * kMaxQK;
     if (cudaMalloc(&sc.part, (size_t) 8 * kMaxEmbd * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&sc.xq, nx) != cudaSuccess || cudaMalloc(&sc.xd, nx / 32 * 4) != cudaSuccess ||
         cudaMalloc(&sc.hq, nh) != cudaSuccess || cudaMalloc(&sc.hd, nh / 32 * 4) != cudaSuccess ||
@@ -2343,6 +2440,38 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
 }
 void mv_set(int f, const BfJobs& J, int nj, int max_n, int max_c, bool vec, cudaStream_t s) {
     if (nj == 0) return;
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    if (f == 3 && max_c > 16 && w15::get(w15::index_q8r_wmma)) {
+        bool ok = true;
+        for (int j = 0; j < nj; ++j) ok &= J.j[j].ncol >= 10 && J.j[j].ncol <= 48 && J.j[j].k % 32 == 0;
+        if (ok) {
+            if (max_c <= 32) pdl_launch(q8r_wmma_wide_kernel<2>, dim3((max_n + 15) / 16, nj), 256, 0, s, J);
+            else pdl_launch(q8r_wmma_wide_kernel<3>, dim3((max_n + 15) / 16, nj), 256, 0, s, J);
+            return;
+        }
+    }
+#endif
+    if (max_c > 16) {
+        for (int c0 = 0; c0 < max_c; c0 += 16) {
+            BfJobs sub{};
+            int sn = 0, smax_n = 0, smax_c = 1;
+            for (int j = 0; j < nj; ++j) {
+                if (c0 >= J.j[j].ncol) continue;
+                BfJob b = J.j[j];
+                const int nc = std::min(16, b.ncol - c0);
+                b.ncol = nc;
+                if (b.x) b.x += (size_t) c0 * b.xcs;
+                if (b.xq) b.xq += (size_t) c0 * b.k;
+                if (b.xd) b.xd += (size_t) c0 * (b.k / 32);
+                b.y += (size_t) c0 * b.ycs;
+                sub.j[sn++] = b;
+                smax_n = std::max(smax_n, b.n);
+                smax_c = std::max(smax_c, nc);
+            }
+            if (sn > 0) mv_set(f, sub, sn, smax_n, smax_c, vec, s);
+        }
+        return;
+    }
     if (max_c <= 1) mv_launch<1>(f, J, nj, max_n, vec, s);
     else if (max_c <= 2) mv_launch<2>(f, J, nj, max_n, vec, s);
     else if (max_c <= 4) mv_launch<4>(f, J, nj, max_n, vec, s);
@@ -2387,13 +2516,13 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
         if (m.fmt == kFmtGG) {   // the activations rounded to int8 (job i's rows of the scratch), then ds4_iq's GEMV
             Scratch* sc = scratch(s);
             if (sc == nullptr || m.raw == nullptr || q.xf == nullptr || q.y == nullptr || q.ncol < 1 ||
-                q.ncol > x3::kMaxMvCols || m.k > kMaxQK || type_row_bytes(m.gg_type, m.k) == 0) {
+                q.ncol > kDs4MaxMvCols || m.k > kMaxQK || type_row_bytes(m.gg_type, m.k) == 0) {
                 std::fprintf(stderr, "ds4 gguf mv: job %d unsupported (type %s k %d n %d)\n", i, type_name(m.gg_type), m.k,
                              m.n);
                 g_errors.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
-            const size_t at = (size_t) i * x3::kMaxMvCols * kMaxQK;
+            const size_t at = (size_t) i * kDs4MaxMvCols * kMaxQK;
             // (per 32: a dense matrix - the CPU lane computes only experts, so Q8_K's rounding, a scale per 256, would only
             //  lose precision here)
             iq::MvJob& b = IJ[nij++];
@@ -2415,7 +2544,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
         }
         const int f = m.fmt == kFmtMXFP4 ? 1 : m.fmt == kFmtQ8_0 ? 2 : m.fmt == kFmtQ8_0R ? 3 : 0;
         if ((m.fmt != kFmtBF16 && m.fmt != kFmtMXFP4 && m.fmt != kFmtQ8_0 && m.fmt != kFmtQ8_0R) || m.raw == nullptr ||
-            q.xf == nullptr || q.y == nullptr || q.ncol < 1 || q.ncol > x3::kMaxMvCols || m.k <= 0 || m.n <= 0 ||
+            q.xf == nullptr || q.y == nullptr || q.ncol < 1 || q.ncol > kDs4MaxMvCols || m.k <= 0 || m.n <= 0 ||
             (f != 0 && m.k % kMxBlock != 0) || (f == 3 && m.k % 256 != 0)) {
             std::fprintf(stderr, "ds4 gguf mv: job %d unsupported (fmt %d k %d n %d, %d activations)\n", i, m.fmt, m.k,
                          m.n, q.ncol);
@@ -2448,7 +2577,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
                 fail("mv: Q8_0 inputs past the scratch");
                 return false;
             }
-            const size_t at = (size_t) i * x3::kMaxMvCols * kMaxQK;
+            const size_t at = (size_t) i * kDs4MaxMvCols * kMaxQK;
             QR.add(q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32, b.xq, b.xd,
                    s);
             vec[f] = vec[f] && b.ld % 4 == 0 && ((uintptr_t) b.w & 3u) == 0 && (m.k / 32) % 2 == 0;

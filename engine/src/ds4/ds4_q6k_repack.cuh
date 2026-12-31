@@ -734,12 +734,11 @@ __device__ __forceinline__ void q6r_store4(__half* dst, uint32_t w, __half2 scal
 }
 #endif
 
-// (Wave 9C, #13, TLLX_LIVE_q6r_wmma) Volta sm_70 FP16 Tensor Core WMMA m16n16k16 for Q6_K_R directly from F32 xf.
-// 128 threads (4 warps) = 64 output rows/CTA, 41.25 KiB SMEM (2 blocks/SM in 96 KiB MaxShared, 0 B spills).
-// Each warp's 32 lanes map to 4 rows x 8 sub-blocks (100% coalesced 128 B QA / 64 B QB HBM2 loads for all K),
-// unpacking Q6_K_R weights directly to FP16 SMEM and firing 16 back-to-back wmma::mma_sync per 256-value superblock.
-template <int STEP, bool FAST = false>
-__global__ void __launch_bounds__(128, 2) q6r_wmma_kernel(const Jobs J) {
+// (Wave 9C/20, TLLX_LIVE_q6r_wmma) Volta sm_70 FP16 Tensor Core WMMA m16n16k16 for Q6_K_R directly from F32 xf.
+// MT=1 (1..16 cols): 41.25 KiB SMEM (2 blocks/SM); MT=2 (17..32 cols): 49.5 KiB; MT=3 (33..48 cols): 57.75 KiB.
+// Single HBM2 weight unpack into sW per 256-value superblock, reused across all MT x 16 token columns (0 B spills).
+template <int STEP, bool FAST = false, int MT = 1>
+__global__ void __launch_bounds__(128, MT == 1 ? 2 : 1) q6r_wmma_kernel(const Jobs J) {
 #if !defined(MAYA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
     pdl_wait();
     pdl_trigger();
@@ -747,16 +746,17 @@ __global__ void __launch_bounds__(128, 2) q6r_wmma_kernel(const Jobs J) {
     const int row0_blk = (int) blockIdx.x * 64;
     if (row0_blk >= b.n) return;
     constexpr int kLd = 264;
-    __shared__ __align__(32) __half sX[16 * kLd];
+    __shared__ __align__(32) __half sX[MT * 16 * kLd];
     __shared__ __align__(32) __half sW[4 * 16 * kLd];
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int row0 = row0_blk + warp * 16;
     const int nc = b.ncol, nb = b.k / 256, G = q6r::group_rows(b.k);
     const size_t ld = b.ld;
-    for (int c = nc; c < 16; ++c)
+    for (int c = nc; c < MT * 16; ++c)
         for (int j = tid; j < 256; j += 128) sX[c * kLd + j] = __float2half_rn(0.0f);
-    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc;
-    nvcuda::wmma::fill_fragment(acc, 0.0f);
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc[MT];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) nvcuda::wmma::fill_fragment(acc[mt], 0.0f);
     const int r_in_4 = lane >> 3, kb_loc = lane & 7;
 #pragma unroll 1
     for (int bi = 0; bi < nb; ++bi) {
@@ -787,8 +787,6 @@ __global__ void __launch_bounds__(128, 2) q6r_wmma_kernel(const Jobs J) {
                 __half* const dst = myW + r_loc * kLd + kb_loc * 32;
                 if constexpr (FAST) {
 #if !defined(DS4_CUDA_CPU)
-                    // Signed scale bytes use the same trick with an offset of 128.
-                    // d*scale is rounded to half before multiplying by q here.
                     const __half2 scales = __hsub2(q6r_half_bits(q6r::biased_halves<0>(sc ^ 0x8080u)),
                                                    __float2half2_rn(1152.0f));
                     const __half2 dl = __hmul2(__half2half2(__ushort_as_half((unsigned short) db)), scales);
@@ -824,23 +822,30 @@ __global__ void __launch_bounds__(128, 2) q6r_wmma_kernel(const Jobs J) {
 #pragma unroll 4
             for (int kk = 0; kk < 256; kk += 16) {
                 nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> fa;
-                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> fb;
                 nvcuda::wmma::load_matrix_sync(fa, myW + kk, kLd);
-                nvcuda::wmma::load_matrix_sync(fb, sX + kk, kLd);
-                nvcuda::wmma::mma_sync(acc, fa, fb, acc);
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> fb;
+                    nvcuda::wmma::load_matrix_sync(fb, sX + mt * 16 * kLd + kk, kLd);
+                    nvcuda::wmma::mma_sync(acc[mt], fa, fb, acc[mt]);
+                }
             }
         }
         __syncthreads();
     }
     if (row0 < b.n) {
         float* const out_s = reinterpret_cast<float*>(sW) + warp * 256;
-        nvcuda::wmma::store_matrix_sync(out_s, acc, 16, nvcuda::wmma::mem_row_major);
-        __syncwarp();
         const int nr = min(16, b.n - row0);
-        for (int idx = lane; idx < nr * 16; idx += 32) {
-            const int r = idx >> 4, c = idx & 15;
-            if (c < nc)
-                b.y[c * b.ycs + row0 + r] = b.alpha * out_s[idx] + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            nvcuda::wmma::store_matrix_sync(out_s, acc[mt], 16, nvcuda::wmma::mem_row_major);
+            __syncwarp();
+            for (int idx = lane; idx < nr * 16; idx += 32) {
+                const int r = idx >> 4, c = mt * 16 + (idx & 15);
+                if (c < nc)
+                    b.y[(size_t) c * b.ycs + row0 + r] = b.alpha * out_s[idx] + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+            }
+            __syncwarp();
         }
     }
 #else
@@ -848,21 +853,30 @@ __global__ void __launch_bounds__(128, 2) q6r_wmma_kernel(const Jobs J) {
 #endif
 }
 
-template <int STEP>
-static bool q6r_mv_wmma_at(const Jobs& J, int nj, int max_n, cudaStream_t s) {
+template <int STEP, int MT>
+static bool q6r_mv_wmma_mt(const Jobs& J, int nj, int max_n, cudaStream_t s) {
     const dim3 grid((unsigned) ((max_n + 63) / 64), (unsigned) nj);
 #if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
     bool fast = q6r::wmma_fast.load(std::memory_order_relaxed) != 0;
-    for (int j = 0; fast && j < nj; ++j) fast = J.j[j].ncol >= 8 && J.j[j].ncol <= 16;
+    for (int j = 0; fast && j < nj; ++j) fast = J.j[j].ncol >= 8 && J.j[j].ncol <= 48;
     if (fast) {
-        iq_max_shared<q6r_wmma_kernel<STEP, true>>(s);
-        pdl_launch(q6r_wmma_kernel<STEP, true>, grid, 128, 0, s, J);
+        iq_max_shared<q6r_wmma_kernel<STEP, true, MT>>(s);
+        pdl_launch(q6r_wmma_kernel<STEP, true, MT>, grid, 128, 0, s, J);
         return true;
     }
 #endif
-    iq_max_shared<q6r_wmma_kernel<STEP>>(s);
-    pdl_launch(q6r_wmma_kernel<STEP>, grid, 128, 0, s, J);
+    iq_max_shared<q6r_wmma_kernel<STEP, false, MT>>(s);
+    pdl_launch(q6r_wmma_kernel<STEP, false, MT>, grid, 128, 0, s, J);
     return true;
+}
+
+template <int STEP>
+static bool q6r_mv_wmma_at(const Jobs& J, int nj, int max_n, cudaStream_t s) {
+    int max_c = 1;
+    for (int j = 0; j < nj; ++j) max_c = std::max(max_c, J.j[j].ncol);
+    if (max_c <= 16) return q6r_mv_wmma_mt<STEP, 1>(J, nj, max_n, s);
+    if (max_c <= 32) return q6r_mv_wmma_mt<STEP, 2>(J, nj, max_n, s);
+    return q6r_mv_wmma_mt<STEP, 3>(J, nj, max_n, s);
 }
 
 static bool q6r_mv_wmma(const Jobs& J, int nj, int max_n, cudaStream_t s) {
@@ -870,7 +884,7 @@ static bool q6r_mv_wmma(const Jobs& J, int nj, int max_n, cudaStream_t s) {
     int blocks = 0;
     for (int i = 0; i < nj; ++i) {
         const auto& b = J.j[i];
-        if (((uintptr_t) b.w & 15) || b.k % 256 != 0 || b.ld != q6r::row_bytes(b.k) || b.ncol < 1 || b.ncol > 16 ||
+        if (((uintptr_t) b.w & 15) || b.k % 256 != 0 || b.ld != q6r::row_bytes(b.k) || b.ncol < 1 || b.ncol > 48 ||
             b.xf == nullptr)
             return false;
         blocks += by_block(i);

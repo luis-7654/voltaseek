@@ -699,7 +699,7 @@ __global__ void __launch_bounds__(512) verify_multi_kernel(const float* logits, 
 #if !defined(MAYA_USE_HIP)
 bool head_shortlist(const float* logits, int rows, int pitch, int first, int width, HeadDrafts drafts,
                     HeadList* lists, void* stream) {
-    if (width < 64 || rows < 1 || rows > 16) return false;
+    if (width < 64 || rows < 1 || rows > 48) return false;
     head_shortlist_kernel<<<rows, 1024, 0, (cudaStream_t) stream>>>(logits, pitch, first, width, drafts, lists);
     return cudaGetLastError() == cudaSuccess;
 }
@@ -721,7 +721,7 @@ bool head_restore(float* logits, int rows, int vocab, const HeadList* left, cons
 }
 
 bool sample_verify_multi(const float* logits, int rows, int vocab, const VerifyBatch& batch, int* out, void* stream) {
-    if (rows < 1 || rows > 16 || vocab < 1) return false;
+    if (rows < 1 || rows > 48 || vocab < 1) return false;
     unsigned shared = 0;
     for (const auto& r : batch.run)
         if (r.history_len > 0) shared = (unsigned) ((vocab + 31) / 32) * sizeof(unsigned);

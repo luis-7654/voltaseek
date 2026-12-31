@@ -1,7 +1,9 @@
 static bool pipe_unsplit_window(int rows, const int* seq, int mode) {
-    if (!seq || mode < 2 || rows < 2 || rows > 16) return false;
+    if (!seq || mode < 2 || rows < 2) return false;
+    const int max_rows = mode >= 4 ? 48 : 16;
+    if (rows > max_rows) return false;
     const int runs = ds4_lane_pipe::runs(rows, seq);
-    return runs == 2 || (mode == 3 && runs == 3);
+    return runs == 2 || (mode >= 3 && runs == 3) || (mode >= 4 && runs >= 4 && runs <= 8);
 }
 
 #ifndef DS4_PIPE_POLICY_ONLY
