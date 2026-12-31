@@ -27728,9 +27728,9 @@ struct Model::Impl {
             return false;
         }
         const bool local_src = taps_local_valid.load(std::memory_order_relaxed) && dump_d == nullptr &&
-                               row0 + n <= kWin && d.d_taps != nullptr;
-        for (int a = 0; a < n; a += kWin) {   // (a chunk's last 128 rows: 16 a GEMV)
-            const int na = std::min(kWin, n - a);
+                               row0 + n <= win_cap && d.d_taps != nullptr;
+        for (int a = 0; a < n; a += win_cap) {   // d.xe and d.kvr are sized by win_cap.
+            const int na = std::min(win_cap, n - a);
             const float* x_in = d.xe;
             if (local_src) {
                 x_in = d.d_taps + (size_t) (row0 + a) * nt * D;
@@ -27788,8 +27788,8 @@ struct Model::Impl {
                 projected[(size_t) l.dev] = 1;
             }
             const float* ed = d.ed + (l.dev == 1 ? (size_t) first * D : 0);
-            for (int a = 0; a < n; a += kWin) {
-                const int na = std::min(kWin, n - a);
+            for (int a = 0; a < n; a += win_cap) {
+                const int na = std::min(win_cap, n - a);
                 if (!mv(d, {job(l.wkv, ed + (size_t) a * D, d.kvr, na, D, HD)}, err)) return false;
                 Finish fk;
                 fk.w = l.kv_norm;
