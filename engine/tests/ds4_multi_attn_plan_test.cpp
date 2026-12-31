@@ -208,6 +208,32 @@ void check_unsplit_two_user() {
     check_plan({5, 5, 5, 5, 5, 5, 5, 5}, {127, 128, 129, 255, 256, 512, 1024, 2048}, 128, true);
     assert(ma_rows_cap(512, 48, 8) == 8 * 512 + 48);
     assert(ma_rows_cap(512, 16, 3) == 3 * 512 + 16);
+    // Wave 20: ma_half for Dual-Micro-Batch Ping-Pong (4U 2+2, 6U 3+3, 8U 4+4, and 3U 1+2).
+    {
+        int seq[kMaRows];
+        int64_t pos[kMaRows];
+        for (int u = 0; u < 8; ++u)
+            for (int j = 0; j < 6; ++j) {
+                seq[u * 6 + j] = u;
+                pos[u * 6 + j] = 1000 + u * 250 + j;
+            }
+        MaPlan p0, p1;
+        assert(ma_half(seq, pos, 48, 24, 128, 0, p0) && p0.nrun == 4 && p0.T == 24 && p0.first_row == 0 && p0.first_run == 0);
+        assert(ma_half(seq, pos, 48, 24, 128, 1, p1) && p1.nrun == 4 && p1.T == 24 && p1.first_row == 24 && p1.first_run == 4);
+        assert(ma_half(seq, pos, 36, 18, 128, 0, p0) && p0.nrun == 3 && p0.T == 18 && p0.first_row == 0 && p0.first_run == 0);
+        assert(ma_half(seq, pos, 36, 18, 128, 1, p1) && p1.nrun == 3 && p1.T == 18 && p1.first_row == 18 && p1.first_run == 3);
+        assert(ma_half(seq, pos, 24, 12, 128, 0, p0) && p0.nrun == 2 && p0.T == 12);
+        assert(ma_half(seq, pos, 24, 12, 128, 1, p1) && p1.nrun == 2 && p1.T == 12 && p1.first_run == 2);
+        // 3U (6 + 12): side 0 has 1 run (false), side 1 has 2 runs (true).
+        assert(!ma_half(seq, pos, 18, 6, 128, 0, p0));
+        assert(ma_half(seq, pos, 18, 6, 128, 1, p1) && p1.nrun == 2 && p1.first_row == 6 && p1.first_run == 1);
+        // Mid-run cut rejected.
+        assert(!ma_half(seq, pos, 48, 21, 128, 0, p0));
+        // Duplicate seq across cut rejected.
+        seq[47] = 0;
+        assert(!ma_half(seq, pos, 48, 24, 128, 0, p0));
+        assert(!ma_half(seq, pos, 48, 24, 128, 1, p1));
+    }
 }
 
 }  // namespace

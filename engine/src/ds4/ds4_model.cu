@@ -1466,7 +1466,8 @@ struct WinPlan {
     int eg_rows = 0;             // total window rows for eg_joint (nrow for multi, T for solo split)
     bool front_side = false;     // (MAYA_DS4_FRONT_SIDE) the next half's attention front beside the previous half
     bool one_stream = false;     // (TLLX_LIVE_one_stream) no layer of this window puts anything on a second stream
-    const MaPlan* paired_attn = nullptr;  // the two-run half of a triple, shared by both ranks
+    const MaPlan* paired_attn[2] = {};  // multi-run halves (side 0 / side 1), shared by both ranks
+    bool tp2_stream = false;            // (Wave 20, TLLX_LIVE_pipe_pcie_hybrid) asymmetric TP2 PCIe cold-expert streaming
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
 
@@ -2581,7 +2582,33 @@ struct Model::Impl {
     bool front_side = lane_flag("DS4_FRONT_SIDE");
     bool qb_reuse = lane_flag("DS4_QB_REUSE");
     bool prompt_sparse_rows = lane_flag("DS4_PROMPT_SPARSE_ROWS");
-    MaPlan paired_plan;
+    MaPlan paired_plan[2];
+    // Wave 20: TP2 dual-socket asymmetric PCIe cold-expert streaming (DS4_TP2_STREAM_EXPERTS=<k0>,<k1> + TLLX_LIVE_pipe_pcie_hybrid=1)
+    struct Tp2Stream {
+        bool ready = false;
+        int slots[2] = {0, 0};
+        int min_nt = 2;
+        size_t stride = 0;
+        uint8_t* vram[2] = {};
+        unsigned* dflag[2] = {};
+        unsigned long long* plan[2] = {};
+        pcie::Pull* pull[2] = {};
+        uint8_t* host[2][2] = {};       // [rank][parity = seq & 1]
+        uint8_t* host_dev[2][2] = {};   // device pointers for host[rank][parity]
+        int blocks[2] = {};
+        std::unique_ptr<Pool> pool;
+        std::function<void(int)> fn;
+        struct Job {
+            const Layer* l = nullptr;
+            unsigned seq = 0;
+            int parity = 0;
+            int n[2] = {0, 0};
+            int ex[2][pcie::kSlots] = {};
+            bool active = false;
+        } job;
+        unsigned last_seq[2] = {0, 0};
+        bool last_has[2][2] = {};
+    } tp2s;
     // DS4_MULTI_UNSPLIT / TLLX_LIVE_multi_unsplit=1 (off by default): every multi step runs unsplit, as before the TP2
     // pipeline - its rows' dense weights and shared experts once, its attention in one launch (DS4_MULTI_ATTN), the
     // CPU lane not hidden; the pipeline keeps solo windows.  For the A/B against the pipelined pairs
@@ -6063,6 +6090,8 @@ struct Model::Impl {
             }
         quit.store(true);
         if (service.joinable()) service.join();
+        tp2_stream_wait();
+        tp2s.pool.reset();
         l3_stop();
         rh_lead_end();
         {
@@ -9227,6 +9256,7 @@ struct Model::Impl {
         }
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
         if (!lane_alloc(err)) return false;
+        if (!tp2_stream_alloc(err)) return false;
         if (!place_experts(err)) return false;
         if (helper_id >= 0 && !helper_select(err)) return false;
         if (!load_experts(err)) return false;
@@ -25851,6 +25881,9 @@ struct Model::Impl {
                     }
                 }
                 if (ahead_mode > 0 && !ahead_for.empty()) ahead_ask(li, r, next, T);
+                if ((tag.second & 128) != 0 && tp2s.ready && !l.mtp && l.nm == 2 && l.n_cls == 1 &&
+                    l.lay.fmt == gg::kFmtMXFP4)
+                    tp2_stream_take(l, picks, next);
                 // the PCIe lane (a decoded token on a layer that streams): the picks it takes leave the CPU lane's, their
                 // copies start now (lane_take)
                 const int lc = T == 1 ? lane_class(li) : (ln_win && T <= kWin) ? lane_win_class(li) : -1;
@@ -26372,6 +26405,162 @@ struct Model::Impl {
         if (it != d.allocs.end()) d.allocs.erase(it);
         cudaFree(D.vram);
         D.vram = nullptr;
+    }
+
+    // Wave 20: TP2 dual-socket asymmetric PCIe cold-expert streaming (DS4_TP2_STREAM_EXPERTS=<k0>,<k1>).
+    // Streams up to k0 whole cold experts to GPU 0 (PCIe x8) and k1 to GPU 1 (PCIe x16) before MoE AllReduce.
+    bool tp2_stream_alloc(std::string& err) {
+        const char* v = ds4_env("DS4_TP2_STREAM_EXPERTS");
+        if (v == nullptr || *v == '\0' || std::strcmp(v, "0") == 0 || std::strcmp(v, "0,0") == 0) return true;
+        int k0 = 0, k1 = 0;
+        if (std::sscanf(v, "%d,%d", &k0, &k1) == 1) k1 = k0;
+        k0 = std::clamp(k0, 0, pcie::kSlots);
+        k1 = std::clamp(k1, 0, pcie::kSlots);
+        if (k0 == 0 && k1 == 0) return true;
+        if (!pk.gguf || devs.size() != 2 || groups.size() != 1 || sync_decode) {
+            std::fprintf(stderr, "ds4: DS4_TP2_STREAM_EXPERTS=%s ignored (requires TP2 GGUF async)\n", v);
+            return true;
+        }
+        if (const char* mn = ds4_env("DS4_TP2_STREAM_MIN_NT")) tp2s.min_nt = std::max(1, std::atoi(mn));
+        size_t stride = 0;
+        for (const Layer& l : L)
+            if (!l.mtp && l.nm == 2 && l.n_cls == 1 && l.lay.fmt == gg::kFmtMXFP4)
+                stride = std::max(stride, align256(l.blob));
+        if (stride == 0) return true;
+        tp2s.slots[0] = k0;
+        tp2s.slots[1] = k1;
+        tp2s.stride = stride;
+        for (int m = 0; m < 2; ++m) {
+            if (tp2s.slots[m] <= 0) continue;
+            Dev& d = devs[(size_t) m];
+            CK(cudaSetDevice(d.id));
+            if (!dalloc(d, tp2s.vram[m], (size_t) tp2s.slots[m] * stride, err, &d.scratch) ||
+                !dalloc(d, tp2s.dflag[m], pcie::kPullFlags, err) ||
+                !dalloc(d, tp2s.plan[m], (size_t) kWin * kPicks, err) ||
+                !hmap(tp2s.pull[m], (size_t) kRing, err))
+                return false;
+            for (int p = 0; p < 2; ++p) {
+                if (!hmap(tp2s.host[m][p], (size_t) tp2s.slots[m] * stride, err)) return false;
+                void* hd = nullptr;
+                if (cudaHostGetDevicePointer(&hd, tp2s.host[m][p], 0) != cudaSuccess || hd == nullptr) {
+                    err = "DS4_TP2_STREAM_EXPERTS: CUDA" + std::to_string(d.id) + " cannot map pinned staging";
+                    return false;
+                }
+                tp2s.host_dev[m][p] = (uint8_t*) hd;
+            }
+            int sms = 0;
+            if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d.id) != cudaSuccess) cudaGetLastError();
+            tp2s.blocks[m] = std::max(1, std::min(80, sms));
+        }
+        tp2s.pool = std::make_unique<Pool>(2, std::vector<int>{}, 500);
+        tp2s.fn = [this](int m) { tp2_stream_copy(m); };
+        tp2s.ready = true;
+        std::fprintf(stderr, "ds4: DS4_TP2_STREAM_EXPERTS=%d,%d (min_nt=%d, %.1f MB VRAM GPU0, %.1f MB VRAM GPU1, %.1f MB pinned RAM)\n",
+                     k0, k1, tp2s.min_nt, (double) k0 * stride / 1e6, (double) k1 * stride / 1e6,
+                     (double) 2 * (k0 + k1) * stride / 1e6);
+        return true;
+    }
+    void tp2_stream_wait() {
+        if (tp2s.job.active && tp2s.pool) tp2s.pool->wait();
+        tp2s.job.active = false;
+    }
+    void tp2_stream_copy(int m) {
+        const auto& J = tp2s.job;
+        const int nm = J.n[m];
+        if (nm <= 0 || tp2s.slots[m] <= 0) return;
+        const Layer& l = *J.l;
+        pcie::Pull* P = tp2s.pull[m] + J.seq % kRing;
+        uint8_t* hbase = tp2s.host[m][J.parity];
+        for (int i = 0; i < nm; ++i) {
+            const bool ok = read_mx(l, J.ex[m][i], hbase + (size_t) i * tp2s.stride);
+            if (!ok) P->bad[i] = 1u;
+            std::atomic_thread_fence(std::memory_order_release);
+            for (int r = 0; r < 3; ++r) *(volatile unsigned*) &P->ready[i][r] = J.seq;
+        }
+    }
+    void tp2_stream_take(const Layer& l, std::vector<std::pair<int, int>>& picks, unsigned seq) {
+        tp2_stream_wait();
+        const int parity = (int) (seq & 1u);
+        for (int m = 0; m < 2; ++m) {
+            if (tp2s.last_has[parity][m] && tp2s.pull[m] != nullptr) {
+                volatile const unsigned* done = &tp2s.pull[m][tp2s.last_seq[parity] % kRing].done;
+                while (*done != tp2s.last_seq[parity] && !quit.load(std::memory_order_relaxed)) {
+#if defined(__x86_64__) || defined(_M_X64)
+                    _mm_pause();
+#endif
+                }
+            }
+            tp2s.last_has[parity][m] = false;
+        }
+        // Count tokens per distinct expert in `picks`, pick heaviest RAM-warm experts with nt >= min_nt.
+        std::vector<std::pair<int, int>> ex;   // (-nt, expert)
+        {
+            std::vector<std::pair<int, int>> sp = picks;
+            std::sort(sp.begin(), sp.end());
+            for (size_t a = 0; a < sp.size();) {
+                size_t b = a;
+                while (b < sp.size() && sp[b].first == sp[a].first) ++b;
+                const int nt = (int) (b - a);
+                if (nt >= tp2s.min_nt && lane_warm(l, sp[a].first)) ex.push_back({-nt, sp[a].first});
+                a = b;
+            }
+        }
+        std::sort(ex.begin(), ex.end());
+        int n[2] = {0, 0};
+        int chosen[2][pcie::kSlots] = {};
+        for (const auto& kv : ex) {
+            const int r0 = tp2s.slots[0] - n[0], r1 = tp2s.slots[1] - n[1];
+            if (r0 <= 0 && r1 <= 0) break;
+            // Assign proportionally to slot capacities (biases heavier experts onto faster GPU 1 x16).
+            int m = r1 <= 0 ? 0 : r0 <= 0 ? 1
+                    : (r1 * tp2s.slots[0] >= r0 * tp2s.slots[1] ? 1 : 0);
+            chosen[m][n[m]++] = kv.second;
+        }
+        signed char went[2][pcie::kPullEnt];
+        for (int m = 0; m < 2; ++m) std::fill_n(went[m], pcie::kPullEnt, (signed char) -1);
+        if (n[0] > 0 || n[1] > 0) {
+            std::vector<std::pair<int, int>> keep;
+            keep.reserve(picks.size());
+            for (const auto& pk_ : picks) {
+                int hit_m = -1, hit_q = -1;
+                for (int m = 0; m < 2 && hit_m < 0; ++m)
+                    for (int q = 0; q < n[m]; ++q)
+                        if (chosen[m][q] == pk_.first) { hit_m = m; hit_q = q; break; }
+                if (hit_m >= 0 && pk_.second < pcie::kPullEnt) {
+                    went[hit_m][pk_.second] = (signed char) hit_q;
+                } else {
+                    keep.push_back(pk_);
+                }
+            }
+            picks.swap(keep);
+        }
+        for (int m = 0; m < 2; ++m) {
+            if (tp2s.slots[m] <= 0) continue;
+            pcie::Pull* P = tp2s.pull[m] + seq % kRing;
+            for (int i = 0; i < pcie::kSlots; ++i) {
+                const bool on = i < n[m];
+                P->src[i] = on ? (unsigned long long) (tp2s.host_dev[m][parity] + (size_t) i * tp2s.stride) : 0ull;
+                for (int r = 0; r < 3; ++r) P->mat[i][r] = 0ull;
+                P->dst[i] = 0ull;
+                P->bad[i] = 0u;
+            }
+            std::memcpy(P->ent, went[m], pcie::kPullEnt);
+            std::atomic_thread_fence(std::memory_order_release);
+            *(volatile unsigned*) &P->seq = seq;
+            tp2s.last_has[parity][m] = (n[m] > 0);
+        }
+        tp2s.last_seq[parity] = seq;
+        if (n[0] > 0 || n[1] > 0) {
+            tp2s.job.l = &l;
+            tp2s.job.seq = seq;
+            tp2s.job.parity = parity;
+            for (int m = 0; m < 2; ++m) {
+                tp2s.job.n[m] = n[m];
+                for (int i = 0; i < n[m]; ++i) tp2s.job.ex[m][i] = chosen[m][i];
+            }
+            tp2s.job.active = true;
+            tp2s.pool->start(2, tp2s.fn);
+        }
     }
 
     // a streamed expert's read (ln_pool's job j of ln_job): its file region (or its RAM-tier copy) read into its pinned
@@ -34206,13 +34395,15 @@ struct Model::Impl {
                 return 0;
         }
         if (wp.nrow && multi_unsplit) return 0;   // (DS4_MULTI_UNSPLIT: a multi step as before the pipeline)
-        // (Wave 16, TLLX_LIVE_pipe_unsplit_v2=2): unsplit 2-user multi steps cleanly without
-        // catching trimmed 3+ user rounds (which pipe_min_t=11 regressed).
-        if (wp.nrow && pipe_unsplit_window(T, wp.rseq, w15::get(w15::pipe_unsplit_v2))) return 0;
+        // (Wave 16, TLLX_LIVE_pipe_unsplit_v2=2..4; Wave 20, TLLX_LIVE_pipe_pingpong=1 overrides unsplit for runs>=4)
+        const bool pp = w15::get(w15::pipe_pingpong) != 0;
+        if (wp.nrow && pipe_unsplit_window(T, wp.rseq, w15::get(w15::pipe_unsplit_v2), pp)) return 0;
         const int c = ds4_lane_pipe::cut(T, wp.nrow ? wp.rseq : nullptr);
-        if (c || !wp.nrow || !multi_pipe) return c;
-        // (DS4_MULTI_PIPE: three or more conversations, cut at the most even boundary between two of them)
-        return ds4_lane_pipe::runs(T, wp.rseq) > 2 ? ds4_lane_pipe::cut_multi(T, wp.rseq) : 0;
+        if (c || !wp.nrow) return c;
+        const int nruns = ds4_lane_pipe::runs(T, wp.rseq);
+        if (!multi_pipe && !(pp && nruns >= 4)) return 0;
+        // (DS4_MULTI_PIPE / TLLX_LIVE_pipe_pingpong: 3..8 conversations, cut at the most even conversation boundary)
+        return nruns > 2 ? ds4_lane_pipe::cut_multi(T, wp.rseq) : 0;
 #endif
     }
 
@@ -34238,16 +34429,23 @@ struct Model::Impl {
                             (gpu_trace.step + 1) % gpu_trace.every == 0 && w15::get(w15::trace_path);
         const int runs = wp.nrow > 0 ? ds4_lane_pipe::runs(T, wp.rseq) : 1;
         wp.one_stream = one_stream_for(runs);
+        wp.tp2_stream = tp2s.ready && w15::get(w15::pipe_pcie_hybrid) != 0 && wp.nrow > 0 && T >= 4 && !wp.vl &&
+                        (!wp.lane_cut || (wp.lane_cut >= 2 && T - wp.lane_cut >= 2)) &&
+                        !part_srv && !part_link() && devs.size() == 2 && groups.size() == 1 &&
+                        !lane_picks && !rh_mir() && helper_n == 0;
         trace_place.pending = trace_place.decode;
-        const int tracing = (trace_path_sample ? 32 : 0) | (trace_place.pending ? 64 : 0);
-        wp.paired_attn = nullptr;
-        // Triple splits are always eager. The two-run side can share launches but
-        // never change the v2 reduction tree. Adaptive v2 stays on attn_core.
-        if (multi_pipe_attn && multi_attn && wp.lane_cut && wp.nrow && multi_pipe &&
-            devs[0].mext && devs[1].mext &&
-            (!sparse_v2 || (devs[0].attn_scr.v2 && devs[1].attn_scr.v2)) &&
-            ma_triple(wp.rseq, wp.rpos, T, wp.lane_cut, g.win, paired_plan))
-            wp.paired_attn = &paired_plan;
+        const int tracing = (trace_path_sample ? 32 : 0) | (trace_place.pending ? 64 : 0) | (wp.tp2_stream ? 128 : 0);
+        wp.paired_attn[0] = wp.paired_attn[1] = nullptr;
+        // Split multi-run halves (3U triple or 4..8U dual-micro-batch ping-pong): plan each multi-run half cleanly.
+        const bool want_paired = multi_attn && wp.lane_cut && wp.nrow &&
+                                 ((multi_pipe_attn && multi_pipe) || (w15::get(w15::pipe_pingpong) && runs >= 4)) &&
+                                 devs[0].mext && devs[1].mext &&
+                                 (!sparse_v2 || (devs[0].attn_scr.v2 && devs[1].attn_scr.v2));
+        if (want_paired) {
+            for (int side = 0; side < 2; ++side)
+                if (ma_half(wp.rseq, wp.rpos, T, wp.lane_cut, g.win, side, paired_plan[side]))
+                    wp.paired_attn[side] = &paired_plan[side];
+        }
         if (cut && !lane_pipe_said) {
             std::fprintf(stderr, "ds4: DS4_LANE_PIPE=%s active, first window %d + %d rows\n",
                          wp.lane_cut ? "1" : "stats", cut, T - cut);
@@ -35708,7 +35906,7 @@ struct Model::Impl {
         lane_pf_win = false;
         lane_pf_bad[0] = lane_pf_bad[1] = 0;
         lane_pf_launched[0] = lane_pf_launched[1] = 0;
-        if (wplan.lane_cut && lane_graphs && !eg_tp2 && !lane_eager && !(solo_eager && !wplan.nrow)) {
+        if (wplan.lane_cut && lane_graphs && !eg_tp2 && !wplan.tp2_stream && !lane_eager && !(solo_eager && !wplan.nrow)) {
             lane_active = prepare_lane_graphs(p0, T, hit);
             if (lane_skip) ++st.lane_graph_skips;
             else if (!lane_active) ++st.lane_graph_fallbacks;
@@ -35750,10 +35948,11 @@ struct Model::Impl {
 #if !defined(MAYA_USE_HIP)
                     // The peer can already be waiting at a collective.
                     // Do not wait for that worker or run CUDA teardown.
-                    if (lane_active || wplan.multi_finish || wplan.paired_attn) {
+                    if (lane_active || wplan.multi_finish || wplan.paired_attn[0] || wplan.paired_attn[1]) {
                         std::fprintf(stderr, "ds4: %s member %zu failed after dispatch: %s\n",
-                                     lane_active ? "split graph" : wplan.paired_attn ? "multi attention" : "multi finish", di,
-                                     errs[di].c_str());
+                                     lane_active ? "split graph"
+                                                 : (wplan.paired_attn[0] || wplan.paired_attn[1]) ? "multi attention" : "multi finish",
+                                     di, errs[di].c_str());
                         std::fflush(stderr);
                         std::_Exit(kExitUnknown);
                     }
@@ -37529,14 +37728,15 @@ struct Model::Impl {
         // Eager triples: the two-run half has independent KV and Q buffers.
         // Only the KV ring and its backups move to st2, after any HC work.
         // The indexer and both ranks' collectives stay ordered on st.
-        const bool paired = hruns && wp.paired_attn && wp.paired_attn->first_row == half->row;
+        const MaPlan* pplan = (hruns && half) ? wp.paired_attn[half->row != 0 ? 1 : 0] : nullptr;
+        const bool paired = pplan != nullptr && pplan->first_row == half->row;
         const bool paired_side = multi_kv_side && paired && wp.multi_finish && NHL > 0 && d.st2 &&
                                  graphs::t_mode == graphs::Mode::kEager && !l.mtp;
         bool rings = false;   // (TLLX_LIVE_direct_ring: what attn_multi_kv decided there)
         if (paired_side) {
             CK(cudaEventRecord(d.ol_go, s));
             CK(cudaStreamWaitEvent(d.st2, d.ol_go, 0));
-            if (!attn_multi_kv(L0, mi, *wp.paired_attn, d.st2, err, half, rings)) return false;
+            if (!attn_multi_kv(L0, mi, *pplan, d.st2, err, half, rings)) return false;
             CK(cudaEventRecord(d.ol_done, d.st2));
         }
         Finish fq;
@@ -37609,7 +37809,7 @@ struct Model::Impl {
         if (paired) {
             // LaneRows already offsets topk/cand. Positions, backup rows and snapshots
             // still refer to the full window. This split has only one TP group.
-            if (!attn_multi(L0, mi, *wp.paired_attn, wp, err, half, paired_side, rings)) return false;
+            if (!attn_multi(L0, mi, *pplan, wp, err, half, paired_side, rings)) return false;
         } else if (hruns) {   // (DS4_MULTI_PIPE: the half's conversations a run each, as the multi step's loop below)
             const int* rs = wp.rseq + half->row;
             for (int t = 0, k = half->snapshot; t < T; ++k) {
@@ -38088,12 +38288,47 @@ struct Model::Impl {
                     return false;
                 // Trace the same GGUF kernels in order, preserving win_combine's cached flags.
                 const bool separate = solo_trace && lay.fmt == gg::kFmtMXFP4;
-                if (separate) wa.do_combine = false;
+                const bool tp2_run = wp.tp2_stream && sq != 0 && !l.mtp && nm == 2 && L0.n_cls == 1 &&
+                                     mi < 2 && tp2s.slots[mi] > 0 && lay.fmt == gg::kFmtMXFP4;
+                if (separate || tp2_run) wa.do_combine = false;
                 const int sk = moe_skinny >= 2 ? moe_skinny : (pending && moe_skinny == 1 ? 1 : 0);
                 if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, sk)
                                                : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
+                }
+                if (tp2_run) {
+                    // Wave 20: pull this rank's streamed whole cold experts over its local PCIe link, evaluate
+                    // them into the disjoint cold slots of d.ed, and merge into d.plan_ptr before win_combine.
+                    CK(cudaMemsetAsync(tp2s.plan[mi], 0, (size_t) T * kPicks * sizeof(unsigned long long), s));
+                    pcie::stream_fetch_win(tp2s.pull[mi] + slot, sq, tp2s.dflag[mi], tp2s.vram[mi], tp2s.stride,
+                                           lane_mats(L0), true, tp2s.plan[mi], T, tp2s.blocks[mi], s);
+                    gf::MoeWin mw2{};
+                    mw2.plan_ptr = tp2s.plan[mi];
+                    mw2.T = T;
+                    mw2.k = l.k_exp;
+                    mw2.grp_ptr = d.grp_ptr;
+                    mw2.grp_start = d.grp_start;
+                    mw2.grp_ent = d.grp_ent;
+                    mw2.n_groups = d.n_groups;
+                    gf::moe_win_group(mw2, s, true);
+                    x3::WinArgs wa2 = wa;
+                    wa2.plan_ptr = tp2s.plan[mi];
+                    wa2.lay = L0.lay;
+                    wa2.mix = nullptr;
+                    wa2.n_ff = g.ff;
+                    wa2.do_combine = false;
+                    wa2.wait_ptr = nullptr;
+                    wa2.wait_late = nullptr;
+                    wa2.cpu_part = nullptr;
+                    wa2.cpu_flag = nullptr;
+                    wa2.sh_out = nullptr;
+                    if (!gg::win_experts(wa2, s, 0)) {
+                        err = "tp2_stream win_experts failed";
+                        return false;
+                    }
+                    pcie::merge_plan(d.plan_ptr, tp2s.plan[mi], T * kPicks, s);
+                    if (!pending && !separate) gg::win_combine(wa, s);
                 }
                 if (separate) {
                     if (!trace_post(ds4_trace::Posted)) return false;
@@ -38916,13 +39151,13 @@ struct Model::Impl {
             ds4_trace::Trace& trace;
             ~MultiTraceScope() { trace.active = false; }
         } multi_trace_scope{gpu_trace};
-        if (par && wp.lane_cut && (n == 2 || n == 3) && gpu_trace.every &&
+        if (par && wp.lane_cut && (n >= 2 && n <= 8) && gpu_trace.every &&
             ++gpu_trace.step % gpu_trace.every == 0) {
             gpu_trace.start(devs, g.nl, trace_path_sample);
             gpu_trace.users = n;
             // A half can visit attn_core twice. Its fine-grained marks
             // would cover only the first visit. Keep the full spans.
-            if (n == 3)
+            if (n >= 3)
                 for (auto& rank : gpu_trace.rank) rank.sub_valid = false;
         }
         {
@@ -38972,7 +39207,7 @@ struct Model::Impl {
             if (wp.multi_finish) ++st.multi_finish_steps;
             if (wp.front_side) ++st.front_side_steps;
             if (wp.eg_joint) ++st.eg_joint_steps;
-            if (wp.paired_attn) ++st.multi_pipe_attn_steps;
+            if (wp.paired_attn[0] || wp.paired_attn[1]) ++st.multi_pipe_attn_steps;
             if (wp.lane_cut && n > 2) ++st.multi_pipe_steps;
             if (wp.lane_cut) lane_finish(T, wp.rpos[0], wp, now_ms() - tl);
             const double ht_tick_start = host_timing ? now_ms() : 0;

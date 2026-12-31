@@ -93,6 +93,26 @@ inline bool ma_triple(const int* seq, const int64_t* pos, int rows, int cut, int
     return true;
 }
 
+// Generalized multi-run half planner (Wave 20): plans side 0 ([0, cut)) or side 1 ([cut, rows))
+// whenever that half holds >= 2 independent runs and no conversation crosses `cut`.
+inline bool ma_half(const int* seq, const int64_t* pos, int rows, int cut, int win, int side, MaPlan& p) {
+    if (rows < 3 || rows > kMaRows || cut <= 0 || cut >= rows || seq[cut] == seq[cut - 1]) return false;
+    const int first = side ? cut : 0, n = side ? rows - cut : cut;
+    if (!ma_plan(seq + first, pos + first, n, win, false, p) || p.nrun < 2) return false;
+    const int o_lo = side ? 0 : cut, o_hi = side ? cut : rows;
+    for (int t = o_lo; t < o_hi; ++t)
+        for (int k = 0; k < p.nrun; ++k)
+            if (seq[t] == p.run[k].seq) return false;
+    p.first_row = first;
+    int prior_runs = 0;
+    if (side) {
+        prior_runs = 1;
+        for (int i = 1; i < cut; ++i) prior_runs += seq[i] != seq[i - 1];
+    }
+    p.first_run = prior_runs;
+    return true;
+}
+
 // the shared buffer's rows a step of up to kMaRows rows can take (each row a run of its own)
 constexpr int ma_rows_max(int win) { return kMaRows * (win + 1); }
 constexpr int ma_rows_cap(int win, int cap, int seqs = 0) {

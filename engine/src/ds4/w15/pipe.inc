@@ -1,8 +1,9 @@
-static bool pipe_unsplit_window(int rows, const int* seq, int mode) {
+static bool pipe_unsplit_window(int rows, const int* seq, int mode, bool pingpong = false) {
     if (!seq || mode < 2 || rows < 2) return false;
     const int max_rows = mode >= 4 ? 48 : 16;
     if (rows > max_rows) return false;
     const int runs = ds4_lane_pipe::runs(rows, seq);
+    if (pingpong && runs >= 4) return false;
     return runs == 2 || (mode >= 3 && runs == 3) || (mode >= 4 && runs >= 4 && runs <= 8);
 }
 
@@ -59,6 +60,12 @@ bool w15_check_pipe(w15::Id id, int value, std::string& why) {
                     return false;
                 }
             }
+        }
+    }
+    if (id == w15::pipe_pcie_hybrid && value != 0) {
+        if (!tp2s.ready) {
+            why = "requires DS4_TP2_STREAM_EXPERTS=<k0>,<k1> at boot on TP2 GGUF";
+            return false;
         }
     }
     if (id == w15::pipe_idma_hw && value != 0) {

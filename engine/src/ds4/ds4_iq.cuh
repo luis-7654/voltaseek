@@ -91,9 +91,9 @@ struct Args {
 // and member-wise copy/assignment (e.g. `ia = iq::Args{}`) does not overwrite padding bytes.
 static_assert(sizeof(Args) == 176, "Args must have no implicit padding bytes");
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
-bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s);
+bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s, int max_t = 16);
 /// grid (n_embd / 8, groups): part of every entry.
-bool down(const Args& a, int groups, int ne_max, cudaStream_t s);
+bool down(const Args& a, int groups, int ne_max, cudaStream_t s, int max_t = 16);
 
 /// The prompt path's expert sets (ds4_gguf.cu's SetK): expert i's blob at wbase + i stride owns the sorted rows
 /// [bounds[i], bounds[i + 1]) (local row = sorted row - row0); gate / up: h16[local] = F16 swiglu over x[idx[local]]

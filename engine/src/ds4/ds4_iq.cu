@@ -1055,8 +1055,8 @@ __device__ __forceinline__ bool group(const Args& a, int grp, const uint8_t*& bl
     m0 = a.grp_start[grp];
     m1 = a.grp_start[grp + 1];
     // The host's ne_max can be capped at two. Only the device knows
-    // this expert's actual count. Larger-than-tile groups stay on DP4A.
-    return a.xq_planar >= 0 || m1 - m0 < -a.xq_planar || m1 - m0 > 16;
+    // this expert's actual count. decode_tc_kernel tiles ne > 16 via blockIdx.z.
+    return a.xq_planar >= 0 || m1 - m0 < -a.xq_planar;
 }
 
 // ---------------------------------------------------------------- token / window experts
@@ -1478,7 +1478,9 @@ __global__ void __launch_bounds__(128, 3) decode_tc_kernel(const Args a, int thr
     const int g = blockIdx.y;
     if (g >= *a.n_groups) return;
     const int start = a.grp_start[g], ne = a.grp_start[g + 1] - start;
-    if (ne < threshold || ne > 16) return;
+    const int e0 = (int) blockIdx.z * 16;
+    if (ne < threshold || e0 >= ne) return;
+    const int n_tile = min(16, ne - e0);
     const auto* blob = reinterpret_cast<const uint8_t*>(a.grp_ptr[g]);
     const int K = GU ? a.n_embd : a.n_ff, N = GU ? a.n_ff : a.n_embd;
     const int tid = threadIdx.x, warp = tid >> 5, p = tid & 3, col = blockIdx.x * 64;
@@ -1489,7 +1491,7 @@ __global__ void __launch_bounds__(128, 3) decode_tc_kernel(const Args a, int thr
     __shared__ int entry[16];
     auto* tiles = reinterpret_cast<Tile*>(storage);
     load_sel<T>(tab);
-    if (tid < 16) entry[tid] = tid < ne ? a.grp_ent[start + tid] : -1;
+    if (tid < 16) entry[tid] = tid < n_tile ? a.grp_ent[start + e0 + tid] : -1;
     __syncthreads();
     const size_t rb = row_bytes_t<T>(K);
     const auto stage = [&](int kb, Tile& tile) {
@@ -1549,20 +1551,21 @@ __global__ void __launch_bounds__(128, 3) decode_tc_kernel(const Args a, int thr
     float* out = reinterpret_cast<float*>(storage) + 256 * warp;
     wm::store_matrix_sync(out, acc[0], 16, wm::mem_row_major);
     __syncwarp();
-    for (int i = tid & 31; i < ne * 16; i += 32)
+    for (int i = tid & 31; i < n_tile * 16; i += 32)
         (GU ? a.h : a.part)[(size_t) entry[i / 16] * N + col + warp * 16 + i % 16] = out[i];
 #endif
 }
 
 template <bool GU>
-bool split_decode(Args& a, int groups, cudaStream_t s, int mode) {
+bool split_decode(Args& a, int groups, cudaStream_t s, int mode, int max_t = 16) {
     if (!mode || !a.grp_ptr || !a.grp_start || !a.grp_ent || !a.n_groups || groups < 1 ||
         (GU && (a.act != kActSwiglu || (a.tu && a.tu != a.tg)))) return false;
     const int K = GU ? a.n_embd : a.n_ff, N = GU ? a.n_ff : a.n_embd;
     const int t = GU ? a.tg : a.td;
     if (N <= 0 || N % 64 || K <= 0 || K % 256 || (iqr::packed(t) && !iqr::takes(GU, N, K))) return false;
-    const int threshold = mode == 2 ? 3 : 4;
-    const dim3 grid(N / 64, groups);
+    const int threshold = mode == 2 ? 3 : mode >= 3 ? 5 : 4;
+    const int ztiles = std::max(1, (max_t + 15) / 16);
+    const dim3 grid(N / 64, groups, ztiles);
 #define DECODE_TC_(T) case T:                                            \
     iq_max_shared<decode_tc_kernel<T, GU>>(s);                            \
     pdl_launch(decode_tc_kernel<T, GU>, grid, 128, 0, s, a, threshold);   \
@@ -3434,13 +3437,13 @@ const char* name(int t) {
     }
 }
 
-bool gate_up(const Args& input, int groups, int ne_max, cudaStream_t s) {
+bool gate_up(const Args& input, int groups, int ne_max, cudaStream_t s, int max_t) {
     Args a = input;
     if (!k_whole(a.n_embd, 0, a.tg, a.tu, 0) || a.n_ff % (kWarps * kGuRW) != 0) return false;
 #if DS4_IQ_PLANES
 #if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
     const int tc = w15::get(w15::gpuexp_decode_tc);
-    if (tc && tc_ok()) split_decode<true>(a, groups, s, tc);
+    if (tc && tc_ok()) split_decode<true>(a, groups, s, tc, std::max(ne_max, max_t));
     const int ne4 = w15::get(w15::gpuexp_ne4);
     const bool lut4 = w15::get(w15::gpuexp_iq1_lut4) != 0;
     if (ne4 >= 2 && a.grp_ptr && a.act == kActSwiglu && (a.tu == 0 || a.tu == a.tg) && a.n_embd == 5120 &&
@@ -3490,13 +3493,13 @@ bool gate_up(const Args& input, int groups, int ne_max, cudaStream_t s) {
     return true;
 }
 
-bool down(const Args& input, int groups, int ne_max, cudaStream_t s) {
+bool down(const Args& input, int groups, int ne_max, cudaStream_t s, int max_t) {
     Args a = input;
     if (a.n_ff % block_values(a.td) != 0 || a.n_embd % (kWarps * kDnRW) != 0) return false;
 #if DS4_IQ_PLANES
 #if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
     const int tc = w15::get(w15::gpuexp_decode_tc);
-    if (tc && tc_ok()) split_decode<false>(a, groups, s, tc);
+    if (tc && tc_ok()) split_decode<false>(a, groups, s, tc, std::max(ne_max, max_t));
     const int ne4 = w15::get(w15::gpuexp_ne4);
     if (ne4 >= 2 && a.grp_ptr && a.n_embd == 5120 && (a.n_ff == 768 || a.n_ff == 1024 || a.n_ff == 1280) &&
         iqr::takes(false, a.n_embd, a.n_ff) && gpuexp_down(a, groups, ne_max, s, ne4)) return true;
@@ -4107,7 +4110,7 @@ bool gpuexp_check(int dev, cudaStream_t s, int id, std::string& err) {
     if (id == w15::gpuexp_iq1_lut4) return decode_twins<kIQ1_SR>(s, 0, true, err);
     if (id == w15::gpuexp_decode_tc) {
         if (!tc_ok()) return err = "requires enabled SM70+ WMMA", false;
-        for (int mode : {1, 2})
+        for (int mode : {1, 2, 3})
             for (bool packed : {false, true})
                 if (!decode_twins<kIQ1_SR>(s, mode, packed, err) || !decode_twins<kIQ2_XXSR>(s, mode, packed, err) ||
                     !decode_twins<kIQ2_XSR>(s, mode, packed, err) || !decode_twins<kIQ2_SR>(s, mode, packed, err))

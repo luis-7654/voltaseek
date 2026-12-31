@@ -2848,7 +2848,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
             sc->gpuexp_zeroed = true;
         }
         if (const int done = iq::gpuexp_round(ia, groups, counters, s, ticket)) {
-            if (done == 1 && !iq::down(ia, groups, entries, s)) return false;
+            if (done == 1 && !iq::down(ia, groups, entries, s, a.T)) return false;
             if (a.do_combine) win_combine(a, s);
             check("win_experts Q8_K");
             return true;
@@ -2856,7 +2856,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
     }
 #endif
     if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
-    else iq::gate_up(ia, groups, entries, s);
+    else iq::gate_up(ia, groups, entries, s, a.T);
     // (rows of picks not on the device: unused)
     if (compact) {
         pdl_launch(q8k_quant_kernel<true>, dim3((unsigned) (a.n_ff / 256), (unsigned) (a.T * 6)), 256, 0, s,
@@ -2869,7 +2869,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
         else iq_act_quant(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s, h_sums ? sc->hs : nullptr);
     }
     if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
-    else iq::down(ia, groups, entries, s);
+    else iq::down(ia, groups, entries, s, a.T);
     if (a.do_combine) win_combine(a, s);
     check("win_experts");
     return true;
