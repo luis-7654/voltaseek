@@ -2,6 +2,22 @@
 
 ## 2027
 
+**Jan 1, 10:07 UTC.** Wave 21 went live on eight slots with the previous
+serving settings. [Final check](data/2027-01-01-eight-slots/confirmation.csv)
+at full occupancy averaged 17.92 tok/s per user for code and 11.92 for reasoning.
+
+**Jan 1, 03:04–09:57 UTC, separate windows.** Freezing placement left
+timing-dependent routing active. Both versions repeated five of eight solo
+outputs. Fixing routing as well produced an exact solo control. A periodic
+CPU policy update interrupted a separate start, triggering rollback.
+The retry verified the effective CPU mask and reused the saved reference.
+
+**Jan 1, 02:46–03:02 UTC.** [Release 95](https://github.com/luis-7654/voltaseek/pull/95)
+integrated Waves 15–21 and the December reports into main. In the first
+[eight-slot check](data/2027-01-01-eight-slots/), Wave 21 solved eight of
+eight tasks and Wave 20 solved seven. The greedy fingerprints differed on
+all eight inputs. The rollback restored Wave 20 and reopened admission.
+
 **Jan 1, 2027.** [The 38-worker CPU replay](data/2027-01-01-broadwell/dual/)
 on both Xeon sockets used 19.2–21.8% less time per synthetic step than the
 Wave 20 kernels at base settings. All 48 timed segments matched by input.

@@ -101,12 +101,38 @@ The production binary is built with `-DMAYA_PORTABLE=ON`: without it ggml-cpu is
 CPU (AVX-512), and the binary dies silently at load on the Broadwell box (found on 19 Dec 2026). The workflow fails
 when it finds AVX-512 instructions outside Maya's run-time-dispatched kernels.
 
+## Matching CPU builds across restarts
+
+Keep a single verified expert profile for both starts and compare the engine's
+placement fingerprint. Apply `TLLX_LIVE_trace_parity=2` before prewarm.
+Fixed placement alone still allows timing-dependent expert selection.
+For the [January 1 diagnostic](data/2027-01-01-eight-slots/), the following
+additional keys were temporarily set to zero in both arms.
+
+```text
+DS4_SETTLE_MS MAYA_DS4_FLY_WINDOW TLLX_LIVE_skip_auto TLLX_LIVE_skip_join
+TLLX_LIVE_skip_size MAYA_DS4_RAM_SKIP_W DS4_ROUTE_PRIOR DS4_PROMPT_ROUTE_PRIOR
+DS4_SESSION_SWAP DS4_SESSION_SWAP_PREFILL TLLX_LIVE_room_cache
+```
+
+Warm the inputs. Compare repeated solo runs within each build and across builds
+before interpreting concurrent results. Require zero swaps and room hits in
+the probe counters. Restore the full saved live file and confirm the diagnostic
+mode is off before measuring serving speed.
+
+On a host with periodic CPU pinning, a service run that starts during container
+replacement can apply the wrong CPU mask. Create the replacement stopped.
+Wait for the host service to finish with enough time before its next run.
+Set the intended CPU mask and shares before starting. Check the effective
+cgroup mask after startup, then check every CPU worker's individual affinity
+after warm-up. A corrected container mask alone can leave workers colliding.
+
 ## Rolling out a new `main`
 
 1. PR to `main`, CI green (`build` and `prod-sm70`).
-2. On dl380: `gh run download` the `prod-sm70` artifact of that `main` commit, check its sha256, make an image from the
-   running one with only the binary replaced (`FROM <running image>` + `COPY maya-ds4`), tag it
-   `tllx-ds4-bridge:main-<sha12>`.
+2. Verify that the tested commit is an ancestor of `main` with identical engine and workflow trees.
+   Check the `prod-sm70` archive digest and binary SHA256. Use the verified base image with only
+   the binary and matching server file replaced. Check both file hashes inside the staged image.
 3. Window: `deploy` that image with the production environment, parity against the running binary (must be
    bit-identical when only default-off switches were added), warm-up bench, then unfence.
 4. Update `docs/PRODUCTION.md` (image, binary sha256, environment, live-tune file) in the same PR or right after.

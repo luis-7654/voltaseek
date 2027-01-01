@@ -4,8 +4,9 @@
 
 | Component | Deployed setting |
 |---|---|
-| Source | Wave 20 [`cfaf707`](https://github.com/luis-7654/voltaseek/commit/cfaf70745087a3754884c898daa8f2b98a59c266) · [sm_70 build](https://github.com/luis-7654/voltaseek/actions/runs/53037148226) |
-| Engine SHA256 | `7dbd55a6b9a3b4e6ea1aa2ea9a02d335440a6e04c5ee194e98cb3de35de97a54` |
+| Source | Wave 21 [`0d3bf14`](https://github.com/luis-7654/voltaseek/commit/0d3bf141d3743845b713312fe968c42600fc8c29) · [sm_70 build](https://github.com/luis-7654/voltaseek/actions/runs/53075116495) |
+| Image | `tllx-ds4-bridge:wave21-0d3bf141d374`, `sha256:63dd79523afad9a64976364f2f9393e1e67798827035603f1e8b624ad30a0e45` |
+| Engine SHA256 | `4158997032cbed12b6455cbcd412c3f673843b7f0bdcb80e1e161e4865193682` |
 | Server SHA256 | `42274eed90cf602c83044d63c85a0061689bf35ff6d0b8cdbce7e1002ff9ef12` |
 | [Hardware](HARDWARE.md) | DL380 Gen9, two Broadwell E5-2680 v4, two Tesla V100 16 GB at 150 W and 1,053 MHz HBM |
 | Slots | Eight in the engine, bridge, readiness check, backend and console |
@@ -13,6 +14,11 @@
 | Context | 262,144 tokens per slot, 48-row window, shared paged KV pool of 1,536 MiB per GPU |
 | Expert recoding | 8 GiB, `only_q3x`, profile planning, Engram cache disabled |
 | GPU | `DS4_DRAFT_SEED_GPU1=0`, VRAM pool and arena enabled, scratch mode 2 |
+
+Admission reopened at 10:07 UTC after all five warm-ups, the CPU affinity
+check and [eight-slot confirmation](data/2027-01-01-eight-slots/). The
+release uses the same engine tree as merge commit `8e7c64f`. The previous
+live tuning file was restored byte for byte. No diagnostic mode remains on.
 
 The shared KV pool limits aggregate context. Eight slots do not guarantee eight
 simultaneous full-length prompts. The [W145 trial](data/2026-12-31-w145/)
@@ -28,6 +34,7 @@ before admitting requests. See [measurement windows](WINDOW.md).
 
 ## Earlier configurations
 
+- [December 31 · Wave 20](https://github.com/luis-7654/voltaseek/commit/cfaf70745087a3754884c898daa8f2b98a59c266) remains the rollback image, with the same eight-slot configuration.
 - [December 31 · W143 and W144](data/2026-12-31-w143-w144/) used Wave 19.1 at 150 W with three slots.
 - [December 30 · power tests](data/2026-12-30-power150/) returned both cards to 250 W after each trial.
 - [December 29 · W138](data/2026-12-29-w138/) restored Wave 14 after the repeatability check.
