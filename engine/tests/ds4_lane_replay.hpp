@@ -5,7 +5,9 @@
 //       [--threads T] [--warmup-s W] [--abba "<armA>;<armB>" --rounds R] [--check] [--json out.jsonl]
 //       [--recode iq1x|iq1_lut|only_q3x|q3x_iq1x|none --recode-mb B | --recode-pct P --recode-policy prof|gain [--recode-gain gain.csv]
 //       [--recode-horizon STEPS] [--recode-seed S] [--nt-gate]] [--w15 name=value,...]
-//       [--job-rows GU,DN] [--act-local] [--spin-us U]
+//       [--job-rows GU,DN] [--act-local] [--spin-us U] [--smt] [--first-touch]
+// --smt appends allowed siblings after one logical CPU per core. Never reuse a CPU in this mode.
+// --first-touch places both parts' weights on their own nodes before timing, without requiring mbind.
 //
 // What is replayed: per step, per profile layer, the layer's lane calls (its lane calls / the profile's steps, a fraction
 // by a seeded draw); per call its experts (the profile's experts-a-call histogram), per expert its tokens (tokens-an-
@@ -456,8 +458,9 @@ inline std::vector<int> allowed_cpus() {
     return v;
 }
 // the physical cores' first logical CPU (Linux's thread_siblings_list) among `cpus`, in order; node < 0: any node
-inline std::vector<int> physical_cpus(int node) {
+inline std::vector<int> physical_cpus(int node, bool smt = false, bool strict = false) {
     std::vector<int> allowed = allowed_cpus(), out;
+    if (strict && allowed.empty()) return {};
     if (allowed.empty())
         for (unsigned c = 0; c < std::max(1u, std::thread::hardware_concurrency()); ++c) allowed.push_back((int) c);
     std::vector<int> on_node;
@@ -465,8 +468,10 @@ inline std::vector<int> physical_cpus(int node) {
         std::ifstream f("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist");
         std::string t;
         if (f && std::getline(f, t)) on_node = parse_cpulist(t);
+        if (strict && on_node.empty()) return {};
     }
     std::set<int> seen;
+    std::vector<int> siblings;
     for (int c : allowed) {
         if (node >= 0 && !on_node.empty() && std::find(on_node.begin(), on_node.end(), c) == on_node.end()) continue;
         std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list");
@@ -475,7 +480,9 @@ inline std::vector<int> physical_cpus(int node) {
         if (f && std::getline(f, t)) first = parse_cpulist(t).front();
         // A container may be allowed only the second SMT sibling.
         if (seen.insert(first).second) out.push_back(c);
+        else if (smt) siblings.push_back(c);
     }
+    out.insert(out.end(), siblings.begin(), siblings.end());
     return out;
 }
 
@@ -809,7 +816,7 @@ inline int replay_main(int argc, char** argv) {
     bool have_plan_seed = false;
     int steps = 100, layers_max = 0, P = 0, parts = 1, threads = 0, rounds = 1, spin_us = 20000;
     double warm_s = 65.0, rc_mb = 0.0, rc_pct = 0.0, rc_horizon = 0.0;
-    bool check = false, act_local = false, nt_gate_on = false;
+    bool check = false, act_local = false, nt_gate_on = false, smt = false, first_touch = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> std::string { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -836,6 +843,8 @@ inline int replay_main(int argc, char** argv) {
         else if (a == "--w15") w15_arg = val();
         else if (a == "--nt-gate") nt_gate_on = true;
         else if (a == "--act-local") act_local = true;
+        else if (a == "--smt") smt = true;
+        else if (a == "--first-touch") first_touch = true;
         else if (a == "--spin-us") spin_us = std::atoi(val().c_str());
         else {
             std::fprintf(stderr, "replay: unknown argument %s\n", a.c_str());
@@ -938,25 +947,50 @@ inline int replay_main(int argc, char** argv) {
         return 2;
     }
 
-    // the lane: a pool a node on the node's physical cores (the caller on part 0's first), threads split evenly
-    std::vector<int> cpus0 = physical_cpus(NH > 1 ? 0 : -1);
-    std::vector<int> cpus1 = NH > 1 ? physical_cpus(1) : std::vector<int>{};
-    if (threads <= 0) threads = (int) (cpus0.size() + cpus1.size());
+    // The caller participates in part 0. Both pools need the same number of CPUs.
+    if (first_touch && NH != 2) {
+        std::fprintf(stderr, "replay: --first-touch needs --parts 2\n");
+        return 2;
+    }
+    const bool strict = smt || first_touch;
+    std::vector<int> cpus0 = physical_cpus(NH > 1 ? 0 : -1, smt, strict);
+    std::vector<int> cpus1 = NH > 1 ? physical_cpus(1, smt, strict) : std::vector<int>{};
+    if (threads <= 0) threads = strict && NH == 2 ? 2 * (int) std::min(cpus0.size(), cpus1.size())
+                                                  : (int) (cpus0.size() + cpus1.size());
+    if (strict && (threads == 0 || threads % NH != 0)) {
+        std::fprintf(stderr, "replay: need a positive, even split over the selected parts\n");
+        return 2;
+    }
     if (threads > 128) {
         std::fprintf(stderr, "replay: at most 128 threads supported for busy time accounting\n");
         return 2;
     }
     const int per_node = std::max(1, threads / NH);
-    if (NH == 1 && (int) cpus0.size() < per_node) {   // (fewer physical cores than threads asked, a CI runner: any allowed CPU)
+    if (!strict && NH == 1 && (int) cpus0.size() < per_node) {   // (fewer physical cores than threads asked, a CI runner: any allowed CPU)
         std::fprintf(stderr, "replay: only %zu physical cores allowed for %d threads: using the allowed logical CPUs\n", cpus0.size(), per_node);
         cpus0 = allowed_cpus();
         if ((int) cpus0.size() < per_node)
             for (int c = (int) cpus0.size(); c < per_node; ++c) cpus0.push_back(cpus0.empty() ? 0 : cpus0[(size_t) c % cpus0.size()]);
     }
     if ((int) cpus0.size() < per_node || (NH > 1 && (int) cpus1.size() < per_node)) {
-        std::fprintf(stderr, "replay: %d threads a node asked, %zu / %zu physical cores allowed (numactl -N0,1 ...)\n", per_node,
-                     cpus0.size(), cpus1.size());
+        std::fprintf(stderr, "replay: %d threads a node requested, %zu / %zu %s allowed\n", per_node,
+                     cpus0.size(), cpus1.size(), smt ? "logical CPUs" : "physical cores");
         return 2;
+    }
+    if (strict) {
+        std::set<int> used;
+        for (int x = 0; x < NH; ++x) {
+            std::printf("replay: part %d CPUs", x);
+            for (int i = 0; i < per_node; ++i) {
+                const int cpu = (x ? cpus1 : cpus0)[i];
+                if (!used.insert(cpu).second) {
+                    std::fprintf(stderr, "replay: CPU %d selected twice\n", cpu);
+                    return 2;
+                }
+                std::printf(" %d", cpu);
+            }
+            std::printf("\n");
+        }
     }
     Lane lane;
     lane.NH = NH;
@@ -968,6 +1002,27 @@ inline int replay_main(int argc, char** argv) {
     }
     threads = per_node * NH;
 
+    // Populate the pages on the destination socket, then return the caller to part 0.
+    // This is a placement request. Verify the resulting distribution separately.
+    auto allocate = [&](size_t bytes, int part) -> uint8_t* {
+        if (!first_touch) return (uint8_t*) os::anon_alloc(bytes, NH > 1 ? part : -1, NH);
+        const int cpu = (part ? cpus1 : cpus0).front();
+        os::pin_self(cpu);
+        if (allowed_cpus() != std::vector<int>{cpu}) {
+            std::fprintf(stderr, "replay: first touch could not pin CPU %d\n", cpu);
+            return nullptr;
+        }
+        auto* p = (uint8_t*) os::anon_alloc(bytes, -1, NH);
+        if (p) std::memset(p, 0, bytes);
+        os::pin_self(cpus0.front());
+        if (allowed_cpus() != std::vector<int>{cpus0.front()}) {
+            std::fprintf(stderr, "replay: failed to return to the first CPU\n");
+            os::anon_free(p, bytes);
+            return nullptr;
+        }
+        return p;
+    };
+
     // weights
     size_t raw_bytes = 0, rc_bytes = 0;
     for (size_t pi = 0; pi < pairs.size(); ++pi) {
@@ -976,7 +1031,7 @@ inline int replay_main(int argc, char** argv) {
         const int FFh = FF / NH, Eh = E / NH;
         pr.part_bytes = (2 * (size_t) FFh * pr.gr + (size_t) Eh * pr.dr + 4095) & ~(size_t) 4095;
         for (int X = 0; X < NH; ++X) {
-            uint8_t* m = (uint8_t*) os::anon_alloc(pr.part_bytes * (size_t) P, NH > 1 ? X : -1, NH);
+            uint8_t* m = allocate(pr.part_bytes * (size_t) P, X);
             if (m == nullptr) {
                 std::fprintf(stderr, "replay: out of memory for %s's weights (%zu MB): lower --experts-per-layer\n", pr.name.c_str(),
                              pr.part_bytes * (size_t) P >> 20);
@@ -1106,7 +1161,7 @@ inline int replay_main(int argc, char** argv) {
             if (pr.rc_n == 0) continue;
             const int FFh = FF / NH, Eh = E / NH;
             for (int X = 0; X < NH; ++X) {
-                uint8_t* m = (uint8_t*) os::anon_alloc(pr.rc_used, NH > 1 ? X : -1, NH);
+                uint8_t* m = allocate(pr.rc_used, X);
                 if (m == nullptr) {
                     std::fprintf(stderr, "replay: out of memory for %s's recoded copies\n", pr.name.c_str());
                     return 2;
@@ -1155,12 +1210,12 @@ inline int replay_main(int argc, char** argv) {
             std::fprintf(stderr, "replay: --act-local needs --parts 2\n");
             return 2;
         }
-        ex.aq_n1 = (uint8_t*) os::anon_alloc(ex.aq.size(), 1, NH);
+        ex.aq_n1 = allocate(ex.aq.size(), 1);
         if (ex.aq_n1 == nullptr) {
             std::fprintf(stderr, "replay: out of memory for --act-local\n");
             return 2;
         }
-        std::memset(ex.aq_n1, 0, ex.aq.size());   // (first touched here; the jobs of node 1 write nothing to it)
+        if (!first_touch) std::memset(ex.aq_n1, 0, ex.aq.size());
     }
     if (!job_rows.empty()) {
         ex.rows_gu = std::atoi(job_rows.c_str());

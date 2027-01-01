@@ -150,6 +150,16 @@ foreach(_avx2 0 1)
   ds4_gain_replay_test(ds4_lane_replay_q3x_iq1x${_sfx} pos pos --recode q3x_iq1x --recode-pct 75
                        --nt-gate --w15 lane_q3x=2,lane_pack=1)
 endforeach()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # A single-socket CI worker can exercise strict placement and the split check.
+  add_test(NAME ds4_lane_replay_smt COMMAND ds4_lane_bench ${_ds4_replay_args} --smt --threads 1 --check)
+  add_test(NAME ds4_lane_replay_odd_split COMMAND ds4_lane_bench
+           --replay ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ds4_lane_profile_ci.txt
+           --experts-per-layer 2 --steps 1 --threads 3 --parts 2 --smt --first-touch --check)
+  set_tests_properties(ds4_lane_replay_smt PROPERTIES TIMEOUT 120)
+  set_tests_properties(ds4_lane_replay_odd_split PROPERTIES TIMEOUT 30
+                       PASS_REGULAR_EXPRESSION "need a positive, even split")
+endif()
 set_tests_properties(ds4_lane_replay_check ds4_lane_replay_check_avx2 PROPERTIES PASS_REGULAR_EXPRESSION "check: ALL OK")
 set_tests_properties(ds4_lane_replay_abba ds4_lane_replay_abba_avx2 PROPERTIES PASS_REGULAR_EXPRESSION "B/A ratio")
 # the recode plan (MAYA_DS4_Q4X_PLAN=gain, src/ds4/ds4_recode_plan.hpp): scoring, the greedy under the byte budget, the gain table's CSV,
