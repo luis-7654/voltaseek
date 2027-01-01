@@ -802,6 +802,10 @@ struct Xfer {
     size_t bytes[4] = {0, 0, 0, 0};
     int n = 0;
 };
+void xfer_put_1(const void* src, size_t sp, void* dst, size_t dp, size_t bytes, int rows,
+                unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s);
+void xfer_get_1(const void* src, size_t sp, void* dst, size_t dp, size_t bytes, int rows,
+                const unsigned* flag, unsigned seq, cudaStream_t s);
 void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s);
 // Windows (WDDM, CUDA and HIP alike) holds launches back until the host waits or queries the stream: the work queued on
 // `s` submitted now (cudaStreamQuery, which does not wait).  Elsewhere nothing.  DS4_WIN_SUBMIT=0: off (A/B tests)

@@ -356,6 +356,9 @@ ArOut ar_run(Pair& P, const Buf<float> (&x)[2], Buf<float>& res, Buf<float>& pos
                            Pair::kSlots, seq, nx, (unsigned*) nullptr, HcPost());
         });
     for (auto& t : th) t.join();
+    for (int m = 0; m < 2; ++m)
+        for (int b = 0; b < kAr2Blocks; ++b)
+            expect(P.flags[((m * Pair::kSlots + slot) * kAr2Blocks + b) * 16] == 0, "AR2 word retired");
     return o;
 }
 // what the sums are, apart from any kernel
@@ -372,6 +375,25 @@ Buf<float> ar_want(const Buf<float> (&x)[2], int n) {
     }
     return w;
 }
+void test_xfer_one() {
+    constexpr int rows = 3;
+    for (size_t bytes : {8192u, 4100u, 1027u}) {
+        const size_t sp = bytes + 32, dp = bytes + 48;
+        const size_t offset = bytes % 4;
+        std::vector<unsigned char> src(rows * sp), stage(rows * bytes), dst((rows + 1) * dp, 0xab), want = dst;
+        for (size_t i = 0; i < src.size(); ++i) src[i] = (unsigned char) (i * 13 + i / 256);
+        unsigned flag = 0, count = 0;
+        for (int r = 0; r < rows; ++r)
+            std::memcpy(want.data() + (r + 1) * dp + offset, src.data() + r * sp + offset, bytes);
+        raw_launch(xfer_put_1_kernel, dim3(2, rows), kThreads, 0, nullptr, src.data() + offset, sp,
+                   stage.data(), bytes, bytes, &flag, 1u, &count);
+        expect(flag == 1 && count == 0, "pitched put published exactly once");
+        raw_launch(xfer_get_1_kernel, dim3(2, rows), kThreads, 0, nullptr, stage.data(), bytes,
+                   dst.data() + dp + offset, dp, bytes, &flag, 1u);
+        expect(dst == want, "pitched gather with guard bytes");
+    }
+}
+
 void test_ar2() {
     const int D = 1280;   // (a quarter of the model's: T up to 6 of 5120 is n4 7680)
     Pair P(D, 64);
@@ -417,8 +439,8 @@ void test_ar2() {
         }
     }
     // the words of blocks that stood still for more than 2^19 all-reduces: a window of all 64 blocks waits all the same
-    // (that is, but for the one word in 2^20 whose number has come round)
-    for (unsigned gap : {(1u << 19) + 1u, (3u << 18), (1u << 20) - 300u, (1u << 20) - 20u, (1u << 20) + 4u, 700000u}) {
+    // Include exact ABA: the first big window and the delayed one differ by 2^20.
+    for (unsigned gap : {(1u << 20) - 2u * Pair::kSlots, (1u << 19) + 1u, (3u << 18), (1u << 20) - 300u, (1u << 20) - 20u, (1u << 20) + 4u, 700000u}) {
         Buf<float> none(16);
         const Buf<float> big[2] = {noise((size_t) 64 * D, 30.0f), noise((size_t) 64 * D, 30.0f)};
         for (int i = 0; i < Pair::kSlots; ++i) (void) ar_run(P, big, none, none, none, 64, ++seq, 0, false);   // (every word fresh)
@@ -762,7 +784,7 @@ int main(int argc, char** argv) {
         if (want("finish")) test_finish();
         if (want("comp")) test_comp();
         if (want("ring")) test_ring();
-        if (want("ar2")) test_ar2();
+        if (want("ar2")) test_ar2(), test_xfer_one();
         if (want("route")) test_route();
         if (want("v7")) test_v7();
         if (want("q8k")) test_q8k();

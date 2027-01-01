@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ds4_progress.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -247,7 +248,7 @@ struct HalfShare {
             layer.mark = std::move(mine);
             return;
         }
-        const bool paired = layer.seq + 1 == seq && (int) layer.mark.size() == n_exp;
+        const bool paired = layer.seq && ds4_progress::wire(uint64_t(layer.seq) + 1) == seq && (int) layer.mark.size() == n_exp;
         if (!paired) return;
         ++pairs;
         for (int e = 0; e < n_exp; ++e) {

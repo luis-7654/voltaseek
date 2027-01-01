@@ -32,7 +32,7 @@ struct Pull {
     unsigned long long dst[kSlots];    // (0: its staging slot) where pick i lands - a recent slot it then stays in
 };
 // the fetch kernel's device flags: the pull, each pick's matrices, then the blocks done (the last one sets Pull::done)
-constexpr int kPullCnt = 1 + kSlots * 3, kPullFlags = kPullCnt + 1;
+constexpr int kPullCnt = 1 + kSlots * 3, kPullFlags = 2 * kPullCnt;
 
 /// A layer's matrices in its blob: offsets and bytes (each a multiple of 16 when rounded up: the slots' matrices start
 /// 256-aligned, the copy may run into the padding after one)
@@ -102,13 +102,15 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
                 if (blockIdx.x == 0) {
                     while (vp->ready[i][r] != seq) pull_nap();
                     __threadfence_system();
-                    df[f] = vp->bad[i] != 0u ? ~seq : seq;   // (a failed read: ~seq - no other request's seq soon)
+                    df[kPullCnt + f] = vp->bad[i];
+                    __threadfence_system();
+                    df[f] = seq;
                     __threadfence();
                 } else {
-                    while (df[f] != seq && df[f] != ~seq) pull_nap();
+                    while (df[f] != seq) pull_nap();
                     __threadfence();
                 }
-                if (df[f] != seq) s_bad[i] = 1u;
+                if (df[kPullCnt + f]) s_bad[i] = 1u;
             }
             __syncthreads();
             if (s_bad[i] || !copy) continue;
@@ -123,7 +125,10 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
     if (tid == 0) {
         __threadfence();
         if (atomicAdd(&dflag[kPullCnt], 1u) == gridDim.x - 1) {
-            dflag[kPullCnt] = 0u;
+            // Sparse picks may go unused for an entire wire cycle. All CTAs
+            // have consumed their generations before the last arrival.
+            for (int f = 0; f <= kPullCnt; ++f) df[f] = 0u;
+            ((volatile Pull*) p)->seq = 0u;
             ((volatile Pull*) p)->t_end = pull_clock();
             __threadfence_system();
             ((volatile Pull*) p)->done = seq;
