@@ -290,6 +290,10 @@ struct CopyRegions {
     int n = 0;
 };
 bool copy_regions(const CopyRegions& r, cudaStream_t s);
+struct RunCopies {
+    CopyRegions runs[8];
+};
+bool copy_run_snapshots(const RunCopies& r, int runs, cudaStream_t s);
 
 /// The ratio-r compressor over a window: token t (position p0 + t) takes slot (p0 + t) % r of the state; each token that
 /// completes a group writes the group's pooled latent (softmax over the slots, per value, then rmsnorm(w)) to the next
@@ -463,10 +467,14 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr);
 struct AttnCkv {
     const void* ckv[kWin] = {};
 };
+struct RunOutput : Finish {
+    int positions[kWin] = {};
+};
 // Multiple conversation bases with the same fixed number of v2 splits as each separate run.
 bool sparse_attn_v2_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                          const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
-                         cudaStream_t s, const AttnScratch& scr, const RingWin* rw = nullptr);
+                         cudaStream_t s, const AttnScratch& scr, const RingWin* rw = nullptr,
+                         const RunOutput* fold = nullptr, bool* folded = nullptr);
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
                       cudaStream_t s, bool one, const AttnScratch* scr);
@@ -505,7 +513,13 @@ void kv_pack_set(bool on);
 /// Fuse the three KV launches for disjoint, consecutive trunk runs. No launch
 /// on an unsupported layout. The drafter uses a different ring origin.
 /// (direct: as kv_rows')
-bool kv_rows_runs(const RingRuns& r, int n, int d, float* x, const Finish& f, cudaStream_t s, bool direct = false);
+struct RunQuery : Finish {
+    float* q = nullptr;
+    Finish rotation;
+    int kv_blocks = 0;
+};
+bool kv_rows_runs(const RingRuns& r, int n, int d, float* x, const Finish& f, cudaStream_t s, bool direct = false,
+                  float* q = nullptr, const Finish* rotation = nullptr);
 /// (DS4_MULTI_ATTN) finish over the rows of several conversations: vector v is row v / f.vpp's, which takes the rope
 /// position pos[row] (f.pos and f.pos_step not read) and with f.dst writes to f.dst + (dst[row] f.vpp + v % f.vpp)
 /// f.dst_stride - each vector finish's own code.  No pdst, no q8 (false, nothing launched; also more than kWin rows)

@@ -4,7 +4,7 @@ long long verify_lists = 0;
 maya::kernels::HeadDrafts verify_ids{};
 
 bool shortlist_ok() {
-    if (!par || head_nm() != 2 || part_srv || part_link() || graphs_env() ||
+    if (!par || head_nm() != 2 || part_srv || part_link() || (graphs_env() && !trunk_graphs) ||
         dump_l || dump_h || dump_d || acc_dump || DS4_OPT15(CHECK) ||
         (fly_cfg().window && fly_cfg().topk > 64)) return false;
     int first, width;

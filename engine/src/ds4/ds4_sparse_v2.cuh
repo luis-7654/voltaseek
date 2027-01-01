@@ -368,10 +368,10 @@ __global__ void __launch_bounds__(kV2Threads, 2) sparse_v2_kernel(const float* _
 // the splits of head blockIdx.x of query blockIdx.y merged: out = sum_s o_s e^(m_s - M) / (sum_s l_s e^(m_s - M) +
 // e^(sink - M)), M the largest m_s (-1e30 with no rows: as sparse_attn_kernel's start).  kThreads threads, a thread
 // output values 2 c, 2 c + 1 as sparse_attn_kernel; kFin: then finish_vec on the vector (DS4_FIN_FOLD)
-template <bool kFin>
+template <bool kFin, class F = Finish>
 __global__ void __launch_bounds__(kThreads, 4) sparse_v2_combine_kernel(const float* __restrict__ part, AttnRows ar,
                                                                         const float* __restrict__ sink, int heads, int S,
-                                                                        float* __restrict__ out, Finish fin) {
+                                                                        float* __restrict__ out, F fin) {
     pdl_wait();
     pdl_trigger();
     const int h = blockIdx.x, t = blockIdx.y, g = h / kV2Heads, hh = h % kV2Heads, gN = (heads + kV2Heads - 1) / kV2Heads;
@@ -419,7 +419,9 @@ __global__ void __launch_bounds__(kThreads, 4) sparse_v2_combine_kernel(const fl
     if (kFin) {   // (DS4_FIN_FOLD) finish_kernel<false>'s vector v = t heads + h, its code
         __syncthreads();
         const long long v = (long long) t * heads + h;
-        finish_vec<false, 2>(ov, 512, fin, fin.rd > 0 ? fin.pos + (int) (v / fin.vpp) * fin.pos_step : 0,
+        int pos = fin.rd > 0 ? fin.pos + (int) (v / fin.vpp) * fin.pos_step : 0;
+        if constexpr (std::is_same_v<F, RunOutput>) pos = fin.positions[t];
+        finish_vec<false, 2>(ov, 512, fin, pos,
                              fin.dst != nullptr ? fin.dst + v * fin.dst_stride : nullptr, v);
     }
 }

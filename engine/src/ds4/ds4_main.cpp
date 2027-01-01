@@ -3592,6 +3592,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                  a.r.rid, (long long) se.rounds_since(a.sd, true), se.prefetch_wait_since(a.sd));
                 const bool physical = maya::ds4::w15::get(maya::ds4::w15::trace_denom);
                 const double rounds = std::max(1.0, (double) se.rounds_since(a.sd, physical));
+                for (int i = 0; i < 2; ++i) {
+                    const auto& c = se.trunk[i];
+                    const auto& b = a.sd.trunk[i];
+                    if (c.captures != b.captures || c.replays != b.replays || c.fallback != b.fallback)
+                        std::fprintf(stderr, "ds4: trunk_request rid=%lld multi=%d captures=%llu replays=%llu "
+                                             "verify_hits=%llu set_params=%llu fallback=%llu\n",
+                                     a.r.rid, i, c.captures - b.captures, c.replays - b.replays,
+                                     c.verify_hits - b.verify_hits, c.updates - b.updates, c.fallback - b.fallback);
+                }
                 if (se.lane_pipe_solo != a.sd.lane_pipe_solo || se.lane_pipe_pairs != a.sd.lane_pipe_pairs)
                     std::fprintf(stderr, "ds4: split rid=%lld shifted=%lld captures=%lld hits=%lld pair_hits=%lld "
                                  "skips=%lld evictions=%lld invalidations=%lld fallbacks=%lld post_swap=%lld\n",
@@ -5603,6 +5612,9 @@ int check_opt15(maya::ds4::Model& m, const std::vector<int>& ids, int n, uint64_
 }
 
 int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int bench_rows = -1) {
+    const char* trunk_env = ds4_env("DS4_TRUNK_GRAPHS");
+    const bool trunk_check = bench_rows < 0 && trunk_env && !std::strcmp(trunk_env, "1");
+    const auto trunk_before = m.stats().trunk[1];
     const auto prior_pairs = m.stats().lane_pipe_pairs;
     const auto prior_finishes = m.stats().multi_finish_steps;
     const auto prior_attn = m.stats().multi_pipe_attn_steps;
@@ -5634,6 +5646,7 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
     std::vector<std::vector<std::vector<float>>> lg_alone((size_t) N);
     std::vector<float> lg;
     double ms_alone = 0, ms_together = 0;
+    if (trunk_check) m.graphs_arm(false);
     for (int i = 0; i < N; ++i) {
         if (!prompt(i)) {
             std::fprintf(stderr, "multi check: %s\n", err.c_str());
@@ -5653,6 +5666,7 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
         }
         ms_alone += now_ms() - t0;
     }
+    if (trunk_check) m.graphs_arm(true);
     const char* triple = ds4_env("DS4_TRIPLE_HEAD");
     if (triple && !std::strcmp(triple, "1") && bench_rows < 0) {
         if (N != 3 || m.draft_limit() != 5 || !m.has_drafter()) {
@@ -5810,6 +5824,10 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
     if (require_replay) {
         std::printf("multi check: %lld ordinary paired split graph replays\n", (long long) pair_hits);
         if (!pair_hits) return 1;
+    }
+    if (trunk_check && m.stats().trunk[1].replays == trunk_before.replays) {
+        std::fprintf(stderr, "multi check: no ordinary trunk replay\n");
+        return 1;
     }
     const double steps = (double) (n - 1);
     std::printf("multi check: %d conversations x %d tokens: logits bit for bit in %lld of %lld rows (max |d| %.3g); "
@@ -6036,6 +6054,10 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
     if (require_replay && m.stats().lane_graph_fallbacks != prior_fallbacks) {
         std::fprintf(stderr, "multi check: %lld split graph fallbacks (check prompt length and configuration)\n",
                      (long long) (m.stats().lane_graph_fallbacks - prior_fallbacks));
+        return 1;
+    }
+    if (trunk_check && m.draft_block() > 0 && m.stats().trunk[1].verify_hits == trunk_before.verify_hits) {
+        std::fprintf(stderr, "multi check: no speculative trunk replay\n");
         return 1;
     }
     return tokens_same && spec_same && same_rows == rows ? 0 : 1;
@@ -7274,8 +7296,9 @@ int main(int argc, char** argv) {
         size_t at = 0;
         while (at < eager_toks.size() && at < replayed_toks.size() && eager_toks[at] == replayed_toks[at]) ++at;
         const bool same = at == eager_toks.size() && at == replayed_toks.size();
-        if (graph_wins == 0) {
-            std::fprintf(stderr, "graphs check: VACUOUS - the replayed stretch ran no graph (the switch uncovered "
+        const char* trunk = ds4_env("DS4_TRUNK_GRAPHS");
+        if (graph_wins == 0 || (trunk && !std::strcmp(trunk, "1") && !m.stats().trunk[0].replays)) {
+            std::fprintf(stderr, "graphs check: VACUOUS - missing graph coverage (the switch uncovered "
                                  "here, a disarm, or too few windows), so both stretches were eager and the "
                                  "comparison says nothing (%zu tokens)\n", replayed_toks.size());
             std::printf("GC VACUOUS %zu %zu\n", eager_toks.size(), replayed_toks.size());

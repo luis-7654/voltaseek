@@ -9,6 +9,7 @@
 // find none free - a deadlock (the prompt path's all-reduces).  Elsewhere (older GPUs, HIP, DS4_PDL=0): a plain
 // launch, and the two calls do nothing.  The arithmetic is untouched: the same kernels in the same order.
 #pragma once
+#include "ds4_graph_step.hpp"
 
 #include <cuda_runtime.h>
 
