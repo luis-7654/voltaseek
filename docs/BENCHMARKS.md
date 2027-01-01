@@ -1,5 +1,29 @@
 # Benchmarks
 
+## Wave 21 confirmation, Jan 1, 2027
+
+[Six groups on the deployed image](data/2027-01-01-eight-slots/confirmation.csv).
+With the original serving settings restored, the eight-user code groups ran
+at 16.96 and 18.87 tok/s per user. Reasoning reached 11.69 and 12.14.
+The longest gap between streamed chunks was 9.23 seconds. First-token
+latency, partial occupancy and the slowest slots matter for client experience.
+Both eight-user averages remain below the 32 tok/s goal.
+
+## Initial eight-slot release check, Jan 1, 2027
+
+[Report, individual runs and counters](data/2027-01-01-eight-slots/).
+Two groups each of code and reasoning, with eight clients at 150 W per V100.
+Rates below count only rounds when all eight slots decoded simultaneously.
+
+| Workload | Wave 20 runs, tok/s per user | Wave 21 runs, tok/s per user |
+|---|---:|---:|
+| Code | 16.09, 18.74 | 18.23, 19.13 |
+| Reasoning | 11.14, 11.92 | 10.99, 12.15 |
+
+Averages rose 7.3% for code and 0.4% for reasoning. Initial expert placement
+differed. All eight greedy outputs changed, triggering a rollback. Treat
+these results as short samples, with no causal attribution to the CPU lane.
+
 ## Broadwell CPU lane, Jan 1, 2027
 
 [Both sockets with 38 workers](data/2027-01-01-broadwell/dual/) ran the
@@ -14,7 +38,7 @@ sequences with the same benchmark, base switches and 246 MiB cache cap.
 The eight-step run took 533.0 ms per step, down from 759.0 ms on Wave 20.
 With identical mixed IQ1x/Q3x settings on both arms, time fell from 654.5
 to 474.0 ms per step (−27.6%). All 224 timed segments matched by seed.
-GPU wait time and per-user throughput remain unmeasured on this build.
+The replay excludes GPU wait time and user throughput.
 
 The [first build](data/2027-01-01-broadwell/) addressed wide rows.
 The [second](data/2027-01-01-broadwell/followup/) changed the Q3x sign

@@ -1,0 +1,22 @@
+{
+  "title": "Eight simultaneous users",
+  "kind": "Bridge test",
+  "subtitle": "2 × V100 at 150 W · output tokens/s per user during full overlap",
+  "before": "Wave 20",
+  "after": "Wave 21",
+  "unit": "",
+  "decimals": 1,
+  "lower_is_better": false,
+  "rows": [
+    [
+      "Code",
+      17.4146,
+      18.678085
+    ],
+    [
+      "Reasoning",
+      11.530075,
+      11.57158
+    ]
+  ]
+}

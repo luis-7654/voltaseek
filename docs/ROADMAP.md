@@ -8,11 +8,16 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 
 The [38-worker CPU replay](data/2027-01-01-broadwell/dual/) cut time per
 step by 19.2–21.8% at base settings. Repeat with longer warm-ups on an idle
-test machine. Recalibrate the mixed cache for the full pool. A future
-approved service test should check solo and eight-slot output parity, time
-actually waiting for CPU results, and throughput per user.
+test machine. Recalibrate the mixed cache for the full pool. The first [release check](data/2027-01-01-eight-slots/) measured solo and
+eight-slot speed. Measure how long the GPU waits for CPU results and repeat
+with longer prompts and reversed order.
 
 ## Targets
+
+At eight users the [January 1 check](data/2027-01-01-eight-slots/) reached
+17.92 tok/s each on code and 11.92 on reasoning. Target at least 32 per
+user. Investigate long gaps and measure the slowest slot over sustained
+five-second intervals. The older targets below retain their original baselines.
 
 | Metric | Dec 17 baseline | [Dec 26 snapshot](data/2026-12-26-production/) | Target | Measured with |
 |---|---|---|---|---|

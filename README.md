@@ -13,20 +13,29 @@ A [Project Maya](https://github.com/mw00/project-maya) fork tuned for Volta GPUs
 
 </div>
 
-## Eight-slot performance
+## Current speed vs. goal · January 1, 2027
 
-The [production setup](docs/PRODUCTION.md) serves eight concurrent requests on
-two V100s at 150 W each. Wave 20 is the last verified deployment. Wave 21
-updates the CPU expert kernels and trims paged KV storage on restore and slot load.
+**Wave 21 is live** with eight slots, 38 CPU workers and two V100s at 150 W each.
+The [deployment check](docs/data/2027-01-01-eight-slots/) used synthetic requests
+through the local bridge on the production machine.
 
-| Wave 20, eight simultaneous users | Code | Reasoning |
-|---|---:|---:|
-| First control, output tok/s per user | 20.2 | 11.9 |
-| Final control, output tok/s per user | 22.3 | 11.9 |
+| Output tokens/s per user | Wave 20 | Wave 21 first run | Wave 21 final check | Goal |
+|---|---:|---:|---:|---:|
+| Eight users · code | 17.41 | 18.68 | **17.92** | 32 |
+| Eight users · reasoning | 11.53 | 11.57 | **11.92** | 32 |
+| Solo · code | 66.23 | 68.87 | **81.53** | 100 |
+| Solo · reasoning | 61.80 | 63.83 | **65.57** | 100 |
 
-[W145](docs/data/2026-12-31-w145/) measured one short group per cell on an
-isolated bridge. Rates cover only rounds with all eight users decoding.
-The deployed configuration has a different cache and placement policy.
+Eight-user rates average two groups during full overlap. Solo rates cover
+one request each. The 192-token cap and different cache states limit the
+comparison. The slowest slot in the final check reached 14.13 tok/s for
+code and 8.69 for reasoning. One reasoning stream paused for 9.23 seconds.
+These runs do not establish a sustained speedup.
+
+[Correctness checks](docs/data/2027-01-01-eight-slots/#why-the-first-launch-rolled-back)
+matched all eight greedy token sequences with fixed routing. All eight solo
+probability fingerprints matched, as did five of eight in mixed groups.
+The original production tuning is back in effect.
 
 **Wave 21 CPU results.** The [38-worker replay](docs/data/2027-01-01-broadwell/dual/)
 on both Xeons took 112.71–114.88 ms per synthetic step with the base settings,
