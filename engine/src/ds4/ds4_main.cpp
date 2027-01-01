@@ -2680,6 +2680,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::fprintf(stderr, "ds4: ttft_marks seq=%d pos=%lld bytes=%zu\n",
                          m.seq_bound(), (long long) m.pos(), m.check_bytes());
     };
+    std::function<void(size_t)> flow_progress;
     const auto prompt_piece = [&](Req& r, const std::string& tag, const std::function<bool()>& stop_now, Prompt& P,
                                   size_t piece) -> bool {
         const size_t total = r.ids.size();
@@ -2698,6 +2699,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const std::function<void(int64_t)> progress = [&](int64_t d) {
             // (a beat only when it moved: the run calls this every 50 ms with what is done so far - a wedged chunk run
             //  repeats its last value for hours, #539, and must not look alive to the watchdog)
+            if (flow_progress) flow_progress(P.done + (size_t) d);
             if (d + (int64_t) P.done != beat_at) {
                 beat_at = d + (int64_t) P.done;
                 beat();
@@ -3230,7 +3232,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                              predicted, verify_rows);
             }
         };
+        namespace flow = maya::ds4::flow;
         struct Act {
+            flow::Rate output_rate;
             Req r;
             Prompt P;
             int seq = 0;
@@ -3305,6 +3309,49 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<std::vector<Pic>> held_of((size_t) nseq);   // the pictures each one holds (`held`: the bound one's)
         uint64_t use_clock = 0;
         std::vector<std::unique_ptr<Act>> acts;
+        // DS4_FLOW_DIR: one replace-only file for a local read-only observer.
+        // PP callbacks run on this same thread after KV allocation, including
+        // immediate prompts that have not joined acts yet. Never walk inputs.
+        const char* flow_dir = ds4_env("DS4_FLOW_DIR");
+        const bool sampling = flow_dir && flow_dir[0] == '/';
+        double flow_next = 0;
+        flow::Frame frame;
+        const auto snapshot = [&](Act* reader, size_t progress, bool force) {
+            if (!sampling) return;
+            const double now = now_ms();
+            if (!force && now < flow_next) return;
+            flow_next = now + 250;
+            try {
+                frame.devices = m.kv_devices();
+                frame.slots.assign((size_t) nseq, {});
+                const auto lane = [&](Act& a) {
+                    auto& s = frame.slots[(size_t) a.seq];
+                    s.phase = !a.reading ? flow::Lane::decode :
+                              &a == reader ? flow::Lane::prefill : flow::Lane::waiting;
+                    s.prompt = a.r.ids.size();
+                    s.reused = a.P.from;
+                    s.done = &a == reader ? std::min(progress, s.prompt) : a.P.done;
+                    s.generated = (size_t) a.produced;
+                    if (!a.reading) s.rate_tenths = a.output_rate.sample(now, s.generated);
+                    else if (&a == reader && now > a.P.t0 && s.done > s.reused)
+                        s.rate_tenths = (int64_t) (10000.0 * (s.done - s.reused) / (now - a.P.t0));
+                };
+                for (auto& a : acts) if (a.get() != reader && !a->done) lane(*a);
+                if (reader) lane(*reader);
+                // Worker-owned stats are only sampled between turns.
+                if (!reader) {
+                    const auto& st = m.stats();
+                    frame.cpu = st.cpu_experts;
+                    frame.experts = st.experts;
+                    frame.accepted = st.drafts_accepted;
+                    frame.offered = st.drafts_offered;
+                    frame.disk_bytes = 0;
+                    frame.budget = slot_budget;
+                    for (const Slot& s : slots) if (!s.data) frame.disk_bytes += s.bytes;
+                }
+                (void) flow::publish(flow_dir, frame);
+            } catch (...) { /* Observation must never fail a request. */ }
+        };
         std::deque<std::string> waiting;   // GEN lines no conversation is free for yet
         std::deque<Act*> read_line;        // the prompts being read, in turn: a piece each, then to the back
         // the long prompts waiting whole for a place in that turn (READ_SLOTS below): a burst of them round-robins
@@ -3633,6 +3680,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             prompt_end(a.P);
             a.reading = false;
             a.t1 = now_ms();
+            a.output_rate.start = a.t1;
             a.sd = m.stats();
             a.feedback.start(m);
             a.limit = a.r.max_new > 0 ? a.r.max_new : m.max_context() - (long long) a.r.ids.size();
@@ -3661,8 +3709,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (yield) m.set_yield([&] { return lines_posted.load(std::memory_order_acquire) != lines_taken; });
             const size_t beside = answering_n(), done0 = a.P.done;   // (#1352: the piece's tokens and time)
             const double t0 = now_ms();
+            if (sampling) {
+                flow_progress = [&](size_t n) { snapshot(&a, n, false); };
+                snapshot(&a, a.P.done, true);
+            }
             const bool read = prompt_piece(a.r, " " + std::to_string(rid), [&in, rid] { return in.stopped(rid); }, a.P,
                                            piece);
+            if (sampling) flow_progress = nullptr;
             if (read) {   // (a piece a STOP or an error ended is left out: P.done has its whole last run, read or not)
                 pp_ms[beside] += now_ms() - t0;
                 pp_tok[beside] += (long long) (a.P.done - done0);
@@ -3861,7 +3914,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // turn, so every request that came is admitted before the next one; nothing polls: with no request running
         // the engine waits for a line
         enum : int { kTurn = 1, kLine = 2 };
-        maya::ds4::evt::Engine eng;
+        std::function<void()> idle_sample;
+        if (sampling) idle_sample = [&] { snapshot(nullptr, 0, true); };
+        maya::ds4::evt::Engine eng(idle_sample, 1000);
         bool quit = false;
         bool turn_queued = false;   // (one turn in the queue at a time: each queues the next as it ends)
         int rounds = 0;             // (the rounds since the last piece, and their time; the last piece's time)
@@ -4943,6 +4998,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // then the next turn - or, none running, idle
         settle = [&] {
             if (reap(false)) admit_waiting();
+            snapshot(nullptr, 0, acts.empty());
             promote_reads();   // (the waiting long prompts into places freed since the turn's last look)
             if (!acts.empty()) {
                 queue_turn();
