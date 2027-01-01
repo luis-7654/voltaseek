@@ -2,6 +2,18 @@
 
 ## 2027
 
+**Jan 1, 11:56 UTC.** Production switched on the same tuned Wave 21 binary
+(`0d3bf14`) from 8 slots × 262K to **5 slots × 512K** (`524,288` tokens/slot,
+`win_cap=30`), `DS4_PAGED_KV_MB=1536` (~1.27M active KV tokens, `1,644` trunk
+VRAM experts), and a **60 GiB NVMe prompt cache** (`MAYA_DS4_SLOT_DIR=/nvme-slots`,
+575 prior conversations / `18.16 GB` migrated with zero cache loss), following
+the restoration of both V100s to **250 W** at `11:14 UTC` after live six-agent
+traffic hit `sw_power_cap=Active` at 150 W. Post-boot [5×512K confirmation](data/2027-01-01-five-slots-512k/)
+reached **27.46 tok/s** per user on five-slot code (`26.22 → 28.69` across
+G1 → G2, `178.8 → 164.8 ms/R`) and **15.72 tok/s** on five-slot reasoning
+(`14.73 → 16.71`, `186.5 → 168.5 ms/R`), with **8/8** checkable tasks passed,
+38/38 workers pinned 1:1, and 0 errors.
+
 **Jan 1, 10:56 UTC.** Tuned Wave 21 eight-slot configuration went live on the
 same `0d3bf14` binary (`DS4_PAGED_KV_MB=1024` reclaiming +157 VRAM experts,
 `DS4_ENGRAM_CACHE_MB=1024`, `q3x_iq1x` + `PLAN=gain` + Broadwell gain table,

@@ -15,33 +15,38 @@ A [Project Maya](https://github.com/mw00/project-maya) fork tuned for Volta GPUs
 
 ## Current speed vs. goal · January 1, 2027
 
-**Wave 21 (tuned) is live** with eight slots, 38 CPU workers, two V100s at 150 W
-each, `DS4_PAGED_KV_MB=1024`, `DS4_ENGRAM_CACHE_MB=1024`, `q3x_iq1x` gain-planned
-recoding (`q4x-gain-broadwell.csv`), and seven verified bit-exact live switches
-(`q3xgpu`). The [tuning deployment check](docs/data/2027-01-01-eight-slots-tuned/)
-used synthetic requests through the local bridge on the production machine.
+**Wave 21 (tuned) is live** with **five 512K slots** (`524,288` tokens per
+slot), 38 CPU workers, two V100s at **250 W** each, `DS4_PAGED_KV_MB=1536`
+(~1.27M active KV tokens), a **60 GiB NVMe prompt cache**,
+`DS4_ENGRAM_CACHE_MB=1024`, `q3x_iq1x` gain-planned recoding
+(`q4x-gain-broadwell.csv`), and seven bit-exact live switches (`q3xgpu`).
+The [5×512K confirmation](docs/data/2027-01-01-five-slots-512k/) ran right after
+cold startup through the local bridge; the earlier
+[8×262K tuned check](docs/data/2027-01-01-eight-slots-tuned/) measured eight
+warm slots at 150 W.
 
-| Output tokens/s per user | Wave 20 | Wave 21 untuned (`before-live`) | Wave 21 tuned (confirmation) | Wave 21 tuned (all 4 runs) | Goal |
-|---|---:|---:|---:|---:|---:|
-| Eight users · code | 17.41 | 16.75 | **20.25** | **21.07** | 32 |
-| Eight users · reasoning | 11.53 | 12.21 | **13.12** | **13.21** | 32 |
-| Solo · code | 66.23 | 85.45 | **111.56** | **103.16** | 100 |
-| Solo · reasoning | 61.80 | 60.11 | **73.25** | **74.00** | 100 |
+| Output tokens/s per user | 8×262K untuned (150 W) | 8×262K tuned (150 W, warm) | 5×512K tuned (250 W, mean / G2¹) | Goal |
+|---|---:|---:|---:|---:|
+| All slots · code | 16.75 | 20.25 (21.07 all 4) | **27.46** / **28.69** | 32 |
+| All slots · reasoning | 12.21 | 13.12 (13.21 all 4) | **15.72** / **16.71** | 32 |
+| Solo · code | 85.45 | **111.56** (warm) | 78.75 (cold) | 100 |
+| Solo · reasoning | 60.11 | **73.25** (warm) | 60.06 (cold) | 100 |
 
-Eight-user rates count only rounds with all eight slots decoding. Confirmation
-averages two groups per workload; the "all 4 runs" column adds the two mirrored
-ABAB passes of the winning `q3xgpu` bundle (and three solo runs per category).
-Compared to the same-window untuned Wave 21 baseline, full-occupancy round time
-fell from 285.5 to **231.6 ms** on code (−18.9%) and from 248.5 to **234.4 ms**
-on reasoning (−5.7%). In confirmation, the slowest individual slot reached
-15.65 tok/s for code and 10.43 for reasoning; one reasoning stream still paused
-for 8.53 s. Both eight-user averages remain below the 32 tok/s goal.
+¹ All-slot rates count only rounds with every slot decoding simultaneously
+(192-token cap). The 5×512K confirmation ran immediately after cold startup:
+CPU expert share was still falling (`21.2%` solo → `18.3%` G1 → `15.3%` G2),
+lifting Group 2 to **28.69 tok/s** per user on code (`164.8 ms/R`, fastest slot
+`32.88`, slowest `26.22`) and **16.71 tok/s** on reasoning (`168.5 ms/R`,
+slowest `14.11`, longest gap `5.77–6.09 s`). Both full-occupancy averages remain
+below 32 tok/s, especially in reasoning (~2.8–3.1 tokens/round).
 
-[Fixed-routing parity checks](docs/data/2027-01-01-eight-slots-tuned/parity.csv)
-matched **8/8 output hashes, 8/8 token sequences, and 8/8 FP32 top-5
-log-probability fingerprints** (`base` vs. `q3xgpu` with zero swaps and room
-hits). All **8/8** checkable quality tasks passed with zero truncations
-(`90.9 tok/s` total across 3 clients). Earlier [initial Wave 21 release data](docs/data/2027-01-01-eight-slots/)
+Same binary (`0d3bf14`) and bit-exact `q3xgpu` switch set verified in
+[fixed-routing parity](docs/data/2027-01-01-eight-slots-tuned/parity.csv)
+(**8/8** output hashes, token sequences, and FP32 top-5 log-probability
+fingerprints). All **8/8** checkable quality tasks passed after the 5×512K
+switch (`0` truncated, `89.5 tok/s` total across 3 clients), and all **575**
+saved conversations (`18.16 GB`) migrated to the 60 GiB NVMe slot cache with
+zero cache loss. Earlier [initial Wave 21 release data](docs/data/2027-01-01-eight-slots/)
 (17.92 / 11.92 tok/s untuned) remains archived separately.
 
 **Wave 21 CPU results.** The [38-worker replay](docs/data/2027-01-01-broadwell/dual/)

@@ -14,15 +14,19 @@ with longer prompts and reversed order.
 
 ## Targets
 
-At eight users the [January 1 tuned deployment](data/2027-01-01-eight-slots-tuned/)
-reached **20.25 tok/s** per user on code (21.07 across all four `q3xgpu` runs)
-and **13.12 tok/s** on reasoning (13.21 across all four), up from 16.75 / 12.21
-untuned (`before-live`), with solo code at **111.56 tok/s** and solo reasoning
-at **73.25 tok/s**. Target at least 32 per user at eight slots. Investigate
-long reasoning stream gaps (8.53 s max), measure the slowest slot over
-sustained five-second intervals, and address the ~88–90% unrecoded CPU expert
-tail in diverse eight-user batches. The older targets below retain their
-original baselines.
+Production now runs **five 512K slots** at **250 W** per V100 with
+`DS4_PAGED_KV_MB=1536` (~1.27M active KV tokens) and a **60 GiB NVMe prompt
+cache** ([5×512K confirmation](data/2027-01-01-five-slots-512k/): **27.46 tok/s**
+per user on 5-slot code, climbing to **28.69** in Group 2 as experts warmed;
+**15.72 tok/s** on 5-slot reasoning, climbing to **16.71** in Group 2). The
+preceding [eight-slot tuned deployment](data/2027-01-01-eight-slots-tuned/) at
+150 W reached **20.25 tok/s** per user on code (21.07 across all four `q3xgpu`
+runs) and **13.12 tok/s** on reasoning (13.21 across all four), with warm solo
+code at **111.56 tok/s** and solo reasoning at **73.25 tok/s**. Next priorities:
+reduce multi-second reasoning stream gaps (`5.77–6.09 s` at 5 slots), measure
+sustained warmed 5-slot and long-context (256K–512K) KV behavior, and shrink
+the ~88–90% unrecoded CPU expert tail in diverse multi-user batches. The older
+targets below retain their original baselines.
 
 | Metric | Dec 17 baseline | [Dec 26 snapshot](data/2026-12-26-production/) | Target | Measured with |
 |---|---|---|---|---|

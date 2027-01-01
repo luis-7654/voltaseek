@@ -1,5 +1,29 @@
 # Benchmarks
 
+## Five slots × 512K + 60 GiB NVMe prompt cache, Jan 1, 2027
+
+[Report, confirmation counters, and quality check](data/2027-01-01-five-slots-512k/).
+After restoring both V100s to **250 W** (`11:14 UTC`, after live six-agent
+traffic hit `sw_power_cap=Active` at 150 W), production switched at `11:56 UTC`
+from `8×262K` (`DS4_PAGED_KV_MB=1024`, 16 GiB HDD slot cache) to **`5×512K`**
+(`524,288` tokens/slot, `DS4_PAGED_KV_MB=1536`, ~1.27M active KV tokens,
+`1,644` trunk VRAM experts, and a **60 GiB NVMe prompt cache** keeping all 575
+migrated conversations / `18.16 GB`) on the same tuned Wave 21 binary and
+`q3xgpu` live-switch bundle.
+
+| Workload (192-token cap) | 5×512K G1 (post-boot) | 5×512K G2 (warming) | 5×512K mean | Prior 8×262K tuned (150 W, warm) |
+|---|---:|---:|---:|---:|
+| All slots · code | 26.22 tok/s (`178.8 ms/R`) | **28.69 tok/s** (`164.8 ms/R`) | **27.46 tok/s** | 20.25 tok/s (`231.6 ms/R`) |
+| All slots · reasoning | 14.73 tok/s (`186.5 ms/R`) | **16.71 tok/s** (`168.5 ms/R`) | **15.72 tok/s** | 13.12 tok/s (`234.4 ms/R`) |
+| Solo · code / reasoning | 78.75 / 60.06 tok/s (cold) | — | 78.75 / 60.06 | 111.56 / 73.25 tok/s (warm) |
+
+Checkable quality tasks scored **8/8** (`0` truncated, `89.5 tok/s` total across
+3 clients). Because `live5` ran immediately after cold startup (CPU expert share
+still dropping from `21.2%` solo to `15.3%` in Group 2), the warmed steady-state
+5-user throughput is higher than the post-boot average, while five simultaneous
+reasoning streams still remain below 32 tok/s per user (slowest slot `14.11 tok/s`,
+longest reasoning pause `5.77–6.09 s`).
+
 ## Wave 21 tuned eight-slot deployment, Jan 1, 2027
 
 [Report, mirrored ABAB screening, confirmation counters, parity and quality](data/2027-01-01-eight-slots-tuned/).
