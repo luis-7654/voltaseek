@@ -23,6 +23,14 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 | Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | ~10 GB available | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
 | Correctness | — | — | pair = solo bit-exact, needle test passes | pair check, `--opt15-check`, needle |
 
+## Broadwell CPU lane (Jan 1, 2027)
+
+The [offline replay](data/2027-01-01-broadwell/) found a 27.1% reduction in
+CPU time from `lane_q3x=2` alone on the candidate. Next, measure that switch
+with the existing Q3x cache and 38 workers in an approved test window. Check
+solo and eight-slot output parity, CPU wait time and per-user throughput
+before evaluating the mixed IQ1x/Q3x cache separately.
+
 ## Status (Dec 22, 2026)
 
 The [distance from exact routing](data/2026-12-22-routing-loss/) is measured.

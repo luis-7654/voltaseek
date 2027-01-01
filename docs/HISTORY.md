@@ -1,6 +1,13 @@
 # History
 
-Times in UTC, 2026.
+**Jan 1, 2027.** [Broadwell CPU replay](data/2027-01-01-broadwell/) with four
+workers on a synthetic eight-slot profile. The CPU candidate cut step time
+by 24.4% with matching Q3x settings and 25.3% with matching mixed-cache
+settings. The deployed service stayed on Wave 20.
+
+## 2026
+
+Times in UTC.
 
 **Dec 25, 15:59 UTC.** [Wave 8](data/2026-12-25-wave8/) went live on `3a81da3` (`b170271` on `main`, `w123`/`w124c`): solo code **92.3 tok/s** (`52.2 ms/R`, peak 103.8), solo reasoning **61.8 tok/s** (`55.6 ms/R`, peak 73.1), solo edits **162.1 tok/s**, two users **45.4 tok/s** each (`61.1 ms/R`, −20.1% vs Wave 7), three users **37.2 tok/s** each (`79.0 ms/R` full steps, `80.6 ms/R` acceptance, CPU lane `91 → 59 ms/R`), cold 13.3K prefill **1,724 tok/s** (99.3K beside 2 users **1,639 tok/s**). Brings BF16 router + FP16 mHC (`+69` experts/GPU), cost-weighted knapsack, 7 GiB flat Engram cache (`Q4X` off, 15.2 GiB free RAM), `DS4_RESPS_NUMA=1`, `MAYA_DS4_POOL_FETCH=1`, `DS4_W4_LANE_MEMBER=1`, 0 B SM70 cubin spills, and 12 bit-verified live switches (`moe_skinny=3`, `ar2_one=1`, `q6r_v5=2`, `q8r_rows=1`, `iq2_one=1`, `iq1_one=1`, `iq1_fast8=1`, `iq_act_copy=1`, `n8_pair/sign=1`, `EG_JOINT=1`, `eg_early=2`, `pp_router_blas=2`). 23/24 quality tasks right (84.4 tok/s), 0 errors.
 

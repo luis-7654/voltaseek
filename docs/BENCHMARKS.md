@@ -2,6 +2,26 @@
 
 **Dec 25, evening** · [Current production speed, Wave 8](data/2026-12-25-wave8/) · **Dec 23, evening** · [Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
+## Broadwell CPU lane, Jan 1, 2027
+
+[Raw timings, calibration and commands](data/2027-01-01-broadwell/).
+On a synthetic eight-slot profile, four Broadwell threads replayed the same
+40 layers on the Wave 20 and candidate kernels. With the same Q3x settings
+and 246 MiB cache cap, the median fell from 699.1 to 528.7 ms per step
+(−24.4%). With the same mixed IQ1x/Q3x plan it fell from 646.8 to 483.3 ms
+(−25.3%). Leaving the newer Q3x kernel disabled gave essentially no change
+with the base settings (−0.1%).
+
+On the candidate alone, switching only `lane_q3x` from 0 to 2 cut CPU time
+by 27.1%. The largest result (−35.3%) includes a change of cache policy.
+All output hashes matched per seed. The test excluded GPU work and measured
+no end-to-end throughput.
+
+Use `--w15 lane_q3x=2,lane_pack=1` for both calibration and replay. Replay
+accepts `--recode only_q3x` or `--recode q3x_iq1x`. Add `--nt-gate` to
+apply the gain table by token count in both planning and dispatch. An
+`--abba` arm can override individual switches.
+
 ## Expert placement control for parity tests
 
 In a drained measurement window, set `TLLX_LIVE_trace_parity=1` to drain pending expert swaps
@@ -162,7 +182,7 @@ multi-token IQ1x gate/up jobs. GPU parity and throughput remain unmeasured.
 | `MAYA_DS4_SOLO_QCAL` | Calibrate sampled reasoning on its own per-chain history. Use 2 for measurement only. The existing `DSPARK_QCAL` takes precedence in parallel serving. Leave it off to isolate this experiment. |
 | `MAYA_DS4_SOLO_BRANCH` | Run greedy DSpark and a different request-local suffix in one batched trunk pass in parallel serving. Requires an empty, unreserved conversation, at least six matching committed tokens and no queued request. A successful full-block copy takes precedence. |
 | `MAYA_DS4_IQ1X_DIRECT` | Read Q8_K activations directly for one-token AVX2 IQ1x jobs. Live key `TLLX_LIVE_iq1x_direct`. |
-| `MAYA_DS4_IQ1X_PAIR` | Share Q8 packing and block sums between IQ1x gate and up for two or three tokens. Live key `TLLX_LIVE_iq1x_pair`. Leave off given the regression. |
+| `MAYA_DS4_IQ1X_PAIR` | Share Q8 packing and block sums between IQ1x gate and up for one to eight tokens per pass. Live key `TLLX_LIVE_iq1x_pair`. Off by default. |
 | `MAYA_DS4_NUMA_HQ` | On the IQ flow lane, quantize contiguous bands of the gate/up result on the corresponding socket pools. Split at independent block boundaries, then wait for every writer. The 2304-wide row splits into four and five Q8_K blocks on two sockets. The same key works in the live-tune file between groups. |
 
 The four DSpark policies need local full-block serving with
@@ -1210,7 +1230,7 @@ default (the CI profile's). Runtime promotion (`MAYA_DS4_Q4X_HITS`) is unchanged
 never evicts. The preload logs `ds4: recode plan (gain): ...` with the bytes and the expected saving a decode step. Code:
 `src/ds4/ds4_recode_plan.hpp` (pure C++, tests in `tests/ds4_recode_plan_test.cpp`).
 
-The gain table is ns a 256-weight block, raw and recoded, per role, kind (1 q4x, 2 iq1x, 3 / 4 q4x16, 5 iq1_lut) and tokens an entry.
+The gain table gives ns per 256-weight block, raw and recoded, by role, kind (1 q4x, 2 iq1x, 3 / 4 q4x16, 5 iq1_lut, 6 / 7 / 8 q3x for IQ2_XXS / XS / S) and tokens per entry.
 The built-in one was measured on the dev machine (Haswell-EP): **calibrate your own** on the box, one socket, idle, under the bench
 lock, then point the engine at it:
 
@@ -1227,8 +1247,8 @@ The CSV
 (`#` comments; a file replaces the built-in points of every `(role, kind)` it mentions, interpolating between the nt it gives):
 
 ```
-gain,<gu|dn>,<kind 1-5>,<nt 1-16>,<raw ns a block>,<recoded ns a block>
-conv,<kind 1-5>,<ns a block, one thread's conversion>
+gain,<gu|dn>,<kind 1-8>,<nt 1-16>,<raw ns a block>,<recoded ns a block>
+conv,<kind 1-8>,<ns a block, one thread's conversion>
 param,<horizon_steps|entries_per_layer_step|conv_threads>,<value>     # defaults 20000, 3, 16
 ```
 
