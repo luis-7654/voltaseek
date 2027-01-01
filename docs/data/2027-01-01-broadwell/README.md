@@ -1,6 +1,7 @@
 # Broadwell CPU lane, 1 January 2027
 
-**[Latest results for 6697263](limits/)** cover shared Q3x activation
+**[Latest results on 38 workers](dual/)** cover both sockets.
+The [four-worker results for 6697263](limits/) cover shared Q3x activation
 packing. The [second report](followup/) covers the sign layout. The
 results below describe the first build, fda72c1.
 

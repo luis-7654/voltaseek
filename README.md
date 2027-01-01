@@ -29,9 +29,10 @@ The early Maya build already included local CPU optimizations. Voltaseek decoded
 code in the solo test. The cold prompts were about 3,700 tokens for Maya and 13,282 for Voltaseek.
 Both Voltaseek values use the settings production runs.
 
-[Broadwell CPU replay, Jan 1](docs/data/2027-01-01-broadwell/limits/) ·
-With Wave 20's base switches, four Xeon workers used 28.4–29.8% less time
-per synthetic eight-slot step. Live throughput with this build remains unmeasured.
+[Broadwell CPU replay, Jan 1](docs/data/2027-01-01-broadwell/dual/) ·
+On 38 workers across both sockets, the candidate cut CPU time per synthetic
+eight-slot step by 19.2–21.8% with Wave 20's base switches. Live tokens/s
+remain unmeasured on this build.
 
 ## Current speed
 

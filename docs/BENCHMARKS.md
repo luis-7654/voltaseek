@@ -4,6 +4,12 @@
 
 ## Broadwell CPU lane, Jan 1, 2027
 
+[Both sockets with 38 workers](data/2027-01-01-broadwell/dual/) ran the
+synthetic eight-slot replay in 114.88 and 112.71 ms per step, down from
+142.15 and 144.14 ms with Wave 20 base settings. Matched mixed-cache
+settings took 101.58 ms, down from 127.15 ms. The three comparisons used
+short warm-ups in idle periods. No live throughput or GPU timing was measured.
+
 On four Xeon E5-2680 v4 workers, [the third build](data/2027-01-01-broadwell/limits/)
 reduced median CPU time by **28.4–29.8%** across three synthetic eight-slot
 sequences with the same benchmark, base switches and 246 MiB cache cap.

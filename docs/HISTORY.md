@@ -1,5 +1,10 @@
 # History
 
+**Jan 1, 2027.** [The 38-worker CPU replay](data/2027-01-01-broadwell/dual/)
+on both Xeon sockets used 19.2–21.8% less time per synthetic step than the
+Wave 20 kernels at base settings. All 48 timed segments matched by input.
+The serving process and its CPU reservation stayed in place.
+
 **Jan 1, 2027.** [Sharing activation packing between gate and up](data/2027-01-01-broadwell/limits/)
 and prefetching two rows ahead cut a further 10.0–10.9% from the previous
 Q3x base path on four Broadwell workers. With the same benchmark and base

@@ -1,0 +1,27 @@
+{
+  "title": "Broadwell CPU lane · 38 workers",
+  "kind": "Offline replay",
+  "subtitle": "Synthetic 8-slot profile · 2 sockets · median ms per step · lower is better",
+  "before": "Wave 20",
+  "after": "CPU candidate",
+  "unit": " ms",
+  "decimals": 1,
+  "lower_is_better": true,
+  "rows": [
+    [
+      "Base · 2 steps",
+      142.145925,
+      114.87545
+    ],
+    [
+      "Base · 4 steps",
+      144.1393125,
+      112.7126875
+    ],
+    [
+      "Mixed cache · 2 steps",
+      127.14695,
+      101.579225
+    ]
+  ]
+}

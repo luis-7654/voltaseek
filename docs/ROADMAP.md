@@ -25,12 +25,11 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 
 ## Broadwell CPU lane (Jan 1, 2027)
 
-The [offline replay](data/2027-01-01-broadwell/limits/) found a 28.4–29.8%
-reduction in CPU time at base settings. In a future approved test window,
-compare both builds with the existing Q3x cache and 38 workers first.
-Check solo and eight-slot output parity, time actually waiting for the
-CPU and per-user throughput. Recalibrate on the full pool before evaluating
-the mixed IQ1x/Q3x cache or a change to row job sizes.
+The [38-worker CPU replay](data/2027-01-01-broadwell/dual/) cut time per
+step by 19.2–21.8% at base settings. Repeat with longer warm-ups on an idle
+test machine. Recalibrate the mixed cache for the full pool. A future
+approved service test should check solo and eight-slot output parity, time
+actually waiting for CPU results, and throughput per user.
 
 ## Status (Dec 22, 2026)
 
