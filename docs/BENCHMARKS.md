@@ -2097,3 +2097,33 @@ Use a separate host-timing run to measure capture overhead. A reduction in
 captures can lose to more eager execution. Require shorter wall time and
 comparable tokens per round on both prompts before enabling this in production.
 The host test `ds4_lane_pipe` covers the policy. GPU performance is unmeasured.
+
+### Live KV maps (optional, parallel serve on Linux)
+
+Set `MAYA_DS4_FLOW_DIR` or `DS4_FLOW_DIR` to an absolute, dedicated, private
+tmpfs directory. Default off. Mount only that directory read-only in the
+observer. It contains one replace-only `flow.json` (0644) and a staging file.
+Never point it at prompts, the slot cache or a directory with other writers.
+Discard samples older than six seconds. The scheduler samples at turn and
+prompt progress boundaries (250 ms throttle, immediate on prompt start and
+idle, 1 s idle heartbeat). A blocked engine can leave a stale sample.
+
+Version 1 has one `devices` entry per model rank. Each digit of `owners`
+represents one physical page of `pageBytes` bytes in allocator order.
+0 means free, 1–8 denote the sequence index plus one, 9 denotes sharing.
+Count nonzero digits once per rank. Ranks carry complementary KV data, so
+adding capacities does not give a single larger context. An idle sequence
+can retain pages. Allocation may precede prefill progress.
+
+`slots` follows sequence order. Phases 0–3 are idle, waiting to read,
+reading and decoding. `done` includes the reused prefix and the engine's
+PP progress (layer-major reports equivalent rows). `rateTenths` is ten
+times new rows/s since prompt start or output tokens/s in the last
+completed sampling window (at least 800 ms, initially zero). `cacheBytes`
+counts disk-backed slot files in the in-memory index. Expert and draft
+counts are engine counters, independent of billing.
+
+For a matched A/B use the same parallel workload, residency, routing and
+power settings with the directory unset/set. Compare token fingerprints,
+TTFT and decode throughput. Check page conservation, cancellation, retained
+pages and idle heartbeat. No speed or GPU parity result is claimed here.

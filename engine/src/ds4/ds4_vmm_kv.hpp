@@ -170,6 +170,13 @@ public:
         return true;
     }
 
+    void mark_pages(int rid, char owner, std::string& map) const {
+        if (rid < 0 || (size_t) rid >= regions_.size()) return;
+        const Region& r = regions_[(size_t) rid];
+        for (int p : r.pages) if ((size_t) p < map.size())
+            map[(size_t) p] = devs_[(size_t) r.di].refcount[(size_t) p] > 1 ? '9' : owner;
+    }
+
     Stats stats(int di) const noexcept {
         Stats s{};
         if (di < 0 || (size_t) di >= devs_.size()) return s;
@@ -265,6 +272,7 @@ public:
     size_t pool_bytes(size_t di) const noexcept {
         return di < phys_.size() ? phys_[di].size() * gran_ : 0;
     }
+    void mark_pages(int rid, char owner, std::string& map) const { tracker_.mark_pages(rid, owner, map); }
     size_t granularity() const noexcept { return gran_; }
 
     int reserve_buf(int di, size_t bytes, uint8_t*& out_ptr, std::string& err) {
@@ -380,6 +388,7 @@ public:
         return false;
     }
     size_t pool_bytes(size_t) const noexcept { return 0; }
+    void mark_pages(int, char, std::string&) const {}
     size_t granularity() const noexcept { return 0; }
     int reserve_buf(int, size_t, uint8_t*& p, std::string&) { p = nullptr; return -1; }
     bool ensure(int, size_t, std::string&) { return true; }
