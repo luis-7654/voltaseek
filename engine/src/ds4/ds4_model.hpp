@@ -127,6 +127,9 @@ struct FeedPlan {
 };
 
 struct Stats {
+    struct TrunkCounts {
+        unsigned long long captures = 0, replays = 0, fallback = 0, updates = 0, verify_hits = 0;
+    } trunk[2];   // solo / multi, whole windows only
     int64_t tokens = 0;
     int64_t lane_pipe_solo = 0;   // split single-request verification windows
     int64_t lane_pipe_pairs = 0;   // completed two-conversation windows using DS4_LANE_PIPE

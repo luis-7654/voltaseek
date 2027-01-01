@@ -163,6 +163,23 @@ void comp_case(int T, int p0) {
     expect(same(k0, k1) && same(s0, s1) && same(l0, l1), "compressor, ratio " + std::to_string(R));
 }
 void test_comp() {
+    for (int n : {2, 3, 8}) {
+        RunCopies c{};
+        Buf<unsigned> src(n * 4 * 1030), dst(src.n), ref(src.n);
+        for (size_t j = 0; j < src.n; ++j) src[j] = (unsigned) j + 1;
+        for (int i = 0; i < n; ++i) {
+            auto& r = c.runs[i];
+            r.n = 4;
+            for (int k = 0; k < 4; ++k) {
+                const size_t at = (4 * i + k) * 1030 + 1;
+                r.src[k] = src.p() + at;
+                r.dst[k] = dst.p() + at;
+                r.bytes[k] = (1027 - 17 * i - k) * sizeof(unsigned);
+                std::memcpy(ref.p() + at, r.src[k], r.bytes[k]);
+            }
+        }
+        expect(copy_run_snapshots(c, n, nullptr) && same(dst, ref), "packed compressor backups and guard words");
+    }
     for (int T : {1, 3, 6, 16})
         for (int p0 : {0, 5, 1022}) comp_case<2>(T, p0), comp_case<4>(T, p0), comp_case<8>(T, p0), comp_case<16>(T, p0);
     std::printf("comp: 96 launches\n");
@@ -266,7 +283,17 @@ int attn_case(std::vector<Conv> cs, int lo, int mode, bool backups) {
         Finish fd = f;
         f.dst = ext.p(), fd.dst = exd.p();
         pdl_launch(kv_rows_runs_kernel<2, false>, dim3(kN, (unsigned) nr), kThreads, 0, nullptr, rr, kN, kD, x.p(), f);
-        pdl_launch(kv_rows_runs_kernel<2, true>, dim3((unsigned) most, (unsigned) nr), kThreads, 0, nullptr, rd, kN, kD, xd.p(), fd);
+        FinishRows pos;
+        for (int k = 0, j = 0; k < nr; ++k)
+            for (int r = 0; r < rr.T[k]; ++r) pos.pos[j++] = (int) rr.p0[k] + r;
+        fq.quant = 0;
+        Buf<float> ref = qd;
+        pdl_launch(finish_rows_kernel<2>, T * kHeads, kThreads, 0, nullptr, ref.p(), kD, (long long) kD, fq, pos);
+        RunQuery folded{fd, qd.p(), fq, most};
+        pdl_launch(kv_rows_runs_kernel<2, true, RunQuery>, dim3(most * (1 + kHeads), nr), kThreads, 0, nullptr,
+                   rd, kN, kD, xd.p(), folded);
+        expect(same(ref, qd), "multi-run Q finish");
+        qd = q;
     }
     for (int k = 0; k < nr; ++k)
         expect(same(cs[(size_t) k].ring, cd[(size_t) k].ring) && same(cs[(size_t) k].bak, cd[(size_t) k].bak),
@@ -287,6 +314,21 @@ int attn_case(std::vector<Conv> cs, int lo, int mode, bool backups) {
                o0.p(), Finish());
     pdl_launch(sparse_v2_combine_kernel<false>, dim3(kHeads, (unsigned) T), kThreads, 0, nullptr, (const float*) p1.p(), b, sink.p(), kHeads, S,
                o1.p(), Finish());
+    if (nr > 1) {
+        RunOutput fold;
+        fold.rd = 64;
+        fold.freqs = fr.p();
+        fold.vpp = kHeads;
+        fold.inverse = fold.quant = 1;
+        FinishRows pos;
+        for (int k = 0, j = 0; k < nr; ++k)
+            for (int r = 0; r < rr.T[k]; ++r, ++j) fold.positions[j] = pos.pos[j] = (int) rr.p0[k] + r;
+        Buf<float> ref = o0, got(o0.n);
+        pdl_launch(finish_rows_kernel<2>, T * kHeads, kThreads, 0, nullptr, ref.p(), kD, (long long) kD, Finish(fold), pos);
+        pdl_launch(sparse_v2_combine_kernel<true, RunOutput>, dim3(kHeads, T), kThreads, 0, nullptr,
+                   (const float*) p0.p(), a, sink.p(), kHeads, S, got.p(), fold);
+        expect(same(ref, got), "multi-run output finish");
+    }
     bool finite = true;
     for (size_t i = 0; i < o0.n; ++i) finite = finite && std::isfinite(o0[i]);
     expect(finite, "the reference attention is not finite");
@@ -340,7 +382,7 @@ struct Pair {
 };
 struct ArOut { Buf<float> x[2], out[2]; };
 // one all-reduce of T rows; nx 0: ar2_kernel; late: member 1 starts later by that many ms
-ArOut ar_run(Pair& P, const Buf<float> (&x)[2], Buf<float>& res, Buf<float>& post, Buf<float>& comb, int T, unsigned seq, int nx, bool fuse, int late = 0) {
+ArOut ar_run(Pair& P, const Buf<float> (&x)[2], Buf<float>& res, Buf<float>& post, Buf<float>& comb, int T, unsigned seq, int nx, bool fuse, int late = 0, bool indirect = false) {
     ArOut o{{x[0], x[1]}, {Buf<float>((size_t) T * 4 * P.D), Buf<float>((size_t) T * 4 * P.D)}};
     const int n4 = T * P.D / 4, slot = (int) (seq % Pair::kSlots);
     std::thread th[2];
@@ -350,7 +392,23 @@ ArOut ar_run(Pair& P, const Buf<float> (&x)[2], Buf<float>& res, Buf<float>& pos
             HcPost hp;
             if (fuse) hp.res = res.p(), hp.post = post.p(), hp.comb = comb.p(), hp.dim = P.D, hp.hc = 4, hp.out = o.out[m].p();
             const int blocks = std::max(1, std::min(kAr2Blocks, (n4 + kThreads - 1) / kThreads));
-            if (nx == 0) {
+            if (indirect) {
+                graphs::GraphStepParams host{}, device{};
+                graphs::StepWriter page{&host, &device};
+                const unsigned* ptr = page.put(seq);
+                std::memcpy(&device, &host, page.used);
+                if (nx == 0) {
+                    if (fuse) raw_launch(ar2_kernel<true, true, false, const unsigned*>, blocks, kThreads, 0, nullptr,
+                                         o.x[m].p(), n4, P.data.p(), P.stride, P.flags.p(), m, 0, Pair::kSlots, ptr, hp);
+                    else raw_launch(ar2_kernel<true, false, false, const unsigned*>, blocks, kThreads, 0, nullptr,
+                                    o.x[m].p(), n4, P.data.p(), P.stride, P.flags.p(), m, 0, Pair::kSlots, ptr, hp);
+                } else {
+                    raw_launch(ar2_transport<true, const unsigned*>, nx, kAr2OneThreads, 0, nullptr, o.x[m].p(), n4,
+                               P.data.p(), P.stride, P.flags.p(), m, 0, Pair::kSlots, ptr);
+                    if (fuse) raw_launch(ar2_post, dim3((P.D / 4 + kThreads - 1) / kThreads, T), kThreads, 0,
+                                         nullptr, (const float4*) o.x[m].p(), hp);
+                }
+            } else if (nx == 0) {
                 if (fuse) raw_launch(ar2_kernel<true, true>, blocks, kThreads, 0, nullptr, o.x[m].p(), n4, P.data.p(), P.stride, P.flags.p(), m, slot, Pair::kSlots, seq, hp);
                 else raw_launch(ar2_kernel<true, false>, blocks, kThreads, 0, nullptr, o.x[m].p(), n4, P.data.p(), P.stride, P.flags.p(), m, slot, Pair::kSlots, seq, hp);
             } else {
@@ -454,6 +512,12 @@ void test_ar2() {
                        "ar2_one's sums, " + std::to_string(T) + " rows, blocks " + std::to_string(use));
                 expect(!fuse || (same(r.out[0], o.out[0]) && same(r.out[1], o.out[1])),
                        "ar2_one's hc_post, " + std::to_string(T) + " rows, blocks " + std::to_string(use));
+                ++runs;
+            }
+            for (int nx : {0, 4}) {
+                ArOut g = ar_run(P, x, res, post, comb, T, ++seq, nx, fuse, 0, true);
+                for (int m = 0; m < 2; ++m)
+                    expect(same(g.x[m], r.x[m]) && (!fuse || same(g.out[m], r.out[m])), "indirect AR2 generation");
                 ++runs;
             }
             ar2_one_set(0);
@@ -773,10 +837,10 @@ void test_route() {
                     if (rng() % 64 != 0) lg[(size_t) t * 1024 + i] = lg[(size_t) (t - 1) * 1024 + i];
         std::vector<unsigned long long> vram((size_t) n);
         for (int i = 0; i < n; ++i) vram[(size_t) i] = run % 12 == 11 || rng() % 5 == 0 ? 0ull : 0x100000ull + (unsigned long long) i * 4096;
-        std::vector<Out> o(3);
-        std::memset(o.data(), 0xA5, sizeof(Out) * 3);
+        std::vector<Out> o(4);
+        std::memset(o.data(), 0xA5, sizeof(Out) * 4);
         unsigned cnt = 0;
-        for (int b = 0; b < 3; ++b) {
+        for (int b = 0; b < 4; ++b) {
             RoutePair a;
             a.logits = lg.p(), a.bias = bias.p(), a.n = n, a.k = k, a.route_scale = 1.5f, a.vram = vram.data();
             a.x = x.p(), a.dim = D, a.idx = o[b].idx, a.w = o[b].w, a.plan_ptr = o[b].plan, a.req = &o[b].req;
@@ -784,8 +848,18 @@ void test_route() {
             if (pair) a.a_logits = la.p(), a.a_bias = bias.p(), a.a_n = n, a.m = 6;
             const dim3 grid(pair ? 2 : 1, T);
             if (b > 0) a.pub_cnt = &cnt;
-            if (b == 2) a.grp_ptr = o[b].gp, a.grp_start = o[b].gs, a.grp_ent = o[b].ge, a.n_groups = &o[b].ng;
-            if (b == 2) raw_launch(route_pair_group_kernel, grid, dim3(512), 0, 0, a);
+            if (b >= 2) a.grp_ptr = o[b].gp, a.grp_start = o[b].gs, a.grp_ent = o[b].ge, a.n_groups = &o[b].ng;
+            if (b == 3) {
+                graphs::GraphStepParams host{}, device{};
+                graphs::StepWriter page{&host, &device};
+                page.put(a.seq);
+                auto ptr = page.put(a);
+                expect(ptr && (uintptr_t) ptr % alignof(RoutePair) == 0, "aligned step record");
+                std::memcpy(&device, &host, page.used);
+                raw_launch(route_step_kernel<true>, grid, dim3(512), 0, 0, ptr);
+                while (page.put(a)) {}
+                expect(!page.put(a) && page.used <= sizeof(host), "full step page");
+            } else if (b == 2) raw_launch(route_pair_group_kernel, grid, dim3(512), 0, 0, a);
             else raw_launch(route_pair_kernel, grid, dim3(512), 0, 0, a);
             if (b == 0) raw_launch(publish_kernel, dim3(1), dim3(1), 0, 0, a.req, T, a.seq, a.na0, 0, (Resp*) nullptr, (int*) nullptr,
                                    (const unsigned*) nullptr, 0);
@@ -796,6 +870,7 @@ void test_route() {
         const std::string at = " (run " + std::to_string(run) + ", " + std::to_string(T) + " rows)";
         expect(std::memcmp(&o[0], &o[1], sizeof(Out)) == 0, "route: the publish folded in" + at);
         expect(std::memcmp(&o[0], &o[2], sizeof(Out)) == 0, "route: the publish and the groups folded in" + at);
+        expect(std::memcmp(&o[0], &o[3], sizeof(Out)) == 0, "indirect route and grouping" + at);
         most = std::max(most, o[0].ng);
         shared += o[0].gs[o[0].ng] - o[0].ng;
     }

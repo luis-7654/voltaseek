@@ -2199,7 +2199,13 @@ __global__ void swiglu_q8_kernel(const float* __restrict__ g, const float* __res
     if ((threadIdx.x & 31) == 0) qd[i / 32] = sc;
 }
 // (DS4_DECODE_TRIM 4) region blockIdx.y's 4-byte words, the grid's x blocks striding over them
-__global__ void copy_regions_kernel(const CopyRegions r) {
+// [cpu-test: copy-regions
+template<class R>
+__global__ void copy_regions_kernel(const R regions) {
+    const CopyRegions& r = [&]() -> const CopyRegions& {
+        if constexpr (std::is_same_v<R, RunCopies>) return regions.runs[blockIdx.z];
+        else return regions;
+    }();
     const int k = blockIdx.y;
     uint32_t* d = (uint32_t*) r.dst[k];
     const uint32_t* sr = (const uint32_t*) r.src[k];
@@ -2207,6 +2213,7 @@ __global__ void copy_regions_kernel(const CopyRegions r) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
         d[i] = sr[i];
 }
+// cpu-test]
 
 // ---------------------------------------------------------------- the compressor (ratio > 1), a window in order
 // [cpu-test: compress
@@ -4964,11 +4971,20 @@ __global__ void __launch_bounds__(kThreads) kv_rows_kernel(uint8_t* ring, uint16
 // Every block owns exactly the ring slot it may replace. p0-n+r and
 // p0+r coincide modulo n. No other run shares this conversation's ring.
 // kDirect: as kv_rows_kernel's, a grid of the longest run's rows
-template <int kMaxJ, bool kDirect>
-__global__ void __launch_bounds__(kThreads) kv_rows_runs_kernel(RingRuns rr, int n, int d, float* x, Finish f) {
+template <int kMaxJ, bool kDirect, class F = Finish>
+__global__ void __launch_bounds__(kThreads) kv_rows_runs_kernel(RingRuns rr, int n, int d, float* x, F f) {
     pdl_wait();
     pdl_trigger();
     const int r = blockIdx.x, k = blockIdx.y;
+    if constexpr (std::is_same_v<F, RunQuery>) {
+        if (r >= f.kv_blocks) {
+            const int head = r - f.kv_blocks, row = head / f.rotation.vpp;
+            if (row >= rr.T[k]) return;
+            const int v = (rr.e0[k] - k * n) * f.rotation.vpp + head;
+            finish_vec<false, kMaxJ>(f.q + (size_t) v * d, d, f.rotation, (int) rr.p0[k] + row, nullptr, v);
+            return;
+        }
+    }
     uint16_t* ext = f.dst + (size_t) rr.e0[k] * d;
     if constexpr (!kDirect) ring_row_to_ext(rr.ring[k], ext + (size_t) r * d, rr.p0[k] - n + r, n, d);
     if (r >= rr.T[k]) return;
@@ -6409,6 +6425,9 @@ __device__ __forceinline__ void route_pair_body(const RoutePair& a) {
 __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) { route_pair_body<false>(a); }
 __global__ void __launch_bounds__(512) route_pair_group_kernel(const RoutePair a) { route_pair_body<true>(a); }
 
+template<bool Group>
+__global__ void __launch_bounds__(512) route_step_kernel(const RoutePair* a) { route_pair_body<Group>(*a); }
+
 __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, Resp* resp, int* cpu_any,
                                const unsigned* host_done, int x_fmt = 0) {
     pdl_wait();
@@ -6694,12 +6713,15 @@ __global__ void set_flag_kernel(unsigned* flag, unsigned v) {
 // pack computes this rank's 2 scalar gates (identical reduction to engram_gate_kernel) and writes (2 gates + half V) to
 // host-mapped eg.buf[mi][slot]; apply waits for peer's flag, loads all 4 gates + full V (reading peer's half once per
 // token across all 4 streams), and applies hk[e] = hk[e] + gate * val[e], then signals eg.ack[mi][slot].
+template<class S = unsigned>
 __global__ void __launch_bounds__(1024) engram_gate_tp2_pack_kernel(
     const float* __restrict__ h, const float* __restrict__ my_k, const float* __restrict__ my_v,
-    const float* __restrict__ w, int hc, int dim, float eps, EngramTp2 eg, int mi, unsigned seq, unsigned* cnt) {
+    const float* __restrict__ w, int hc, int dim, float eps, EngramTp2 eg, int mi, S generation, unsigned* cnt) {
     pdl_wait();
     const int b = (int) blockIdx.x, t = (int) blockIdx.y, half_d = dim >> 1;
+    const unsigned seq = [&] { if constexpr (std::is_pointer_v<S>) return *generation; else return generation; }();
     const int slot = (int) (seq % (unsigned) eg.slots);
+    if constexpr (std::is_pointer_v<S>) cnt += slot;
     if (seq > (unsigned) eg.slots && threadIdx.x == 0)
         wait_at_least(eg.ack[1 - mi] + (size_t) slot * 32, seq - (unsigned) eg.slots);
     __syncthreads();
@@ -6740,12 +6762,15 @@ __global__ void __launch_bounds__(1024) engram_gate_tp2_pack_kernel(
     }
 }
 
+template<class S = unsigned>
 __global__ void __launch_bounds__(1024) engram_gate_tp2_apply_kernel(
-    float* __restrict__ h, const float* __restrict__ my_v, int hc, int dim, EngramTp2 eg, int mi, unsigned seq,
+    float* __restrict__ h, const float* __restrict__ my_v, int hc, int dim, EngramTp2 eg, int mi, S generation,
     unsigned* ack_cnt, bool vec) {
     pdl_wait();
     const int t = (int) blockIdx.x, half_d = dim >> 1;
+    const unsigned seq = [&] { if constexpr (std::is_pointer_v<S>) return *generation; else return generation; }();
     const int slot = (int) (seq % (unsigned) eg.slots);
+    if constexpr (std::is_pointer_v<S>) ack_cnt += slot;
     if (threadIdx.x == 0) wait_at_least(eg.flag[1 - mi] + (size_t) slot * 32, seq);
     __syncthreads();
     const float* my_src = eg.buf[mi] + (size_t) slot * eg.slot_stride + (size_t) t * eg.stride;
@@ -7199,10 +7224,21 @@ __global__ void ar2dup_sum_kernel(float4* x, const uint2* tx, const uint2* rx, i
     }
 }
 #endif
-template <bool F16, bool kPost = false, bool kBackoff = false>
+// The indirect specialization reads the sequence and derives the slot
+// from that same value. Eager keeps its host-computed slot.
+template<class S>
+__device__ __forceinline__ unsigned graph_sequence(S value, int& slot, int slots) {
+    if constexpr (std::is_pointer_v<S>) {
+        const unsigned seq = *value;
+        slot = (int) (seq % (unsigned) slots);
+        return seq;
+    } else return value;
+}
+template <bool F16, bool kPost = false, bool kBackoff = false, class S = unsigned>
 __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* rows, size_t stride, unsigned* pflags,
-                                                      int mi, int slot, int slots, unsigned seq,
+                                                      int mi, int slot, int slots, S generation,
                                                       HcPost hp = HcPost()) {
+    const unsigned seq = graph_sequence(generation, slot, slots);
     float4* x4 = (float4*) x;
     const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
     const int lo = min(n4, (int) blockIdx.x * per), hi = min(n4, lo + per);
@@ -7246,9 +7282,10 @@ __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* 
 // Each block owns a contiguous range of wire pairs. Pair the two halves
 // of the range so both float4 sweeps and the uint4 wire accesses are
 // contiguous across lanes. Both ranks use the same grid and permutation.
-template <bool kBackoff>
+template <bool kBackoff, class S = unsigned>
 __global__ void __launch_bounds__(kAr2OneThreads) ar2_transport(float* x, int n4, float* rows, size_t stride,
-                                                               unsigned* pflags, int mi, int slot, int slots, unsigned seq) {
+                                                               unsigned* pflags, int mi, int slot, int slots, S generation) {
+    const unsigned seq = graph_sequence(generation, slot, slots);
     float4* x4 = (float4*) x;
     const int b = blockIdx.x, tid = threadIdx.x, nx = gridDim.x;
     const int np = n4 / 2, per = (np + nx - 1) / nx, lo = min(np, b * per), hi = min(np, lo + per);
@@ -7740,13 +7777,18 @@ bool route_pair(const RoutePair& a, cudaStream_t s, bool* grouped) {
 #if defined(DS4_CUDA_CPU)
     const int fold = g_route_pub_fold.load(std::memory_order_relaxed);
 #else
-    const int fold = graphs::t_mode == graphs::Mode::kEager ? g_route_pub_fold.load(std::memory_order_relaxed) : 0;
+    const int fold = (graphs::step || graphs::t_mode == graphs::Mode::kEager) ? g_route_pub_fold.load(std::memory_order_relaxed) : 0;
 #endif
     if (fold < 0 || (fold == 0 && !pub_env)) b.pub_cnt = nullptr;
     const bool grp = fold == 2 && grouped != nullptr && b.pub_cnt != nullptr && b.grp_ptr != nullptr &&
                      b.grp_start != nullptr && b.grp_ent != nullptr && b.n_groups != nullptr;
     if (a.req == nullptr && !grp) return false;
     const dim3 grid(single ? 1u : 2u, (unsigned) b.T);
+#if !defined(DS4_CUDA_CPU)
+    if (const RoutePair* ptr = graphs::step ? graphs::step->put(b) : nullptr)
+        raw_launch(grp ? route_step_kernel<true> : route_step_kernel<false>, grid, 512, 0, s, ptr);
+    else
+#endif
     if (grp) raw_launch(route_pair_group_kernel, grid, 512, 0, s, b);
     else raw_launch(route_pair_kernel, grid, 512, 0, s, b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
@@ -8324,9 +8366,27 @@ bool copy_regions(const CopyRegions& r, cudaStream_t s) {
         most = std::max(most, r.bytes[k] / 4);
     }
     const unsigned bx = (unsigned) std::max<size_t>(1, std::min<size_t>(64, (most + kThreads - 1) / kThreads));
-    raw_launch(copy_regions_kernel, dim3(bx, (unsigned) r.n), kThreads, 0, s, r);
+    raw_launch(copy_regions_kernel<CopyRegions>, dim3(bx, (unsigned) r.n), kThreads, 0, s, r);
     return true;
 }
+
+// [cpu-test: copy-runs-host
+bool copy_run_snapshots(const RunCopies& r, int runs, cudaStream_t s) {
+    if (runs < 2 || runs > 8) return false;
+    size_t words = 0;
+    for (int i = 0; i < runs; ++i) {
+        const auto& c = r.runs[i];
+        if (c.n != 4) return false;
+        for (int k = 0; k < 4; ++k) {
+            if (!c.src[k] || !c.dst[k] || ((uintptr_t) c.src[k] | (uintptr_t) c.dst[k] | c.bytes[k]) % 4) return false;
+            words = std::max(words, c.bytes[k] / 4);
+        }
+    }
+    const unsigned bx = (unsigned) std::clamp<size_t>((words + kThreads - 1) / kThreads, 1, 64);
+    raw_launch(copy_regions_kernel<RunCopies>, dim3(bx, 4, runs), kThreads, 0, s, r);
+    return true;
+}
+// cpu-test]
 
 // [cpu-test: compress-host
 void compress_win(const float* kv, const float* score, float* kv_state, float* score_state, int ratio, int p0, int T,
@@ -8338,7 +8398,7 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
 #if defined(DS4_CUDA_CPU)
     const bool par_ok = ng >= 2 && T >= ratio && d <= 1024;
 #else
-    const bool par_ok = ng >= 2 && T >= ratio && d <= 1024 && graphs::t_mode == graphs::Mode::kEager;
+    const bool par_ok = ng >= 2 && T >= ratio && d <= 1024 && (graphs::step || graphs::t_mode == graphs::Mode::kEager);
 #endif
     if (par_ok) {
         const auto go_par = [&](auto kern) {
@@ -8352,6 +8412,10 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
         pdl_launch(compress_state_tail_kernel, (unsigned) ratio, 512, 0, s, kv, score, kv_state, score_state, ratio, p0, T, d);
         return;
     }
+#if !defined(DS4_CUDA_CPU)
+    // compress_kernel uses the position only modulo ratio.
+    if (graphs::step && p0 >= 0 && ratio > 1) p0 = rem;
+#endif
     const auto go = [&](auto kern) {
         pdl_launch(kern, 1, 512, 0, s, kv, score, kv_state, score_state, ratio, p0, T, d, w, eps, latent);
     };
@@ -9579,7 +9643,8 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 // cache, then the kernel sparse_attn takes for a run of one query or of a few - each block (head, row) as there
 bool sparse_attn_v2_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                          const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
-                         cudaStream_t s, const AttnScratch& scr, const RingWin* rw) {
+                         cudaStream_t s, const AttnScratch& scr, const RingWin* rw, const RunOutput* fold, bool* folded) {
+    if (folded) *folded = false;
 #if !defined(MAYA_USE_HIP)
     if (d != 512 || a.gen || !sparse_v2_rows_takes(T, heads, scr)) return false;
     const int S = v2_fixed_splits();
@@ -9605,7 +9670,11 @@ bool sparse_attn_v2_rows(const float* q, const uint16_t* win, const AttnCkv& c, 
     else
         pdl_launch(sparse_v2_rows_kernel, dim3(S, gN, T), kV2Threads, 0, s, q, win, c, sel, sel_stride,
                    a, heads, S, scale, scr.v2);
-    pdl_launch(sparse_v2_combine_kernel<false>, dim3(heads, T), kThreads, 0, s, (const float*) scr.v2, a, sink,
+    if (fold && folded && fold->vpp == heads && !fold->dst && !fold->pdst && !fold->q8) {
+        pdl_launch(sparse_v2_combine_kernel<true, RunOutput>, dim3(heads, T), kThreads, 0, s,
+                   (const float*) scr.v2, a, sink, heads, S, out, *fold);
+        *folded = true;
+    } else pdl_launch(sparse_v2_combine_kernel<false>, dim3(heads, T), kThreads, 0, s, (const float*) scr.v2, a, sink,
                heads, S, out, Finish());
     return true;
 #else
@@ -9641,7 +9710,8 @@ void ring_to_ext_runs(const RingRuns& r, uint16_t* ext, int n, int d, cudaStream
     if (r.runs > 0) pdl_launch(ring_to_ext_runs_kernel, dim3(n, r.runs), kThreads, 0, s, r, ext, n, d);
 }
 // [cpu-test: kv-runs-host
-bool kv_rows_runs(const RingRuns& r, int n, int d, float* x, const Finish& f, cudaStream_t s, bool direct) {
+bool kv_rows_runs(const RingRuns& r, int n, int d, float* x, const Finish& f, cudaStream_t s, bool direct,
+                  float* q, const Finish* rotation) {
     if (r.runs < 2 || r.runs > kWin || n < 1 || d < 1 || d % 32 || d > kFinMax * kThreads ||
         !x || !f.dst || f.dst_stride != d || f.vpp != 1 || f.pdst || f.q8) return false;
     int rows = 0, most = 0;
@@ -9656,6 +9726,14 @@ bool kv_rows_runs(const RingRuns& r, int n, int d, float* x, const Finish& f, cu
     const dim3 grid(direct ? most : n, r.runs);
     const bool two = tier_of(d) == 2;
     if (direct && !two) return false;
+    if (q) {
+        if (!two || !rotation || rotation->vpp < 1 || rotation->pdst || rotation->dst || rotation->q8) return false;
+        RunQuery fq{f, q, *rotation, (int) grid.x};
+        const dim3 both(grid.x + most * rotation->vpp, r.runs);
+        if (direct) pdl_launch(kv_rows_runs_kernel<2, true, RunQuery>, both, kThreads, 0, s, r, n, d, x, fq);
+        else pdl_launch(kv_rows_runs_kernel<2, false, RunQuery>, both, kThreads, 0, s, r, n, d, x, fq);
+        return true;
+    }
     if (direct) pdl_launch(kv_rows_runs_kernel<2, true>, grid, kThreads, 0, s, r, n, d, x, f);
     else if (two) pdl_launch(kv_rows_runs_kernel<2, false>, grid, kThreads, 0, s, r, n, d, x, f);
     else pdl_launch(kv_rows_runs_kernel<kFinMax, false>, grid, kThreads, 0, s, r, n, d, x, f);
@@ -9857,12 +9935,17 @@ void engram_gate_tp2(float* h, const float* my_k, const float* my_v, const float
     if (T <= 0) return;
     graphs::Dyn dyn;
     const int slot = (int) (seq % (unsigned) eg.slots);
-    pdl_launch(engram_gate_tp2_pack_kernel, dim3(3, T), 1024, 0, s, h, my_k, my_v, w, hc, dim, eps, eg, mi, seq,
-               cnt + slot);
-    win_submit(s);
-    pdl_launch(engram_gate_tp2_apply_kernel, dim3(T), 1024, 0, s, h, my_v, hc, dim, eg, mi, seq,
-               cnt + eg.slots + slot, w15::get(w15::index_eg_tp2_vec4) != 0);
-    win_submit(s);
+    auto submit = [&](auto generation, int offset) {
+        using S = decltype(generation);
+        pdl_launch(engram_gate_tp2_pack_kernel<S>, dim3(3, T), 1024, 0, s, h, my_k, my_v, w, hc, dim, eps, eg, mi,
+                   generation, cnt + offset);
+        win_submit(s);
+        pdl_launch(engram_gate_tp2_apply_kernel<S>, dim3(T), 1024, 0, s, h, my_v, hc, dim, eg, mi, generation,
+                   cnt + eg.slots + offset, w15::get(w15::index_eg_tp2_vec4) != 0);
+        win_submit(s);
+    };
+    if (const unsigned* ptr = graphs::step ? graphs::step->put(seq) : nullptr) submit(ptr, 0);
+    else submit(seq, slot);
 }
 
 void gather_rows(const float* x, const Gather& g, int n, int cols, float* out, cudaStream_t s) {
@@ -9969,15 +10052,14 @@ static int ar2_one_blocks(const ArGroup& a, int n4) {
 }
 // max_blocks (DS4_AR_SLAB2_BLOCKS): fewer blocks - fewer SMs held while they wait for the other member; every member the
 // same grid, so the same ranges and flags; each value's sum the same __fadd_rn
-template <bool kPost>
-static void ar2_launch(float* x, int n4, const ArGroup& a, int mi, unsigned seq, cudaStream_t s,
+template <bool kPost, class S>
+static void ar2_submit(float* x, int n4, const ArGroup& a, int mi, int slot, S seq, cudaStream_t s,
                        int max_blocks, const HcPost& hp) {
-    const int slot = (int) (seq % (unsigned) a.slots);
     const int nx = max_blocks > 0 ? 0 : ar2_one_blocks(a, n4);
     const bool bo = g_ar2_backoff.load(std::memory_order_relaxed);
     if (nx > 0) {
-        if (bo) raw_launch(ar2_transport<true>, nx, kAr2OneThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq);
-        else raw_launch(ar2_transport<false>, nx, kAr2OneThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq);
+        if (bo) raw_launch(ar2_transport<true, S>, nx, kAr2OneThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq);
+        else raw_launch(ar2_transport<false, S>, nx, kAr2OneThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq);
         if constexpr (kPost) {
             const dim3 grid(cdiv(hp.dim / 4, kThreads), n4 / (hp.dim / 4));
             raw_launch(ar2_post, grid, kThreads, 0, s, (const float4*) x, hp);
@@ -9989,12 +10071,22 @@ static void ar2_launch(float* x, int n4, const ArGroup& a, int mi, unsigned seq,
     // (the kernel's defaulted tail, spelled out: a function pointer carries no defaults, and the hook needs the count
     //  the kernel itself takes)
     if (a.ar2 == 2) {
-        if (bo) raw_launch(ar2_kernel<true, kPost, true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
-        else raw_launch(ar2_kernel<true, kPost, false>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
+        if (bo) raw_launch(ar2_kernel<true, kPost, true, S>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
+        else raw_launch(ar2_kernel<true, kPost, false, S>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
     } else {
-        if (bo) raw_launch(ar2_kernel<false, kPost, true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
-        else raw_launch(ar2_kernel<false, kPost, false>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
+        if (bo) raw_launch(ar2_kernel<false, kPost, true, S>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
+        else raw_launch(ar2_kernel<false, kPost, false, S>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
     }
+}
+template <bool kPost>
+static void ar2_launch(float* x, int n4, const ArGroup& a, int mi, unsigned seq, cudaStream_t s,
+                       int max_blocks, const HcPost& hp) {
+    const int slot = (int) (seq % (unsigned) a.slots);
+#if !defined(DS4_CUDA_CPU)
+    if (const unsigned* ptr = graphs::step ? graphs::step->put(seq) : nullptr)
+        return ar2_submit<kPost>(x, n4, a, mi, 0, ptr, s, max_blocks, hp);
+#endif
+    ar2_submit<kPost>(x, n4, a, mi, slot, seq, s, max_blocks, hp);
 }
 // cpu-test]
 
