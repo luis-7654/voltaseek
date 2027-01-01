@@ -1,5 +1,7 @@
 # History
 
+## 2027
+
 **Jan 1, 2027.** [The 38-worker CPU replay](data/2027-01-01-broadwell/dual/)
 on both Xeon sockets used 19.2–21.8% less time per synthetic step than the
 Wave 20 kernels at base settings. All 48 timed segments matched by input.
@@ -20,6 +22,18 @@ matching mixed-cache settings. The deployed service stayed on Wave 20.
 ## 2026
 
 Times in UTC.
+
+**Dec 31, 22:41 UTC.** Wave 20 (`cfaf707`) went live with eight slots across
+the engine, bridge, readiness check, backend and console. Each card has
+1,536 MiB of paged KV. GPU1 draft seeding and the Engram cache stayed off.
+
+**Dec 31, 21:14 UTC.** [W145](data/2026-12-31-w145/) tested cfaf707 with GPU1 seeding off. Eight clients completed synthetic tests through the isolated bridge. The production backend rejected the eight-slot identity.
+
+**Dec 31, 20:24–20:48 UTC.** [W143](data/2026-12-31-w143-w144/) measured the Engram cache and live switch groups. The Wave 20 projection check stopped startup. W144 started with GPU1 seeding disabled and stopped during the first concurrent warm-up at 20:56 UTC. Wave 19.1 was serving again at 21:01 UTC.
+
+**Dec 30.** [Power limit test](data/2026-12-30-power150/) on the running Wave 19.1 engine.
+We alternated 250 W and 150 W per V100 during synthetic single-client requests.
+Both cards returned to 250 W after each capped request. Admission stayed open throughout.
 
 **Dec 29, 02:04–03:33 UTC.** [Window 138](data/2026-12-29-w138/) measured production on `d64bc02` and tested
 `4c82de4` on both V100s. The W14 diagnostic reference repeated all eight responses exactly. W16 repeated six.

@@ -13,7 +13,29 @@ A [Project Maya](https://github.com/mw00/project-maya) fork tuned for Volta GPUs
 
 </div>
 
-## Maya vs. Voltaseek
+## Eight-slot performance
+
+The [production setup](docs/PRODUCTION.md) serves eight concurrent requests on
+two V100s at 150 W each. Wave 20 is the last verified deployment. Wave 21
+updates the CPU expert kernels and trims paged KV storage on restore and slot load.
+
+| Wave 20, eight simultaneous users | Code | Reasoning |
+|---|---:|---:|
+| First control, output tok/s per user | 20.2 | 11.9 |
+| Final control, output tok/s per user | 22.3 | 11.9 |
+
+[W145](docs/data/2026-12-31-w145/) measured one short group per cell on an
+isolated bridge. Rates cover only rounds with all eight users decoding.
+The deployed configuration has a different cache and placement policy.
+
+**Wave 21 CPU results.** The [38-worker replay](docs/data/2027-01-01-broadwell/dual/)
+on both Xeons took 112.71–114.88 ms per synthetic step with the base settings,
+down **19.2–21.8%** from Wave 20. All 48 timed segments across three comparisons
+matched by input. This test excludes the GPUs and cannot predict user tokens/s.
+
+## Earlier benchmarks
+
+### Maya vs. Voltaseek · December 2026
 
 Same [HPE DL380 Gen9](docs/HARDWARE.md), same DeepSeek V4.1 Flash 1214 weights (`UD-IQ1_M`).
 
@@ -27,22 +49,17 @@ Same [HPE DL380 Gen9](docs/HARDWARE.md), same DeepSeek V4.1 Flash 1214 weights (
 These December 2026 measurements used different workloads and routing settings.
 The early Maya build already included local CPU optimizations. Voltaseek decoded Python
 code in the solo test. The cold prompts were about 3,700 tokens for Maya and 13,280 for Voltaseek.
-The chart records the Dec 26 settings. The latest [Dec 29 window](docs/data/2026-12-29-w138/) kept Wave 14 in production.
+### Single-client power test · Dec 30
 
-[Broadwell CPU replay, Jan 1](docs/data/2027-01-01-broadwell/dual/) ·
-On 38 workers across both sockets, the candidate cut CPU time per synthetic
-eight-slot step by 19.2–21.8% with Wave 20's base switches. Live tokens/s
-remain unmeasured on this build.
+The [Wave 19.1 comparison](docs/data/2026-12-30-power150/) used short proxy
+requests. Decode averaged 79.67 tok/s at 250 W per card and 78.19 at 150 W.
+Cold prefill measured 1,867 and 1,766 tok/s respectively.
 
-## Current speed
-
-Production runs [Wave 14](https://github.com/luis-7654/voltaseek/commit/d64bc02). On Dec 29, Wave 16 failed
-the [bit comparison](docs/data/2026-12-29-w138/#why-the-rollout-stopped) before individual switch trials.
-No candidate setting went live.
+### Wave 14 and earlier · Dec 23–29
 
 Output tokens/s **per user** on two Tesla V100s
 
-| Workload | Dec 23 | Dec 25 | Dec 26 | **Dec 29 · live W14** | Goal |
+| Workload | Dec 23 | Dec 25 | Dec 26 | **Dec 29 · W14** | Goal |
 |---|---:|---:|---:|---:|---:|
 | Solo code | 83.5 | 92.3 | 96.9 | **107.0** | 100 |
 | Solo reasoning | 57.0 | 61.8 | 69.4 | **64.9** | 100 |

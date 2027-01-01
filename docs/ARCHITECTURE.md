@@ -53,9 +53,9 @@ Profile: ~60 % GPU expert compute, ~25 % attention, ~6 % routing.
 
 ## Concurrent users
 
-- The engine serves up to three conversations with `--parallel 3`. The active slots share decode steps (`step_multi_spec` / `verify_multi`).
+- Production serves up to eight conversations with `--parallel 8`. The active slots share decode steps (`step_multi_spec` / `verify_multi`).
 - **Prompts in pieces:** A prompt is read in pieces, and running answers write tokens between pieces (`MAYA_DS4_READ_SHARE=40` %, `READ_SHARE_ALL`, `READ_SLOTS=1`).
-- The [production configuration](PRODUCTION.md) allocates up to 262,144 tokens per slot. Compare rates over the rounds when all requested slots were active.
+- The [production configuration](PRODUCTION.md) permits up to 262,144 tokens per slot within a shared paged KV pool. Compare rates over the rounds when all requested slots were active.
 
 ## Caching and reuse
 

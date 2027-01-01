@@ -1,5 +1,43 @@
 # Benchmarks
 
+## Broadwell CPU lane, Jan 1, 2027
+
+[Both sockets with 38 workers](data/2027-01-01-broadwell/dual/) ran the
+synthetic eight-slot replay in 114.88 and 112.71 ms per step, down from
+142.15 and 144.14 ms with Wave 20 base settings. Matched mixed-cache
+settings took 101.58 ms, down from 127.15 ms. The three comparisons used
+short warm-ups in idle periods. No live throughput or GPU timing was measured.
+
+On four Xeon E5-2680 v4 workers, [the third build](data/2027-01-01-broadwell/limits/)
+reduced median CPU time by **28.4–29.8%** across three synthetic eight-slot
+sequences with the same benchmark, base switches and 246 MiB cache cap.
+The eight-step run took 533.0 ms per step, down from 759.0 ms on Wave 20.
+With identical mixed IQ1x/Q3x settings on both arms, time fell from 654.5
+to 474.0 ms per step (−27.6%). All 224 timed segments matched by seed.
+GPU wait time and per-user throughput remain unmeasured on this build.
+
+The [first build](data/2027-01-01-broadwell/) addressed wide rows.
+The [second](data/2027-01-01-broadwell/followup/) changed the Q3x sign
+layout. The third shares activation packing and prefetches future rows
+in the base path. Use `--check` to see logical block and weight counts
+by role, source type, cache kind and token count. These counters also
+distinguish few/wide down jobs from the lower-priority IQ2_FAST paths.
+
+Use `--w15 lane_q3x=2,lane_pack=1` for both calibration and replay. Replay
+accepts `--recode only_q3x` or `--recode q3x_iq1x`. Add `--nt-gate` to
+apply the gain table by token count in both planning and dispatch. An
+`--abba` arm can override individual switches.
+
+## December 2026
+
+**Dec 31** · [W145, four to eight clients](data/2026-12-31-w145/). Ping-pong looked promising at four clients. At six and eight clients the differences from the final control were small. PCIe staging in the live comparison reduced throughput.
+
+**Dec 31** · [W143–W144, Engram and Wave 20](data/2026-12-31-w143-w144/). Three long input pairs took 1.8–2.4% less read time with 1 GiB Engram. One sample per length and setting. Both Wave 20 attempts stopped before scaling measurements.
+
+**Dec 30** · [250 W vs 150 W per V100](data/2026-12-30-power150/) on Wave 19.1.
+Measured GPU energy together with both CPU packages and DRAM. See the [request counters](data/2026-12-30-power150/runs.csv)
+and [paired results](data/2026-12-30-power150/results.txt) for cache exclusions, throughput and uncertainty.
+
 **Dec 29** · [Wave 14 and Wave 16](data/2026-12-29-w138/) · **Dec 26** · [Production speed](data/2026-12-26-production/) · **Dec 25, evening** · [Wave 8](data/2026-12-25-wave8/) · **Dec 23, evening** · [Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
 
 ## W14 stayed in production, Dec 29 (`w138`)
@@ -37,34 +75,6 @@ reduced mean time to first token at 13.3K from 6.459 to 6.191 s. Both results de
 | Cold 13.3K prompt | 1,724 | **2,004** | |
 
 The windows used different answer lengths. KL against exact routing is 0.082 (0.092 on Dec 22), 24 of 24 tasks were right.
-
-## Broadwell CPU lane, Jan 1, 2027
-
-[Both sockets with 38 workers](data/2027-01-01-broadwell/dual/) ran the
-synthetic eight-slot replay in 114.88 and 112.71 ms per step, down from
-142.15 and 144.14 ms with Wave 20 base settings. Matched mixed-cache
-settings took 101.58 ms, down from 127.15 ms. The three comparisons used
-short warm-ups in idle periods. No live throughput or GPU timing was measured.
-
-On four Xeon E5-2680 v4 workers, [the third build](data/2027-01-01-broadwell/limits/)
-reduced median CPU time by **28.4–29.8%** across three synthetic eight-slot
-sequences with the same benchmark, base switches and 246 MiB cache cap.
-The eight-step run took 533.0 ms per step, down from 759.0 ms on Wave 20.
-With identical mixed IQ1x/Q3x settings on both arms, time fell from 654.5
-to 474.0 ms per step (−27.6%). All 224 timed segments matched by seed.
-GPU wait time and per-user throughput remain unmeasured on this build.
-
-The [first build](data/2027-01-01-broadwell/) addressed wide rows.
-The [second](data/2027-01-01-broadwell/followup/) changed the Q3x sign
-layout. The third shares activation packing and prefetches future rows
-in the base path. Use `--check` to see logical block and weight counts
-by role, source type, cache kind and token count. These counters also
-distinguish few/wide down jobs from the lower-priority IQ2_FAST paths.
-
-Use `--w15 lane_q3x=2,lane_pack=1` for both calibration and replay. Replay
-accepts `--recode only_q3x` or `--recode q3x_iq1x`. Add `--nt-gate` to
-apply the gain table by token count in both planning and dispatch. An
-`--abba` arm can override individual switches.
 
 ## Expert placement control for parity tests
 
