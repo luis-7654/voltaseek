@@ -386,6 +386,29 @@ int main(int argc, char** argv) {
     std::mt19937 rng(20261028);
     put(b.kvw, rng, HD, 0.5f, 1.5f);
     put(b.sink, rng, H, -1.0f, 1.0f);
+    // Compare the one-CTA ring path with mode 4's original buffer and 16-way combine.
+    sparse_v2_mode_set(4);
+    sparse_v2_splits_set(16);
+    put(b.q0, rng, H * HD, -1.0f, 1.0f);
+    put(b.xs, rng, kWinRows * HD, -3.0f, 3.0f);
+    Finish fp;
+    fp.quant = 1, fp.pdst = b.ring0[0], fp.pdst_stride = rb;
+    finish(b.xs, kWinRows, HD, HD, fp, s);
+    for (long long pos : {1LL, 7LL, 15LL, 64LL, 65LL, 128LL, 524413LL, 524417LL}) {
+        RingWin rw{};
+        rw.ring[0] = b.ring0[0], rw.at[0] = pos % kWinRows, rw.n = kWinRows;
+        ring_to_ext(rw.ring[0], b.ext, pos, kWinRows, HD, s);
+        AttnRows ar{};
+        ar.nwin[0] = pos < kWinRows ? (int) pos : kWinRows;
+        ar.win0[0] = kWinRows - ar.nwin[0];
+        for (int direct : {0, 1})
+            sparse_attn(b.q0, b.ext, b.ckv[0], b.sel0, TS, ar, b.sink, H, HD, 1, .04f, direct ? b.ob : b.oa,
+                        s, kKvFp4, 0, &b.scr7, nullptr, nullptr, true, direct ? &rw : nullptr);
+        CK(cudaStreamSynchronize(s));
+        if (same("SWA", host(b.oa, H * HD).data(), host(b.ob, H * HD).data(), H * HD * sizeof(float))) return 1;
+    }
+    sparse_v2_splits_set(0);
+    sparse_v2_mode_set(0);
     {
         std::vector<float> f(RD / 2);
         for (int i = 0; i < RD / 2; ++i) f[(size_t) i] = std::pow(10000.0f, -2.0f * (float) i / (float) RD);
