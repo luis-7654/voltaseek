@@ -26,11 +26,12 @@
 // of one size it is, and every pick set at a larger budget then contains the smaller's (tests/ds4_recode_plan_test.cpp).
 //
 // Gain table: ns a 256-weight block, per (role, kind, nt), raw and recoded, kinds as Q4xLayer's (1 q4x IQ2_XXS, 2 iq1x IQ1_S,
-// 3 q4x16 IQ2_XS, 4 q4x16 IQ2_S, 5 iq1_lut IQ1_S gate+up).  Built-in defaults: GainTable::builtin().  Override with
+// 3 q4x16 IQ2_XS, 4 q4x16 IQ2_S, 5 iq1_lut IQ1_S gate+up, 6-8 q3x IQ2_XXS/XS/S). GainTable::builtin() supplies defaults.
+// Override with
 // MAYA_DS4_Q4X_GAIN=<file> (fallback DS4_Q4X_GAIN), a CSV, one record a line, '#' starts a comment, blank lines ignored:
 //
-//   gain,<gu|dn>,<kind 1-5>,<nt 1-16>,<raw ns a block>,<recoded ns a block>
-//   conv,<kind 1-5>,<ns a block, one thread's conversion>
+//   gain,<gu|dn>,<kind 1-8>,<nt 1-16>,<raw ns a block>,<recoded ns a block>
+//   conv,<kind 1-8>,<ns a block, one thread's conversion>
 //   param,<horizon_steps|entries_per_layer_step|conv_threads>,<value>
 //
 // A (role, kind) with any gain line replaces the built-in points of that (role, kind) whole (the planner interpolates between

@@ -132,6 +132,17 @@ foreach(_avx2 0 1)
   ds4_gain_replay_test(ds4_lane_replay_gain${_sfx} any any --recode iq1x --recode-pct 60)
   ds4_gain_replay_test(ds4_lane_replay_gain_all${_sfx} pos pos --recode iq1_lut --recode-pct 60 --recode-gain ${_gd}/ds4_recode_gain_all.csv)
   ds4_gain_replay_test(ds4_lane_replay_gain_dn${_sfx} zero pos --recode iq1x --recode-pct 100 --recode-gain ${_gd}/ds4_recode_gain_dn.csv)
+  # The CI profile has IQ1_S gate/up and IQ2 down. Preload both roles,
+  # then have the test table reject every gate/up copy at dispatch.
+  add_test(NAME ds4_lane_replay_nt_gate${_sfx} COMMAND ds4_lane_bench
+           --replay ${_gd}/ds4_lane_profile_ci.txt --experts-per-layer 2 --steps 2 --threads 2 --check
+           --recode q3x_iq1x --recode-pct 100 --recode-policy prof --recode-gain ${_gd}/ds4_recode_gain_dn.csv
+           --nt-gate --w15 lane_q3x=2,lane_pack=1)
+  set_tests_properties(ds4_lane_replay_nt_gate${_sfx} PROPERTIES TIMEOUT 120 ENVIRONMENT "${_env}"
+                       FAIL_REGULAR_EXPRESSION "jobs arm A: .*iq1x=[1-9];jobs arm A: .*q3x=0;MISMATCH"
+                       PASS_REGULAR_EXPRESSION "jobs arm A: .*iq1x=0 q3x=[1-9][0-9]* .*raw_iq1_s=[1-9]")
+  ds4_gain_replay_test(ds4_lane_replay_q3x_iq1x${_sfx} pos pos --recode q3x_iq1x --recode-pct 75
+                       --nt-gate --w15 lane_q3x=2,lane_pack=1)
 endforeach()
 set_tests_properties(ds4_lane_replay_check ds4_lane_replay_check_avx2 PROPERTIES PASS_REGULAR_EXPRESSION "check: ALL OK")
 set_tests_properties(ds4_lane_replay_abba ds4_lane_replay_abba_avx2 PROPERTIES PASS_REGULAR_EXPRESSION "B/A ratio")

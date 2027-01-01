@@ -83,16 +83,22 @@ static void check(ggml_type tg, ggml_type td) {
             CHECK(!gg::l3_predec_lookup(gen, 8, 10 * p + k, p, e));
         }
 
-    Bytes a(f.act_bytes * N), h(f.h_bytes * N);
+    // Leave room for the aligned copy that the packed dispatch borrows.
+    // Offset the rows so packing must handle non-cache-line-aligned Q8_K.
+    Bytes a(4 * E * N + 4), h(4 * E * N + 12);
     const void *ap[N], *hp[N];
     float x[E];
     for (int t = 0; t < N; ++t) {
         for (float& v : x) v = (int(rng() % 2001) - 1000) * (t == 0 ? 1e-18f : 0.001f);
         if (t == 2) std::fill_n(x, 256, 0.f);
-        gg::iq_cpu_quant(f.gu_act, x, E, a.data() + f.act_bytes * t);
-        gg::iq_cpu_quant(f.d_act, x, FF, h.data() + f.h_bytes * t);
-        ap[t] = a.data() + f.act_bytes * t;
-        hp[t] = h.data() + f.h_bytes * t;
+        auto* ax = a.data() + 4 + 4 * E * t;
+        auto* hx = h.data() + 12 + 4 * E * t;
+        gg::iq_cpu_quant(f.gu_act, x, E, ax);
+        gg::iq_cpu_quant(f.d_act, x, FF, hx);
+        gg::lane_pack_qs(ax, E / 256, 0, E / 256);
+        gg::lane_pack_qs(hx, FF / 256, 0, FF / 256);
+        ap[t] = ax;
+        hp[t] = hx;
     }
     const auto dot = ggml_get_type_traits_cpu(tg)->vec_dot, ddot = ggml_get_type_traits_cpu(td)->vec_dot;
     const bool q3 = tg == td && tg != GGML_TYPE_IQ1_S;
@@ -138,11 +144,25 @@ static void check(ggml_type tg, ggml_type td) {
             for (int r = 3; r < D - 1; ++r)
                 ddot(FF, &dref[t][r], 0, down.data() + r * f.d_row, 0, hp[t], 0, 1);
         }
-        for (int mode = 0; mode <= (q3 ? 3 : 0); ++mode) {
+        for (int mode = 0; mode <= 4; ++mode) {
+            if (!q3 && mode != 0 && mode != 4) continue;
             float got[N][G]{}, dgot[N][D]{};
             float *gp[N], *dp[N];
             for (int t = 0; t < nt; ++t) gp[t] = got[t], dp[t] = dgot[t];
-            if (mode == 1 || mode == 3) {
+            if (mode == 4) {
+                gg::IqCpu packed = f;
+                packed.lane.packed = true;
+                w15::g_val[w15::lane_q3x] = 2;
+                for (int pair : {0, 1}) {
+                    gg::iq_cpu_live_set("iq1x_pair", pair);
+                    gg::l3_predec_gate_up(packed, e, ap, nt, gp, 1, G - 2, limit);
+                    CHECK(!std::memcmp(ref, got, sizeof got));
+                    if (!pair) std::memset(got, 0, sizeof got);
+                }
+                gg::iq_cpu_live_set("iq1x_pair", -1);
+                gg::l3_predec_down(packed, e, hp, nt, dp, 3, D - 1);
+                w15::g_val[w15::lane_q3x] = 0;
+            } else if (mode == 1 || mode == 3) {
                 w15::g_val[w15::lane_q3x] = (mode == 3 ? 2 : 1);
                 gg::iq_cpu_q3x_gate_up(f, cg.data(), cu.data(), ap, nt, gp, 1, G - 2, limit);
                 gg::iq_cpu_q3x_down(f, cd.data(), hp, nt, dp, 3, D - 1);

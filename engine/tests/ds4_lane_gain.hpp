@@ -1,9 +1,9 @@
 // tests/ds4_lane_gain.hpp - ds4_lane_bench --gain-calibrate <out.csv>: the recode plan's gain table (src/ds4/ds4_recode_plan.hpp)
 // measured on this machine - what MAYA_DS4_Q4X_PLAN=gain reads through MAYA_DS4_Q4X_GAIN=<out.csv>.
 //
-//   ds4_lane_bench --gain-calibrate gain.csv [--threads T] [--reps R] [--only gu:2,dn:1,...] [--mb MB] [--iq1s-rows 0|1]
+//   ds4_lane_bench --gain-calibrate gain.csv [--threads T] [--reps R] [--only gu:2,dn:1,...] [--mb MB] [--iq1s-rows 0|1] [--w15 name=value,...]
 //
-// For every role (gu = gate+up, dn = down) and recode kind (1 q4x, 2 iq1x, 3 / 4 q4x16, 5 iq1_lut) the machine runs, and for
+// For every role (gu = gate+up, dn = down) and recode kind (1 q4x, 2 iq1x, 3 / 4 q4x16, 5 iq1_lut, 6-8 q3x) the machine runs, and for
 // nt = 1..8 tokens an entry: a stream of whole experts' matrices (more than L3 holds, as the lane sees them) through the
 // lane's 64-row jobs on one pool of T threads (one NUMA node's), once with the raw rows (the production dispatch with its
 // environment's switches) and once with the recoded form, and writes the wall ns a 256-weight block (median of R passes; the
@@ -49,7 +49,7 @@ inline int gain_calibrate_main(int argc, char** argv) {
     if (!w15_arg.empty()) {
         std::vector<std::pair<std::string, int>> kv;
         std::string err;
-        if (!parse_w15_list(w15_arg, kv, err)) {
+        if (!parse_switches(true, w15_arg, kv, err)) {
             std::fprintf(stderr, "gain-calibrate: --w15 %s\n", err.c_str());
             return 2;
         }

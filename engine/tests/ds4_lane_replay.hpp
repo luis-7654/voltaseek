@@ -3,8 +3,9 @@
 //
 //   ds4_lane_bench --replay <profile> [--seed S] [--steps N] [--layers-max M] [--experts-per-layer P] [--parts 1|2]
 //       [--threads T] [--warmup-s W] [--abba "<armA>;<armB>" --rounds R] [--check] [--json out.jsonl]
-//       [--recode iq1x|iq1_lut|none --recode-mb B | --recode-pct P --recode-policy prof|gain [--recode-gain gain.csv]
-//       [--recode-horizon STEPS] [--recode-seed S]] [--job-rows GU,DN] [--act-local] [--spin-us U]
+//       [--recode iq1x|iq1_lut|only_q3x|q3x_iq1x|none --recode-mb B | --recode-pct P --recode-policy prof|gain [--recode-gain gain.csv]
+//       [--recode-horizon STEPS] [--recode-seed S] [--nt-gate]] [--w15 name=value,...]
+//       [--job-rows GU,DN] [--act-local] [--spin-us U]
 //
 // What is replayed: per step, per profile layer, the layer's lane calls (its lane calls / the profile's steps, a fraction
 // by a seeded draw); per call its experts (the profile's experts-a-call histogram), per expert its tokens (tokens-an-
@@ -36,6 +37,7 @@
 // `prof` is the engine's preload (heat-ranked, both roles of an expert); `gain` is src/ds4/ds4_recode_plan.hpp's plan
 // (MAYA_DS4_Q4X_PLAN=gain): gate+up and down copies chosen separately by measured time saved per byte, from the built-in gain
 // table or --recode-gain <csv> (ds4_lane_bench --gain-calibrate writes one), credited over --recode-horizon decode steps.
+// --nt-gate applies the same per-role, per-width table to both planning and dispatch.
 // --act-local (bench only, --parts 2): node 1's jobs read their own copy of the quantized x and h rows instead of node 0's (the
 // engine's: one buffer, first touched by the caller on node 0) - the remote-activation sensitivity.  --recode-seed S: the heat the policy sees is the seed S's (default: the replay's own), so the replay's hot set can have moved
 // since the cache was built.  --job-rows GU,DN (bench only): fixed rows a gate+up / down job instead of lane_rows() - the job-size sensitivity.
@@ -51,6 +53,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -293,7 +296,7 @@ struct RcPick {
 // budget (an entry that does not fit is skipped, the next tried), both roles of a pick.  "gain": ds4_recode_plan.hpp's plan
 // (MAYA_DS4_Q4X_PLAN=gain) over the roles, `info` its summary.
 inline std::vector<RcPick> choose_recode(const std::vector<RcCand>& cand, uint64_t budget, const std::string& policy,
-                                         const rp::GainTable& table, int nodes, rp::Result* info, std::string& err) {
+                                         const rp::GainTable& table, int nodes, rp::Result* info, std::string& err, bool gate) {
     std::vector<RcPick> chosen;
     if (policy == "gain") {
         std::vector<rp::Item> items;
@@ -305,7 +308,7 @@ inline std::vector<RcPick> choose_recode(const std::vector<RcCand>& cand, uint64
             if (c.dn_kind && c.dn_need) items.push_back({c.pair, c.slot, rp::kDn, c.dn_kind, c.dn_need, c.dn_blocks, c.rate, (int) ci});
         }
         rp::Params pp;
-        pp.budget = budget, pp.nodes = nodes;
+        pp.budget = budget, pp.nodes = nodes, pp.gate = gate;
         const rp::Result r = rp::plan(table, items, hists, pp);
         if (info != nullptr) *info = r;
         for (const rp::Pick& pk : rp::merge_roles(items, r.chosen)) {   // (the candidates are in (pair, slot) order)
@@ -462,13 +465,15 @@ inline std::vector<int> physical_cpus(int node) {
         std::string t;
         if (f && std::getline(f, t)) on_node = parse_cpulist(t);
     }
+    std::set<int> seen;
     for (int c : allowed) {
         if (node >= 0 && !on_node.empty() && std::find(on_node.begin(), on_node.end(), c) == on_node.end()) continue;
         std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list");
         std::string t;
         int first = c;
         if (f && std::getline(f, t)) first = parse_cpulist(t).front();
-        if (first == c) out.push_back(c);
+        // A container may be allowed only the second SMT sibling.
+        if (seen.insert(first).second) out.push_back(c);
     }
     return out;
 }
@@ -530,9 +535,11 @@ struct Exec {
     int rows_gu = 0, rows_dn = 0;   // (--job-rows: fixed rows a gate+up / down job; 0: lane_rows())
     uint8_t* aq_n1 = nullptr;       // (--act-local: node 1's own copy of the quantized x and h rows; its jobs read these)
     bool wave = false;
+    rp::NtGate nt_gate;
 
     void init(const Seq& s) {
-        aq.assign((size_t) (kMaxTok + s.max_slots) * E * 4, 0);
+        // Align both copies equally so packed_qs has the same offset after --act-local memcpy.
+        aq.assign((size_t) (kMaxTok + s.max_slots) * E * 4 + 63, 0);
         xhd.assign((size_t) s.max_slots * FF, 0.f);
         yd.assign((size_t) s.max_slots * E, 0.f);
         std::vector<std::atomic<uint64_t>> a((size_t) s.max_ents * 3 + 8), b((size_t) s.max_ents * 3 + 8);
@@ -574,7 +581,7 @@ struct Exec {
         rec = CallRec();
         rec.pair = lr.pair, rec.ne = ne, rec.ntok = ntok;
         for (int j = 0; j < ne; ++j) ent_gu[(size_t) j].store(0, std::memory_order_relaxed), ent_dn[(size_t) j].store(0, std::memory_order_relaxed);
-        uint8_t* a = aq.data();
+        auto* a = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(aq.data()) + 63) & ~uintptr_t(63));
         auto xrow = [&](int t) { return bank.data() + (size_t) ((cp.xseed + (uint32_t) t * 7u) % 64u) * E; };
         const double c0 = now_ms();
         for (int t = 0; t < ntok; ++t) {
@@ -616,7 +623,8 @@ struct Exec {
                 ap[i] = ab + (size_t) i * E * 4;
                 hp[i] = xhd.data() + (size_t) (slot0[(size_t) ei] + i) * FF + (size_t) X * FFh;
             }
-            const uint8_t* q4g = rc_on && use_gu_kind(pr.gu_kind, en.n) ? pr.rc_gu(en.slot, X) : nullptr;
+            const uint8_t* q4g = rc_on && use_gu_kind(pr.gu_kind, en.n) && nt_gate(rp::kGu, pr.gu_kind, en.n)
+                               ? pr.rc_gu(en.slot, X) : nullptr;
             if (q4g != nullptr) kind_gate_up(pr.gu_kind, fm, q4g, q4g + pr.gu_half, ap, en.n, hp, r0, r1, kLim);
             else gg::iq_cpu_gate_up(fm, pr.mat(en.slot, X, 0, NH), pr.mat(en.slot, X, 1, NH), ap, en.n, hp, r0, r1, kLim);
             return ei;
@@ -649,7 +657,8 @@ struct Exec {
                 hp[i] = ab + (size_t) (kMaxTok + slot0[(size_t) ei] + i) * E * 4;
                 yp[i] = yd.data() + (size_t) (slot0[(size_t) ei] + i) * E + (size_t) X * Eh;
             }
-            const uint8_t* q4d = rc_on && pr.dn_kind ? pr.rc_dn(en.slot, X) : nullptr;
+            const uint8_t* q4d = rc_on && pr.dn_kind && nt_gate(rp::kDn, pr.dn_kind, en.n)
+                               ? pr.rc_dn(en.slot, X) : nullptr;
             if (q4d != nullptr) kind_down(pr.dn_kind, fm, q4d, hp, en.n, yp, r0, r1);
             else gg::iq_cpu_down(fm, pr.mat(en.slot, X, 2, NH), hp, en.n, yp, r0, r1);
             return ei;
@@ -658,10 +667,10 @@ struct Exec {
         // Every band of an entry takes the same dispatch on both nodes. Count on the
         // caller after timing, with the live switches still fixed for this segment.
         for (const Ent& en : cp.ents) {
-            if (rc_on && use_gu_kind(pr.gu_kind, en.n) && pr.rc_has_gu[(size_t) en.slot])
+            if (rc_on && use_gu_kind(pr.gu_kind, en.n) && nt_gate(rp::kGu, pr.gu_kind, en.n) && pr.rc_has_gu[(size_t) en.slot])
                 jobs.kind[pr.gu_kind] += NH * GB;
             else jobs.raw[lr.p->gu] += NH * GB;
-            if (rc_on && pr.dn_kind && pr.rc_has_dn[(size_t) en.slot])
+            if (rc_on && pr.dn_kind && nt_gate(rp::kDn, pr.dn_kind, en.n) && pr.rc_has_dn[(size_t) en.slot])
                 jobs.kind[pr.dn_kind] += NH * DB;
             else if (const int k = gg::iq_cpu_iq2_down_kernel(pr.td, en.n))
                 jobs.fast[k] += NH * DB;
@@ -720,19 +729,25 @@ inline bool set_w15_switch(const std::string& name, int v) {
     w15::g_val[id].store(v, std::memory_order_relaxed);
     return true;
 }
-inline bool parse_w15_list(const std::string& s, std::vector<std::pair<std::string, int>>& out, std::string& err) {
+inline bool parse_switches(bool w15_only, const std::string& s, std::vector<std::pair<std::string, int>>& out, std::string& err) {
     std::stringstream ss(s);
     for (std::string kv; std::getline(ss, kv, ',');) {
         if (kv.empty()) continue;
         const size_t eq = kv.find('=');
         if (eq == std::string::npos) {
-            err = "w15 entry '" + kv + "' is not name=value";
+            err = "entry '" + kv + "' is not name=value";
             return false;
         }
         const std::string name = kv.substr(0, eq);
-        const int v = std::atoi(kv.c_str() + eq + 1);
-        if (!set_w15_switch(name, v)) {
-            err = "unknown w15 switch or value: " + kv;
+        int v = 0;
+        const auto end = kv.data() + kv.size();
+        const auto parsed = std::from_chars(kv.data() + eq + 1, end, v);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) {
+            err = "invalid switch value: " + kv;
+            return false;
+        }
+        if (!set_w15_switch(name, v) && (w15_only || !gg::iq_cpu_live_set(name.c_str(), v))) {
+            err = "unknown switch or value: " + kv;
             return false;
         }
         out.push_back({name, v});
@@ -747,25 +762,6 @@ inline void reset_w15_switches(const std::vector<std::pair<std::string, int>>& b
     for (const auto& kv : base) set_w15_switch(kv.first, kv.second);
 }
 
-inline bool parse_arm(const std::string& s, std::vector<std::pair<std::string, int>>& out, std::string& err) {
-    std::stringstream ss(s);
-    for (std::string kv; std::getline(ss, kv, ',');) {
-        if (kv.empty()) continue;
-        const size_t eq = kv.find('=');
-        if (eq == std::string::npos) {
-            err = "arm entry '" + kv + "' is not name=value";
-            return false;
-        }
-        const std::string name = kv.substr(0, eq);
-        const int v = std::atoi(kv.c_str() + eq + 1);
-        if (!gg::iq_cpu_live_set(name.c_str(), v) && !set_w15_switch(name, v)) {
-            err = "unknown live switch or value: " + kv;
-            return false;
-        }
-        out.push_back({name, v});
-    }
-    return true;
-}
 inline void reset_live(const std::vector<std::pair<std::string, int>>& w15_base = {}) {
     for (int i = 0; i < gg::iq_cpu_live_count(); ++i) gg::iq_cpu_live_set(gg::iq_cpu_live_name(i), -1);
     reset_w15_switches(w15_base);
@@ -784,7 +780,7 @@ inline int replay_main(int argc, char** argv) {
     bool have_plan_seed = false;
     int steps = 100, layers_max = 0, P = 0, parts = 1, threads = 0, rounds = 1, spin_us = 20000;
     double warm_s = 65.0, rc_mb = 0.0, rc_pct = 0.0, rc_horizon = 0.0;
-    bool check = false, act_local = false;
+    bool check = false, act_local = false, nt_gate_on = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> std::string { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -809,6 +805,7 @@ inline int replay_main(int argc, char** argv) {
         else if (a == "--recode-horizon") rc_horizon = std::atof(val().c_str());
         else if (a == "--job-rows") job_rows = val();
         else if (a == "--w15") w15_arg = val();
+        else if (a == "--nt-gate") nt_gate_on = true;
         else if (a == "--act-local") act_local = true;
         else if (a == "--spin-us") spin_us = std::atoi(val().c_str());
         else {
@@ -831,7 +828,7 @@ inline int replay_main(int argc, char** argv) {
         return 2;
     }
     std::vector<std::pair<std::string, int>> w15_base;
-    if (!w15_arg.empty() && !parse_w15_list(w15_arg, w15_base, err)) {
+    if (!w15_arg.empty() && !parse_switches(true, w15_arg, w15_base, err)) {
         std::fprintf(stderr, "replay: --w15 %s\n", err.c_str());
         return 2;
     }
@@ -978,6 +975,7 @@ inline int replay_main(int argc, char** argv) {
     gg::iq_cpu_row_hint(E);
 
     // the recode cache's forms: kinds by format (Q4xLayer's), the copies by the policy within --recode-mb
+    rp::NtGate active_gate;
     if (recode != "none") {
         for (Pair& pr : pairs) {
             const bool use_q3x = recode == "q3x_iq1x" || recode == "only_q3x";
@@ -1057,8 +1055,9 @@ inline int replay_main(int argc, char** argv) {
             return 2;
         }
         if (rc_horizon > 0.0) table.horizon_steps = rc_horizon;
+        if (nt_gate_on) active_gate = rp::NtGate(table);
         rp::Result info;
-        const std::vector<RcPick> chosen = choose_recode(cand, (uint64_t) (rc_mb * 1048576.0), rc_policy, table, NH, &info, err);
+        const std::vector<RcPick> chosen = choose_recode(cand, (uint64_t) (rc_mb * 1048576.0), rc_policy, table, NH, &info, err, nt_gate_on);
         if (!err.empty()) {
             std::fprintf(stderr, "replay: %s\n", err.c_str());
             return 2;
@@ -1106,6 +1105,7 @@ inline int replay_main(int argc, char** argv) {
                         info.n_eligible, cand.size() * 2, (int) info.chosen.size(), (double) info.bytes / 1048576.0, info.save_step_us, table.horizon_steps,
                         info.build_us * 1e-3, table.conv_threads);
     }
+    std::printf("replay: nt_gate=%d w15=[%s]\n", (int) nt_gate_on, w15_arg.c_str());
     std::printf("replay: %d threads (%d a node, %d part%s), %zu format pairs, P = %d experts a pair, weights %.1f MB%s, row jobs %s\n",
                 threads, per_node, NH, NH > 1 ? "s" : "", pairs.size(), P, (double) raw_bytes / 1048576.0,
                 rc_bytes ? (", recoded " + std::to_string((int) (rc_bytes >> 20)) + " MB").c_str() : "",
@@ -1119,6 +1119,7 @@ inline int replay_main(int argc, char** argv) {
 
     Exec ex;
     ex.pairs = &pairs, ex.layers = &L, ex.lane = &lane, ex.threads = threads;
+    ex.nt_gate = active_gate;
     ex.init(seq);
     if (act_local) {
         if (NH < 2) {
@@ -1163,14 +1164,14 @@ inline int replay_main(int argc, char** argv) {
         reset_live(w15_base);
         std::vector<std::pair<std::string, int>> kv;
         std::string e2;
-        if (!parse_arm(arm_s[(size_t) a], kv, e2)) {
+        if (!parse_switches(false, arm_s[(size_t) a], kv, e2)) {
             std::fprintf(stderr, "replay: %s\n", e2.c_str());
             std::exit(2);
         }
     };
     for (size_t a = 0; a < arm_s.size(); ++a) {   // (validate the arms up front)
         std::vector<std::pair<std::string, int>> kv;
-        if (!parse_arm(arm_s[a], kv, err)) {
+        if (!parse_switches(false, arm_s[a], kv, err)) {
             std::fprintf(stderr, "replay: %s\n", err.c_str());
             return 2;
         }

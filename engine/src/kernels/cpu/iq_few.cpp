@@ -28,6 +28,7 @@
 
 #if defined(__GNUC__) || defined(__clang__)
 #define FEW_ATTR __attribute__((target("avx2,fma,f16c")))
+#define FEW_NOINLINE __attribute__((noinline, target("avx2,fma,f16c")))
 #define FEW_FI inline __attribute__((always_inline, target("avx2,fma,f16c")))
 #define FEW_INLINE __attribute__((always_inline, target("avx2,fma,f16c")))   // (a lambda)
 #define FEW_UNROLL(n) _Pragma(FEW_STR(GCC unroll n))
@@ -41,6 +42,7 @@
     } while (0)
 #else
 #define FEW_ATTR
+#define FEW_NOINLINE
 #define FEW_FI __forceinline
 #define FEW_INLINE
 #define FEW_UNROLL(n)
@@ -112,27 +114,16 @@ FEW_FI __m256i parity(const K2& K, __m256i s) {   // 7 sign bits a byte -> the 8
 }
 FEW_FI __m256i spread(const K2& K, __m256i s) { return _mm256_permute4x64_epi64(_mm256_shuffle_epi8(s, K.tsh), 0xD8); }
 
-template <int TY, int NT, bool PAIR = false>
-FEW_ATTR void iq2(const uint8_t* w0, const uint8_t* w1, size_t rb, int nb, const block_q8_K* const* y,
-                  float* const* out0, float* const* out1, int r0, int r1, Options opt) {
-    if (r1 <= r0) return;
+// Gate and up reuse yd and qs in separate calls to the same loop. With
+// five or more tokens, keep Broadwell's 16 YMM registers free for integer sums.
+template <int TY, int NT>
+FEW_NOINLINE void iq2_pass(const uint8_t* w, size_t rb, int nb, const float (&yd)[NT][kPad],
+                           const int8_t* const* qs, float* const* out, int r0, int r1, Options opt) {
     using B = std::conditional_t<TY == kXxs, block_iq2_xxs, std::conditional_t<TY == kXs, block_iq2_xs, block_iq2_s>>;
     const K2 K;
     alignas(32) uint8_t signs[kNb][32], scales[kNb][32];
     alignas(32) uint16_t ix[TY == kXxs ? 1 : kNb][32];
-    alignas(32) float d[NT][kPad], yd[NT][kPad] = {};
-    // (Wave 10B + Wave 21.1) For NT <= 4, zero-copy packed_qs uses at most 4 of Broadwell's 8 L1d ways.
-    // For NT >= 5, packed_qs rows are 20480 B = 5 * 4096 B apart (4K-aliasing in 8-way L1d), so copy once into
-    // conflict-free local[NT][kNb * 256] (stride 5120 B, shared across gate+up when PAIR=true).
-    alignas(64) int8_t local[NT][kNb * 256];
-    const bool use_packed = opt.packed && NT <= 4;
-    const int8_t* qs[NT];
-    for (int t = 0; t < NT; ++t) qs[t] = use_packed ? packed_qs(y[t], nb) : local[t];
-    for (int t = 0; t < NT; ++t)
-        for (int i = 0; i < nb; ++i) {
-            yd[t][i] = y[t][i].d;
-            if (!use_packed) std::memcpy(local[t] + 256 * i, y[t][i].qs, 256);
-        }
+    alignas(32) float d[NT][kPad];
     const char* const grid = (const char*) (TY == kXxs ? iq2xxs_grid : TY == kXs ? iq2xs_grid : iq2s_grid);
     // IQ2_XXS: a dword's four 7-bit fields to its bytes, in two steps
     const __m256i f0 = _mm256_set1_epi32(0x00003FFF), f1 = _mm256_set1_epi32(0x0FFFC000);
@@ -143,95 +134,128 @@ FEW_ATTR void iq2(const uint8_t* w0, const uint8_t* w1, size_t rb, int nb, const
     const __m256i mulk = _mm256_setr_epi16(256, 64, 16, 4, 256, 64, 16, 4, 256, 64, 16, 4, 256, 64, 16, 4);
     const __m256i m511 = _mm256_set1_epi16(511 << 3), zero = _mm256_setzero_si256();
     const __m128i x0f = _mm_set1_epi8(0x0F), x1 = _mm_set1_epi8(1);
-    for (int pass = 0; pass < (PAIR ? 2 : 1); ++pass) {
-        const uint8_t* const w = pass == 0 ? w0 : w1;
-        float* const* const out = pass == 0 ? out0 : out1;
-        for (int r = r0; r < r1; ++r) {
-            const B* const x = (const B*) (w + (size_t) r * rb);
-            for (int i4 = 0; i4 < nb; i4 += 4) {
-                uint64_t h = 0;
-                const int ne = nb - i4 < 4 ? nb - i4 : 4;
-                for (int k = 0; k < ne; ++k) {
-                    const int i = i4 + k;
-                    const uint8_t* const q = (const uint8_t*) x[i].qs;
-                    if constexpr (TY == kXxs) {
+    for (int r = r0; r < r1; ++r) {
+        const B* const x = (const B*) (w + (size_t) r * rb);
+        for (int i4 = 0; i4 < nb; i4 += 4) {
+            uint64_t h = 0;
+            const int ne = nb - i4 < 4 ? nb - i4 : 4;
+            for (int k = 0; k < ne; ++k) {
+                const int i = i4 + k;
+                const uint8_t* const q = (const uint8_t*) x[i].qs;
+                if constexpr (TY == kXxs) {
+                    const __m256i a = load(q), b = load(q + 32);
+                    const __m256i s = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(a), _mm256_castsi256_ps(b), 0xDD));
+                    const __m256i v = _mm256_or_si256(_mm256_and_si256(s, f0), _mm256_slli_epi32(_mm256_and_si256(s, f1), 2));
+                    store(signs[i], spread(K, parity(K, _mm256_or_si256(_mm256_and_si256(v, f2), _mm256_slli_epi32(_mm256_and_si256(v, f3), 1)))));
+                    const __m256i c = _mm256_or_si256(_mm256_srli_epi32(s, 27), one32);
+                    store(scales[i], _mm256_or_si256(c, _mm256_slli_epi32(c, 16)));
+                } else {
+                    if constexpr (TY == kXs) {
                         const __m256i a = load(q), b = load(q + 32);
-                        const __m256i s = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(a), _mm256_castsi256_ps(b), 0xDD));
-                        const __m256i v = _mm256_or_si256(_mm256_and_si256(s, f0), _mm256_slli_epi32(_mm256_and_si256(s, f1), 2));
-                        store(signs[i], spread(K, parity(K, _mm256_or_si256(_mm256_and_si256(v, f2), _mm256_slli_epi32(_mm256_and_si256(v, f3), 1)))));
-                        const __m256i c = _mm256_or_si256(_mm256_srli_epi32(s, 27), one32);
-                        store(scales[i], _mm256_or_si256(c, _mm256_slli_epi32(c, 16)));
+                        store(ix[i], _mm256_and_si256(_mm256_slli_epi16(a, 3), m511));
+                        store(ix[i] + 16, _mm256_and_si256(_mm256_slli_epi16(b, 3), m511));
+                        store(signs[i], spread(K, parity(K, _mm256_packus_epi16(_mm256_srli_epi16(a, 9), _mm256_srli_epi16(b, 9)))));
                     } else {
-                        if constexpr (TY == kXs) {
-                            const __m256i a = load(q), b = load(q + 32);
-                            store(ix[i], _mm256_and_si256(_mm256_slli_epi16(a, 3), m511));
-                            store(ix[i] + 16, _mm256_and_si256(_mm256_slli_epi16(b, 3), m511));
-                            store(signs[i], spread(K, parity(K, _mm256_packus_epi16(_mm256_srli_epi16(a, 9), _mm256_srli_epi16(b, 9)))));
-                        } else {
-                            const __m256i a = load(q);
-                            const __m256i t = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i*) x[i].qh)), qhx), qhm);
-                            const __m256i lo = _mm256_or_si256(_mm256_unpacklo_epi8(a, zero), _mm256_mullo_epi16(_mm256_unpacklo_epi8(t, zero), mulk));
-                            const __m256i hi = _mm256_or_si256(_mm256_unpackhi_epi8(a, zero), _mm256_mullo_epi16(_mm256_unpackhi_epi8(t, zero), mulk));
-                            store(ix[i], _mm256_slli_epi16(lo, 3));        // (lane 0: chunks 0, 1, lane 1: 4, 5)
-                            store(ix[i] + 16, _mm256_slli_epi16(hi, 3));   // (2, 3 | 6, 7)
-                            store(signs[i], spread(K, load(q + 32)));
-                        }
-                        const __m128i s8 = _mm_loadl_epi64((const __m128i*) x[i].scales);
-                        const __m128i n = _mm_and_si128(_mm_unpacklo_epi64(s8, _mm_srli_epi16(s8, 4)), x0f);
-                        store(scales[i], _mm256_cvtepu8_epi16(_mm_or_si128(_mm_add_epi8(n, n), x1)));
+                        const __m256i a = load(q);
+                        const __m256i t = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i*) x[i].qh)), qhx), qhm);
+                        const __m256i lo = _mm256_or_si256(_mm256_unpacklo_epi8(a, zero), _mm256_mullo_epi16(_mm256_unpacklo_epi8(t, zero), mulk));
+                        const __m256i hi = _mm256_or_si256(_mm256_unpackhi_epi8(a, zero), _mm256_mullo_epi16(_mm256_unpackhi_epi8(t, zero), mulk));
+                        store(ix[i], _mm256_slli_epi16(lo, 3));        // (lane 0: chunks 0, 1, lane 1: 4, 5)
+                        store(ix[i] + 16, _mm256_slli_epi16(hi, 3));   // (2, 3 | 6, 7)
+                        store(signs[i], spread(K, load(q + 32)));
                     }
-                    h |= (uint64_t) x[i].d << (16 * k);
+                    const __m128i s8 = _mm_loadl_epi64((const __m128i*) x[i].scales);
+                    const __m128i n = _mm_and_si128(_mm_unpacklo_epi64(s8, _mm_srli_epi16(s8, 4)), x0f);
+                    store(scales[i], _mm256_cvtepu8_epi16(_mm_or_si128(_mm_add_epi8(n, n), x1)));
                 }
-                const __m128 dx = f16x4(h);
-                for (int t = 0; t < NT; ++t) _mm_store_ps(d[t] + i4, _mm_mul_ps(dx, _mm_load_ps(yd[t] + i4)));
+                h |= (uint64_t) x[i].d << (16 * k);
             }
-            std::atomic_signal_fence(std::memory_order_seq_cst);   // (the prologue's stores stay before the dots' loads)
-            __m256 acc[NT];
+            const __m128 dx = f16x4(h);
+            for (int t = 0; t < NT; ++t) _mm_store_ps(d[t] + i4, _mm_mul_ps(dx, _mm_load_ps(yd[t] + i4)));
+        }
+        std::atomic_signal_fence(std::memory_order_seq_cst);   // (the prologue's stores stay before the dots' loads)
+        alignas(32) float acc_m[NT][8];
+        __m256 acc[NT <= 4 ? NT : 1];
+        if constexpr (NT <= 4) {
             for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
-            const char* next = (const char*) x + (r + 2 < r1 ? 2 * rb : 0);
-            if (opt.lines && r + 2 < r1) {
-                // A 66-byte block almost always shares its last line with the next block.
-                const size_t bytes = nb * sizeof(B);
+        } else {
+            for (int t = 0; t < NT; ++t) _mm256_store_ps(acc_m[t], _mm256_setzero_ps());
+        }
+        const char* next = (const char*) x + (r + 2 < r1 ? 2 * rb : 0);
+        if (opt.lines && r + 2 < r1) {
+            // A 66-byte block almost always shares its last line with the next block.
+            const size_t bytes = nb * sizeof(B);
+            _mm_prefetch(next, _MM_HINT_T0);
+            for (size_t j = 64 - ((uintptr_t) next & 63); j < bytes; j += 64)
+                _mm_prefetch(next + j, _MM_HINT_T0);
+        }
+        for (int i = 0; i < nb; ++i, next += sizeof(B)) {
+            if (!opt.lines) {
                 _mm_prefetch(next, _MM_HINT_T0);
-                for (size_t j = 64 - ((uintptr_t) next & 63); j < bytes; j += 64)
-                    _mm_prefetch(next + j, _MM_HINT_T0);
+                if constexpr (sizeof(B) > 64) _mm_prefetch(next + sizeof(B) - 1, _MM_HINT_T0);
             }
-            for (int i = 0; i < nb; ++i, next += sizeof(B)) {
-                if (!opt.lines) {
-                    _mm_prefetch(next, _MM_HINT_T0);
-                    if constexpr (sizeof(B) > 64) _mm_prefetch(next + sizeof(B) - 1, _MM_HINT_T0);
+            const __m256i sg = load(signs[i]), Z = load(scales[i]);
+            __m256i sum[NT];
+            for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_si256();
+            FEW_UNROLL(8)
+            for (int c = 0; c < 8; ++c) {
+                __m256i g, cv;
+                if constexpr (TY == kXxs) {
+                    const uint8_t* const q = (const uint8_t*) x[i].qs + 8 * c;
+                    g = four(grid, 8 * (size_t) q[0], 8 * (size_t) q[1], 8 * (size_t) q[2], 8 * (size_t) q[3]);
+                    cv = _mm256_castps_si256(_mm256_broadcast_ss((const float*) (const void*) (scales[i] + 4 * kPos[c])));
+                } else {
+                    const uint16_t* const q = ix[i] + 4 * (TY == kXs ? c : kPos[c]);
+                    const uint32_t a = u32(q), b = u32(q + 2);
+                    g = four(grid, (uint16_t) a, a >> 16, (uint16_t) b, b >> 16);
+                    cv = _mm256_shuffle_epi8(Z, _mm256_load_si256((const __m256i*) kT.wctl[c]));
                 }
-                const __m256i sg = load(signs[i]), Z = load(scales[i]);
-                __m256i sum[NT];
-                for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_si256();
+                // (IQ2_S has its sign bytes in chunk order: kPos is its own inverse)
+                const __m256i s = _mm256_shuffle_epi8(sg, _mm256_load_si256((const __m256i*) kT.ctrl[TY == kS ? kPos[c] : c]));
+                const __m256i neg = _mm256_add_epi8(_mm256_and_si256(s, K.bitsel), K.k7f);   // (negative where the bit is set)
                 FEW_UNROLL(8)
-                for (int c = 0; c < 8; ++c) {
-                    __m256i g, cv;
-                    if constexpr (TY == kXxs) {
-                        const uint8_t* const q = (const uint8_t*) x[i].qs + 8 * c;
-                        g = four(grid, 8 * (size_t) q[0], 8 * (size_t) q[1], 8 * (size_t) q[2], 8 * (size_t) q[3]);
-                        cv = _mm256_castps_si256(_mm256_broadcast_ss((const float*) (const void*) (scales[i] + 4 * kPos[c])));
-                    } else {
-                        const uint16_t* const q = ix[i] + 4 * (TY == kXs ? c : kPos[c]);
-                        const uint32_t a = u32(q), b = u32(q + 2);
-                        g = four(grid, (uint16_t) a, a >> 16, (uint16_t) b, b >> 16);
-                        cv = _mm256_shuffle_epi8(Z, _mm256_load_si256((const __m256i*) kT.wctl[c]));
-                    }
-                    // (IQ2_S has its sign bytes in chunk order: kPos is its own inverse)
-                    const __m256i s = _mm256_shuffle_epi8(sg, _mm256_load_si256((const __m256i*) kT.ctrl[TY == kS ? kPos[c] : c]));
-                    const __m256i neg = _mm256_add_epi8(_mm256_and_si256(s, K.bitsel), K.k7f);   // (negative where the bit is set)
-                    FEW_UNROLL(8)
-                    for (int t = 0; t < NT; ++t) {
-                        const __m256i p = _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_load_si256((const __m256i*) (qs[t] + 256 * i + 32 * c)), neg));
-                        sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(p, cv));
-                        FEW_CHAIN(NT, sum[t]);
-                    }
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i p = _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_load_si256((const __m256i*) (qs[t] + 256 * i + 32 * c)), neg));
+                    sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(p, cv));
+                    FEW_CHAIN(NT, sum[t]);
                 }
-                for (int t = 0; t < NT; ++t) acc[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(d[t] + i), _mm256_cvtepi32_ps(sum[t]), acc[t]);
             }
-            for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.125f * hsum(acc[t]);
+            for (int t = 0; t < NT; ++t) {
+                if constexpr (NT <= 4) {
+                    acc[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(d[t] + i), _mm256_cvtepi32_ps(sum[t]), acc[t]);
+                } else {
+                    const __m256 av = _mm256_fmadd_ps(_mm256_broadcast_ss(d[t] + i), _mm256_cvtepi32_ps(sum[t]),
+                                                      _mm256_load_ps(acc_m[t]));
+                    _mm256_store_ps(acc_m[t], av);
+                }
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            if constexpr (NT <= 4) out[t][r - r0] = 0.125f * hsum(acc[t]);
+            else out[t][r - r0] = 0.125f * hsum(_mm256_load_ps(acc_m[t]));
         }
     }
+}
+
+template <int TY, int NT, bool PAIR = false>
+FEW_ATTR void iq2(const uint8_t* w0, const uint8_t* w1, size_t rb, int nb, const block_q8_K* const* y,
+                  float* const* out0, float* const* out1, int r0, int r1, Options opt) {
+    if (r1 <= r0) return;
+    alignas(32) float yd[NT][kPad] = {};
+    // Packed rows can be 20,480 bytes apart and map to the same L1 sets.
+    // For wide calls, spread the inputs across sets with a 5,120-byte stride.
+    alignas(64) int8_t local[NT][kNb * 256];
+    const bool use_packed = opt.packed && NT <= 4;
+    const int8_t* qs[NT];
+    for (int t = 0; t < NT; ++t) qs[t] = use_packed ? packed_qs(y[t], nb) : local[t];
+    for (int t = 0; t < NT; ++t)
+        for (int i = 0; i < nb; ++i) {
+            yd[t][i] = y[t][i].d;
+            if (!use_packed) std::memcpy(local[t] + 256 * i, y[t][i].qs, 256);
+        }
+    iq2_pass<TY, NT>(w0, rb, nb, yd, qs, out0, r0, r1, opt);
+    if constexpr (PAIR)
+        iq2_pass<TY, NT>(w1, rb, nb, yd, qs, out1, r0, r1, opt);
 }
 
 // ---- IQ1_S (d | qs[32]: the indices' low bytes | qh[8]: a chunk's four 3-bit high parts, scale s (3 bits), delta sign)
