@@ -1,5 +1,9 @@
 # Broadwell CPU lane project
 
+[January 1 results on both sockets](data/2027-01-01-broadwell/dual/) ·
+[Four-worker tests and calibration](data/2027-01-01-broadwell/limits/).
+The 38-worker replay covers CPU time only. See [production](PRODUCTION.md) for the deployed configuration.
+
 > **Open again (Dec 23, 2026).** The lane was parked on Dec 19, when GPU traces showed a wait of only 2–4 ms a step. Over
 > 544 real one-user requests of Dec 22 a round was 0.37–0.54 ms longer for each ms of lane time (a correlation between
 > requests, not an A/B). The lane took 38.7 of 71.9 ms a round there. [Rows for one to four tokens, band cuts and

@@ -1394,6 +1394,8 @@ class StrataEngine:
         self.multi = 0                   # READY ... multi=<n>: n conversations at once (requests tagged rid=<id>)
         self._routes: dict[int, queue.Queue] = {}       # rid -> its lines (multi)
         self._routes_lock = threading.Lock()
+        self._multi_join_lock = threading.Lock()
+        self._multi_join = {}
         self._rids = itertools.count(1)
         self._tls = threading.local()                   # the request this thread is generating (pause())
         self.last = {}
@@ -2213,6 +2215,21 @@ class StrataEngine:
         except OSError:
             pass
 
+    def _multi_ids(self, ids):
+        from serve.frontend import _live_flag
+        if not prompt_memo_on() or not _live_flag("TLLX_LIVE_ttft_join"):
+            return ",".join(str(int(t)) for t in ids)
+        # One previous prompt per engine. Publish a complete replacement,
+        # never hold up another writer (or STOP) for a long conversion.
+        with self._multi_join_lock:
+            memo = self._multi_join.copy()
+        text = join_ids_memo(memo, ids)
+        with self._multi_join_lock:
+            self._multi_join = memo
+        if TURN_TRACE:
+            print(f"[maya] ttft_join ids={len(memo['ids'])} bytes={len(text)}", flush=True)
+        return text
+
     def _generate_multi(self, ids, max_new, sampling, cancel, embeddings=None):
         """generate() on an engine that runs several conversations: this request's GEN carries rid=<id>, its lines come
         back through its own queue (_route), and STOP <id> ends it alone."""
@@ -2233,7 +2250,7 @@ class StrataEngine:
         done = False
         try:
             try:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+                self.proc.stdin.write(f"{head} {self._multi_ids(ids)}\n")
                 self.proc.stdin.flush()
             except OSError:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None

@@ -53,6 +53,83 @@ class Recording(MockEngine):
         yield from super().generate(ids, max_new, sampling, cancel, embeddings)
 
 
+class MultiJoin(unittest.TestCase):
+    def setUp(self):
+        self.engine = StrataEngine.__new__(StrataEngine)
+        self.engine._multi_join_lock = threading.Lock()
+        self.engine._multi_join = {}
+
+    def test_multi_join_live(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(os.environ, clear=True):
+            path = Path(d) / "tune"
+            os.environ["DS4_LIVE_TUNE"] = str(path)
+            ids = [12] * 4096 + [34]
+            expected = ",".join(map(str, ids))
+            self.assertEqual(self.engine._multi_ids(ids), expected)
+            self.assertFalse(self.engine._multi_join)
+            path.write_text("TLLX_LIVE_ttft_join=1\n")
+            self.assertEqual(self.engine._multi_ids(ids), expected)
+            ids[0] = 45
+            self.assertEqual(self.engine._multi_join["ids"][0], 12)
+            self.assertEqual(self.engine._multi_ids(ids), ",".join(map(str, ids)))
+            path.write_text("")
+            self.assertEqual(self.engine._multi_ids([]), "")
+            os.environ.update(TLLX_LIVE_ttft_join="1", MAYA_PROMPT_MEMO="0")
+            self.assertEqual(self.engine._multi_ids([1]), "1")
+            self.assertEqual(self.engine._multi_join["ids"], ids)
+
+    def test_join_preserves_engine_commands(self):
+        # Exercise the actual multi-request writer up to the C++ parser's
+        # input, including a restored prefix, a partial block and a picture.
+        import itertools
+        from types import SimpleNamespace
+        e = self.engine
+        e._routes, e._routes_lock, e._tls = {}, threading.Lock(), threading.local()
+        e._parse_done = unittest.mock.Mock()
+        e._ended_itself = unittest.mock.Mock()
+        sampling = {"temperature": 0.7, "seed": 123456789,
+                    "_restore": {"marks": [64, 4096], "tail": 7680, "shared": 4096,
+                                 "core": 128, "config_prefix": 32}}
+        prefix = list(range(4096))
+        prompts = [prefix + prefix + [17], prefix * 2, prefix + [0] * 4095,
+                   prefix[:4095] + [120001] + prefix, prefix * 2 + [18]]
+
+        def capture(enabled):
+            commands = []
+
+            def write(line):
+                commands.append(line.encode("ascii"))
+                e._routes[e._tls.rid].put(f"DONE {e._tls.rid} length")
+
+            e.proc = SimpleNamespace(stdin=SimpleNamespace(write=write, flush=lambda: None))
+            e._rids = itertools.count(1)
+            with unittest.mock.patch.dict(os.environ, {"TLLX_LIVE_ttft_join": enabled,
+                                                       "MAYA_PROMPT_MEMO": "1"}, clear=True):
+                for i, ids in enumerate(prompts):
+                    list(e._generate_multi(ids, 48, sampling, threading.Event(),
+                                           embeddings="picture.bin" if i == 3 else None))
+            return commands
+
+        reference = capture("0")
+        self.assertFalse(e._multi_join)
+        self.assertEqual(capture("1"), reference)
+        self.assertEqual(e._multi_join["ids"], prompts[-1])
+        self.assertEqual(len(reference), len(prompts))
+        for i, cmd in enumerate(reference):
+            self.assertTrue(cmd.startswith(b"GENI " if i == 3 else b"GEN "))
+            self.assertIn(b" seed=123456789 ", cmd)
+            self.assertIn(b" marks=64,4096 tail=7680 shared=4096 core=128 config_prefix=32 ", cmd)
+            self.assertEqual(list(map(int, cmd.split()[-1].split(b","))), prompts[i])
+
+    def test_multi_join_parallel(self):
+        from concurrent.futures import ThreadPoolExecutor
+        batches = [[7] * 4096 + [i] * n for i in range(6) for n in (0, 1, 4095, 4096, 4097)]
+        with unittest.mock.patch.dict(os.environ, TLLX_LIVE_ttft_join="1", MAYA_PROMPT_MEMO="1"), \
+                ThreadPoolExecutor(4) as pool:
+            self.assertEqual(list(pool.map(self.engine._multi_ids, batches)),
+                             [",".join(map(str, ids)) for ids in batches])
+
+
 class RestorePoints(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

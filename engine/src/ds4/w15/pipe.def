@@ -1,0 +1,9 @@
+// Wave 15/16, the split pipeline, the lane's answer on the GPU and the decode's all-reduce.
+// W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with pipe_, 0 is off and the default
+W15(pipe_gpu0_pub, "TLLX_LIVE_pipe_gpu0_pub", 0, 1, "Allow pub_fold=2 fused routing+grouping on non-publishing GPU0")
+W15(pipe_unsplit_v2, "TLLX_LIVE_pipe_unsplit_v2", 0, 4, "1: sparse_v2+direct_ring+UnsplitPeer; 2: unsplit 2U; 3: unsplit 3U T<=16; 4: unsplit 2..8U T<=48")
+W15(pipe_pingpong, "TLLX_LIVE_pipe_pingpong", 0, 1, "Dual-micro-batch ping-pong (A=U/2, B=U/2) for 4..8 users; overrides unsplit on runs>=4")
+W15(pipe_pcie_hybrid, "TLLX_LIVE_pipe_pcie_hybrid", 0, 1, "TP2 dual-socket asymmetric PCIe expert streaming (requires DS4_TP2_STREAM_EXPERTS)")
+W15(pipe_idma_hw, "TLLX_LIVE_pipe_idma_hw", 0, 1, "Pass wait_hw to gg::wait_late in resp_inline_dma")
+W15(pipe_idx_wqb_fix, "TLLX_LIVE_pipe_idx_wqb_fix", 0, 1, "Avoid redundant 2x-3x l.i_wq_b reads under idx_rows_exact in 2U/3U (bit-exact)")
+W15(pipe_pf_q6r_fix, "TLLX_LIVE_pipe_pf_q6r_fix", 0, 1, "Handle kQ6_KR fmt==2 in pf_build")

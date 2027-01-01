@@ -1,6 +1,66 @@
 # Benchmarks
 
-**Dec 26** · [Current production speed](data/2026-12-26-production/) · **Dec 25, evening** · [Wave 8](data/2026-12-25-wave8/) · **Dec 23, evening** · [Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
+## Broadwell CPU lane, Jan 1, 2027
+
+[Both sockets with 38 workers](data/2027-01-01-broadwell/dual/) ran the
+synthetic eight-slot replay in 114.88 and 112.71 ms per step, down from
+142.15 and 144.14 ms with Wave 20 base settings. Matched mixed-cache
+settings took 101.58 ms, down from 127.15 ms. The three comparisons used
+short warm-ups in idle periods. No live throughput or GPU timing was measured.
+
+On four Xeon E5-2680 v4 workers, [the third build](data/2027-01-01-broadwell/limits/)
+reduced median CPU time by **28.4–29.8%** across three synthetic eight-slot
+sequences with the same benchmark, base switches and 246 MiB cache cap.
+The eight-step run took 533.0 ms per step, down from 759.0 ms on Wave 20.
+With identical mixed IQ1x/Q3x settings on both arms, time fell from 654.5
+to 474.0 ms per step (−27.6%). All 224 timed segments matched by seed.
+GPU wait time and per-user throughput remain unmeasured on this build.
+
+The [first build](data/2027-01-01-broadwell/) addressed wide rows.
+The [second](data/2027-01-01-broadwell/followup/) changed the Q3x sign
+layout. The third shares activation packing and prefetches future rows
+in the base path. Use `--check` to see logical block and weight counts
+by role, source type, cache kind and token count. These counters also
+distinguish few/wide down jobs from the lower-priority IQ2_FAST paths.
+
+Use `--w15 lane_q3x=2,lane_pack=1` for both calibration and replay. Replay
+accepts `--recode only_q3x` or `--recode q3x_iq1x`. Add `--nt-gate` to
+apply the gain table by token count in both planning and dispatch. An
+`--abba` arm can override individual switches.
+
+## December 2026
+
+**Dec 31** · [W145, four to eight clients](data/2026-12-31-w145/). Ping-pong looked promising at four clients. At six and eight clients the differences from the final control were small. PCIe staging in the live comparison reduced throughput.
+
+**Dec 31** · [W143–W144, Engram and Wave 20](data/2026-12-31-w143-w144/). Three long input pairs took 1.8–2.4% less read time with 1 GiB Engram. One sample per length and setting. Both Wave 20 attempts stopped before scaling measurements.
+
+**Dec 30** · [250 W vs 150 W per V100](data/2026-12-30-power150/) on Wave 19.1.
+Measured GPU energy together with both CPU packages and DRAM. See the [request counters](data/2026-12-30-power150/runs.csv)
+and [paired results](data/2026-12-30-power150/results.txt) for cache exclusions, throughput and uncertainty.
+
+**Dec 29** · [Wave 14 and Wave 16](data/2026-12-29-w138/) · **Dec 26** · [Production speed](data/2026-12-26-production/) · **Dec 25, evening** · [Wave 8](data/2026-12-25-wave8/) · **Dec 23, evening** · [Wave 4 and 5](data/2026-12-23-wave5/) · **Dec 23** · [V100 TP2 decode & prefill switches (`w112`–`w115`)](data/2026-12-23-v100-decode-prefill/) · **Dec 18** · [Warm results, fixed traces and greedy diagnostics](results/2026-12-18/README.md) · [CPU baseline by format](CPU-WORK.md) · [Adaptive switch guide](#adaptive-tp2-experiments)
+
+## W14 stayed in production, Dec 29 (`w138`)
+
+[Report, charts and raw counters](data/2026-12-29-w138/) · [Paired switch trials](data/2026-12-29-w138/screen.csv) · [Bit comparison](data/2026-12-29-w138/parity.csv)
+
+Two warm passes on production `d64bc02` and one on candidate `4c82de4` used the same 34 requests per pass,
+capped at 96 tokens. All-user rounds only for concurrent decode.
+
+| Tokens/s per user | W14 production | W16 candidate |
+|---|---:|---:|
+| Solo code | 107.0 | 124.4 |
+| Solo reasoning | 64.9 | 70.4 |
+| Two users | 44.3 | 46.4 |
+| Three users | 32.3 | 33.4 |
+
+Only two of 34 timed outputs matched per comparison. In the separate greedy probe, W14 repeated exactly
+on all eight responses. W16 repeated on six and matched none of W14's complete FP32 fingerprints.
+The individual switch trials therefore had no path to rollout. The cause remains open.
+
+The wide indexer reduced mean time to first token on a fresh 99K prompt from 51.78 to 48.29 s.
+With a cached 99K prefix it reduced two-user decode from 51.1 to 42.5 tok/s each. Duplex transfers
+reduced mean time to first token at 13.3K from 6.459 to 6.191 s. Both results describe W16 trials.
 
 ## Production, Dec 26 (`w135`, `w137`)
 
@@ -15,6 +75,16 @@
 | Cold 13.3K prompt | 1,724 | **2,004** | |
 
 The windows used different answer lengths. KL against exact routing is 0.082 (0.092 on Dec 22), 24 of 24 tasks were right.
+
+## Expert placement control for parity tests
+
+In a drained measurement window, set `TLLX_LIVE_trace_parity=1` to drain pending expert swaps
+and stop both burst and ordinary cache moves. Mode 2 also prints nine significant digits for
+each FP32 token and top-k log probability, enough to round-trip the bits. Mode 0 (default)
+restores ordinary swaps and the seven-digit wire format. Disable the room cache and FLy
+separately. Warm the probe, require zero swaps and room hits, and compare the same greedy
+workloads before and after each candidate. Discard the comparison if either control differs.
+Measure speed separately with all probe settings removed.
 
 ## Wave 8 production rollout, Dec 25 (`w123`, `w124c`)
 
@@ -167,7 +237,7 @@ multi-token IQ1x gate/up jobs. GPU parity and throughput remain unmeasured.
 | `MAYA_DS4_SOLO_QCAL` | Calibrate sampled reasoning on its own per-chain history. Use 2 for measurement only. The existing `DSPARK_QCAL` takes precedence in parallel serving. Leave it off to isolate this experiment. |
 | `MAYA_DS4_SOLO_BRANCH` | Run greedy DSpark and a different request-local suffix in one batched trunk pass in parallel serving. Requires an empty, unreserved conversation, at least six matching committed tokens and no queued request. A successful full-block copy takes precedence. |
 | `MAYA_DS4_IQ1X_DIRECT` | Read Q8_K activations directly for one-token AVX2 IQ1x jobs. Live key `TLLX_LIVE_iq1x_direct`. |
-| `MAYA_DS4_IQ1X_PAIR` | Share Q8 packing and block sums between IQ1x gate and up for two or three tokens. Live key `TLLX_LIVE_iq1x_pair`. Leave off given the regression. |
+| `MAYA_DS4_IQ1X_PAIR` | Share Q8 packing and block sums between IQ1x gate and up for one to eight tokens per pass. Live key `TLLX_LIVE_iq1x_pair`. Off by default. |
 | `MAYA_DS4_NUMA_HQ` | On the IQ flow lane, quantize contiguous bands of the gate/up result on the corresponding socket pools. Split at independent block boundaries, then wait for every writer. The 2304-wide row splits into four and five Q8_K blocks on two sockets. The same key works in the live-tune file between groups. |
 
 The four DSpark policies need local full-block serving with
@@ -1215,7 +1285,7 @@ default (the CI profile's). Runtime promotion (`MAYA_DS4_Q4X_HITS`) is unchanged
 never evicts. The preload logs `ds4: recode plan (gain): ...` with the bytes and the expected saving a decode step. Code:
 `src/ds4/ds4_recode_plan.hpp` (pure C++, tests in `tests/ds4_recode_plan_test.cpp`).
 
-The gain table is ns a 256-weight block, raw and recoded, per role, kind (1 q4x, 2 iq1x, 3 / 4 q4x16, 5 iq1_lut) and tokens an entry.
+The gain table gives ns per 256-weight block, raw and recoded, by role, kind (1 q4x, 2 iq1x, 3 / 4 q4x16, 5 iq1_lut, 6 / 7 / 8 q3x for IQ2_XXS / XS / S) and tokens per entry.
 The built-in one was measured on the dev machine (Haswell-EP): **calibrate your own** on the box, one socket, idle, under the bench
 lock, then point the engine at it:
 
@@ -1232,8 +1302,8 @@ The CSV
 (`#` comments; a file replaces the built-in points of every `(role, kind)` it mentions, interpolating between the nt it gives):
 
 ```
-gain,<gu|dn>,<kind 1-5>,<nt 1-16>,<raw ns a block>,<recoded ns a block>
-conv,<kind 1-5>,<ns a block, one thread's conversion>
+gain,<gu|dn>,<kind 1-8>,<nt 1-16>,<raw ns a block>,<recoded ns a block>
+conv,<kind 1-8>,<ns a block, one thread's conversion>
 param,<horizon_steps|entries_per_layer_step|conv_threads>,<value>     # defaults 20000, 3, 16
 ```
 

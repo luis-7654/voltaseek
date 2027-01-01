@@ -11,10 +11,37 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstddef>
+#include <limits>
 #include <mutex>
 #include <vector>
 
 namespace ds4_room {
+
+// A TP share must be a positive, whole number of weight blocks. Reject bad
+// weights before adding or multiplying them, including in the scratch sizing pass.
+inline bool split_ff(const std::vector<int>& weights, int ff, int block, int member, int& first, int& count) {
+    if (member < 0 || (size_t) member >= weights.size() || block <= 0 || ff <= 0) return false;
+    int total = 0, before = 0;
+    for (size_t i = 0; i < weights.size(); ++i) {
+        const int w = weights[i];
+        if (w <= 0 || w > ff - total) return false;
+        total += w;
+        if ((int) i < member) before += w;
+    }
+    if (ff % total || (ff / total) % block) return false;
+    first = (ff / total) * before;
+    count = (ff / total) * weights[(size_t) member];
+    return true;
+}
+
+// The staging ring is split into equal batches. An explicit small budget
+// still needs one slot in each batch, and an oversized one must not wrap.
+inline int ring_slots_mb(size_t mb, size_t stride, int parts) {
+    if (!stride || parts <= 0 || mb > (std::numeric_limits<size_t>::max() >> 20)) return 0;
+    const size_t slots = std::max((size_t) parts, (mb << 20) / stride / parts * parts);
+    if (slots > (size_t) std::numeric_limits<int>::max() || slots > std::numeric_limits<size_t>::max() / stride) return 0;
+    return (int) slots;
+}
 
 struct Want {
     float heat;   // how much the expert was used lately
@@ -30,7 +57,8 @@ struct Put {
 // a multiple of the slots' alignment. A layer can give one GPU twice the other's share, so one room may fill first:
 // smaller parts further down still go in, until 64 in a row find no place.
 template<class Size>
-std::vector<Put> pack(std::vector<Want> want, const size_t (&room)[2], Size size) {
+std::vector<Put> pack(std::vector<Want> want, const size_t (&room)[2], Size size, const size_t* ring = nullptr,
+                      bool top_down = false) {
     std::vector<Put> out;
     const auto worth = [&](const Want& w) {
         return (double) w.heat * (double) w.cost / (double) (size(w.layer, 0) + size(w.layer, 1));
@@ -39,16 +67,33 @@ std::vector<Put> pack(std::vector<Want> want, const size_t (&room)[2], Size size
         const double x = worth(a), y = worth(b);
         return x != y ? x > y : a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert;
     });
-    size_t used[2] = {0, 0};
+    size_t used[2] = {0, 0}, extra[2] = {};
     int misses = 0;
     for (const Want& w : want) {
         const size_t s[2] = {size(w.layer, 0), size(w.layer, 1)};
+        if (ring) {
+            // A part never straddles allocations. Keep looking for one-sided drafter blocks even
+            // when no trunk expert fits. Offsets past the first span name the separate ring.
+            Put p{w.layer, w.expert, {}};
+            bool fits = true;
+            for (int m = 0; m < 2; ++m) {
+                if (s[m] <= room[m] - used[m]) p.at[m] = top_down ? room[m] - used[m] - s[m] : used[m];
+                else if (s[m] <= ring[m] - extra[m]) p.at[m] = room[m] + extra[m];
+                else fits = false;
+            }
+            if (!fits) continue;
+            out.push_back(p);
+            for (int m = 0; m < 2; ++m) (p.at[m] < room[m] ? used[m] : extra[m]) += s[m];
+            continue;
+        }
         if (used[0] + s[0] > room[0] || used[1] + s[1] > room[1]) {
             if (++misses == 64) break;
             continue;
         }
         misses = 0;
-        out.push_back({w.layer, w.expert, {used[0], used[1]}});
+        const size_t at0 = top_down ? room[0] - used[0] - s[0] : used[0];
+        const size_t at1 = top_down ? room[1] - used[1] - s[1] : used[1];
+        out.push_back({w.layer, w.expert, {at0, at1}});
         used[0] += s[0];
         used[1] += s[1];
     }
@@ -124,6 +169,12 @@ public:
         n_ = next_;
         idle_.wait(lk, [&] { return busy_ == 0; });
         ready_.clear();
+    }
+    // After end(), quit() and joining all workers, reuse the pinned stages
+    // when a parity run gives the room back to normal decoding.
+    void restart() {
+        std::lock_guard<std::mutex> lk(mu_);
+        quit_ = false;
     }
     // Owner, before it joins the threads.
     void quit() {

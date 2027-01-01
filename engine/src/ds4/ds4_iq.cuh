@@ -82,7 +82,7 @@ struct Args {
     int act = kActSwiglu;    // the activation (kActOai: MiniMax's)
     int tu = 0;              // the up's type when it is not the gate's (0: tg; any act): gate and up then in two passes,
                              // the gate's sums in h first - each value the same as one pass gives
-    int xq_planar = 0;       // (Wave 10B, unused after Opus R7 revert)
+    int xq_planar = 0;       // reserved ABI slot. On a private decode copy, -3/-4 excludes WMMA groups.
     int hq_planar = 0;       // (Wave 10B, unused after Opus R7 revert)
     const int2* xs = nullptr;   // (Wave 11B) precomputed IQ1_S sub-block sums (-14*sum, -18*sum) from q8k_quant
     const int2* hs = nullptr;   // (Wave 11B) precomputed IQ1_S sub-block sums (-14*sum, -18*sum) for down hq
@@ -91,15 +91,29 @@ struct Args {
 // and member-wise copy/assignment (e.g. `ia = iq::Args{}`) does not overwrite padding bytes.
 static_assert(sizeof(Args) == 176, "Args must have no implicit padding bytes");
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
-bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s);
+bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s, int max_t = 16);
 /// grid (n_embd / 8, groups): part of every entry.
-bool down(const Args& a, int groups, int ne_max, cudaStream_t s);
+bool down(const Args& a, int groups, int ne_max, cudaStream_t s, int max_t = 16);
 
 /// The prompt path's expert sets (ds4_gguf.cu's SetK): expert i's blob at wbase + i stride owns the sorted rows
 /// [bounds[i], bounds[i + 1]) (local row = sorted row - row0); gate / up: h16[local] = F16 swiglu over x[idx[local]]
 /// (F32 rows, ldx); down: y[local] = down(h16[local]) (F16 rows in, ldx; F32 out, ldo).  A set's experts of at most 16
 /// rows take the token kernels' form (each weight read once, the rows' inputs rounded to int8 per 32 as the token path
 /// rounds them; MAYA_DS4_NO_LIGHT=1: never), the others GEMM tiles (tensor cores on CUDA, F16 operands).
+// A prompt set can lend its idle attention slabs to the light kernels on this stream.
+// Never cache this pointer in the per-device allocations: a prompt or model may end.
+struct LightArena {
+    uint8_t* base;
+    size_t bytes;
+    cudaStream_t stream;
+    static inline thread_local const LightArena* active = nullptr;
+    const LightArena* prev;
+    LightArena(uint8_t* p, size_t n, cudaStream_t s) : base(p), bytes(n), stream(s), prev(active) {
+        if (bytes) active = this;
+    }
+    ~LightArena() { if (bytes) active = prev; }
+};
+
 // Scoped to one sorted prompt set. Both roles consume the same mapping
 // on the caller's stream, before the next projection reuses its scratch.
 struct GroupPlan {
@@ -191,10 +205,16 @@ void q6k_repack_rows_set(int rows);
 void q6k_repack_tail_set(int value);
 /// (MAYA_DS4_IQ_REPACK) the kernels that read IQ1_S and IQ2_XXS experts in planes against those for the GGUF's blocks on
 /// GPU `dev` (s: its idle stream), bit for bit, on random experts
+void gpuexp_count(const int* start, const int* count, cudaStream_t s);
+void gpuexp_report(int dev, cudaStream_t s);
+bool gpuexp_check(int dev, cudaStream_t s, int id, std::string& err);
+int gpuexp_round(const Args& a, int groups, unsigned* counters, cudaStream_t s, bool ticket);
 bool planes_check(int dev, cudaStream_t s, std::string& err);
 /// (Wave 13) the kernels TLLX_LIVE_iq_lean and TLLX_LIVE_pp_dec add against those they replace on GPU `dev` (s: its idle
 /// stream), bit for bit; the switches are left as they were
 bool planes_lean_check(int dev, cudaStream_t s, std::string& err);
+bool ppexp_x32_check(int dev, cudaStream_t s, std::string& err);
+bool ppexp_check(int dev, cudaStream_t s, std::string& err, bool split);
 bool pp_dec_check(int dev, cudaStream_t s, std::string& err);
 /// (Wave 13, TLLX_LIVE_iq_lean=0|1) the token / window experts' IQ2 types without the sign table
 void iq_lean_set(int value);
@@ -203,6 +223,7 @@ void pp_dec_set(int value);
 /// (TLLX_LIVE_q6r_v5, q6r::v5) the plane GEMV that switch adds against the one it replaces on GPU `dev` (s: its idle
 /// stream), bit for bit; the switch itself is left as it was
 bool q6r_v5_check(int dev, cudaStream_t s, std::string& err);
+bool dense_w17_check(int dev, cudaStream_t s, bool wmma, std::string& err);
 /// (Wave 9A/10, TLLX_LIVE_iq_gu_pass=0|1|2) gate_up_planes_kernel rows passes per CTA (0: 1, 1: 2, 2: 4)
 void iq_gu_pass_set(int value);
 /// (Wave 10, TLLX_LIVE_iq_dn_pass=0|1) down_planes_kernel rows passes per CTA (0: 2 = 128 rows, 1: 4 = 256 rows)

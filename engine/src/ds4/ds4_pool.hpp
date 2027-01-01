@@ -65,6 +65,10 @@ public:
         static std::atomic<int> k{0};
         return k;
     }
+    static std::atomic<int>& lane_steal_fix() {
+        static std::atomic<int> on{0};
+        return on;
+    }
     // lane_pause(n): an idle worker's poll for the next batch pauses n times between its looks (1: as before).  Broadwell's
     //   PAUSE is ~10 cycles, so a worker polling next to a busy SMT sibling takes a good share of that core's issue slots
     //   - the sibling's last jobs of a batch (the call's tail) run slower; a longer poll leaves them the core.  Every
@@ -163,12 +167,13 @@ public:
     }
     /// The batch goes to the workers; the caller may help() and must wait() before fn goes out of scope.  (Two pools
     /// - one a NUMA node - run at once this way: start both, help one, wait for both.)
-    void start(int n, const std::function<void(int)>& fn) {
+    void start(int n, const std::function<void(int)>& fn, int sum = 0) {
         n_ = n;
         if (n <= 0) return;
         const uint64_t g = (gen_.load(std::memory_order_relaxed) + 1) & 0xffffffffu;
         ticket_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
         fn_ = &fn;
+        sum_.store(sum, std::memory_order_relaxed);
         total_.store(n, std::memory_order_release);
         done_.store(0, std::memory_order_relaxed);
         ticket_.store(g << 32, std::memory_order_release);
@@ -182,8 +187,9 @@ public:
         }
     }
     void help() {
-        if (n_ > 0) work(gen_.load(std::memory_order_acquire));
-        else steal();   // (a caller whose own batch is empty helps the siblings, w10lane lane_steal)
+        if (n_ > 0) {
+            work(gen_.load(std::memory_order_acquire), 0, true);
+        } else steal();   // (a caller whose own batch is empty helps the siblings, w10lane lane_steal)
     }
     void wait() {
         if (n_ <= 0) return;
@@ -234,11 +240,11 @@ private:
         for (int w : s.wakes[i])
             if (s.word[(size_t) w].asleep.load(std::memory_order_seq_cst)) s.ring((size_t) w);
     }
-    void work_fetch(uint64_t g, uint32_t n) {
+    int work_fetch(uint64_t g, uint32_t n) {
         // A late worker still needs the generation-checked CAS. On failure retry with the value CAS returned.
         uint64_t t = ticket_.load(std::memory_order_acquire);
         do {
-            if ((t >> 32) != g || (uint32_t) t >= n) return;
+            if ((t >> 32) != g || (uint32_t) t >= n) return 0;
         } while (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel));
 
         // Until we publish the first job's completion the caller cannot finish this batch. One excess ticket
@@ -250,13 +256,20 @@ private:
             ++local_done;
             i = (uint32_t) ticket_.fetch_add(1, std::memory_order_relaxed);
         } while (i < n);
-        done_.fetch_add(local_done, std::memory_order_acq_rel);
+        return local_done;
     }
     // hold > 0 (smt_sched, a worker that shares its core): the batch's last `hold` tickets are left to the others
-    void work(uint64_t g, int hold = 0) {
+    void work(uint64_t g, int hold = 0, bool caller = false) {
         int local_done = 0;
         const int n = total_.load(std::memory_order_acquire);
-        if (fetch_ && hold == 0) return work_fetch(g, (uint32_t) n);
+        if (fetch_ && hold == 0) {
+            local_done = work_fetch(g, (uint32_t) n);
+            // Keep a ticket outstanding while touching siblings. A late worker with
+            // no ticket cannot extend the batch lifetime, but help() owns the batch.
+            if ((local_done || caller) && lane_steal_fix().load(std::memory_order_relaxed)) steal();
+            if (local_done) done_.fetch_add(local_done, std::memory_order_acq_rel);
+            return;
+        }
         const int nthr = (int) th_.size() + 1;
         // One job a ticket, as before #1717: contiguous blocks of n / (2 x threads) jobs measured 13.6% slower decode
         // on 3 V100s with DeepSeek-V4.1-Flash-1214 Maya-XS (CPU lane: ~4,200 experts a token, 20 threads; 49.8 vs
@@ -295,7 +308,7 @@ private:
                 const uint32_t i0 = (uint32_t) t;
                 if (i0 == 0x7fffffffu) break;   // (a start() under way)
                 const int n = p.total_.load(std::memory_order_acquire);
-                if ((int) i0 >= n || n - (int) i0 < k) break;
+                if (i0 >= (uint32_t) n || n - (int) i0 < k) break;
                 if (!p.ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
                 (*p.fn_)((int) i0);
                 ++took;
@@ -342,7 +355,7 @@ private:
             Smt* const s = smt_.load(std::memory_order_acquire);
             if (s != nullptr) wake_shared(*s, (size_t) idx);
             const bool leave = s != nullptr && s->weak[(size_t) idx] && smt_sched().load(std::memory_order_relaxed);
-            work(g, leave ? s->strong : 0);
+            work(g, leave ? s->strong + sum_.load(std::memory_order_relaxed) : 0);
         }
     }
 
@@ -356,6 +369,7 @@ private:
     alignas(128) std::atomic<uint64_t> ticket_{0};
     alignas(128) std::atomic<uint64_t> gen_{0};
     alignas(128) std::atomic<int> total_{0};
+    std::atomic<int> sum_{0};   // trailing reductions, published with the batch generation
     alignas(128) std::atomic<int> done_{0};
     alignas(128) std::atomic<int> sleeping_{0};
     alignas(128) std::atomic<uint64_t> stolen_{0};
@@ -415,6 +429,7 @@ public:
         // counts.  A copy from memory (mem) with clen nonzero takes those columns alone, row by row, straight to dst
         // (copy_cols: crows x clen bytes; len is not used) - no whole copy, no compaction after
         size_t crows = 0, cpitch = 0, coff = 0, clen = 0;
+        int source_node = -1;
     };
     explicit IoQueue(int n, bool iocp_direct = false) {
 #if defined(_WIN32)
@@ -438,7 +453,41 @@ public:
 #else
         (void) iocp_direct;
 #endif
-        for (int i = 0; i < n; ++i) th_.emplace_back([this] { loop(); });
+        for (int i = 0; i < n; ++i) th_.emplace_back([this, i] { loop(i); });
+    }
+    // Between windows. Keep the exact inherited mask for each thread.
+    bool reader_nodes(const std::vector<std::vector<os::Core>>& nodes, int parts) {
+#if defined(__linux__)
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!parts && original_.empty()) return true;
+        if (parts < 0 || (size_t) parts > std::min(nodes.size(), th_.size())) return false;
+        if (original_.empty()) {
+            std::vector<Mask> masks(th_.size());
+            for (size_t i = 0; i < th_.size(); ++i)
+                if (pthread_getaffinity_np(th_[i].native_handle(), sizeof(cpu_set_t), &masks[i].set)) return false;
+            original_ = std::move(masks);
+        }
+        bool ok = true;
+        for (size_t i = 0; i < th_.size(); ++i) {
+            cpu_set_t mask = original_[i].set;
+            if (parts) {
+                CPU_ZERO(&mask);
+                for (const auto& core : nodes[i % parts])
+                    for (int cpu : core.cpus)
+                        if (cpu >= 0 && cpu < CPU_SETSIZE) CPU_SET(cpu, &mask);
+            }
+            if (pthread_setaffinity_np(th_[i].native_handle(), sizeof mask, &mask)) ok = false;
+        }
+        if (!ok && parts)
+            for (size_t i = 0; i < th_.size(); ++i)
+                pthread_setaffinity_np(th_[i].native_handle(), sizeof(cpu_set_t), &original_[i].set);
+        reader_parts_ = ok ? parts : 0;
+        if (ok && !parts) original_.clear();
+        return ok;
+#else
+        (void) nodes;
+        return parts == 0;
+#endif
     }
     ~IoQueue() {
         {
@@ -517,8 +566,20 @@ public:
             if (j.left != nullptr) j.left->fetch_sub(1, std::memory_order_acq_rel);
         }
     }
-    void wait_any(int us) {
-        const uint64_t seen = done_.load(std::memory_order_acquire);
+    uint64_t completion_epoch() const { return done_.load(std::memory_order_acquire); }
+    void wait_any(int us) { wait_since(completion_epoch(), us); }
+    void wait_left(const std::atomic<int>& left, bool epoch, int us) {
+        if (!epoch) {
+            while (left.load(std::memory_order_acquire) != 0) wait_any(us);
+            return;
+        }
+        for (;;) {
+            const uint64_t seen = completion_epoch();
+            if (!left.load(std::memory_order_acquire)) return;
+            wait_since(seen, us);
+        }
+    }
+    void wait_since(uint64_t seen, int us) {
         // Short spin avoids OS condition_variable wakeup latency (~0.3-0.5 ms on Windows) when NVMe completions
         // arrive every ~0.1-0.2 ms.
         for (int s = 0; s < 256; ++s) {
@@ -559,7 +620,14 @@ private:
         copy_cols(j.dst, j.mem, j.crows, j.cpitch, j.coff, j.clen);
         return true;
     }
-    void loop() {
+    int reader_parts_ = 0;
+#if defined(__linux__)
+    struct Mask {   // (named: nvcc's front end crashes on a vector of the C typedef)
+        cpu_set_t set;
+    };
+    std::vector<Mask> original_;
+#endif
+    void loop(int worker) {
         for (;;) {
             Job j;
             {
@@ -567,8 +635,16 @@ private:
                 cv_.wait(lk, [&] { return quit_ || !q_.empty() || !pq_.empty(); });
                 if (quit_ && q_.empty() && pq_.empty()) return;
                 if (!q_.empty()) {
-                    j = q_.front();
-                    q_.pop_front();
+                    auto it = q_.begin();
+                    if (reader_parts_ && it->source_node >= 0) {
+                        // Prefer the local part, steal from the head if it is all remote.
+                        const int node = worker % reader_parts_;
+                        const auto local = std::find_if(it, q_.end(), [node](const Job& x) { return x.source_node == node; });
+                        if (local != q_.end()) it = local;
+                    }
+                    j = *it;
+                    if (it == q_.begin()) q_.pop_front();
+                    else q_.erase(it);
                 } else {
                     j = pq_.front();
                     pq_.pop_front();

@@ -5,6 +5,7 @@
 #endif
 #include "ds4_opt15.hpp"
 #include "ds4_iq.cuh"
+#include "ds4_w15.hpp"
 #include "ds4_iq1_codes.hpp"
 #include "ds4_iq_repack.hpp"
 #include "ds4_iq_dn_pair.hpp"
@@ -77,6 +78,7 @@
 #include <map>
 #include <mutex>
 #include <utility>
+#include <type_traits>
 
 #include "ds4_n8.hpp"
 namespace maya::ds4::gguf::iq {
@@ -1052,7 +1054,9 @@ __device__ __forceinline__ bool group(const Args& a, int grp, const uint8_t*& bl
     blob = (const uint8_t*) a.grp_ptr[grp];
     m0 = a.grp_start[grp];
     m1 = a.grp_start[grp + 1];
-    return true;
+    // The host's ne_max can be capped at two. Only the device knows
+    // this expert's actual count. decode_tc_kernel tiles ne > 16 via blockIdx.z.
+    return a.xq_planar >= 0 || m1 - m0 < -a.xq_planar;
 }
 
 // ---------------------------------------------------------------- token / window experts
@@ -1380,7 +1384,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
 // they would double the 8 KB table)
 template <int T>
 __device__ __forceinline__ void load_sel(uint32_t* tab) {
-    if constexpr (T == kIQ1_SR) load_tab<T>(tab);
+    if constexpr (kValues<T> == kIQ1_S) load_tab<T>(tab);
     else {
         const uint32_t* src = kValues<T> == kIQ2_XXS  ? (const uint32_t*) iq2xxs_grid
                               : kValues<T> == kIQ2_XS ? (const uint32_t*) iq2xs_grid
@@ -1389,27 +1393,44 @@ __device__ __forceinline__ void load_sel(uint32_t* tab) {
             tab[i] = ((src[i] >> 4) & 0x0f0f0f0fu) * 0x22u + 0x10101010u;
     }
 }
-template <int T>
-__device__ __forceinline__ uint4 deq8h(const PRow& row, int kb, int p, const uint32_t* tab) {
+template <int T, class Row>
+__device__ __forceinline__ uint4 deq8h(const Row& row, int kb, int p, const uint32_t* tab) {
     Raw1 r;
-    iq1_load<T>(row, kb, r);
+    if constexpr (iqr::packed(T) || T == kIQ1_S) iq1_load<T>(row, kb, r);
+    else {   // Native ring blocks: the same index, sign and scale words, no repack.
+        const uint8_t* b = row + (size_t) (kb >> 3) * Ty<T>::B;
+        const int i = kb & 7;
+        r.s01 = *(const uint16_t*) b;
+        if constexpr (T == kIQ2_S) {
+            r.q4 = ld2(b + 2 + 4 * i);
+            r.h = ld2(b + 34 + 4 * i);
+            r.s23 = b[66 + i] | ((uint32_t) b[74 + i] << 8);
+        } else {
+            r.q4 = ld2(b + 2 + 8 * i);
+            r.h = ld2(b + 6 + 8 * i);
+            r.s23 = T == kIQ2_XS ? b[66 + i] : 0;
+        }
+    }
     const float d = __half2float(__ushort_as_half((unsigned short) r.s01));
     uint2 sel;
     uint32_t sg = 0u, odd = 0u;   // (bit j: value j negative; IQ2_XXS and IQ2_XS: bit 7 is the others' parity, in odd)
     float v0, v1, v2;
-    if constexpr (T == kIQ1_SR) {
-        const uint32_t g = tab[iqr::iq1_index(r.q4, r.h, p)];
-        const float dl = d * (float) (int) iqr::iq1_scale(r.h), dt = iqr::iq1_neg(r.h) ? -IQ1S_DELTA : IQ1S_DELTA;
+    if constexpr (kValues<T> == kIQ1_S) {
+        const uint32_t idx = T == kIQ1_SR ? iqr::iq1_index(r.q4, r.h, p)
+            : ((r.q4 >> (8 * p)) & 255u) | (((r.h >> (3 * p)) & 7u) << 8);
+        const uint32_t g = tab[idx];
+        const float dl = d * (float) (int) (T == kIQ1_SR ? iqr::iq1_scale(r.h) : 2 * ((r.h >> 12) & 7u) + 1);
+        const float dt = (T == kIQ1_SR ? iqr::iq1_neg(r.h) : r.h & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
         v0 = dl * (dt - 1.0f), v1 = dl * dt, v2 = dl * (dt + 1.0f);
         sel.x = (g & 0x0f0f0f0fu) * 0x22u + 0x10101010u;
         sel.y = ((g >> 4) & 0x0f0f0f0fu) * 0x22u + 0x10101010u;
     } else {
         uint32_t idx, k;
-        if constexpr (T == kIQ2_XSR) {
+        if constexpr (kValues<T> == kIQ2_XS) {
             const uint32_t v = ((p < 2 ? r.q4 : r.h) >> (16 * (p & 1))) & 0xffffu;
             idx = v & 511u, sg = v >> 9, odd = (uint32_t) __popc(sg) << 31;
             k = (r.s23 >> (p < 2 ? 0 : 4)) & 15u;
-        } else if constexpr (T == kIQ2_SR) {
+        } else if constexpr (kValues<T> == kIQ2_S) {
             idx = ((r.q4 >> (8 * p)) & 255u) | ((r.s23 << (8 - 2 * p)) & 0x300u);
             sg = (r.h >> (8 * p)) & 255u;
             k = (r.s23 >> (p < 2 ? 8 : 12)) & 15u;
@@ -1429,7 +1450,7 @@ __device__ __forceinline__ uint4 deq8h(const PRow& row, int kb, int p, const uin
     o.y = __byte_perm(lo, hi, sel.x >> 16);
     o.z = __byte_perm(lo, hi, sel.y);
     o.w = __byte_perm(lo, hi, sel.y >> 16);
-    if constexpr (T != kIQ1_SR) {   // (bits 2 i and 2 i + 1 at the two words' tops: one product, its two terms apart)
+    if constexpr (kValues<T> != kIQ1_S) {   // (bits 2 i and 2 i + 1 at the two words' tops: one product, its two terms apart)
         o.x ^= (sg * (1u << 15 | 1u << 30)) & 0x80008000u;
         o.y ^= (sg * (1u << 13 | 1u << 28)) & 0x80008000u;
         o.z ^= (sg * (1u << 11 | 1u << 26)) & 0x80008000u;
@@ -1442,6 +1463,122 @@ static std::atomic<int> g_pp_dec{0};   // (Wave 13, TLLX_LIVE_pp_dec=0|1)
 
 #if DS4_IQ_PLANES
 #include "ds4_iq_planes.cuh"   // (the token / window experts whose matrices are in planes)
+#endif
+
+#if DS4_IQ_PLANES && !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+// One 16-entry by 64-output tile per CTA. The window ABI exposes Q8
+// activations and their per-32 scales, even when the original F32 row
+// lives outside this TU. Expand those same inputs once per K step.
+template <int T, bool GU>
+__global__ void __launch_bounds__(128, 3) decode_tc_kernel(const Args a, int threshold) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    namespace wm = nvcuda::wmma;
+    pdl_wait();
+    pdl_trigger();
+    const int g = blockIdx.y;
+    if (g >= *a.n_groups) return;
+    const int start = a.grp_start[g], ne = a.grp_start[g + 1] - start;
+    const int e0 = (int) blockIdx.z * 16;
+    if (ne < threshold || e0 >= ne) return;
+    const int n_tile = min(16, ne - e0);
+    const auto* blob = reinterpret_cast<const uint8_t*>(a.grp_ptr[g]);
+    const int K = GU ? a.n_embd : a.n_ff, N = GU ? a.n_ff : a.n_embd;
+    const int tid = threadIdx.x, warp = tid >> 5, p = tid & 3, col = blockIdx.x * 64;
+    constexpr int LD = 40, Roles = GU ? 2 : 1;
+    struct Tile { __half x[16][LD], w[Roles][64][LD]; };
+    __shared__ __align__(32) unsigned char storage[2 * sizeof(Tile)];
+    __shared__ __align__(16) uint32_t tab[Ty<T>::TAB];
+    __shared__ int entry[16];
+    auto* tiles = reinterpret_cast<Tile*>(storage);
+    load_sel<T>(tab);
+    if (tid < 16) entry[tid] = tid < n_tile ? a.grp_ent[start + e0 + tid] : -1;
+    __syncthreads();
+    const size_t rb = row_bytes_t<T>(K);
+    const auto stage = [&](int kb, Tile& tile) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int r = (tid >> 2) + 32 * j;
+#pragma unroll
+            for (int m = 0; m < Roles; ++m) {
+                const auto row = row_at<T>(blob + a.tr[GU ? m : 2], col + r, rb, K);
+                *reinterpret_cast<uint4*>(&tile.w[m][r][8 * p]) = deq8h<T>(row, kb, p, tab);
+            }
+        }
+        if (tid < 64) {
+            const int r = tid >> 2, e = entry[r];
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (e >= 0) {
+                const int b = (GU ? e >> 3 : e) * (K / 32) + kb;
+                const float d = __ldg((GU ? a.xd : a.hd) + b);
+                const uint2 q = __ldg(reinterpret_cast<const uint2*>(GU ? a.xq : a.hq) + 4 * b + p);
+                const auto cvt = [&](uint32_t x) {
+                    const __half2 h = __floats2half2_rn(d * (int8_t) x, d * (int8_t) (x >> 8));
+                    return (uint32_t) __half_as_ushort(__low2half(h)) |
+                           ((uint32_t) __half_as_ushort(__high2half(h)) << 16);
+                };
+                v = make_uint4(cvt(q.x), cvt(q.x >> 16), cvt(q.y), cvt(q.y >> 16));
+            }
+            *reinterpret_cast<uint4*>(&tile.x[r][8 * p]) = v;
+        }
+    };
+    wm::fragment<wm::accumulator, 16, 16, 16, float> acc[Roles];
+#pragma unroll
+    for (int m = 0; m < Roles; ++m) wm::fill_fragment(acc[m], 0.0f);
+    stage(0, tiles[0]);
+    __syncthreads();
+#pragma unroll 1
+    for (int kb = 0; kb < K / 32; ++kb) {
+        if (kb + 1 < K / 32) stage(kb + 1, tiles[(kb + 1) & 1]);
+        const Tile& tile = tiles[kb & 1];
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> fa;
+            wm::load_matrix_sync(fa, &tile.x[0][kk], LD);
+#pragma unroll
+            for (int m = 0; m < Roles; ++m) {
+                wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> fb;
+                wm::load_matrix_sync(fb, &tile.w[m][16 * warp][kk], LD);
+                wm::mma_sync(acc[m], fa, fb, acc[m]);
+            }
+        }
+        __syncthreads();
+    }
+    if constexpr (GU) {
+#pragma unroll
+        for (int i = 0; i < acc[0].num_elements; ++i)
+            acc[0].x[i] = act_out<0>(acc[0].x[i], acc[1].x[i], a.limit, a.pexp);
+    }
+    float* out = reinterpret_cast<float*>(storage) + 256 * warp;
+    wm::store_matrix_sync(out, acc[0], 16, wm::mem_row_major);
+    __syncwarp();
+    for (int i = tid & 31; i < n_tile * 16; i += 32)
+        (GU ? a.h : a.part)[(size_t) entry[i / 16] * N + col + warp * 16 + i % 16] = out[i];
+#endif
+}
+
+template <bool GU>
+bool split_decode(Args& a, int groups, cudaStream_t s, int mode, int max_t = 16) {
+    if (!mode || !a.grp_ptr || !a.grp_start || !a.grp_ent || !a.n_groups || groups < 1 ||
+        (GU && (a.act != kActSwiglu || (a.tu && a.tu != a.tg)))) return false;
+    const int K = GU ? a.n_embd : a.n_ff, N = GU ? a.n_ff : a.n_embd;
+    const int t = GU ? a.tg : a.td;
+    if (N <= 0 || N % 64 || K <= 0 || K % 256 || (iqr::packed(t) && !iqr::takes(GU, N, K))) return false;
+    const int threshold = mode == 2 ? 3 : mode >= 3 ? 5 : 4;
+    const int ztiles = std::max(1, (max_t + 15) / 16);
+    const dim3 grid(N / 64, groups, ztiles);
+#define DECODE_TC_(T) case T:                                            \
+    iq_max_shared<decode_tc_kernel<T, GU>>(s);                            \
+    pdl_launch(decode_tc_kernel<T, GU>, grid, 128, 0, s, a, threshold);   \
+    break
+    switch (t) {
+        DECODE_TC_(kIQ1_S); DECODE_TC_(kIQ2_XXS); DECODE_TC_(kIQ2_XS); DECODE_TC_(kIQ2_S);
+        DECODE_TC_(kIQ1_SR); DECODE_TC_(kIQ2_XXSR); DECODE_TC_(kIQ2_XSR); DECODE_TC_(kIQ2_SR);
+        default: return false;
+    }
+#undef DECODE_TC_
+    a.xq_planar = -threshold;
+    return true;
+}
 #endif
 
 // ---------------------------------------------------------------- the prompt path's sets
@@ -1547,7 +1684,7 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
 // all of them - an expert's weights decoded once per 64 * RM of its rows, not once per 64 (the decode is most of the
 // tile's work); each output's sums in the same order (the same MMAs over the same K steps): the same bits
 constexpr int kLdT = 40;
-template <int T, bool GATE_UP, int EPI = 0, int RM = 1, bool LEAN = false>
+template <int T, bool GATE_UP, int EPI = 0, int RM = 1, bool LEAN = false, int LDX = kLdT>
 __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     pdl_wait();
     pdl_trigger();
@@ -1566,7 +1703,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     constexpr bool TWO = GATE_UP && kBoth<EPI>;   // (gate and up in this pass; EPI 2 / 3: one of them, as wg)
     constexpr int BR = BM * RM;   // (the block's rows)
     struct Tiles {
-        __half x[BR][kLdT], wg[BN][kLdT], wu[TWO ? BN : 1][kLdT];
+        __half x[BR][LDX], wg[BN][kLdT], wu[TWO ? BN : 1][kLdT];
     };
     // the results leave through a 16 x 16 tile a warp in the tiles' room (the gate's and the up's accumulators hold the
     // same elements, so the SwiGLU runs on them in registers): a block's shared memory is its tiles' alone - 15 KB, not
@@ -1671,7 +1808,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
             wm::fragment<wm::matrix_a, 16, 16, 16, wh, wm::row_major> fa[RM];
 #pragma unroll
             for (int q = 0; q < RM; ++q)
-                if (q < nrm) wm::load_matrix_sync(fa[q], (const wh*) &Tl.x[q * BM + wm_ * 16][kk], kLdT);
+                if (q < nrm) wm::load_matrix_sync(fa[q], (const wh*) &Tl.x[q * BM + wm_ * 16][kk], LDX);
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 wm::fragment<wm::matrix_b, 16, 16, 16, wh, wm::col_major> fb;
@@ -1740,6 +1877,9 @@ struct Jobs {
 }  // namespace maya::ds4::gguf::iq
 #include "ds4_q6k_repack.hpp"
 #include "ds4_twin_check.cuh"
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+#include "ds4_gguf.cuh"
+#endif
 #include <array>
 namespace maya::ds4::gguf::iq {
 namespace {
@@ -1797,7 +1937,7 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
     for (int c = 0; c < NC; ++c)
         if (c < b.ncol) {
             const float v = warp_sum(acc[c]);
-            if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+            if (lane == 0) b.y[c * b.ycs + row] = fadd_no_fma(fmul_no_fma(b.alpha, v), b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
 
@@ -1883,11 +2023,11 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 
         for (int c = 0; c < NC; ++c)
             if (r < nr && c < b.ncol) {
                 const float v = warp_sum(acc[r][c]);
-                if (lane == 0) b.y[c * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+                if (lane == 0) b.y[c * b.ycs + row0 + r] = fadd_no_fma(fmul_no_fma(b.alpha, v), b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
             }
 }
 std::atomic<int> g_rpw_live{0};   // (MAYA_IQ_MV_ROWS from DS4_LIVE_TUNE, mv_rpw_set; 0: the start's)
-static int rows_a_warp(int max_n, int max_c, bool q6 = false) {
+static int rows_a_warp(int max_n, int max_c, bool q6 = false, bool shared_q5 = false) {
     static const int env0 = std::getenv("MAYA_IQ_MV_ROWS") ? std::atoi(std::getenv("MAYA_IQ_MV_ROWS")) : 0;
     const int live = g_rpw_live.load(std::memory_order_relaxed);
     const int env = live > 0 ? live : env0;
@@ -1905,6 +2045,7 @@ static int rows_a_warp(int max_n, int max_c, bool q6 = false) {
     //  Q6_K of one column too where the rows number 8192 or more (mv_rows_kernel's 3 blocks an SM: attn_q_b 1024 -> 16384
     //  27.3 -> 23.7 us, attn_output 16384 -> 3072 71 -> 67 us; fewer rows: mv_kernel's warps a row are faster)
     if (q6 && max_c == 1 && sms > 0 && max_n >= 8192) return 2;
+    if (shared_q5 && max_n >= 1024) return 2;   // TP2 shared FF: 1024 or 1280 rows
     return max_c >= 2 && sms > 0 && max_n / 2 >= 8 * sms ? 2 : 1;
 }
 
@@ -1946,7 +2087,7 @@ __global__ void __launch_bounds__(kThreads) mv_heads_kernel(const MvJob b0, size
     for (int c = 0; c < NC; ++c)
         if (c < b.ncol) {
             const float v = warp_sum(acc[c]);
-            if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+            if (lane == 0) b.y[c * b.ycs + row] = fadd_no_fma(fmul_no_fma(b.alpha, v), b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
 
@@ -2040,7 +2181,7 @@ __device__ __forceinline__ void mv_reg_body(const MvJob& b, int bx, int nbx) {
         if (lane == 0) {
 #pragma unroll
             for (int c = 0; c < NC; ++c)
-                if (c < b.ncol) b.y[c * b.ycs + row] = b.alpha * acc[c] + (b.bias != nullptr ? b.bias[row] : 0.0f);
+                if (c < b.ncol) b.y[c * b.ycs + row] = fadd_no_fma(fmul_no_fma(b.alpha, acc[c]), b.bias != nullptr ? b.bias[row] : 0.0f);
         }
     }
 }
@@ -2125,7 +2266,7 @@ __global__ void __launch_bounds__(kThreads) mv_heads_rows_kernel(const MvJob b0,
     for (int c = 0; c < NC; ++c)
         if (c < b.ncol) {
             const float v = lanes_sum<RW>(acc[c]);
-            if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+            if (lane == 0) b.y[c * b.ycs + row] = fadd_no_fma(fmul_no_fma(b.alpha, v), b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
 
@@ -2311,6 +2452,74 @@ bool tc_ok() {
 #endif
 #if DS4_IQ_PLANES
 #include "ds4_iq_planes_check.cuh"
+#if !defined(DS4_CUDA_CPU)
+#include "ds4_gpuexp.cuh"
+// Mixed groups on both sides of each threshold, a full tile, an
+// oversized fallback, scrambled entries and extra empty grid rows.
+// For TC use exactly representable operands and bounded integer sums
+// on a common binary grid. Arbitrary FP16 inputs need not match DP4A.
+template <int R>
+bool decode_twins(cudaStream_t s, int mode, bool packed, std::string& err) {
+    constexpr int T = kValues<R>, E = 2048, F = 768, G = 8, M = 56;
+    constexpr int starts[G + 1] = {0, 1, 3, 6, 10, 15, 23, 39, 56};
+    const int groups = G + 2;
+    check::Twins t(s);
+    const size_t gb = row_bytes_t<T>(E) * F;
+    std::vector<uint8_t> data(3 * gb);
+    for (auto& b : data) b = (uint8_t) t.bits();
+    for (size_t i = 0; i < data.size(); i += Ty<T>::B) {
+        if (mode) data[i] = 0, data[i + 1] = (data[i + 1] & 128) | 0x14;
+        else data[i + 1] = (data[i + 1] & 0x8f) | 0x10;
+    }
+    if (packed && (!iqr::repack(R, data.data(), F, E) || !iqr::repack(R, data.data() + gb, F, E) ||
+                   !iqr::repack(R, data.data() + 2 * gb, E, F))) return err = "expert repack", false;
+    int w = t.add<uint8_t>(data.size(), false, [&, i = size_t{0}]() mutable { return data[i++]; });
+    int start = t.add<int>(G + 1, false, [&, i = 0]() mutable { return starts[i++]; });
+    int ent = t.add<int>(M, false, [i = 0]() mutable { return (i++ * 13) % M; });
+    int count = t.add<int>(1, false, [] { return int(G); });
+    const auto code = [&]() -> int8_t {
+        const unsigned u = t.bits();
+        return mode ? (u & 7 ? 0 : (u & 8 ? 1 : -1)) : (int8_t) u;
+    };
+    const auto scale = [&] { return mode ? 0.125f : t.noise(0.01f); };
+    int xq = t.add<int8_t>(((M + 7) / 8) * E, false, code), hq = t.add<int8_t>(M * F, false, code);
+    int xd = t.add<float>(((M + 7) / 8) * E / 32, false, scale), hd = t.add<float>(M * F / 32, false, scale);
+    int h = t.floats(M * F, 0.1f, true), part = t.floats(M * E, 0.1f, true);
+    for (int side = 0; side < 2; ++side) {
+        int ptr = t.add<unsigned long long>(G, false, [&] { return (uintptr_t) t.at<uint8_t>(w, side); });
+        if (!t.ok()) return err = "decode twins allocation", false;
+        Args a;
+        a.grp_ptr = t.at<unsigned long long>(ptr, side), a.n_groups = t.at<int>(count, side);
+        a.grp_start = t.at<int>(start, side), a.grp_ent = t.at<int>(ent, side);
+        a.tg = a.td = packed ? R : T, a.tr[1] = gb, a.tr[2] = 2 * gb;
+        a.n_embd = E, a.n_ff = F, a.limit = 10.0f;
+        a.xq = t.at<int8_t>(xq, side), a.xd = t.at<float>(xd, side);
+        a.hq = t.at<int8_t>(hq, side), a.hd = t.at<float>(hd, side);
+        a.h = t.at<float>(h, side), a.part = t.at<float>(part, side);
+        if (side && !mode) {
+            launch_lut4<true>(a, groups, s);
+            launch_lut4<false>(a, groups, s);
+            continue;
+        }
+        if (side) {
+            Args dn = a;
+            if (!split_decode<true>(a, groups, s, mode) || !split_decode<false>(dn, groups, s, mode))
+                return err = "decode TC refused", false;
+        }
+        if (packed) {
+            launch_planes_ne<true, R, 2, 2>(a, groups, s);
+            launch_planes_ne<false, R, 2, 2>(a, groups, s);
+        } else {
+            pdl_launch(gate_up_kernel<T, 2>, dim3(F / 8, groups), kThreads, 0, s, a, groups);
+            pdl_launch(down_kernel<T, 2>, dim3(E / 16, groups), kThreads, 0, s, a, groups);
+        }
+    }
+    if (cudaGetLastError() != cudaSuccess || !t.same())
+        return err = std::string(name(packed ? R : T)) + " decode launch or mismatch", false;
+    return true;
+}
+
+#endif
 #endif
 
 #if defined(DS4_PLUGIN_SDK)
@@ -2716,8 +2925,20 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
                 pdl_launch(set_tc_kernel<T, GU, EPI, 4>, g2, kThreads, 0, s, b);
             } else {
 #if DS4_IQ_PLANES
-                if constexpr (iqr::packed(T) && EPI == 0)
-                    if (g_pp_dec.load(std::memory_order_relaxed) != 0) {
+                if constexpr (GU && EPI == 0 && (kValues<T> == kIQ1_S || kValues<T> == kIQ2_S)) {
+                    if (w15::get(w15::ppexp_x32)) {
+                        if (iqr::packed(T) ? g_pp_dec.load(std::memory_order_relaxed) : w15::get(w15::ppexp_native)) {
+                            iq_max_shared<set_tc_kernel<T, true, 0, 2, true, 32>>(s);
+                            pdl_launch(set_tc_kernel<T, true, 0, 2, true, 32>, g2, kThreads, 0, s, b);
+                        } else {
+                            iq_max_shared<set_tc_kernel<T, true, 0, 2, false, 32>>(s);
+                            pdl_launch(set_tc_kernel<T, true, 0, 2, false, 32>, g2, kThreads, 0, s, b);
+                        }
+                        return;
+                    }
+                }
+                if constexpr ((iqr::packed(T) || iqr::packed_of(T)) && EPI == 0)
+                    if (iqr::packed(T) ? g_pp_dec.load(std::memory_order_relaxed) : w15::get(w15::ppexp_native)) {
                         iq_max_shared<set_tc_kernel<T, GU, 0, 2, true>>(s);
                         pdl_launch(set_tc_kernel<T, GU, 0, 2, true>, g2, kThreads, 0, s, b);
                         return;
@@ -2729,8 +2950,8 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
             return;
         }
 #if DS4_IQ_PLANES
-        if constexpr (iqr::packed(T) && EPI == 0)
-            if (g_pp_dec.load(std::memory_order_relaxed) != 0) {
+        if constexpr ((iqr::packed(T) || iqr::packed_of(T)) && EPI == 0)
+            if (iqr::packed(T) ? g_pp_dec.load(std::memory_order_relaxed) : w15::get(w15::ppexp_native)) {
                 iq_max_shared<set_tc_kernel<T, GU, 0, 1, true>>(s);
                 pdl_launch(set_tc_kernel<T, GU, 0, 1, true>, grid, kThreads, 0, s, b);
                 return;
@@ -2758,6 +2979,19 @@ struct LightBuf {
 std::mutex g_lmu;
 std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;
 LightBuf* light_buf(cudaStream_t s, int k) {
+    if (const LightArena* a = LightArena::active; a && a->stream == s) {
+        const size_t q = (size_t) kLightMaxExp * kLightRows * k;
+        if (q + q / 32 * sizeof(float) <= a->bytes) {
+            static thread_local LightBuf view;
+            view = {(int8_t*) a->base, (float*) (a->base + q), q};
+            static thread_local bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr, "ds4: DS4_VRAM_ARENA: light %zu bytes in prompt slabs\n", q + q / 32 * sizeof(float));
+            }
+            return &view;
+        }
+    }
     std::lock_guard<std::mutex> lk(g_lmu);
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
@@ -2957,6 +3191,12 @@ static bool mv_reg_launch(const Jobs& J, int nj, int max_c, cudaStream_t s) {
     if (max_c <= 5) MR_(5)
     if (max_c <= 6) MR_(6)
     if (max_c <= 8) MR_(8)
+    // One 1024-value step fits. Two or three steps times 16 columns
+    // would exceed Volta's register file per thread. Use HOLD below.
+    if constexpr (NS == 1) {
+        if (max_c <= 12) MR_(12)
+        if (max_c <= 16) MR_(16)
+    }
 #undef MR_
     return false;
 }
@@ -2983,13 +3223,27 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
 #if !defined(MAYA_USE_HIP)
     if constexpr (T == kQ8_0)
-        if (wide && mv_reg_on() && max_c <= 8 && max_c >= mv_reg_min()) {
+        if (wide && mv_reg_on() && max_c >= mv_reg_min() &&
+            (max_c <= 8 || (max_c <= 16 && q6r::allow_ncol12.load(std::memory_order_relaxed)))) {
             int max_k = 0;
             for (int i = 0; i < nj; ++i) max_k = std::max(max_k, J.j[i].k);
             if (max_k <= 1024 && mv_reg_launch<1>(J, nj, max_c, s)) return;
             if (max_k > 1024 && max_k <= 2048 && mv_reg_launch<2>(J, nj, max_c, s)) return;
             if (max_k > 2048 && max_k <= 3072 && mv_reg_launch<3>(J, nj, max_c, s)) return;
         }
+#endif
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    if constexpr (T == kQ5_K || T == kQ6_K || T == kQ8_0) {
+        // Q5_K has no codebook and can use the same HOLD decoder. Keep
+        // two rows and load one activation column at a time for NC > 8.
+        if (max_c > 8 && max_c <= 16 && q6r::allow_ncol12.load(std::memory_order_relaxed) &&
+            rows_a_warp(max_n, max_c, T == kQ6_K, T == kQ5_K) > 1) {
+            const dim3 g2((unsigned) ((max_n + 2 * kWarps - 1) / (2 * kWarps)), (unsigned) nj);
+            if (max_c <= 12) pdl_launch(mv_rows_kernel<T, 12, 2>, g2, kThreads, 0, s, J);
+            else pdl_launch(mv_rows_kernel<T, 16, 2>, g2, kThreads, 0, s, J);
+            return;
+        }
+    }
 #endif
     if constexpr (T == kQ6_K || T == kQ8_0) {   // (R rows a warp: mv_rows_kernel - mv_kernel's columns, sums and order)
         const int R = rows_a_warp(max_n, max_c, T == kQ6_K);
@@ -3183,9 +3437,27 @@ const char* name(int t) {
     }
 }
 
-bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
+bool gate_up(const Args& input, int groups, int ne_max, cudaStream_t s, int max_t) {
+    Args a = input;
     if (!k_whole(a.n_embd, 0, a.tg, a.tu, 0) || a.n_ff % (kWarps * kGuRW) != 0) return false;
 #if DS4_IQ_PLANES
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    const int tc = w15::get(w15::gpuexp_decode_tc);
+    if (tc && tc_ok()) split_decode<true>(a, groups, s, tc, std::max(ne_max, max_t));
+    const int ne4 = w15::get(w15::gpuexp_ne4);
+    const bool lut4 = w15::get(w15::gpuexp_iq1_lut4) != 0;
+    if (ne4 >= 2 && a.grp_ptr && a.act == kActSwiglu && (a.tu == 0 || a.tu == a.tg) && a.n_embd == 5120 &&
+        (a.n_ff == 768 || a.n_ff == 1024 || a.n_ff == 1280) &&
+        gpuexp_gate(a, groups, ne_max, s, false, ne4, true)) return true;
+    if (a.tg == kIQ1_SR && lut4 && a.act == kActSwiglu &&
+        (!a.tu || a.tu == a.tg) && iqr::takes(true, a.n_ff, a.n_embd)) {
+        launch_lut4<true>(a, groups, s);
+        return true;
+    }
+    if (a.grp_ptr && a.act == kActSwiglu && (a.tu == 0 || a.tu == a.tg) && a.n_embd == 5120 &&
+        (a.n_ff == 768 || a.n_ff == 1024 || a.n_ff == 1280) &&
+        gpuexp_gate(a, groups, ne_max, s, w15::get(w15::gpuexp_iq1cta), ne4, lut4)) return true;
+#endif
     if (iqr::packed(a.tg))
         return a.act == kActSwiglu && (a.tu == 0 || a.tu == a.tg) && launch_planes<true>(a, groups, ne_max, s);
 #endif
@@ -3221,9 +3493,21 @@ bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
     return true;
 }
 
-bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {
+bool down(const Args& input, int groups, int ne_max, cudaStream_t s, int max_t) {
+    Args a = input;
     if (a.n_ff % block_values(a.td) != 0 || a.n_embd % (kWarps * kDnRW) != 0) return false;
 #if DS4_IQ_PLANES
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    const int tc = w15::get(w15::gpuexp_decode_tc);
+    if (tc && tc_ok()) split_decode<false>(a, groups, s, tc, std::max(ne_max, max_t));
+    const int ne4 = w15::get(w15::gpuexp_ne4);
+    if (ne4 >= 2 && a.grp_ptr && a.n_embd == 5120 && (a.n_ff == 768 || a.n_ff == 1024 || a.n_ff == 1280) &&
+        iqr::takes(false, a.n_embd, a.n_ff) && gpuexp_down(a, groups, ne_max, s, ne4)) return true;
+    if (a.td == kIQ1_SR && w15::get(w15::gpuexp_iq1_lut4) && iqr::takes(false, a.n_embd, a.n_ff)) {
+        launch_lut4<false>(a, groups, s);
+        return true;
+    }
+#endif
     if (iqr::packed(a.td)) return launch_planes<false>(a, groups, ne_max, s);
 #endif
     const dim3 grid((unsigned) (a.n_embd / (kWarps * kDnRW)), (unsigned) groups);
@@ -3804,6 +4088,50 @@ void q6k_repack_tail_set(int value) {
     q6r_tail_override.store(value, std::memory_order_relaxed);
 #endif
 }
+void gpuexp_count(const int* start, const int* count, cudaStream_t s) {
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+    pdl_launch(gpuexp_hist_kernel, 1, 128, 0, s, start, count);
+#endif
+}
+void gpuexp_report(int dev, cudaStream_t s) {
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+    const check::OnDevice on(dev);
+    unsigned b[17] = {};
+    if (on.ok && gpuexp_drain(s, b))
+        std::fprintf(stderr, "ds4: gpuexp_hist CUDA%d groups[1..16]=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+                     dev, b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16]);
+    else std::fprintf(stderr, "ds4: gpuexp_hist CUDA%d read failed\n", dev);
+#endif
+}
+bool gpuexp_check(int dev, cudaStream_t s, int id, std::string& err) {
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+    const check::OnDevice on(dev);
+    if (!on.ok) return err = "no GPU", false;
+    if (id == w15::gpuexp_iq1_lut4) return decode_twins<kIQ1_SR>(s, 0, true, err);
+    if (id == w15::gpuexp_decode_tc) {
+        if (!tc_ok()) return err = "requires enabled SM70+ WMMA", false;
+        for (int mode : {1, 2, 3})
+            for (bool packed : {false, true})
+                if (!decode_twins<kIQ1_SR>(s, mode, packed, err) || !decode_twins<kIQ2_XXSR>(s, mode, packed, err) ||
+                    !decode_twins<kIQ2_XSR>(s, mode, packed, err) || !decode_twins<kIQ2_SR>(s, mode, packed, err))
+                    return false;
+        return true;
+    }
+    return gpuexp_twins(s, id, err);
+#else
+    return err = "CUDA only", false;
+#endif
+}
+int gpuexp_round(const Args& a, int groups, unsigned* counters, cudaStream_t s, bool ticket) {
+#if DS4_IQ_PLANES && !defined(DS4_CUDA_CPU)
+    // A ticket cannot skip hot groups: its counters must see the whole grid.
+    if (w15::get(w15::gpuexp_decode_tc) ||
+        (w15::get(w15::gpuexp_iq1_lut4) && (a.tg == kIQ1_SR || a.td == kIQ1_SR))) return 0;
+    if (a.grp_ptr && a.hs && a.n_embd == 5120 && (a.n_ff == 768 || a.n_ff == 1024 || a.n_ff == 1280))
+        return gpuexp_launch(a, groups, counters, s, ticket);
+#endif
+    return false;
+}
 bool planes_check(int dev, cudaStream_t s, std::string& err) {
 #if DS4_IQ_PLANES
     return planes_twins(dev, s, err);
@@ -3816,6 +4144,32 @@ bool planes_lean_check(int dev, cudaStream_t s, std::string& err) {
     return planes_lean_twins(dev, s, err);
 #else
     (void) dev, (void) s;
+    return err = "CUDA only", false;
+#endif
+}
+bool ppexp_x32_check(int dev, cudaStream_t s, std::string& err) {
+#if DS4_IQ_PLANES
+    const check::OnDevice on(dev);
+    if (!on.ok) return err = "no device", false;
+    for (int ff : {768, 1024, 1280})
+        if (!ppexp_tiles<kIQ1_S, true>(s, ff) || !ppexp_tiles<kIQ2_S, true>(s, ff) ||
+            !ppexp_tiles<kIQ1_SR, true>(s, ff) || !ppexp_tiles<kIQ2_SR, true>(s, ff))
+            return err = "pitch 32 tile mismatch or CUDA failure, FF=" + std::to_string(ff), false;
+    return true;
+#else
+    return err = "CUDA only", false;
+#endif
+}
+bool ppexp_check(int dev, cudaStream_t s, std::string& err, bool split) {
+#if DS4_IQ_PLANES
+    const check::OnDevice on(dev);
+    if (!on.ok) return err = "no device", false;
+    for (int ff : {768, 1024, 1280})
+        if (!ppexp_tiles<kIQ1_S>(s, ff, split) || !ppexp_tiles<kIQ2_XXS>(s, ff, split) ||
+            !ppexp_tiles<kIQ2_XS>(s, ff, split) || !ppexp_tiles<kIQ2_S>(s, ff, split))
+            return err = "native IQ tile mismatch or CUDA failure, FF=" + std::to_string(ff), false;
+    return true;
+#else
     return err = "CUDA only", false;
 #endif
 }
@@ -3839,6 +4193,85 @@ bool q6r_v5_check(int dev, cudaStream_t s, std::string& err) {
     err.clear();
 #if !defined(MAYA_USE_HIP)
     return q6r_v5_twins(dev, s, err);
+#else
+    return err = "CUDA only", false;
+#endif
+}
+// Wave 17. The WMMA comparison uses power-of-two d so every d*scale
+// is representable in half. The wide integer checks use arbitrary finite d.
+bool dense_w17_check(int dev, cudaStream_t s, bool wmma, std::string& err) {
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU) && !defined(MAYA_USE_SYCL)
+    const check::OnDevice on(dev);
+    if (!on.ok || (wmma && !tc_ok())) return err = "device or WMMA unavailable", false;
+    for (int type : {kQ6_KR, kQ5_K, kQ6_K, kQ8_0}) {
+        if (wmma && type != kQ6_KR) continue;
+        for (int nc : {8, 9, 12, 13, 16}) {
+            if (!wmma && (type == kQ6_KR ? (nc != 12 && nc != 13) : nc == 8)) continue;
+            const int K = type == kQ8_0 ? 1024 : wmma && nc == 8 ? 1280 : 5120;
+            constexpr int N = 72;
+            check::Twins t(s);
+            const size_t ld = row_bytes(type, K);
+            std::vector<uint8_t> m(ld * N);
+            for (auto& v : m) v = (uint8_t) t.bits();
+            for (size_t i = 0; i < m.size(); i += block_bytes(type)) {
+                const size_t d = i + (type == kQ6_KR || type == kQ6_K ? 208 : 0);
+                if (wmma) m[d] = 0, m[d + 1] = (m[d + 1] & 128) | 0x14;
+                else m[d + 1] = (m[d + 1] & 0x83) | 0x14;
+                if (type == kQ5_K) m[i + 3] = (m[i + 3] & 0x83) | 0x14;
+            }
+            if (type == kQ6_KR && !q6r::repack_matrix(m.data(), N, K)) return err = "Q6 repack", false;
+            size_t i = 0;
+            int w = t.add<uint8_t>(m.size(), false, [&] { return m[i++]; });
+            std::vector<int8_t> x(nc * K), planes(x.size());
+            for (int j = 0; j < nc * K; ++j) {
+                x[j] = (int8_t) t.bits();
+                planes[(j / K) * K + q6r::x_index(K, (j % K) / 32, j % 32)] = x[j];
+            }
+            int q = t.add<int8_t>(x.size(), false, [&, j = 0]() mutable { return x[j++]; });
+            int qp = t.add<int8_t>(x.size(), false, [&, j = 0]() mutable { return planes[j++]; });
+            int xd = t.floats(nc * K / 32, 0.01f), xf = t.floats(nc * K, 0.1f);
+            const bool both_layouts = type == kQ6_KR && !wmma;
+            int y = t.floats((both_layouts ? 2 : 1) * nc * N, 0.1f, true), bias = t.floats(N, 1.0f);
+            if (!t.ok()) return err = "dense twins allocation", false;
+            for (int side = 0; side < 2; ++side) {
+                Jobs J{};
+                auto& b = J.j[0];
+                b.type = type, b.k = K, b.n = N, b.ncol = nc, b.ld = ld, b.w = t.at<uint8_t>(w, side);
+                b.xq = t.at<int8_t>(side && type == kQ6_KR ? qp : q, side), b.xd = t.at<float>(xd, side);
+                b.xf = t.at<float>(xf, side), b.xf_cs = K, b.y = t.at<float>(y, side), b.ycs = N;
+                b.bias = t.at<float>(bias, side), b.alpha = 0.70710677f;
+                if (wmma) {
+                    const int saved = q6r::wmma_fast.exchange(side);
+                    const bool ok = q6r_mv_wmma(J, 1, N, s);
+                    q6r::wmma_fast.store(saved);
+                    if (!ok) return err = "Q6 WMMA refused", false;
+                } else if (type == kQ6_KR) {
+                    const int saved = q6r::allow_ncol12.exchange(side);
+                    bool ok = q6r_mv(J, 1, N, nc, s, side != 0);
+                    b.y += nc * N;
+                    b.xq = t.at<int8_t>(q, side);
+                    ok = ok && q6r_mv(J, 1, N, nc, s, false);
+                    q6r::allow_ncol12.store(saved);
+                    if (!ok) return err = "Q6 wide dispatch refused", false;
+                } else {
+                    const auto run = [&](auto tag) {
+                        constexpr int T = decltype(tag)::value;
+                        const dim3 grid((N + 2 * kWarps - 1) / (2 * kWarps));
+                        if (!side) pdl_launch(mv_kernel<T, 16>, dim3(N / kWarps), kThreads, 0, s, J);
+                        else if constexpr (T == kQ8_0) mv_reg_launch<1>(J, 1, nc, s);
+                        else if (nc <= 12) pdl_launch(mv_rows_kernel<T, 12, 2>, grid, kThreads, 0, s, J);
+                        else pdl_launch(mv_rows_kernel<T, 16, 2>, grid, kThreads, 0, s, J);
+                    };
+                    if (type == kQ5_K) run(std::integral_constant<int, kQ5_K>{});
+                    if (type == kQ6_K) run(std::integral_constant<int, kQ6_K>{});
+                    if (type == kQ8_0) run(std::integral_constant<int, kQ8_0>{});
+                }
+            }
+            if (cudaGetLastError() != cudaSuccess || !t.same())
+                return err = std::string(name(type)) + " NC " + std::to_string(nc) + " launch or mismatch", false;
+        }
+    }
+    return true;
 #else
     return err = "CUDA only", false;
 #endif
@@ -3922,6 +4355,28 @@ bool mv_q6r_wmma(const MvJob* jobs, int n, cudaStream_t s) {
 }
 
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
+    // Wave 20: slice >16-column non-WMMA batches cleanly into <=16-column passes.
+    int top_c = 1;
+    for (int i = 0; i < n; ++i) top_c = std::max(top_c, jobs[i].ncol);
+    if (top_c > 16) {
+        if (n > 64) return false;
+        for (int c0 = 0; c0 < top_c; c0 += 16) {
+            MvJob sub[64];
+            int sn = 0;
+            for (int i = 0; i < n; ++i) {
+                if (c0 >= jobs[i].ncol) continue;
+                MvJob b = jobs[i];
+                b.ncol = std::min(16, b.ncol - c0);
+                if (b.xq) b.xq += (size_t) c0 * b.k;
+                if (b.xd) b.xd += (size_t) c0 * (b.k / 32);
+                if (b.xf) b.xf += (size_t) c0 * b.xf_cs;
+                b.y += (size_t) c0 * b.ycs;
+                sub[sn++] = b;
+            }
+            if (sn > 0 && !mv(sub, sn, s)) return false;
+        }
+        return true;
+    }
     // the jobs by type, up to kMaxJobs a launch
     bool done[64] = {};
     if (n > 64) return false;
@@ -3968,7 +4423,19 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
 }
 bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t xd_stride, size_t y_stride,
               cudaStream_t s) {
-    if (H <= 0 || b.n <= 0 || b.k % block_values(b.type) != 0 || b.ncol < 1 || b.ncol > 16) return false;
+    if (H <= 0 || b.n <= 0 || b.k % block_values(b.type) != 0 || b.ncol < 1 || b.ncol > 48) return false;
+    if (b.ncol > 16) {
+        for (int c0 = 0; c0 < b.ncol; c0 += 16) {
+            MvJob sub = b;
+            sub.ncol = std::min(16, b.ncol - c0);
+            if (sub.xq) sub.xq += (size_t) c0 * b.k;
+            if (sub.xd) sub.xd += (size_t) c0 * (b.k / 32);
+            if (sub.xf) sub.xf += (size_t) c0 * b.xf_cs;
+            sub.y += (size_t) c0 * b.ycs;
+            if (!mv_heads(sub, H, w_stride, xq_stride, xd_stride, y_stride, s)) return false;
+        }
+        return true;
+    }
     const bool wide = b.type == kQ8_0 && q8_wide() && ((uintptr_t) b.w & 3u) == 0 && w_stride % 4 == 0 && b.k % 64 == 0 &&
                       b.ld == (size_t) b.k / 32 * 34;
 #define MVH_(T) mv_heads_nc<T>(b, H, w_stride, xq_stride, xd_stride, y_stride, s, wide)

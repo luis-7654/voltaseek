@@ -65,15 +65,24 @@ inline Switch stage_all{"MAYA_DS4_Q6K_STAGE", "DS4_Q6K_STAGE"};
 inline std::atomic<int> v5{0};
 // (Wave 9B, TLLX_LIVE_q6r_wide=0|1) widen Q6_K_R staging to NC=4..6 K=6144 (eg_wkv on 6+0), NC=7..12 K=5120, and QB8 NC=9..16
 inline std::atomic<int> wide_stage{0};
+// (Wave 16A, TLLX_LIVE_dense_q6r_cap=0|1) keep QB8/K=6144 wide staging, cap Q6PS_ at NC<=8 so NC=9..12 keep 2 blocks/SM
+inline std::atomic<int> cap_stage{0};
+// Wave 17. Decide the activation layout before any producer or reader runs.
+inline std::atomic<int> occ_mode{0};      // 1: L1, 2: one 32-sub-block stripe shared by eight warps
+inline std::atomic<int> allow_ncol12{0};
+inline std::atomic<int> wmma_fast{0};
 // (Wave 9C, #13, TLLX_LIVE_q6r_wmma=0|1|2|3) Volta FP16 Tensor Core WMMA for Q6_K_R (1: NC>=4, 2: NC>=3, 3: NC>=6)
 inline std::atomic<int> wmma_mode{0};
 
 template <typename Job>
 inline bool can_wmma(int mode, const Job* jobs, int count, int repacked_type) {
-    if (mode <= 0 || count < 1 || count > 8) return false;
-    const int min_c = mode == 2 ? 3 : mode == 3 ? 6 : 4;
+    if (count < 1 || count > 8) return false;
+    // The new switch works independently. An existing Wave 9 override
+    // keeps its original path for a batch containing narrower jobs.
+    if (mode <= 0 && !wmma_fast.load(std::memory_order_relaxed)) return false;
+    const int min_c = mode <= 0 ? 8 : mode == 2 ? 3 : mode == 3 ? 6 : 4;
     for (int j = 0; j < count; ++j)
-        if (jobs[j].type != repacked_type || jobs[j].ncol < min_c || jobs[j].ncol > 16 ||
+        if (jobs[j].type != repacked_type || jobs[j].ncol < min_c || jobs[j].ncol > 48 ||
             jobs[j].k < 256 || jobs[j].k % 256 != 0 || jobs[j].n < 16 || jobs[j].xf == nullptr)
             return false;
     return true;
@@ -136,7 +145,8 @@ inline bool can_plane(bool batch, int q8_jobs, const Job* jobs, int count, int r
             jobs[j].ncol < 1 || jobs[j].ncol > 16 || jobs[j].k <= 0 || jobs[j].k % 256) return false;
         // The 12/13-column kernels regressed on several long rows on V100.
         // Keep only Q-B at these widths. Decide before sharing or consuming xq.
-        if ((jobs[j].ncol == 12 || jobs[j].ncol == 13) && jobs[j].k != 1280) return false;
+        if ((jobs[j].ncol == 12 || jobs[j].ncol == 13) && jobs[j].k != 1280 &&
+            !allow_ncol12.load(std::memory_order_relaxed)) return false;
     }
     return true;
 }
@@ -211,6 +221,21 @@ Q6R_HD void q6r_words(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32
     q[5] = w5 & H;
     q[6] = leftover(w0, w1, w2);
     q[7] = leftover(w3, w4, w5);
+}
+
+// Four bytes of 4*q from q6r_words have zero low bits. Undo the sign
+// flip and shift in parallel, then interleave each pair with 0x64.
+// Half(1024 + q + 32) - Half(1056) gives q exactly.
+Q6R_HD uint32_t biased_codes(uint32_t w) { return (w ^ 0x80808080u) >> 2; }
+template <int Pair>
+Q6R_HD uint32_t biased_halves(uint32_t bytes) {
+    static_assert(Pair == 0 || Pair == 1);
+#if defined(__CUDA_ARCH__) && !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    return __byte_perm(bytes, 0x64646464u, Pair ? 0x4342 : 0x4140);
+#else
+    const uint32_t x = bytes >> (16 * Pair);
+    return 0x64006400u | (x & 255u) | ((x & 0xff00u) << 8);
+#endif
 }
 
 // ---------------------------------------------------------------- host: the conversion and its inverse

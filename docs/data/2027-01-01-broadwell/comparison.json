@@ -1,0 +1,37 @@
+{
+  "title": "Broadwell CPU lane",
+  "kind": "Offline replay",
+  "subtitle": "Synthetic 8-slot profile · 4 threads · median ms per step · lower is better",
+  "before": "Wave 20",
+  "after": "CPU candidate",
+  "unit": " ms",
+  "decimals": 1,
+  "lower_is_better": true,
+  "rows": [
+    [
+      "246 MiB · base settings",
+      748.634925,
+      747.5623
+    ],
+    [
+      "246 MiB · same Q3x plan",
+      699.145575,
+      528.722875
+    ],
+    [
+      "246 MiB · same gain plan",
+      646.845725,
+      483.2948
+    ],
+    [
+      "80 MiB · tuned",
+      705.651425,
+      533.37785
+    ],
+    [
+      "246 MiB · tuned",
+      751.270775,
+      486.257625
+    ]
+  ]
+}

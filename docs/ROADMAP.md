@@ -4,9 +4,17 @@
 
 Principle: **every idea gets implemented and measured, even if it promises 1–5 %.** Small wins add up. Decisions follow measurements, not estimates. Every change lands behind its own switch (default off), is A/B-measured on the real box, and is only enabled if it wins.
 
+## Broadwell CPU lane (Jan 1, 2027)
+
+The [38-worker CPU replay](data/2027-01-01-broadwell/dual/) cut time per
+step by 19.2–21.8% at base settings. Repeat with longer warm-ups on an idle
+test machine. Recalibrate the mixed cache for the full pool. A future
+approved service test should check solo and eight-slot output parity, time
+actually waiting for CPU results, and throughput per user.
+
 ## Targets
 
-| Metric | Dec 17 baseline | [Dec 26 (production)](data/2026-12-26-production/) | Target | Measured with |
+| Metric | Dec 17 baseline | [Dec 26 snapshot](data/2026-12-26-production/) | Target | Measured with |
 |---|---|---|---|---|
 | Decode, one user | 42–45 tok/s | **69.4 thinking / 96.9 code** tok/s (edits 162.1 on Dec 25) | **75–90**, stretch 100 ([CEILING.md](CEILING.md)) | engine tok/s, per-step anatomy |
 | Decode, two users | ~55 total (~27 each) | **46.0 each** | **≥ 45 each** | multi-agent load generator, 2 clients |
@@ -22,6 +30,17 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 | Context per slot | 262K, 2 slots | **3 slots × 262K** | **3 slots × 262K** | engine start |
 | Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | ~5 GB available in the window | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
 | Correctness | — | — | pair = solo bit-exact, needle test passes | pair check, `--opt15-check`, needle |
+
+## Status (Dec 29, 2026)
+
+[Window 138](data/2026-12-29-w138/) measured W14 at 107.0 tok/s for short code completions, 64.9 for reasoning,
+44.3 per user with two active and 32.3 with three active. W14 remains live. The table above records the Dec 26 baseline.
+
+1. Reproduce the two mismatches within the W16 three-user group. Record the initial expert placement and
+   the order in which the requests enter the batch. Zero swaps alone did not establish equivalent execution.
+2. Resolve the W14 vs. W16 FP32 differences before attributing speed to a particular switch.
+3. Revisit duplex transfers for longer inputs and the Q6 plane cap for parallel decode only after parity holds.
+   Include the cached-context regression when evaluating a wider indexer.
 
 ## Status (Dec 27, 2026)
 

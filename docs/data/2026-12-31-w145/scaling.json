@@ -1,0 +1,42 @@
+{
+  "title": "Decode at full occupancy",
+  "kind": "Wave 20 \u00b7 W145",
+  "subtitle": "Mean per slot \u00b7 one group per setting \u00b7 up to 160 output tokens per request",
+  "before": "Initial control",
+  "after": "Wide + ping-pong",
+  "unit": " tok/s",
+  "decimals": 1,
+  "lower_is_better": false,
+  "rows": [
+    [
+      "4 slots \u00b7 code",
+      34.6541884030413,
+      41.69257730793149
+    ],
+    [
+      "4 slots \u00b7 reasoning",
+      23.29941197234634,
+      26.72481080530763
+    ],
+    [
+      "6 slots \u00b7 code",
+      26.500094643195155,
+      28.360121631274197
+    ],
+    [
+      "6 slots \u00b7 reasoning",
+      15.231286162835293,
+      15.157758417706617
+    ],
+    [
+      "8 slots \u00b7 code",
+      20.24717178979315,
+      23.307446228008246
+    ],
+    [
+      "8 slots \u00b7 reasoning",
+      11.909896802353654,
+      12.401105989751684
+    ]
+  ]
+}

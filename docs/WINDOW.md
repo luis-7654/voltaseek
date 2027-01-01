@@ -4,9 +4,9 @@ How a change gets from an idea to production on the dl380 box. Agreed with Luis 
 
 ## Rules
 
-1. **There is only `main`.** `main` is what runs on dl380. The production binary is built by GitHub Actions from
-   `main` (`.github/workflows/prod-sm70.yml`: sm_70, `g++-13`, `-march=broadwell`, artifact
-   `maya-ds4-sm70-broadwell-<sha>` with its sha256). No local builds on dl380: they slow production down.
+1. **Release from `main`.** Build with GitHub Actions on a `claude/**` branch or by manual dispatch
+   of [prod-sm70](../.github/workflows/prod-sm70.yml). Check that the engine tree matches the merged release.
+   Verify the `maya-ds4-sm70-broadwell-<sha>` artifact and its SHA256. Never compile on dl380.
 2. **A candidate is a switch, default off.** A new kernel, schedule or policy lands on `main` through a short-lived
    PR, behind a switch that is off by default, ideally a live switch (`TLLX_LIVE_<name>` in the live-tune file, which
    the engine re-reads within ~2 s and which re-captures the CUDA graphs through `live_tune_gen`). With the switch off,

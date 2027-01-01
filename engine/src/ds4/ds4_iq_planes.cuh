@@ -69,20 +69,23 @@ struct Code {
 // a type's tables in a block's shared memory, a sub-block decoded through them, its dot with 32 activations.  A table is
 // addressed in bytes: an index of the block is one mask away, or a shift and a mask.  The scale 2 k + 1 as a float: put
 // under 2^19 (2^20) as its last bits, which are 1/16 (1/8) apart there
-template <int T>
+template <int T, int Copies = 1>
 struct Book;
-template <>
-struct Book<kIQ1_SR> {
-    static constexpr int kBlock = 256, kWords = Ty<kIQ1_SR>::TAB;   // threads a block; its shared words
+template <int Copies>
+struct Book<kIQ1_SR, Copies> {
+    static_assert(Copies == 1 || Copies == 4);
+    static constexpr int kBlock = 256, kWords = Ty<kIQ1_SR>::TAB * Copies;   // threads a block; its shared words
     static constexpr bool kSums = true;
     __device__ __forceinline__ static void load(uint32_t* tab) {
-        const uint32_t* src = (const uint32_t*) iq1s_grid_gpu + threadIdx.x;
+        const uint32_t* src = (const uint32_t*) iq1s_grid_gpu;
 #pragma unroll
-        for (int i = 0; i < kWords; i += kBlock) tab[i + (int) threadIdx.x] = src[i];
+        for (int i = threadIdx.x; i < kWords; i += kBlock) tab[i] = src[i / Copies];
     }
-    __device__ __forceinline__ static void get(const Raw1& r, const uint32_t* tab, int, Code& c) {   // (iqr::Iq1's fields)
+    __device__ __forceinline__ static void get(const Raw1& r, const uint32_t* tab, int lane, Code& c) {   // (iqr::Iq1's fields)
         const auto word = [&](int l, uint32_t at) {
-            const uint32_t g = *(const uint32_t*) ((const char*) tab + at);
+            // Interleave copies by word so the low two lane bits select
+            // disjoint banks. Four contiguous 8 KiB tables would alias.
+            const uint32_t g = tab[(at >> 2) * Copies + (lane & (Copies - 1))];
             c.q[2 * l] = (int) (g & 0x0f0f0f0fu);
             c.q[2 * l + 1] = (int) (g & 0xf0f0f0f0u);
         };
@@ -355,22 +358,17 @@ template <int T, int kDnP = 2> constexpr int kDnRows = Book<T>::kBlock / 32 * 4 
 // passes of 1-2 entries load the next sub-block's weights before they decode this one's (Wave 7: also NE=2!)
 template <int NE> constexpr bool kPreload = NE <= 2;
 
-// grid (n_ff / (kGuRows * kPass), groups)
-template <int T, int NE, int kPass = 1, bool LEAN = false>
-__global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book<T>::kBlock) gate_up_planes_kernel(const Args a) {
-    using B = typename BookOf<T, LEAN>::type;
-    pdl_wait();
-    pdl_trigger();
-    __shared__ __align__(16) uint32_t tab[B::kWords];
+template <int T, int NE, int kPass, bool LEAN, bool Wide = false, class B = typename BookOf<T, LEAN>::type>
+__device__ __forceinline__ void gate_up_planes_block(const Args& a, int grp, int bx, uint32_t* tab, bool init) {
     __shared__ uint32_t lane_at[LEAN ? 32 : 1];   // (LeanGrid: a lane's copy of the grid, in bytes)
     __shared__ int2 sums[Book<T>::kSums ? NE * kGuSubs : 1];
     const uint8_t* blob;
     int m0, m1;
-    if (!group(a, (int) blockIdx.y, blob, m0, m1)) return;
-    constexpr int RW = kRowsWarp<NE>, LPR = 32 / RW;   // (LPR lanes a row, RW chains of its 32 each)
+    if (!group(a, grp, blob, m0, m1)) return;
+    constexpr int RW = kRowsWarp<Wide ? 2 : NE>, LPR = 32 / RW;   // (LPR lanes a row, RW chains of its 32 each)
     const int tid = (int) threadIdx.x, lane32 = tid & 31, lane = lane32 & (LPR - 1), nsb = a.n_embd >> 5;
     const auto entry = [&](int m) { return a.grp_ptr != nullptr ? a.grp_ent[m] : m; };
-    B::load(tab);
+    if (init) B::load(tab);
     if constexpr (LEAN)
         if (tid < 32) lane_at[tid] = 8u * (uint32_t) (tid & (B::kGrids - 1));
     for (int mm = m0; mm < m1; mm += NE) {
@@ -388,7 +386,7 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
         __syncthreads();
         const auto lk = lookup_at<LEAN>(lane_at, lane32);
         for (int p = 0; p < kPass; ++p) {
-            const int row = (int) blockIdx.x * (kGuRows<T, NE> * kPass) + p * kGuRows<T, NE> + (tid >> 5) * RW + lane32 / LPR;
+            const int row = bx * (kGuRows<T, Wide ? 2 : NE> * kPass) + p * kGuRows<T, Wide ? 2 : NE> + (tid >> 5) * RW + lane32 / LPR;
             if (row >= a.n_ff) break;   // (a whole warp: n_ff even)
             const Lane<T, 4> at(row, lane, nsb >> 3);
             const uint8_t *const g = rows_at<T>(blob + a.tr[0], row, a.n_embd), *const u = rows_at<T>(blob + a.tr[1], row, a.n_embd);
@@ -396,13 +394,13 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
 #pragma unroll
             for (int i = 0; i < RW * NE; ++i) ag[i / NE][i % NE] = au[i / NE][i % NE] = 0.0f;
             Raw1 pg, pu;
-            if constexpr (kPreload<NE>) at.load(g, lane, pg), at.load(u, lane, pu);
+            if constexpr (kPreload<Wide ? 2 : NE>) at.load(g, lane, pg), at.load(u, lane, pu);
             for (int k0 = lane; k0 < nsb; k0 += 32) {   // (nsb: whole steps)
 #pragma unroll
                 for (int h = 0; h < RW; ++h) {   // (chain h: a row a warp's lanes `lane` and `lane + 16`)
                     const int kb = k0 + LPR * h;
                     Raw1 ng, nu;
-                    if constexpr (kPreload<NE>) {
+                    if constexpr (kPreload<Wide ? 2 : NE>) {
                         if (h + 1 < RW || kb + LPR < nsb) at.load(g, kb + LPR, ng), at.load(u, kb + LPR, nu);
                     } else {
                         at.load(g, kb, pg), at.load(u, kb, pu);
@@ -410,7 +408,7 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
                     Code cg, cu;
                     B::get(pg, tab, lk, cg);
                     B::get(pu, tab, lk, cu);
-                    if constexpr (kPreload<NE>) pg = ng, pu = nu;
+                    if constexpr (kPreload<Wide ? 2 : NE>) pg = ng, pu = nu;
 #pragma unroll
                     for (int i = 0; i < NE; ++i)
                         if (i == 0 || i < ne) {
@@ -433,21 +431,35 @@ __global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book
     }
 }
 
-// grid (n_embd / kDnRows, groups)
-template <int T, int NE, int kDnP = 2, bool LEAN = false>
-__global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_planes_kernel(const Args a) {
+// grid (n_ff / (kGuRows * kPass), groups)
+template <int T, int NE, int kPass = 1, bool LEAN = false>
+__global__ void __launch_bounds__(Book<T>::kBlock, (NE == 2 ? 512 : 1024) / Book<T>::kBlock) gate_up_planes_kernel(const Args a) {
     using B = typename BookOf<T, LEAN>::type;
     pdl_wait();
     pdl_trigger();
     __shared__ __align__(16) uint32_t tab[B::kWords];
+    gate_up_planes_block<T, NE, kPass, LEAN>(a, blockIdx.y, blockIdx.x, tab, true);
+}
+
+// A ticket's producer runs in the same grid: bypass the read-only cache.
+template <bool Ticket, class V>
+__device__ __forceinline__ V gpuexp_read(const V* p) {
+#if !defined(DS4_CUDA_CPU)
+    if constexpr (Ticket) return __ldcg(p);
+#endif
+    return __ldg(p);
+}
+template <int T, int NE, int kDnP, bool LEAN, int Threads, bool Ticket, class B = typename BookOf<T, LEAN>::type,
+          bool Preload = kPreload<NE>>
+__device__ __forceinline__ void down_planes_block(const Args& a, int grp, int bx, uint32_t* tab) {
     __shared__ uint32_t lane_at[LEAN ? 32 : 1];   // (LeanGrid: a lane's copy of the grid, in bytes)
     __shared__ int2 sums[Book<T>::kSums ? NE * kDnSubs : 1];
     const uint8_t* blob;
     int m0, m1;
-    if (!group(a, (int) blockIdx.y, blob, m0, m1)) return;
+    if (!group(a, grp, blob, m0, m1)) return;
     const int tid = (int) threadIdx.x, lane32 = tid & 31, lane = lane32 & 7, nsb = a.n_ff >> 5;
     const auto entry = [&](int m) { return a.grp_ptr != nullptr ? a.grp_ent[m] : m; };
-    B::load(tab);
+    if constexpr (!Ticket) B::load(tab);
     if constexpr (LEAN)
         if (tid < 32) lane_at[tid] = 8u * (uint32_t) (tid & (B::kGrids - 1));
     for (int mm = m0; mm < m1; mm += NE) {
@@ -459,41 +471,45 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
             x0[i] = i == 0 || i < ne ? entry(mm + i) * nsb : 0;
             if (Book<T>::kSums && tid < nsb && (i == 0 || i < ne))
                 sums[i * kDnSubs + tid] = a.hs != nullptr
-                                              ? __ldg(a.hs + (x0[i] + tid))
+                                              ? gpuexp_read<Ticket>(a.hs + (x0[i] + tid))
                                               : sums_of(reinterpret_cast<const int4*>(a.hq) + 2 * (x0[i] + tid));
         }
         __syncthreads();
         const auto lk = lookup_at<LEAN>(lane_at, lane32);
         for (int p = 0; p < kDnP; ++p) {
-            const int row = (int) blockIdx.x * kDnRows<T, kDnP> + p * (Book<T>::kBlock / 8) + (tid >> 5) * 4 + (lane32 >> 3);
+            const int row = bx * (Threads / 8 * kDnP) + p * (Threads / 8) + (tid >> 5) * 4 + (lane32 >> 3);
             if (row >= a.n_embd) break;   // (a whole warp: n_embd a multiple of 16)
             const Lane<T, 32> at(row, lane, nsb >> 3);
             const uint8_t* const d = rows_at<T>(blob + a.tr[2], row, a.n_ff);
             float ad[2][NE];
 #pragma unroll
             for (int i = 0; i < NE; ++i) ad[0][i] = ad[1][i] = 0.0f;
-            Raw1 pd;
-            if constexpr (kPreload<NE>) at.load(d, lane, pd);
+            Raw1 pd, ahead;
+            if constexpr (Preload) at.load(d, lane, pd);
+            if constexpr (Ticket) at.load(d, lane + 8, ahead);
             for (int k0 = lane; k0 < nsb; k0 += 16) {
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {   // (chain h: RW 2's lanes `lane` and `lane + 8`)
                     const int kb = k0 + 8 * h;
                     if (h == 1 && kb >= nsb) break;
                     Raw1 nd;
-                    if constexpr (kPreload<NE>) {
-                        if (kb + 8 < nsb) at.load(d, kb + 8, nd);
+                    if constexpr (Preload) {
+                        if constexpr (Ticket) {
+                            nd = ahead;
+                            if (kb + 16 < nsb) at.load(d, kb + 16, ahead);
+                        } else if (kb + 8 < nsb) at.load(d, kb + 8, nd);
                     } else {
                         at.load(d, kb, pd);
                     }
                     Code c;
                     B::get(pd, tab, lk, c);
-                    if constexpr (kPreload<NE>) pd = nd;
+                    if constexpr (Preload) pd = nd;
 #pragma unroll
                     for (int i = 0; i < NE; ++i)
                         if (i == 0 || i < ne) {
                             const int4* hp = reinterpret_cast<const int4*>(a.hq) + 2 * (x0[i] + kb);
-                            const int4 ha = __ldg(hp), hb = __ldg(hp + 1);
-                            ad[h][i] = fma_no_contract(__ldg(a.hd + (x0[i] + kb)),
+                            const int4 ha = gpuexp_read<Ticket>(hp), hb = gpuexp_read<Ticket>(hp + 1);
+                            ad[h][i] = fma_no_contract(gpuexp_read<Ticket>(a.hd + (x0[i] + kb)),
                                                        Book<T>::dot(c, ha, hb, sum_at<T, kDnSubs>(sums, i, kb, c)), ad[h][i]);
                         }
                 }
@@ -507,6 +523,37 @@ __global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_
         }
     }
 }
+
+// grid (n_embd / kDnRows, groups)
+template <int T, int NE, int kDnP = 2, bool LEAN = false>
+__global__ void __launch_bounds__(Book<T>::kBlock, 1024 / Book<T>::kBlock) down_planes_kernel(const Args a) {
+    using B = typename BookOf<T, LEAN>::type;
+    pdl_wait();
+    pdl_trigger();
+    __shared__ __align__(16) uint32_t tab[B::kWords];
+    down_planes_block<T, NE, kDnP, LEAN, Book<T>::kBlock, false>(a, blockIdx.y, blockIdx.x, tab);
+}
+
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+// 32 KiB of grids plus the original two entries' sub-block sums.
+// The 96 KiB carveout leaves room for two such CTAs on Volta.
+template <bool GU>
+__global__ void __launch_bounds__(256, 2) iq1_lut4_kernel(const Args a) {
+    using B = Book<kIQ1_SR, 4>;
+    pdl_wait();
+    pdl_trigger();
+    __shared__ __align__(16) uint32_t tab[B::kWords];
+    if constexpr (GU) gate_up_planes_block<kIQ1_SR, 2, 2, false, false, B>(a, blockIdx.y, blockIdx.x, tab, true);
+    else down_planes_block<kIQ1_SR, 2, 2, false, 256, false, B>(a, blockIdx.y, blockIdx.x, tab);
+}
+template <bool GU>
+void launch_lut4(const Args& a, int groups, cudaStream_t s) {
+    constexpr int rows = GU ? 2 * kGuRows<kIQ1_SR, 2> : kDnRows<kIQ1_SR, 2>;
+    const dim3 grid(((GU ? a.n_ff : a.n_embd) + rows - 1) / rows, groups);
+    iq_max_shared<iq1_lut4_kernel<GU>>(s);
+    pdl_launch(iq1_lut4_kernel<GU>, grid, 256, 0, s, a);
+}
+#endif
 
 static std::atomic<int> g_iq_gu_pass{0};   // (Wave 9A/10, TLLX_LIVE_iq_gu_pass=0|1|2 -> kPass 1|2|4)
 static std::atomic<int> g_iq_dn_pass{0};   // (Wave 10, TLLX_LIVE_iq_dn_pass=0|1 -> kDnP 2|4)

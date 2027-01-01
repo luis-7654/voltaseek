@@ -69,7 +69,7 @@ __global__ void __launch_bounds__(kThreads) f16_rows_lean_kernel(const uint8_t* 
     for (int p = 0; p < passes; ++p) {
         const int row = ((int) blockIdx.x * passes + p) * kWarps + warp;
         if (row >= rows) break;   // (a whole warp)
-        const PRow at = row < n ? row_at<T>(w0, row, rb, k) : row_at<T>(w1, row - n, rb, k);
+        const auto at = row < n ? row_at<T>(w0, row, rb, k) : row_at<T>(w1, row - n, rb, k);
         uint4* const o = reinterpret_cast<uint4*>(dst + (size_t) row * ldd);
         for (int q = lane; q < nq; q += 32) o[q] = deq8h<T>(at, q >> 2, q & 3, tab);
     }

@@ -1,0 +1,8 @@
+// Wave 15, the room cache, the session swaps and the scratch's sizes.
+// W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with vram_, 0 is off and the default
+W15(vram_room, "TLLX_LIVE_vram_room", 0, 2, "CHANGES THE ANSWERS: lend fixed prompt slabs (1) and staging rings (2) to the room cache")
+W15(vram_rank, "TLLX_LIVE_vram_rank", 0, 1, "CHANGES THE ANSWERS: rank eligible swaps across layers by heat saved per byte")
+W15(vram_heat, "TLLX_LIVE_vram_heat", 0, 1, "CHANGES THE ANSWERS: cap prompt heat per layer and compare relative heat across layers")
+W15(vram_copy, "TLLX_LIVE_vram_copy", 0, 1, "CHANGES THE ANSWERS: overlap both ranks' swap copies, which can change when a swap lands")
+W15(vram_room_pace, "TLLX_LIVE_vram_room_pace", 0, 3, "CHANGES THE ANSWERS: pace room_cache H2D copies (1: 1-thread 4ms, 2: pause during multi-user, 3: 1-thread 2ms)")
+W15(vram_room_partial, "TLLX_LIVE_vram_room_partial", 0, 1, "CHANGES THE ANSWERS: pack room_cache top-down and retain upper experts across short/busy prefills")

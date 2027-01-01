@@ -67,6 +67,22 @@ Buf<float> noise(size_t n, float amp) {
     return b;
 }
 
+void test_index_alignment() {
+    constexpr float e2m1[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+    int cases = 0;
+    for (int top = 1; top <= 254; ++top)
+        for (int e = std::max(0, top - 23); e <= top; ++e)
+            for (int code = 0; code < 16; ++code) {
+                const float m = (code & 8 ? -1.f : 1.f) * e2m1[code & 7];
+                const float got = __half2float(__ushort_as_half(index_aligned_half(code, e, top)));
+                const float ref = e ? std::ldexp(m, 10 + e - top) : m * 0.f;
+                expect(got == ref && std::signbit(got) == std::signbit(ref), "E2M1 aligned FP16");
+                expect(std::ldexp(got, top - 137) == m * ue8m0_val(e), "E2M1 restored UE8M0");
+                ++cases;
+            }
+    std::printf("index: %d E2M1 x UE8M0 FP16 cases\n", cases);
+}
+
 void test_fp8() {
     int n = 0;
     // (a stored group's scale: 0 in a row never written, else 88 or more - finish_vec's smallest value is 2^-31, its
@@ -370,6 +386,22 @@ void test_ar2() {
         for (bool fuse : {false, true}) {
             ArOut r = ar_run(P, x, res, post, comb, T, ++seq, 0, fuse);
             expect(std::memcmp(r.x[0].p(), const_cast<Buf<float>&>(want).p(), (size_t) T * D * 4) == 0, "ar2_kernel's sums");
+            // Reuse the two FP16 rows ar2_kernel just sent. Split inside a row and update HC in place.
+            for (int m = 0; m < 2; ++m) {
+                Buf<float> sum((size_t) T * D), h = res;
+                HcPost hp;
+                if (fuse) hp = {h.p(), post.p(), comb.p(), D, 4, h.p()};
+                auto row = [&](int rank) {
+                    return (const uint2*) (P.data.p() + (rank * Pair::kSlots + seq % Pair::kSlots) * P.stride);
+                };
+                const int n4 = T * D / 4;
+                for (int q = 0; q < n4; q += 4097) {
+                    const int end = std::min(n4, q + 4097);
+                    auto kernel = fuse ? ar2dup_sum_kernel<true> : ar2dup_sum_kernel<false>;
+                    raw_launch(kernel, 2, kThreads, 0, nullptr, (float4*) sum.p(), row(m), row(1 - m), q, end, m, hp);
+                }
+                expect(same(r.x[m], sum) && (!fuse || same(r.out[m], h)), "ar2dup's sums and in-place hc_post");
+            }
             for (int nx : {1, 2, 4}) {
                 ar2_one_set(nx);
                 const int use = ar2_one_blocks(ag, T * D / 4);
@@ -400,6 +432,46 @@ void test_ar2() {
         ++runs;
     }
     std::printf("ar2: %d windows\n", runs);
+}
+
+// A legal FP4p example where the DP4A group sums actually reverse a
+// ranking. The middle 32 products are each half an ULP of the first one.
+// Grouping them before adding preserves them; scalar accumulation loses all.
+void test_index_wide() {
+    std::string err;
+    for (int mode : {1, 2}) {
+        const bool ok = index_v7_wide_check(0, nullptr, err, mode);
+        expect(ok, "index_v7_wide_check: " + err);
+    }
+    constexpr size_t kb = kv_row_bytes(kKvFp4p, 128);
+    Buf<float> q(32 * 128), w(64), ref(2), dp(2);
+    Buf<uint8_t> keys(2 * kb);
+    std::fill_n(q.p(), 128, 1.0f);
+    w[0] = 1.0f;
+    keys[0] = 2, keys[32] = 10;  // +1 and -1
+    std::fill_n(keys.p() + 16, 16, (uint8_t) 0x22);
+    keys[64] = keys[66] = 139, keys[65] = 115;
+    keys[kb] = 2, keys[kb + 64] = 119;
+    Rows lim{};
+    lim.n[0] = 2;
+    index_score_ref(q.p(), w.p(), keys.p(), 32, 1, 2, nullptr, 0, 1, lim, ref.p(), 2, nullptr);
+    index_score_wide(2, q.p(), w.p(), keys.p(), KeyRows{}, 1, 2, nullptr, 0, 1, lim, dp.p(), 2, nullptr);
+    expect(ref[0] == 0.0f && ref[1] == 0x1p-8f && dp[0] == 0x1p-7f && dp[1] == ref[1],
+           "FP32 and DP4A must retain their distinct reduction orders");
+}
+
+void test_pair_schedule() {
+    int different = 0;
+    for (int total = 0; total <= 1024; ++total) {
+        const int c = v2_chunk(total, 16);
+        int covered[16] = {};
+        for (int x = 0; x < 8; ++x)
+            for (int s : {x, x + 8})
+                if (s * c < total) ++covered[s];
+        for (int s = 0; s < 16; ++s) expect(covered[s] == (s * c < total), "split assigned exactly once");
+        different += c != v2_chunk(total, 10);
+    }
+    expect(different > 0 && v2_chunk(640, 16) == 40 && v2_chunk(640, 10) == 64, "fixed logical boundaries");
 }
 
 // TLLX_LIVE_index_v7=3's decode, the formula the device runs (its PRMT as PTX defines it): every codeword against E2M1
@@ -439,6 +511,13 @@ void test_check_v2(int mode) {
     sparse_v2_mode_set(mode);
     pass(sparse_v2_check(0, nullptr, kNh, kSel, scr, err), "sparse_v2_check");
     pass(direct_ring_check(0, nullptr, kNh, kSel, scr, err), "direct_ring_check");
+    if (mode == 4) {
+        test_pair_schedule();
+        pass(sparse_v2_check(0, nullptr, kNh, kSel, scr, err, true), "paired splits");
+        expect(!g_sparse_v2_pair.load() && v2_fixed_splits() == 16, "pair check changed live state");
+    } else if (mode == 1 || mode == 5) {
+        pass(sparse_v2_batch_check(0, nullptr, kNh, kSel, scr, err, mode), "single vs batched");
+    }
     expect(g_sparse_v2_mode.load() == mode, "the checks left another sparse v2 mode on");
     sparse_v2_splits_set(0);
 }
@@ -677,7 +756,7 @@ int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const auto want = [&](const char* n) { return only.empty() || only == n; };
     if (want("fp8")) test_fp8();
-    if (want("index")) test_index();
+    if (want("index")) test_index_alignment(), test_index(), test_index_wide();
     for (unsigned seed : {1u, 2u}) {   // (two interleavings of a block's threads)
         cuda_cpu::seed() = seed;
         if (want("finish")) test_finish();

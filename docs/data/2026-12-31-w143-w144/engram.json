@@ -1,0 +1,11 @@
+{
+  "title":"Time to read a fresh prompt",
+  "kind":"Wave 19.1 · W143",
+  "subtitle":"One observation per setting and length · 2 × V100 at 150 W each",
+  "before":"0 MiB Engram",
+  "after":"1,024 MiB Engram",
+  "unit":" s",
+  "decimals":2,
+  "lower_is_better":true,
+  "rows":[["13,278 tokens · solo",6.961,6.835],["52,976 tokens · solo",25.270,24.660],["99,312 tokens · busy",50.921,49.789]]
+}

@@ -1,0 +1,27 @@
+{
+  "title": "Decode with a cached 99K prefix",
+  "kind": "2× V100",
+  "subtitle": "Two passes per setting · per active user · output lengths vary",
+  "before": "W16 control",
+  "after": "W16 wide indexer",
+  "lower_is_better": false,
+  "unit": " tok/s",
+  "decimals": 1,
+  "rows": [
+    [
+      "Solo code",
+      102.33450591621363,
+      114.3389199255121
+    ],
+    [
+      "Solo reasoning",
+      62.57332811888932,
+      55.79773321708806
+    ],
+    [
+      "Two users, each",
+      51.13598541161946,
+      42.4866247375205
+    ]
+  ]
+}

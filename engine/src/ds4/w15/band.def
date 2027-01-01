@@ -1,0 +1,2 @@
+// Wave 15, the CPU lane's answer in bands, from the lane to the all-reduce.
+// W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with band_, 0 is off and the default

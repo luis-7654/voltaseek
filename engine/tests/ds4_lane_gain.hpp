@@ -1,9 +1,9 @@
 // tests/ds4_lane_gain.hpp - ds4_lane_bench --gain-calibrate <out.csv>: the recode plan's gain table (src/ds4/ds4_recode_plan.hpp)
 // measured on this machine - what MAYA_DS4_Q4X_PLAN=gain reads through MAYA_DS4_Q4X_GAIN=<out.csv>.
 //
-//   ds4_lane_bench --gain-calibrate gain.csv [--threads T] [--reps R] [--only gu:2,dn:1,...] [--mb MB] [--iq1s-rows 0|1]
+//   ds4_lane_bench --gain-calibrate gain.csv [--threads T] [--reps R] [--only gu:2,dn:1,...] [--mb MB] [--iq1s-rows 0|1] [--w15 name=value,...]
 //
-// For every role (gu = gate+up, dn = down) and recode kind (1 q4x, 2 iq1x, 3 / 4 q4x16, 5 iq1_lut) the machine runs, and for
+// For every role (gu = gate+up, dn = down) and recode kind (1 q4x, 2 iq1x, 3 / 4 q4x16, 5 iq1_lut, 6-8 q3x) the machine runs, and for
 // nt = 1..8 tokens an entry: a stream of whole experts' matrices (more than L3 holds, as the lane sees them) through the
 // lane's 64-row jobs on one pool of T threads (one NUMA node's), once with the raw rows (the production dispatch with its
 // environment's switches) and once with the recoded form, and writes the wall ns a 256-weight block (median of R passes; the
@@ -20,7 +20,7 @@ namespace maya::ds4::replay {
 namespace rp = maya::ds4::recode_plan;
 
 inline int gain_calibrate_main(int argc, char** argv) {
-    std::string out_path, only;
+    std::string out_path, only, w15_arg;
     int threads = 14, reps = 11;
     bool iq1s_rows = false;
     double mb = 96.0;
@@ -39,11 +39,23 @@ inline int gain_calibrate_main(int argc, char** argv) {
         else if (a == "--reps") reps = std::max(3, std::atoi(val().c_str()));
         else if (a == "--only") only = "," + val() + ",";
         else if (a == "--mb") mb = std::max(8.0, std::atof(val().c_str()));
+        else if (a == "--w15") w15_arg = val();
         else {
             std::fprintf(stderr, "gain-calibrate: unknown argument %s\n", a.c_str());
             return 2;
         }
     }
+    reset_w15_switches();
+    if (!w15_arg.empty()) {
+        std::vector<std::pair<std::string, int>> kv;
+        std::string err;
+        if (!parse_switches(true, w15_arg, kv, err)) {
+            std::fprintf(stderr, "gain-calibrate: --w15 %s\n", err.c_str());
+            return 2;
+        }
+    }
+    std::printf("gain-calibrate: w15 lane_q3x=%d lane_pack=%d lane_lines=%d lane_swiglu_avx2=%d\n",
+                w15::get(w15::lane_q3x), w15::get(w15::lane_pack), w15::get(w15::lane_lines), w15::get(w15::lane_swiglu_avx2));
     constexpr int NH = 2, FFh = FF / NH, Eh = E / NH, kJob = 64;
     std::vector<int> cpus = physical_cpus(-1);
     if ((int) cpus.size() < threads) cpus = allowed_cpus();
@@ -59,7 +71,7 @@ inline int gain_calibrate_main(int argc, char** argv) {
     gg::iq_cpu_row_hint(E);
 
     // the raw type of a kind, gate+up and down (a kind takes one raw type)
-    static const int kind_type[6] = {0, 16, 19, 17, 22, 19};
+    static const int kind_type[rp::kMaxKind + 1] = {0, 16, 19, 17, 22, 19, 16, 17, 22};
     rp::GainTable gt;
     gt.conv_threads = 16;
     Rng rng(4242);
@@ -77,7 +89,8 @@ inline int gain_calibrate_main(int argc, char** argv) {
             std::snprintf(tag, sizeof tag, ",%s:%d,", gu ? "gu" : "dn", kind);
             if (!only.empty() && only.find(tag) == std::string::npos) continue;
             const int ty = kind_type[kind];
-            const bool ok = kind == 5 ? gg::iq_cpu_iq1_lut_ok(ty) : kind == 2 ? gg::iq_cpu_iq1x_ok(ty) : kind == 1 ? gg::iq_cpu_q4x_ok(ty) : gg::iq_cpu_q4x16_ok(ty);
+            const bool ok = q3x_kind_type(kind) ? gg::iq_cpu_q3x_ok(ty)
+                          : kind == 5 ? gg::iq_cpu_iq1_lut_ok(ty) : kind == 2 ? gg::iq_cpu_iq1x_ok(ty) : kind == 1 ? gg::iq_cpu_q4x_ok(ty) : gg::iq_cpu_q4x16_ok(ty);
             if (!ok) continue;
             gg::IqCpu fm;
             std::string err;
@@ -85,6 +98,8 @@ inline int gain_calibrate_main(int argc, char** argv) {
                 std::printf("  %s kind %d: skipped (%s)\n", gu ? "gu" : "dn", kind, err.c_str());
                 continue;
             }
+            fm.lane.packed = w15::get(w15::lane_pack) != 0;
+            fm.lane.lines = w15::get(w15::lane_lines) != 0;
             gg::iq_cpu_prepare_rows(ty);
             const int k = gu ? E : FF, rows = gu ? FFh : Eh;
             const size_t rb = gu ? fm.gu_row : fm.d_row;
@@ -117,8 +132,11 @@ inline int gain_calibrate_main(int argc, char** argv) {
                                  rc.data() + (size_t) e * rc_entry + (size_t) m * half);
             const int actt = gu ? fm.gu_act : fm.d_act;
             std::vector<uint8_t> act((size_t) kMaxTok * E * 4, 0);
-            for (int t = 0; t < kMaxTok; ++t)
-                gg::iq_cpu_quant(actt, gu ? xs.data() + (size_t) t * E : hs.data() + (size_t) t * FF, k, act.data() + (size_t) t * E * 4);
+            for (int t = 0; t < kMaxTok; ++t) {
+                uint8_t* dst = act.data() + (size_t) t * E * 4;
+                gg::iq_cpu_quant(actt, gu ? xs.data() + (size_t) t * E : hs.data() + (size_t) t * FF, k, dst);
+                if (fm.lane.packed) gg::lane_pack_qs(dst, k / 256, 0, k / 256);
+            }
             std::vector<float> outb((size_t) M * kMaxTok * rows);
             const int NB = (rows + kJob - 1) / kJob;
             for (int nt = 1; nt <= kMaxTok; ++nt) {

@@ -9,7 +9,7 @@ One HPE ProLiant DL380 Gen9, as checked on Dec 17, 2026 (`nvidia-smi`, `dmidecod
 | GPU0 | Tesla V100-PCIE-16GB on **PCIe 3.0 x8** (riser limitation), attached to CPU 1 | |
 | GPU1 | Tesla V100-PCIE-16GB on **PCIe 3.0 x16**, attached to CPU 2 | |
 | HBM | memory clock **1053 MHz instead of 877 MHz** | ~1,078 GB/s per GPU instead of ~900 GB/s |
-| GPU power | 250 W limit, ECC off, SM up to 1380 MHz | FP16 tensor cores; no FP8/BF16; int8 only via dp4a |
+| GPU power | 150 W per card in [production](PRODUCTION.md), 250 W default, ECC off, SM up to 1380 MHz | FP16 tensor cores; no FP8/BF16; int8 only via dp4a |
 | Storage | model on ZFS, n-gram (Engram) tables on a separate SSD | experts are copied once into a tmpfs volume (~122 GB) that survives engine restarts |
 
 ## Topology

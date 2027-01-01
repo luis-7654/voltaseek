@@ -1,0 +1,32 @@
+{
+  "title": "Decode before the switch trials",
+  "kind": "2× V100",
+  "subtitle": "96-token cap · per active user · W16 failed the bit comparison",
+  "before": "W14 production, two passes",
+  "after": "W16 candidate, one pass",
+  "lower_is_better": false,
+  "unit": " tok/s",
+  "decimals": 1,
+  "rows": [
+    [
+      "Solo code",
+      107.02341137123746,
+      124.35233160621762
+    ],
+    [
+      "Solo reasoning",
+      64.93067297937098,
+      70.35544155368267
+    ],
+    [
+      "Two users, each",
+      44.33346241670784,
+      46.359692257395444
+    ],
+    [
+      "Three users, each",
+      32.26443215207411,
+      33.38555700757529
+    ]
+  ]
+}

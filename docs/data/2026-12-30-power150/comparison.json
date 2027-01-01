@@ -1,0 +1,22 @@
+{
+  "title": "Energy per synthetic request",
+  "kind": "2 × V100",
+  "subtitle": "GPU + CPU packages + DRAM · single client · Wave 19.1",
+  "before": "250 W per GPU",
+  "after": "150 W per GPU",
+  "unit": " J",
+  "decimals": 1,
+  "lower_is_better": true,
+  "rows": [
+    [
+      "Short prompts",
+      1367.5265466666667,
+      1384.2390399999997
+    ],
+    [
+      "Cold prefill",
+      1367.1548166666664,
+      1280.0725666666667
+    ]
+  ]
+}

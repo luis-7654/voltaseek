@@ -5,6 +5,43 @@
 
 namespace maya::ds4 {
 
+// Only group cuts within one uninterrupted piece. A different
+// conversation may own the very next piece.
+inline bool shared_run_continues(bool shared, size_t to_cut, size_t taken, size_t room) {
+    return shared && taken == to_cut && taken < room;
+}
+
+// Only choose within the active read turn. A new short prompt cannot
+// jump a reader that has already given way three times.
+struct ReadChoice {
+    size_t left;
+    unsigned skipped;
+    bool before(ReadChoice other) const {
+        if (skipped >= 3 || other.skipped >= 3) return skipped > other.skipped;
+        return left < other.left;
+    }
+};
+
+// Only credit decode time already delivered beyond the requested share.
+// No borrowing from future rounds, no carry across an idle queue.
+struct ShareClock {
+    double surplus = 0, queued = 0, last = 0, fraction = 0;
+    void begin(int mode, double share, bool waiting) {
+        if (!waiting || !mode || share <= 0 || fraction != share) *this = {};
+        if (mode != 2) surplus = 0;
+        fraction = share;
+    }
+    void record(double ms) {
+        queued += ms;
+        last = ms;
+    }
+    void take(int mode, double decoded, double piece) {
+        const double due = piece * fraction / (1.0 - fraction);
+        surplus = mode == 2 && due > 0 ? std::clamp(decoded + surplus - due, 0.0, last) : 0;
+        queued = last = 0;
+    }
+};
+
 // A read cannot be preempted inside the piece. Track a decaying upper
 // cost per row by context, reuse and size (including restream overhead).
 struct ReadBudget {

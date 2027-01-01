@@ -408,10 +408,107 @@ static void slot_rates() {
     REQUIRE(samples[4][0] == 201 && samples[4][1] == 202 && samples[4][2] == 203);
 }
 
+static void path_test() {
+    using namespace ds4_trace;
+    REQUIRE(Path::check());
+    REQUIRE(Residency::check());
+    REQUIRE(BlockEstimate::check());
+    Path p;
+    p.layers = 1;
+    p.halves.resize(2);
+    auto& a = p.halves[0];
+    a.seq = 1;
+    a.publisher = 1;
+    a.seen = 9;
+    a.answered = 17;
+    for (int r = 0; r < 2; ++r) {
+        auto& c = a.card[r];
+        c.consumes = r == 1;
+        c.at[ArBegin] = 4 + r;
+        c.at[ArEnd] = 7;
+        c.at[Experts] = 8;
+        c.at[Posted] = 11;
+        c.at[Ready] = r ? 17 : 11;
+        c.at[Combined] = c.at[Ready] + 1;
+        c.at[Reduced] = p.end[r] = 21;
+    }
+    REQUIRE(p.saving(Path::Nothing) == 0);
+    REQUIRE(p.saving(Path::Cpu) == 6);  // peer waits in AR over the same six
+    REQUIRE(p.saving(Path::Exchange) == 5);
+    a.self = true;  // GPU already answered, the host reply is irrelevant
+    REQUIRE(p.saving(Path::Cpu) == 0 && p.saving(Path::Exchange) == 5);
+    a.self = false;
+    REQUIRE(p.saving(Path::Engram) == 0);
+    a.card[0].at[Combined] = 17;
+    REQUIRE(p.saving(Path::Cpu) == 1);  // peer still busy
+    a.card[0].at[Combined] = 12;
+    a.card[1].eg_end = 3;
+    REQUIRE(p.saving(Path::Engram) == 1);  // other rank arrives at four
+    a.card[1].at[Post] = 3;
+    REQUIRE(p.saving(Path::Engram) == 0);  // entirely hidden
+    p.submitted = 20;
+    REQUIRE(p.saving(Path::Cpu) == 1);
+    p.submitted = 0;
+
+    // Both halves published before either finish. B queues behind A,
+    // so saving both attention reductions advances its reply by only one.
+    p.split = true;
+    for (int b = 0; b < 2; ++b) {
+        auto& h = p.halves[b];
+        h.seq = b+1;
+        h.publisher = 0;
+        h.previous_free = b ? 12 : 0;
+        h.seen = b ? 12 : 2;
+        h.answered = b ? 18 : 12;
+        for (int r = 0; r < 2; ++r) {
+            auto& c = h.card[r];
+            c = {};
+            c.consumes = r == 1;
+            c.at[ArBegin] = 1 + 3*b;
+            c.at[ArEnd] = c.at[Experts] = 2 + 3*b;
+            c.at[Finish] = 8 + 8*b;
+            c.at[Ready] = r ? h.answered : c.at[Finish];
+            c.at[Combined] = c.at[Ready] + 1;
+            c.at[Reduced] = 15 + 6*b;
+        }
+    }
+    REQUIRE(p.saving(Path::Nothing) == 0);
+    REQUIRE(p.saving(Path::Cpu) == 6);
+    REQUIRE(p.saving(Path::Exchange) == 3);
+    p.halves[1].card[1].submit[Finish] = 16;
+    REQUIRE(p.saving(Path::Cpu) == 2);
+}
+
 static void trace_test() {
     using namespace ds4_trace;
+    REQUIRE(check_slots());
+    REQUIRE(RoundTimes::check());
     REQUIRE(interval(nullptr) == 0 && interval("0") == 0 && interval("-1") == 0);
     REQUIRE(interval("64\n") == 64 && interval("12x") == 0 && interval("1000001") == 0);
+    {   // No second half. Ignore unused marks, even after a split trace.
+        std::vector<double> one(4 + 4*Width, -1);
+        int tick = 0;
+        one[0] = tick++;
+        one[1] = tick++;
+        for (int l = 0; l < 2; ++l)
+            for (auto k : {Post, ArBegin, ArEnd, Route, Experts, Posted, Ready, Combined, Reduced, Finish, Done})
+                one[2 + 2*l*Width + k] = tick++;
+        one[one.size()-2] = tick++;
+        one.back() = tick;
+        Timeline solo;
+        REQUIRE(solo.build(one, 2, 0, tick, nullptr, true));
+        REQUIRE(solo.sync[Wait] == 4 && solo.sync[Combine] == 2 && solo.sync[Tp] == 4);
+        REQUIRE(solo.sync[Attention] == 4 && solo.sync[Vram] == 2 && solo.sync[Outside] == 0);
+        Timeline ranks[2] = {{}, solo};
+        DeviceTimes device;
+        REQUIRE(device.mean(1) == 0);
+        device.add(ranks);
+        ranks[1].full[Wait] = 6;
+        device.add(ranks);
+        REQUIRE(device.samples == 2 && device.mean(device.wait[0]) == 0 && device.mean(device.wait[1]) == 5);
+        one[2 + Ready] = 0;
+        REQUIRE(!Timeline{}.build(one, 2, 0, tick, nullptr, true));
+    }
     // One unit per interval, recorded in execution order but stored by half.
     std::vector<double> t(4 + 80*Width);
     int tick = 0;
@@ -665,14 +762,98 @@ static void solo_graph_reuse() {
     }
 }
 
+// Wave 16 pipe_unsplit_v2=2 gating & UnsplitPeer parity symmetry:
+// - 2-user multi steps (runs == 2) unsplit cleanly, while 3-user steps (runs == 3) stay split
+//   even when trimmed to T <= 10 (avoiding pipe_min_t=11's 3-user regression).
+// - UnsplitPeer forces unsplit multi windows onto the exact same tp_balance publisher & consumer
+//   rank as split windows (preserving FP32 reduction associativity across split vs unsplit).
+#define DS4_PIPE_POLICY_ONLY
+#include "w15/pipe.inc"
+#undef DS4_PIPE_POLICY_ONLY
+
+#define DS4_DRAFT_POLICY_ONLY
+#include "w15/draft.inc"
+#undef DS4_DRAFT_POLICY_ONLY
+
+static void asymmetric_draft_test() {
+    int keep[] = {5, 4, 1}, room[] = {11, 16, 16};
+    float product[] = {.65f, .98f, .99f};
+    REQUIRE(draft_winner(2, 5, 16, keep, room, product) == 0);   // exactly 16 rows
+    REQUIRE(draft_winner(3, 5, 16, keep, room, product) == -1);
+    keep[1] = 5;
+    REQUIRE(draft_winner(2, 5, 16, keep, room, product) == -1);
+    keep[0] = 2;
+    REQUIRE(draft_winner(3, 5, 16, keep, room, product) == 1);
+    room[1] = 10;
+    REQUIRE(draft_winner(3, 5, 16, keep, room, product) == -1);
+    room[1] = 11;
+    product[1] = .649f;
+    REQUIRE(draft_winner(3, 5, 16, keep, room, product) == -1);
+}
+
+static void unsplit_v2_policy_test() {
+    auto cut_for_v2 = [](int rows, const int* seq, int mode) {
+        if (pipe_unsplit_window(rows, seq, mode)) return 0;
+        const int c = lp::cut(rows, seq);
+        if (c || !seq) return c;
+        return lp::runs(rows, seq) > 2 ? lp::cut_multi(rows, seq) : 0;
+    };
+    // All 2-user shapes (T = 2..16): mode 2 unsplits every one; mode 1 stays split.
+    for (int a = 1; a <= 15; ++a)
+        for (int b = 1; a + b <= 16; ++b) {
+            int seq[16];
+            for (int t = 0; t < a; ++t) seq[t] = 1;
+            for (int t = 0; t < b; ++t) seq[a + t] = 2;
+            REQUIRE(lp::runs(a + b, seq) == 2);
+            REQUIRE(cut_for_v2(a + b, seq, 1) == a);
+            REQUIRE(cut_for_v2(a + b, seq, 2) == 0);
+            REQUIRE(cut_for_v2(a + b, seq, 3) == 0);
+        }
+    // All 3-user shapes (including trimmed T = 3..10): mode 2 keeps EVERY one split!
+    for (int a = 1; a <= 14; ++a)
+        for (int b = 1; a + b <= 15; ++b)
+            for (int c = 1; a + b + c <= 16; ++c) {
+                int seq[16];
+                for (int t = 0; t < a; ++t) seq[t] = 1;
+                for (int t = 0; t < b; ++t) seq[a + t] = 2;
+                for (int t = 0; t < c; ++t) seq[a + b + t] = 3;
+                const int rows = a + b + c;
+                REQUIRE(lp::runs(rows, seq) == 3);
+                REQUIRE(cut_for_v2(rows, seq, 3) == 0);
+                const int split = cut_for_v2(rows, seq, 2);
+                REQUIRE(split == lp::cut_multi(rows, seq) && split > 0 && split < rows);
+            }
+    const int four[17] = {0, 1, 2, 3};
+    REQUIRE(!pipe_unsplit_window(4, four, 3));
+    REQUIRE(!pipe_unsplit_window(17, four, 3));
+    REQUIRE(!pipe_unsplit_window(11, nullptr, 3));
+    // Solo (seq == nullptr): unaffected by mode 2.
+    for (int rows = 2; rows <= 16; ++rows) REQUIRE(cut_for_v2(rows, nullptr, 2) == lp::cut(rows, nullptr));
+    // UnsplitPeer rank parity with split across all tp_balance modes.
+    for (int tb = 0; tb <= 31; ++tb) {
+        const int tb_unsplit = tb ? (tb | lp::UnsplitPeer) : 0;
+        for (int mi = 0; mi < 2; ++mi)
+            for (int layer : {0, 1, 2, 39})
+                for (bool same : {false, true}) {
+                    REQUIRE(lp::consumes(tb_unsplit, false, mi, layer, 1u) == lp::consumes(tb, true, mi, layer, 1u));
+                    REQUIRE(lp::publishes(tb_unsplit, false, mi, 1u, same) == lp::publishes(tb, true, mi, 1u, same));
+                    REQUIRE(!lp::consumes(tb_unsplit, false, mi, layer, 0u));
+                    REQUIRE(!lp::publishes(tb_unsplit, false, mi, 0u, same));
+                }
+    }
+}
+
 int main() {
     slot_rates();
     balance_three();
+    unsplit_v2_policy_test();
+    asymmetric_draft_test();
     for (int n : {0, 1, 2, 40, 64}) overlapped(n);
     for (int n : {0, 1, 2, 3, 40}) overlapped_front(n);
     half_share();
     early_combine_test();
     multi_test();
+    path_test();
     trace_test();
     trace_parts_test();
     adaptive();
