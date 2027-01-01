@@ -4208,7 +4208,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 });
             if (!m.step_multi_spec(slots, ptr, lengths, n, err, shortlist)) return false;
             // A cached bias row can be evicted by the next request before the grid launches.
-            if (w15::get(w15::verify_multi) && n >= 2 && n <= 8 && !qcal_mode &&
+            static const bool group_qcal = [] {
+                const char* v = ds4_env("DS4_VERIFY_MULTI_QCAL");
+                return v && std::atoi(v) == 1;
+            }();
+            if (w15::get(w15::verify_multi) && n >= 2 && n <= 8 && (!qcal_mode || group_qcal) &&
                 std::all_of(group, group + n, [](const Act* a) { return a->r.bias.empty(); }))
                 for (int i = 0; i < n; ++i) run[i].batch = true;
             // Prepare in physical order for one D2H. VerifyOrder is a single

@@ -2127,3 +2127,39 @@ For a matched A/B use the same parallel workload, residency, routing and
 power settings with the directory unset/set. Compare token fingerprints,
 TTFT and decode throughput. Check page conservation, cancellation, retained
 pages and idle heartbeat. No speed or GPU parity result is claimed here.
+
+## Wave 22 sparse attention and verification experiments
+
+All experiments are off by default. For the two new process settings below,
+`MAYA_DS4_*` takes precedence over `DS4_*`. Restart between process settings.
+Keep routing, seeds, prompts and split count fixed in warm ABBA runs.
+
+* With `DS4_SPARSE_V2_SPLITS=16`, compare `TLLX_LIVE_index_v2_pair=0/1`
+  separately for `TLLX_LIVE_sparse_v2=4` and `5`. Paired CTAs assign each
+  eight-lane store to four padded rows, preserving the original WMMA layout,
+  split boundaries and combine order. Other split counts use the old path.
+  Check ring and buffer outputs byte for byte with the KV CPU test
+  (`check-v2-4`, `check-v2-5`) and the live admission test. Measure shared
+  store bank conflicts, global load sectors and decode ms/round at 1–5 users.
+  The partial buffer and its traffic are unchanged.
+* `DS4_PREFILL_ONLINE=1` selects one KV traversal for generated V7 FP16
+  prompt rows with `TLLX_LIVE_pp_sparse_fp16=1`. Existing WMMA selection
+  takes precedence. The online kernel uses 43,008 dynamic and 1,280 static
+  shared bytes per CTA. Its tiled softmax and FP16 weights change rounding.
+  Run the KV CPU test's `v7` case (relative L2 below 1% on four fixtures),
+  then compare logits, quality, KV reads and prompt tokens/s at 2K and 8K.
+  Use zero for the original two-pass reduction.
+* With QCAL and `TLLX_LIVE_verify_multi=1`, set `DS4_VERIFY_MULTI_QCAL=1`
+  to batch full groups of 2–8 without bias. Other groups keep per-run
+  sampling. Compare picks, calibration lists and acceptance with identical
+  draft offsets and counters. Independently toggle `TLLX_LIVE_verify_head`
+  on eligible TP2 runs without penalties, bias or logprobs and record
+  `verify_head` bytes and `verify_multi` grids alongside sampling time.
+  Build and run the model-free CUDA comparison from the repository root.
+
+```sh
+nvcc -std=c++20 -arch=sm_70 -Iengine/include -Iengine/src/ds4 \
+  engine/tests/ds4_shortlist_test.cu engine/src/kernels/cuda/sampler.cu \
+  -o /tmp/ds4_shortlist_test
+/tmp/ds4_shortlist_test
+```

@@ -4361,7 +4361,7 @@ __global__ void __launch_bounds__(kV7Fp16Threads, 2) sparse_v7_fp16_rows_kernel(
     int sel_stride, AttnRows ar, int heads, int S, float scale, float* __restrict__ part) {
     v7_fp16_attention(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, S, scale, part);
 }
-template <class W>
+template <class W, bool V8 = false>
 __global__ void __launch_bounds__(kV7Fp16Threads, 2) sparse_v2_pair_kernel(
     const float* __restrict__ q, W win,
 #if defined(__grid_constant__)
@@ -4369,7 +4369,15 @@ __global__ void __launch_bounds__(kV7Fp16Threads, 2) sparse_v2_pair_kernel(
 #endif
     const AttnCkv c, const int* __restrict__ sel, int sel_stride,
     AttnRows ar, int heads, float scale, float* __restrict__ part) {
-    v7_fp16_attention<true>(q, win, static_cast<const uint8_t*>(c.ckv[blockIdx.z]), sel, sel_stride, ar, heads, 16, scale, part);
+    const auto* rows = static_cast<const uint8_t*>(c.ckv[blockIdx.z]);
+    if constexpr (V8) v8_fp16_attention<true>(q, win, rows, sel, sel_stride, ar, heads, 16, scale, part);
+    else v7_fp16_attention<true>(q, win, rows, sel, sel_stride, ar, heads, 16, scale, part);
+}
+
+__global__ void __launch_bounds__(kV7Fp16Threads, 2) sparse_online_prefill_kernel(
+    const float* q, const uint16_t* win, const uint8_t* ckv, const int* sel, int stride,
+    AttnRows ar, const float* sink, int heads, float scale, float* out) {
+    v7_fp16_attention<false, true>(q, win, ckv, sel, stride, ar, heads, 1, scale, out, sink);
 }
 __global__ void __launch_bounds__(kV7Fp16Threads, 2) sparse_v8_fp16_rows_kernel(
     const float* __restrict__ q, const uint16_t* __restrict__ win, AttnCkv c, const int* __restrict__ sel,
@@ -9284,8 +9292,8 @@ static void v2_prep(cudaStream_t s, int mode = 1) {
             (void) cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV7Fp16Smem);
         (void) cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
     };
-    if constexpr (Form == 4) most(sparse_v2_pair_kernel<RingWin>);
-    else if constexpr (Form == 3) most(sparse_v2_pair_kernel<const uint16_t*>);
+    if constexpr (Form == 4) most(mode == 5 ? sparse_v2_pair_kernel<RingWin, true> : sparse_v2_pair_kernel<RingWin>);
+    else if constexpr (Form == 3) most(mode == 5 ? sparse_v2_pair_kernel<const uint16_t*, true> : sparse_v2_pair_kernel<const uint16_t*>);
     else if constexpr (Form == 2) {
         if (mode == 5) most(sparse_v8_fp16_ring_kernel);
         else if (mode == 4) most(sparse_v7_fp16_ring_kernel);
@@ -9314,15 +9322,16 @@ static void v2_prep(cudaStream_t s, int mode = 1) {
 }
 
 static bool v2_pair(int mode, int S) {
-    return mode == 4 && S == 16 && g_sparse_v2_pair.load(std::memory_order_relaxed) && v2_fixed_splits() == 16;
+    return (mode == 4 || mode == 5) && S == 16 && g_sparse_v2_pair.load(std::memory_order_relaxed) && v2_fixed_splits() == 16;
 }
 
 template <class W>
-static void v2_pair_launch(const float* q, W win, const AttnCkv& c, const int* sel, int sel_stride,
+static void v2_pair_launch(int mode, const float* q, W win, const AttnCkv& c, const int* sel, int sel_stride,
                            const AttnRows& a, int heads, int T, float scale, float* part, cudaStream_t s) {
-    v2_prep<kV2Ring<W> ? 4 : 3>(s, 4);
+    v2_prep<kV2Ring<W> ? 4 : 3>(s, mode);
     const dim3 grid(8, (heads + kV2Heads - 1) / kV2Heads, T);
-    pdl_launch(sparse_v2_pair_kernel<W>, grid, kV7Fp16Threads, kV7Fp16Smem, s, q, win, c, sel, sel_stride, a, heads, scale, part);
+    const auto kernel = mode == 5 ? sparse_v2_pair_kernel<W, true> : sparse_v2_pair_kernel<W>;
+    pdl_launch(kernel, grid, kV7Fp16Threads, kV7Fp16Smem, s, q, win, c, sel, sel_stride, a, heads, scale, part);
 }
 #endif
 
@@ -9352,7 +9361,7 @@ static void v2_ring_launch(const float* q, const RingWin& rw, const AttnCkv& c, 
     v2_prep<2>(s, mode);
     const dim3 grid(S, (heads + kV2Heads - 1) / kV2Heads, T);
     if (v2_pair(mode, S))
-        v2_pair_launch(q, rw, c, sel, sel_stride, a, heads, T, scale, part, s);
+        v2_pair_launch(mode, q, rw, c, sel, sel_stride, a, heads, T, scale, part, s);
     else if (mode == 5)
         pdl_launch(sparse_v8_fp16_ring_kernel, grid, kV7Fp16Threads, kV7Fp16Smem, s, q, rw, c, sel, sel_stride, a, heads, S,
                    scale, part);
@@ -9414,7 +9423,7 @@ static bool v2_launch(const float* q, const uint16_t* win, const void* ckv, cons
         AttnCkv c{};
         for (int t = 0; t < T; ++t) c.ckv[t] = ckv;
         if (rw) v2_ring_launch(q, *rw, c, sel, sel_stride, a, heads, T, S, scale, part, s);
-        else v2_pair_launch(q, win, c, sel, sel_stride, a, heads, T, scale, part, s);
+        else v2_pair_launch(mode, q, win, c, sel, sel_stride, a, heads, T, scale, part, s);
     } else {
         v2_prep<0>(s, mode);
         const uint8_t* rows = (const uint8_t*) ckv;
@@ -9486,6 +9495,16 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         }
 #if !defined(MAYA_USE_HIP)
         if (a.gen && a.kcap + a.win <= kV7Max && heads % 8 == 0 && attn_v7_now()) {
+            static const bool online = [] {
+                const char* v = std::getenv("MAYA_DS4_PREFILL_ONLINE");
+                if (!v) v = std::getenv("DS4_PREFILL_ONLINE");
+                return v && std::atoi(v) == 1;
+            }();
+            if (online && g_pp_sparse_fp16.load(std::memory_order_relaxed) && T <= 65535 && a.win > 0) {
+                pdl_launch(sparse_online_prefill_kernel, dim3(1, (heads + 15) / 16, T), kV7Fp16Threads,
+                           kV7Fp16Smem, s, q, win, (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
+                return;
+            }
             const dim3 v7grid((heads + 15) / 16, T);
             if (g_pp_sparse_fp16.load(std::memory_order_relaxed) && g_v7_h2.load(std::memory_order_relaxed))
                 pdl_launch(sparse_attn_v7_kernel<true, true, true>, v7grid, kV7Threads, kV7Smem, s, q, win,
@@ -9570,7 +9589,7 @@ bool sparse_attn_v2_rows(const float* q, const uint16_t* win, const AttnCkv& c, 
     const int gN = (heads + kV2Heads - 1) / kV2Heads;
     if (rw != nullptr) v2_ring_launch(q, *rw, c, sel, sel_stride, a, heads, T, S, scale, scr.v2, s);
     else if (v2_pair(mode, S))
-        v2_pair_launch(q, win, c, sel, sel_stride, a, heads, T, scale, scr.v2, s);
+        v2_pair_launch(mode, q, win, c, sel, sel_stride, a, heads, T, scale, scr.v2, s);
     else if (mode == 5)
         pdl_launch(sparse_v8_fp16_rows_kernel, dim3(S, gN, T), kV7Fp16Threads, kV7Fp16Smem, s, q, win, c,
                    sel, sel_stride, a, heads, S, scale, scr.v2);
@@ -10922,11 +10941,11 @@ static bool sparse_v2_batch_check(int dev, cudaStream_t s, int heads, int stride
     // Descend so each already checked suffix remains equal. Poison both
     // partials and destination before every launch to expose skipped writes.
     for (int T = kChk; T >= 1; --T) {
-        for (int kind = 0; kind < (mode == 4 ? 4 : 2); ++kind) {
+        for (int kind = 0; kind < (mode >= 4 ? 4 : 2); ++kind) {
 #if defined(DS4_CUDA_CPU)
             // Bound WMMA emulation time: both layouts at the extremes and
             // the first multi-user row, alternating layouts at other widths.
-            if (T != kChk && T != 6 && T != 1 && kind != (mode == 4 ? 2 : 0) + (T & 1)) continue;
+            if (T != kChk && T != 6 && T != 1 && kind != (mode >= 4 ? 2 : 0) + (T & 1)) continue;
 #endif
             const bool paired = kind >= 2, direct = kind & 1;
             sparse_v2_pair_set(paired);
@@ -10955,7 +10974,8 @@ bool sparse_v2_check(int dev, cudaStream_t s, int heads, int sel_stride, const A
     const OnDevice on(dev);
     err.clear();
     if (!on.ok) return err = "CUDA" + std::to_string(dev) + ": no device", false;
-    if (pair) return sparse_v2_batch_check(dev, s, heads, sel_stride, scr, err, 4);
+    if (pair) return sparse_v2_batch_check(dev, s, heads, sel_stride, scr, err, 4) &&
+                     sparse_v2_batch_check(dev, s, heads, sel_stride, scr, err, 5);
     constexpr int n = 128, d = 512, kRows = kCheckRows, T = 3;
     constexpr long long p0 = 1021;
     const size_t rb = kv_row_bytes(kKvFp8, d), cb = kv_row_bytes(kKvFp4, d);

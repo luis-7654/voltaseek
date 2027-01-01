@@ -104,6 +104,7 @@ struct VerifyBatch {
         const int* history;
         const SpecList* q;
         int base, drafts, q_rows, history_len;
+        SpecList* target;   // optional QCAL output, relative to this run (independent of q)
     } run[8];
     int owner[48], draft[48];
 };
