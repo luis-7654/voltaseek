@@ -76,6 +76,13 @@ namespace maya::ds4::gguf {
 // product and a sum one FMA, intrinsics too, and the lane's plain loop never did.  (A target without fma cannot take
 // the intrinsics then: they carry the command line's.)
 namespace {
+#if defined(IQ_X86)
+bool iq_switch(const char*, const char*);
+bool broadwell_lane() {
+    static const bool enabled = iq_switch("MAYA_DS4_LANE_BROADWELL", "DS4_LANE_BROADWELL");
+    return enabled;
+}
+#endif
 #if defined(IQ_X86) && (defined(__GNUC__) || defined(__clang__))
 #define DS4_LANE_SUM_AVX2 1
 #define DS4_LANE_SUM_TGT __attribute__((target("avx2")))
@@ -102,6 +109,22 @@ DS4_LANE_SUM_TGT void lane_sum_avx2(float* out, const float* const* y, const flo
         const int to = head < e1 - e ? e + head : e1;
         lane_sum_one(out, y, w, n, e, to);
         e = to;
+    }
+    // More independent chains per broadcast, preserving both roundings and pick order.
+    if (broadwell_lane()) {
+        for (; e + 64 <= e1; e += 64) {
+            __m256 sum[8]{};
+            for (int q = 0; q < n; ++q) {
+                const auto v = _mm256_set1_ps(w[q]);
+#pragma GCC unroll 8
+                for (int j = 0; j < 8; ++j)
+                    sum[j] = _mm256_add_ps(sum[j], lane_mul(v, y[q] + e + 8 * j));
+            }
+            for (int j = 0; j < 8; ++j) {
+                if (stream) _mm256_stream_ps(out + e + 8 * j, sum[j]);
+                else _mm256_storeu_ps(out + e + 8 * j, sum[j]);
+            }
+        }
     }
     for (; e + 32 <= e1; e += 32) {
         __m256 a = _mm256_setzero_ps(), b = a, c = a, d = a;
@@ -2071,6 +2094,7 @@ IQ_F16C_NOINLINE void iq1_fast_pass(const uint8_t* w, size_t rb, int nb, const I
                                         4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7);
     const __m256i mul = _mm256_setr_epi16(512, 64, 8, 1, 512, 64, 8, 1, 512, 64, 8, 1, 512, 64, 8, 1);
     const __m128i k1 = _mm_set1_epi16(1);
+    const bool full_pf = NT <= 4 && broadwell_lane();
     for (int r = r0; r < r1; ++r) {
         const auto* raw = (const block_iq1_s*) (w + r * rb);
         __m256 acc[NT] = {};
@@ -2091,7 +2115,11 @@ IQ_F16C_NOINLINE void iq1_fast_pass(const uint8_t* w, size_t rb, int nb, const I
         }
         for (int i = 0; i < nb; ++i) {
             constexpr size_t stride = sizeof(block_iq1_s);
-            if (r + 1 < r1) _mm_prefetch((const char*) (w + (r + 1) * rb + stride * i), _MM_HINT_T0);
+            if (r + 1 < r1) {
+                const auto* pf = (const char*) (w + (r + 1) * rb + stride * i);
+                _mm_prefetch(pf, _MM_HINT_T0);
+                if (full_pf) _mm_prefetch(pf + stride - 1, _MM_HINT_T0);
+            }
             const auto h = _mm_loadu_si128((const __m128i*) raw[i].qh);
             const auto ls = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(h, 11), _mm_set1_epi16(14)), k1);
             const __m128i sl = _mm_sign_epi16(ls, _mm_or_si128(h, k1));
@@ -2185,7 +2213,8 @@ static bool iq1_fast_pair_n(const uint8_t* gate, const uint8_t* up, size_t rb, i
         use = live < 0 ? env : live != 0;
     }
     if (!use) return false;
-    const int nb = n / QK_K, passes = (nt + 7) / 8;
+    const int width = broadwell_lane() ? 4 : 8;
+    const int nb = n / QK_K, passes = (nt + width - 1) / width;
     for (int p = 0, t0 = 0; p < passes; ++p) {
         const int c = nt / passes + (p < nt % passes ? 1 : 0);
         switch (c) {
@@ -2208,10 +2237,14 @@ static bool iq1_fast_pair_n(const uint8_t* gate, const uint8_t* up, size_t rb, i
 // but run every token's delta sum and activation reads on their own; packed activations and one delta register per four
 // tokens were 8 / 9 / 9 / 12 % faster at 5 / 6 / 7 / 8 tokens on one core (E5-2699 v3, weights in L2).
 void iq1_fast8_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1, LaneOptions opt = {}) {
-    const int nb = n / QK_K, passes = (nt + 7) / 8;
+    const int width = broadwell_lane() ? 4 : 8;
+    const int nb = n / QK_K, passes = (nt + width - 1) / width;
     for (int p = 0; p < passes; ++p) {
         const int c = nt / passes + (p < nt % passes ? 1 : 0);
         switch (c) {
+            case 1: iq1_fast_rows<1>(w, rb, nb, act, out, r0, r1, opt); break;
+            case 2: iq1_fast_rows<2>(w, rb, nb, act, out, r0, r1, opt); break;
+            case 3: iq1_fast_rows<3>(w, rb, nb, act, out, r0, r1, opt); break;
             case 4: iq1_fast_rows<4>(w, rb, nb, act, out, r0, r1, opt); break;
             case 5: iq1_fast_rows<5>(w, rb, nb, act, out, r0, r1, opt); break;
             case 6: iq1_fast_rows<6>(w, rb, nb, act, out, r0, r1, opt); break;
@@ -2966,6 +2999,7 @@ IQ_AVX2 void q3x_dot_pass(const uint8_t* w, int nb, const void* const* act, cons
                           float* const* out, int r0, int r1) {
     const __m256i lut = _mm256_set1_epi32(0x002b1908);
     const __m256i mask = _mm256_set1_epi8(3);
+    const bool full_pf = broadwell_lane();
     for (int r = r0; r < r1; ++r) {
         const uint8_t* b = w + (size_t) r * nb * q3x_bytes;
         __m256 acc[NT]{};
@@ -2974,6 +3008,7 @@ IQ_AVX2 void q3x_dot_pass(const uint8_t* w, int nb, const void* const* act, cons
                 const char* pf = (const char*) (b + (size_t) 2 * nb * q3x_bytes);
                 _mm_prefetch(pf, _MM_HINT_T0);
                 _mm_prefetch(pf + 64, _MM_HINT_T0);
+                if (full_pf) _mm_prefetch(pf + q3x_bytes - 1, _MM_HINT_T0);
             }
             __m256i sum[NT]{};
             __m256i signs = _mm256_loadu_si256((const __m256i*) (b + 64));
@@ -3069,6 +3104,7 @@ IQ_F16C_NOINLINE void q3x_v3_pass(const uint8_t* w, int nb, const IqChunk<NT>* c
     const __m256i lut = _mm256_set1_epi32(0x002b1908);
     const __m256i mask = _mm256_set1_epi8(3);
     const size_t row_b = (size_t) nb * q3x_bytes;
+    const bool full_pf = broadwell_lane();
     for (int r = r0; r < r1; ++r) {
         const uint8_t* b = w + (size_t) r * row_b;
         const char* pf = (const char*) (w + (size_t) (r + 2 < r1 ? r + 2 : r) * row_b);
@@ -3083,6 +3119,7 @@ IQ_F16C_NOINLINE void q3x_v3_pass(const uint8_t* w, int nb, const IqChunk<NT>* c
             if (r + 2 < r1) {
                 _mm_prefetch(pf, _MM_HINT_T0);
                 _mm_prefetch(pf + 64, _MM_HINT_T0);
+                if (full_pf) _mm_prefetch(pf + q3x_bytes - 1, _MM_HINT_T0);
             }
             __m256i sum[NT];
             for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_si256();
@@ -3972,7 +4009,8 @@ static int q8k_form() {
     static const int form = [] {
         const ggml_type_traits_cpu* t = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
         if (!isa().avx2 || t == nullptr || t->from_float == nullptr) return -1;
-        const int f = q8k::check<block_q8_K>(t->from_float);
+        const int f = broadwell_lane() ? q8k::check<block_q8_K, true>(t->from_float)
+                                       : q8k::check<block_q8_K>(t->from_float);
         std::fprintf(stderr, "ds4: Q8_K activations in AVX2: %s\n",
                      f < 0 ? "not ggml's bytes on this build, ggml's code stays" : f ? "ggml's bytes (FMA)" : "ggml's bytes");
         return f;
@@ -3992,6 +4030,10 @@ void iq_cpu_quant(int act, const float* x, int k, void* dst) {
     if (act == GGML_TYPE_Q8_K && k % QK_K == 0 && q8k_fast_enabled()) {
         const int form = q8k_form();
         const q8k::RefFn ref = form < 0 ? nullptr : ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
+        if (broadwell_lane()) {
+            if (form == 1) return q8k::quantize<block_q8_K, true, true>(x, (block_q8_K*) dst, k / QK_K, ref);
+            if (form == 0) return q8k::quantize<block_q8_K, false, true>(x, (block_q8_K*) dst, k / QK_K, ref);
+        }
         if (form == 1) return q8k::quantize<block_q8_K, true>(x, (block_q8_K*) dst, k / QK_K, ref);
         if (form == 0) return q8k::quantize<block_q8_K, false>(x, (block_q8_K*) dst, k / QK_K, ref);
     }
@@ -4429,6 +4471,23 @@ bool iq_cpu_uses_few_rows(int type, int n, int nt) {
 #endif
 }
 
+#if defined(IQ_X86)
+static bool broadwell_iq2(int type) {
+    if (!broadwell_lane() || !isa().f16c) return false;
+    const auto check = [](int ty) {
+        const auto run = [ty](const uint8_t* w, size_t rb, int n, const void* const* act, int nt,
+                              float* const* out, int r0, int r1) {
+            kc::iq2v::broadwell_rows(ty, w + r0 * rb, nullptr, rb, n, act, nt, out, nullptr, r1 - r0, r0);
+        };
+        return iq1v_check_exact(ty, run, 1) && iq1v_check_exact(ty, run, 5) && iq1v_check_exact(ty, run, 4);
+    };
+    if (type == GGML_TYPE_IQ2_XXS) { static const bool ok = check(type); return ok; }
+    if (type == GGML_TYPE_IQ2_XS) { static const bool ok = check(type); return ok; }
+    if (type == GGML_TYPE_IQ2_S) { static const bool ok = check(type); return ok; }
+    return false;
+}
+#endif
+
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit) {
 #if defined(IQ_X86)
@@ -4462,7 +4521,12 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
         }
     }
 #endif
-    if (r1 > r0 && own_nt(f.tg, nt)) {   // (native_gu_rows_split's epilogue, on the same values)
+#if defined(IQ_X86)
+    const bool paired = r1 > r0 && nt > 0 && broadwell_iq2(f.tg);
+#else
+    constexpr bool paired = false;
+#endif
+    if (r1 > r0 && (paired || own_nt(f.tg, nt))) {   // (native_gu_rows_split's epilogue, on the same values)
         const int nr = r1 - r0;
         thread_local std::vector<float> buf;
         thread_local std::vector<float*> go, uo;
@@ -4475,7 +4539,11 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
         }
         bool done = false;
 #if defined(IQ_X86)
-        if (f.tg == GGML_TYPE_IQ1_S)
+        if (paired) {
+            kc::iq2v::broadwell_rows(f.tg, gate + r0 * f.gu_row, up + r0 * f.gu_row, f.gu_row, f.n_embd,
+                                      act, nt, go.data(), uo.data(), nr);
+            done = true;
+        } else if (f.tg == GGML_TYPE_IQ1_S)
             done = iq1_fast_pair_n(gate, up, f.gu_row, f.n_embd, act, nt, go.data(), uo.data(), r0, r1, f.lane);
 #endif
         if (!done) {
@@ -4568,6 +4636,9 @@ void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int
             kc::iq_few::rows(f.td, down, f.d_row, f.n_ff, hq + t0, c, o, r0, r1, g_iq1_fma, f.lane);
         });
     if (r1 > r0 && nt > 0) {
+        if (broadwell_iq2(f.td))
+            return kc::iq2v::broadwell_rows(f.td, down + r0 * f.d_row, nullptr, f.d_row, f.n_ff, hq,
+                                             nt, out, nullptr, r1 - r0, r0);
         if (const int k2 = iq_cpu_iq2_down_kernel(f.td, nt)) {
             if (k2 == 1 && nt == 1 && f.td == GGML_TYPE_IQ2_XXS) {
                 static const bool env = iq_switch("MAYA_DS4_IQ2_ONE", "DS4_IQ2_ONE");

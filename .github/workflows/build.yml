@@ -107,6 +107,13 @@ jobs:
           DS4_IQ512: "0"
           DS4_IQ_OWN: "1"
         run: ctest --test-dir build --output-on-failure --no-tests=error -R '^ds4_iq' -E '^ds4_iq512_rows$'
+      - name: Check Broadwell lane against ggml and scalar sums
+        env:
+          MAYA_DS4_LANE_BROADWELL: "1"
+          MAYA_FORCE_AVX2: "1"
+          DS4_IQ_AVX2: "1"
+          DS4_IQ512: "0"
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^ds4_(iq1_fast_pf|iq2_rows_fast0|q3x_l3_test|lane_sum_test|q8k_test)$'
       - name: Check CPU lane against the double reference
         run: |
           ./build/ds4_lane_bench --check --experts 8 --formats iq1_s,iq2_xxs,iq2_xs,iq2_s

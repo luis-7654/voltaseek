@@ -93,6 +93,27 @@ bool check_kernels(const Format& fmt, int n, const uint8_t* w, size_t rb, int ro
                         }
                     }
             }
+    // Distinct overlapping weight ranges, disjoint outputs with guard rows.
+    for (int nt = 1; nt <= 16; ++nt) {
+        std::vector<float> got(2 * 16 * rows, -7.f);
+        float* gate[16], *up[16];
+        for (int t = 0; t < 16; ++t) {
+            gate[t] = got.data() + t * rows + 1;
+            up[t] = gate[t] + 16 * rows;
+        }
+        iv::broadwell_rows(fmt.type, w, w + 2 * rb, rb, n, act, nt, gate, up, rows - 2);
+        for (int t = 0; t < 16; ++t)
+            for (int r = 0; r < rows; ++r)
+                for (int u = 0; u < 2; ++u) {
+                    const bool in = t < nt && r > 0 && r < rows - 1;
+                    const float want = in ? ref[t * ref_stride + r - 1 + 2 * u] : -7.f;
+                    if (std::memcmp(&got[(16 * u + t) * rows + r], &want, sizeof(float))) {
+                        std::fprintf(stderr, "Broadwell %s width %d nt %d up %d t %d r %d mismatch\n",
+                                     fmt.name, n, nt, u, t, r);
+                        return false;
+                    }
+                }
+    }
     // threads: the same rows split into jobs of 7 rows, 1 / 2 / 3 / 5 threads, every nt
     for (int threads : {1, 2, 3, 5}) {
         maya::ds4::Pool pool(threads - 1, {}, 200);

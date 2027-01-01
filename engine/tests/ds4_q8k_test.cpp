@@ -43,6 +43,12 @@ int main(int argc, char** argv) {
             case 8: any() = std::numeric_limits<float>::quiet_NaN(); any() = -std::numeric_limits<float>::quiet_NaN(); break;
             case 9: for (float& v : x) v = v * v * v; break;                                    // a heavy tail
             case 10: x[0] = 40.f * scale; x[255] = -40.f * scale; break;
+            case 11: {  // first maximum at every 32-value group boundary, opposing sign in the next group
+                const int at = (it / 12) % 8 * 32 + 31;
+                x[at] = -40.f * scale;
+                if (at < 255) x[at + 1] = -x[at];
+                break;
+            }
             default: break;
         }
         t->from_float(x.data(), a.data(), k);

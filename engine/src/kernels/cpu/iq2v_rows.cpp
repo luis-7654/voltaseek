@@ -346,6 +346,36 @@ void rows(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int
     }
 }
 
+// Four tokens amortize grid decode while keeping only one integer chain
+// and one FP accumulator per token. Balance tails (5 -> 3 + 2).
+// Shift the weight origin, never an output pointer before its allocation.
+template <int Type, int NT>
+static void broadwell_group(const uint8_t* w, const uint8_t* up, size_t rb, int nb, const void* const* act,
+                            float* const* out, float* const* uo, int rows) {
+    const auto* packed = down2::pack<NT>(act, nb);
+    down2::pass<Type, NT, true>(w, rb, nb, act, out, 0, rows, packed);
+    if (up) down2::pass<Type, NT, true>(up, rb, nb, act, uo, 0, rows, packed);
+}
+
+void broadwell_rows(int type, const uint8_t* w, const uint8_t* up, size_t rb, int n, const void* const* act,
+                    int nt, float* const* out, float* const* uo, int rows, int offset) {
+    if (rows <= 0 || n <= 0) return;
+    using Group = decltype(&broadwell_group<16, 1>);
+    static constexpr Group groups[][4] = {
+        {broadwell_group<16, 1>, broadwell_group<16, 2>, broadwell_group<16, 3>, broadwell_group<16, 4>},
+        {broadwell_group<17, 1>, broadwell_group<17, 2>, broadwell_group<17, 3>, broadwell_group<17, 4>},
+        {broadwell_group<22, 1>, broadwell_group<22, 2>, broadwell_group<22, 3>, broadwell_group<22, 4>}};
+    const auto* group = groups[type == 16 ? 0 : type == 17 ? 1 : 2];
+    const int passes = (nt + 3) / 4;
+    for (int p = 0, t = 0; p < passes; ++p) {
+        const int c = nt / passes + (p < nt % passes);
+        float* o[4];
+        for (int j = 0; j < c; ++j) o[j] = out[t + j] + offset;
+        group[c - 1](w, up, rb, n / QK_K, act + t, o, up ? uo + t : nullptr, rows);
+        t += c;
+    }
+}
+
 void fast_down(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out,
                int r0, int r1) {
     for (int t = 0; t < nt; t += 4) {

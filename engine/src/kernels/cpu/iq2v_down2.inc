@@ -46,34 +46,56 @@ inline std::vector<down::Chunk>& scratch() {   // (one a thread for every Type /
     thread_local std::vector<down::Chunk> buf;
     return buf;
 }
-template <int Type, int NT>
-IQ_AVX2F void pass(const uint8_t* w, size_t rb, int nb, const void* const* act, float* const* out, int r0, int r1) {
-    constexpr bool xxs = Type == 16, xs = Type == 17;
-    constexpr size_t stride = xxs ? sizeof(block_iq2_xxs) : xs ? sizeof(block_iq2_xs) : sizeof(block_iq2_s);
-    if (r1 <= r0) return;
-    const a2::K2 k;
-    const a2::K2s ks;
+template <int NT>
+IQ_AVX2F inline const down::Chunk* pack(const void* const* act, int nb) {
     auto& buf = scratch();
     buf.resize((size_t) nb * 8 * NT);
-    const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) {
-        y[t] = (const block_q8_K*) act[t];
+        const auto* y = (const block_q8_K*) act[t];
         for (int i = 0; i < nb; ++i)
             for (int c = 0; c < 8; ++c)
-                buf[(8 * i + c) * NT + t].q = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * c));
+                buf[(8 * i + c) * NT + t].q = _mm256_loadu_si256((const __m256i*) (y[i].qs + 32 * c));
     }
+    return buf.data();
+}
+
+// Broadwell shares one pack across gate and up. Keep the two prefetched
+// endpoints and the intervening cache line inside the requested row range.
+template <int Type, int NT, bool Broadwell = false>
+IQ_AVX2F void pass(const uint8_t* w, size_t rb, int nb, const void* const* act, float* const* out, int r0, int r1,
+                   const down::Chunk* packed = nullptr) {
+    constexpr bool xxs = Type == 16, xs = Type == 17;
+    constexpr size_t stride = xxs ? sizeof(block_iq2_xxs) : xs ? sizeof(block_iq2_xs) : sizeof(block_iq2_s);
+    if (r1 <= r0 || nb <= 0) return;
+    const a2::K2 k;
+    const a2::K2s ks;
+    const auto* buf = Broadwell ? packed : pack<NT>(act, nb);
+    const block_q8_K* y[NT];
+    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     alignas(32) uint16_t ix2[2][32];
     alignas(32) uint32_t sc2[2][8];
     const uint8_t* b = w + (size_t) r0 * rb;
-    Prep nx = prep<Type>(k, ks, b, ix2[0], sc2[0]);
+    Prep nx;
+    if constexpr (!Broadwell) nx = prep<Type>(k, ks, b, ix2[0], sc2[0]);
     __m256 acc[NT] = {};
     int i = 0, r = r0;
     for (long long n = (long long) (r1 - r0) * nb, j = 0; j < n; ++j) {
-        const Prep cu = nx;
-        uint16_t* ix = ix2[j & 1];
-        uint32_t* sc = sc2[j & 1];
-        const uint8_t* nbk = i + 1 < nb ? b + stride : w + (size_t) (r + 1) * rb;   // (the next block: in the next row at the end)
-        if (j + 1 < n) nx = prep<Type>(k, ks, nbk, ix2[(j + 1) & 1], sc2[(j + 1) & 1]);
+        if constexpr (Broadwell) {
+            if (r + 2 < r1) {
+                const auto* pf = (const char*) (b + 2 * rb);
+                _mm_prefetch(pf, _MM_HINT_T0);
+                _mm_prefetch(pf + 64, _MM_HINT_T0);
+                _mm_prefetch(pf + stride - 1, _MM_HINT_T0);
+            }
+        }
+        const uint8_t* nbk = i + 1 < nb ? b + stride : w + (size_t) (r + 1) * rb;
+        // Don't keep next block's signs and scales live through the dot on Broadwell.
+        uint16_t* ix = ix2[Broadwell ? 0 : j & 1];
+        uint32_t* sc = sc2[Broadwell ? 0 : j & 1];
+        const Prep cu = Broadwell ? prep<Type>(k, ks, b, ix, sc) : nx;
+        if constexpr (!Broadwell) {
+            if (j + 1 < n) nx = prep<Type>(k, ks, nbk, ix2[(j + 1) & 1], sc2[(j + 1) & 1]);
+        }
         std::atomic_signal_fence(std::memory_order_seq_cst);   // (sc / ix read from memory)
         __m256i sum[NT] = {};
 #pragma GCC unroll 8

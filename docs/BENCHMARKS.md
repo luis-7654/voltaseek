@@ -2163,3 +2163,28 @@ nvcc -std=c++20 -arch=sm_70 -Iengine/include -Iengine/src/ds4 \
   -o /tmp/ds4_shortlist_test
 /tmp/ds4_shortlist_test
 ```
+
+## Wave 22 Broadwell CPU lane experiment
+
+Set `MAYA_DS4_LANE_BROADWELL=1` before startup (fallback `DS4_LANE_BROADWELL`, default 0).
+On AVX2/FMA/F16C, raw IQ2_XXS, IQ2_XS and IQ2_S use at most four tokens per
+pass after a per-format ggml bit check. Gate and up reuse the Q8 pack.
+The few/wide row dispatch and specialized IQ2_XXS gate/up still take precedence.
+The new raw down path precedes IQ2_FAST and IQ2_FAST2. IQ1_FAST8 and paired
+IQ1_FAST use groups of at most four tokens. This trades more weight reads
+for less register pressure and keeps packed activations usable. The switch
+also covers IQ1 and q3x tail prefetches, eight independent FP32 sum chains
+(with separate multiply and add), and a bounded maximum search with Q8K_FAST.
+
+Run the following twice with `bw=0` and `bw=1` in separate processes.
+
+```sh
+export MAYA_DS4_LANE_BROADWELL=$bw MAYA_FORCE_AVX2=1 DS4_IQ_AVX2=1 DS4_IQ512=0
+ctest --test-dir build --output-on-failure -R '^ds4_(iq1_fast_pf|iq2_rows_fast0|q3x_l3_test|lane_sum_test|q8k_test)$'
+build/ds4_lane_bench --check --experts 8 --formats iq1_s,iq2_xxs,iq2_xs,iq2_s,iq2_xxs_down,iq2_xs_down,iq2_s_down
+```
+
+For timing, pin the same cores and repeat warm runs in 0/1/1/0 order.
+Use `ds4_iq2_rows_test --bench --threads 4 --kernels def --nt 1-16`,
+`ds4_q8k_test --bench` and `ds4_lane_sum_test --bench`. Check wide windows
+separately before enabling. No end-to-end speedup has been established.

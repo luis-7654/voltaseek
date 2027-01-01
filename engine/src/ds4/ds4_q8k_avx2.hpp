@@ -33,18 +33,23 @@ DS4_Q8K_AVX2 inline __m256i round8(const float* p, __m256 sc) {
 }
 
 // Block: ggml's block_q8_K { float d; int8_t qs[256]; int16_t bsums[16]; }
-template <class Block, bool FMA>
+template <class Block, bool FMA, bool Broadwell = false>
 DS4_Q8K_AVX2 inline void quantize(const float* x, Block* y, int nb, RefFn ref) {
     const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     const __m256i one8 = _mm256_set1_epi8(1), one16 = _mm256_set1_epi16(1);
     for (int i = 0; i < nb; ++i, x += 256) {
+        // Record the running maximum every 32 elements. Locate the first
+        // winning group from these summaries, then re-read at most 32 floats.
+        __m256 prefix[8];
         __m256 m0 = _mm256_setzero_ps(), m1 = m0, m2 = m0, m3 = m0;
         for (int j = 0; j < 256; j += 32) {   // (max_ps gives its second operand where the first is NaN)
             m0 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j), absm), m0);
             m1 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 8), absm), m1);
             m2 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 16), absm), m2);
             m3 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 24), absm), m3);
+            if constexpr (Broadwell)
+                prefix[j / 32] = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
         }
         m0 = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
         __m128 h = _mm_max_ps(_mm256_castps256_ps128(m0), _mm256_extractf128_ps(m0, 1));
@@ -57,10 +62,24 @@ DS4_Q8K_AVX2 inline void quantize(const float* x, Block* y, int nb, RefFn ref) {
         }
         const __m256 am = _mm256_set1_ps(amax);
         int at = 0;
+        if constexpr (Broadwell) {
+            while (at < 224 && !_mm256_movemask_ps(_mm256_cmp_ps(prefix[at / 32], am, _CMP_EQ_OQ)))
+                at += 32;
+        }
         for (;; at += 8) {   // (one of the 256 has it)
             int k = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + at), absm), am, _CMP_EQ_OQ));
             if (k == 0) continue;
-            for (; !(k & 1); k >>= 1) ++at;
+            if constexpr (Broadwell) {
+#if defined(__GNUC__) || defined(__clang__)
+                at += __builtin_ctz((unsigned) k);  // nonzero, tzcnt on Broadwell
+#else
+                unsigned long bit;
+                _BitScanForward(&bit, (unsigned long) k);
+                at += (int) bit;
+#endif
+            } else {
+                for (; !(k & 1); k >>= 1) ++at;
+            }
             break;
         }
         const float iscale = -127.f / x[at];
@@ -85,7 +104,7 @@ DS4_Q8K_AVX2 inline void quantize(const float* x, Block* y, int nb, RefFn ref) {
 
 // Which form is ggml's here: 1 the FMA, 0 the multiply and add, -1 neither (then ggml's code stays).  `blocks` blocks of
 // random and edge values, every byte compared (the sums ggml leaves alone in an all-zero block too)
-template <class Block>
+template <class Block, bool Broadwell = false>
 inline int check(RefFn ref, int blocks = 512) {
     static_assert(sizeof(Block) == 4 + 256 + 32, "block_q8_K");
     uint32_t seed = 0x9e3779b9u;
@@ -113,8 +132,8 @@ inline int check(RefFn ref, int blocks = 512) {
         for (int f = 0; f < 2; ++f) {
             if (!ok[f]) continue;
             std::memset(&b, 0x5a, sizeof b);
-            if (f) quantize<Block, true>(x, &b, 1, ref);
-            else quantize<Block, false>(x, &b, 1, ref);
+            if (f) quantize<Block, true, Broadwell>(x, &b, 1, ref);
+            else quantize<Block, false, Broadwell>(x, &b, 1, ref);
             ok[f] = std::memcmp(&a, &b, sizeof a) == 0;
         }
     }
