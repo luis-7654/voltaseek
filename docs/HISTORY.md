@@ -1,9 +1,10 @@
 # History
 
-**Jan 1, 2027.** [Broadwell CPU replay](data/2027-01-01-broadwell/) with four
-workers on a synthetic eight-slot profile. The CPU candidate cut step time
-by 24.4% with matching Q3x settings and 25.3% with matching mixed-cache
-settings. The deployed service stayed on Wave 20.
+**Jan 1, 2027.** The [Broadwell CPU replay](data/2027-01-01-broadwell/)
+led to a [second build](data/2027-01-01-broadwell/followup/) with a new
+in-memory Q3x sign layout. With four workers on a synthetic eight-slot
+profile, it cut CPU step time by 20.2% at the base settings and 27.3% with
+matching mixed-cache settings. The deployed service stayed on Wave 20.
 
 ## 2026
 

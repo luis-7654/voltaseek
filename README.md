@@ -29,9 +29,9 @@ The early Maya build already included local CPU optimizations. Voltaseek decoded
 code in the solo test. The cold prompts were about 3,700 tokens for Maya and 13,282 for Voltaseek.
 Both Voltaseek values use the settings production runs.
 
-[Broadwell CPU replay, Jan 1](docs/data/2027-01-01-broadwell/) · With identical
-Q3x settings, the candidate cut CPU time by 24.4% on a synthetic eight-slot
-profile. Live throughput with this build remains unmeasured.
+[Broadwell CPU replay, Jan 1](docs/data/2027-01-01-broadwell/followup/) ·
+With Wave 20's base switches, the new kernels cut CPU time by 20.2% on a
+synthetic eight-slot profile. Live throughput with this build remains unmeasured.
 
 ## Current speed
 

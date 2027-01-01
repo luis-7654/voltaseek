@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run from a clean environment with four available cores on one socket.
 # Pass the Wave 20 and candidate ds4_lane_bench paths and a new output directory.
+# To run the follow-up, also pass the first candidate (fda72c1) as argument 4.
 set -euo pipefail
 control=${1:?Wave 20 ds4_lane_bench}
 candidate=${2:?candidate ds4_lane_bench}
@@ -35,16 +36,27 @@ replay() (
 )
 
 compare() {
-    local group=$1 first=$2 seed=$3 mb=$4 a=$5 b=$6 arm
+    local group=$1 first=$2 seed=$3 mb=$4 a=$5 b=$6 reference=${7:-$control} arm
     for arm in A B B A; do
         if [[ $arm == A ]]; then
-            replay "$control" "$a" "$seed" "$mb" "$group-$first-A"
+            replay "$reference" "$a" "$seed" "$mb" "$group-$first-A"
         else
             replay "$candidate" "$b" "$seed" "$mb" "$group-$first-B"
         fi
         first=$((first+1))
     done
 }
+
+if [[ $# == 4 ]]; then
+    replay "$candidate" gain 1 246 final-check --check
+    compare final-base 1 1 246 base base
+    compare final-gain 1 1 246 gain gain
+    compare final-incremental 1 1 246 prof prof "$4"
+    compare final-tuned 1 1 246 base gain
+    compare final-prof 1 29 246 prof prof
+    replay "$candidate" base 1 246 final-switch --abba 'lane_q3x=0;lane_q3x=2'
+    exit 0
+fi
 
 replay "$control" base 1 246 control-check --check
 replay "$candidate" gain 1 246 candidate-check --check

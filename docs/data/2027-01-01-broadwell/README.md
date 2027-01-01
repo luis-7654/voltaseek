@@ -1,6 +1,9 @@
 # Broadwell CPU lane, 1 January 2027
 
-**The first switch to test is `lane_q3x=2` on the candidate.** Keeping the Q3x-only
+**[Updated results for 0e73b33](followup/)** include a further change to
+the Q3x sign layout. The results below describe the first build, fda72c1.
+
+**The first switch tested here was `lane_q3x=2` on the candidate.** Keeping the Q3x-only
 cache and all other base settings fixed, it cut CPU replay time by 27.1%.
 Simply changing binaries with that switch off made little difference.
 

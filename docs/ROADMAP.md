@@ -25,9 +25,10 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 
 ## Broadwell CPU lane (Jan 1, 2027)
 
-The [offline replay](data/2027-01-01-broadwell/) found a 27.1% reduction in
-CPU time from `lane_q3x=2` alone on the candidate. Next, measure that switch
-with the existing Q3x cache and 38 workers in an approved test window. Check
+The [offline replay](data/2027-01-01-broadwell/followup/) found a 20.2%
+reduction in CPU time at base settings. On the candidate, `lane_q3x=2`
+alone saved 13.7% in a separate run. In a future approved test window,
+compare both builds with the existing Q3x cache and 38 workers first. Check
 solo and eight-slot output parity, CPU wait time and per-user throughput
 before evaluating the mixed IQ1x/Q3x cache separately.
 

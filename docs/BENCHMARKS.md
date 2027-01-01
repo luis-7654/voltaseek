@@ -4,18 +4,18 @@
 
 ## Broadwell CPU lane, Jan 1, 2027
 
-[Raw timings, calibration and commands](data/2027-01-01-broadwell/).
-On a synthetic eight-slot profile, four Broadwell threads replayed the same
-40 layers on the Wave 20 and candidate kernels. With the same Q3x settings
-and 246 MiB cache cap, the median fell from 699.1 to 528.7 ms per step
-(−24.4%). With the same mixed IQ1x/Q3x plan it fell from 646.8 to 483.3 ms
-(−25.3%). Leaving the newer Q3x kernel disabled gave essentially no change
-with the base settings (−0.1%).
+After [the first build](data/2027-01-01-broadwell/), the candidate changed
+how Q3x signs are stored in memory. In the [follow-up](data/2027-01-01-broadwell/followup/),
+four Broadwell threads replayed a synthetic eight-slot profile across 40
+layers with a 246 MiB cache cap. With Wave 20's base switches, median CPU
+time fell from 754.4 to 602.2 ms per step (−20.2%). With Q3x mode 2 on both
+builds, it fell from 735.4 to 516.1 ms (−29.8%). With the same mixed
+IQ1x/Q3x plan it fell from 646.6 to 470.3 ms (−27.3%).
 
-On the candidate alone, switching only `lane_q3x` from 0 to 2 cut CPU time
-by 27.1%. The largest result (−35.3%) includes a change of cache policy.
-All output hashes matched per seed. The test excluded GPU work and measured
-no end-to-end throughput.
+On the final candidate alone, switching only `lane_q3x` from 0 to 2 cut CPU
+time by 13.7%. The largest result (−37.5%) includes a change of cache
+policy. All 88 output hashes matched per seed. GPU wait time and user
+throughput remain unmeasured on this build.
 
 Use `--w15 lane_q3x=2,lane_pack=1` for both calibration and replay. Replay
 accepts `--recode only_q3x` or `--recode q3x_iq1x`. Add `--nt-gate` to
