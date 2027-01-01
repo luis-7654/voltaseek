@@ -82,6 +82,7 @@ bool check_verify_grid(cudaStream_t stream) {
         x.p[0] = .125; x.p[1] = .875;
         return x;
     });
+    const int targets = twin.add<SpecList>(rows, true, [] { return SpecList{}; });
     const int out = twin.add<int>(rows, true, [] { return -1; });
     if (!twin.ok()) return false;
     for (int users : {2, 3}) {
@@ -111,9 +112,13 @@ bool check_verify_grid(cudaStream_t stream) {
             auto* d = twin.at<int>(draws, 0) + base;
             auto* y = twin.at<int>(out, 0) + base;
             auto* dist = twin.at<SpecList>(q, 0) + (1 - i % 2) * 5;
+            // Compare whole QCAL lists including untouched bonus and greedy rows.
+            const bool cal = users == 3 && !r.p.greedy;
+            auto* target = cal ? twin.at<SpecList>(targets, 0) + base : nullptr;
+            r.target = cal ? twin.at<SpecList>(targets, 1) + base : nullptr;
             if (r.p.greedy) sample_tokens(l, n, V, h, 3, r.p, y, stream);
-            else if (r.drafts == n) sample_verify(l, n, V, r.p, dist, d, y, stream, h, 3);
-            else sample_verify_window(l, n - 1, V, r.p, dist, r.q_rows, d, y, stream, h, 3);
+            else if (r.drafts == n) sample_verify(l, n, V, r.p, dist, d, y, stream, h, 3, target);
+            else sample_verify_window(l, n - 1, V, r.p, dist, r.q_rows, d, y, stream, h, 3, target);
             base += n;
         }
         if (!sample_verify_multi(twin.at<float>(lg, 1), base, V, b, twin.at<int>(out, 1), stream) ||

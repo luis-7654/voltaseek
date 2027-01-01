@@ -558,6 +558,20 @@ void test_swa() {
 }
 
 void test_pair_schedule() {
+    bool tile[16][16]{};
+    for (int base = 0; base < 256; base += 8) {
+        bool banks[32]{};
+        for (int i = base; i < base + 8; ++i) {
+            const int r = kv_tile_row(i), p = kv_tile_pack(i);
+            expect(!tile[r][p], "duplicate KV pack");
+            tile[r][p] = true;
+            for (int j = 0; j < 4; ++j) {
+                const int b = ((r * kV7Fp16LdQ + p * 32) / 2 + j) % 32;
+                expect(!banks[b], "KV STS.128 bank conflict");
+                banks[b] = true;
+            }
+        }
+    }
     int different = 0;
     for (int total = 0; total <= 1024; ++total) {
         const int c = v2_chunk(total, 16);
@@ -688,6 +702,16 @@ void test_v7() {
             if (b == 0) go(sparse_attn_v7_kernel<true, true>);
             else go(sparse_attn_v7_kernel<true, true, true>);
         }
+        Buf<float> online(out[0].n);
+        pdl_launch(sparse_online_prefill_kernel, dim3(1, 1, T), dim3(kV7Fp16Threads), kV7Fp16Smem, 0,
+                   q.p(), win.p(), (const uint8_t*) ckv.p(), sel.p(), stride, ar, sink.p(), heads, 0.044194173f, online.p());
+        double norm = 0, delta = 0;
+        for (size_t i = 0; i < online.n; ++i) {
+            const double diff = online[i] - out[0][i];
+            delta += diff * diff;
+            norm += double(out[0][i]) * out[0][i];
+        }
+        expect(delta < 1e-4 * norm, "online prefill relative L2 below 1%");
         bool finite = true, some = false;
         for (size_t i = 0; i < out[0].n; ++i) finite = finite && std::isfinite(out[0][i]), some = some || out[0][i] != 0.0f;
         expect(finite && some, "v7: finite, not all zero (run " + std::to_string(run) + ")");

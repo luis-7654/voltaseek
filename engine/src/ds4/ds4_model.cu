@@ -38772,13 +38772,14 @@ struct Model::Impl {
         // results and other runs until the single D2H completes.
 #if !defined(MAYA_USE_HIP)
         if (full && full->batch) {
-            if (mruns.size() > 8 || base < 0 || base + r.n > win_cap || r.qcal || cur_bias != nullptr) {
+            if (mruns.size() > 8 || base < 0 || base + r.n > win_cap || cur_bias != nullptr) {
                 err = "invalid full-group sampler layout or parameters";
                 return false;
             }
             if (i == 0) verify_batch = {};
             verify_batch.run[i] = {sp, hr, r.q_offset < 0 ? nullptr : d_specq + r.q_offset,
-                                   base, n, r.q_offset < 0 ? 0 : n - r.points, h};
+                                   base, n, r.q_offset < 0 ? 0 : n - r.points, h,
+                                   r.qcal ? d_specp + base : nullptr};
             std::fill_n(verify_batch.owner + base, r.n, i);
             std::copy(drafts.begin(), drafts.end(), verify_batch.draft + base);
             if (i + 1 == (int) mruns.size()) {

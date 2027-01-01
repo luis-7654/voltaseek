@@ -1196,11 +1196,17 @@ __global__ void __launch_bounds__(256, 2) sparse_swa_kernel(const float* q, Ring
 #endif
 }
 
-template <bool Pair = false, class W>
+// Each group of eight STS.128 lanes covers four padded rows and two
+// adjacent packs per row. Bank starts are 0,16,4,20,8,24,12,28 (mod 32).
+// Only ownership changes. WMMA sees the original row-major tile.
+__host__ __device__ constexpr int kv_tile_row(int tid) { return (tid >> 6) * 4 + ((tid >> 1) & 3); }
+__host__ __device__ constexpr int kv_tile_pack(int tid) { return ((tid >> 3) & 7) * 2 + (tid & 1); }
+
+template <bool Pair = false, bool Online = false, class W>
 __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, const W& win,
                                                   const uint8_t* __restrict__ ckv, const int* __restrict__ sel,
                                                   int sel_stride, const AttnRows& ar, int heads, int S_splits,
-                                                  float scale, float* __restrict__ part) {
+                                                  float scale, float* __restrict__ part, const float* sink = nullptr) {
     pdl_wait();
     pdl_trigger();
 #if !defined(MAYA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
@@ -1250,7 +1256,8 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
     const auto wbase = v2_window(win, t, w0);
     const int* sl = sel + (size_t) t * sel_stride;
     const size_t crow = kv_row_bytes(kKvFp4, 512);
-    const int rr = tid >> 4, rp = tid & 15;   // 16 rows x 16 threads/row (32 values/thread)
+    const int rr = Pair || Online ? kv_tile_row(tid) : tid >> 4;
+    const int rp = Pair || Online ? kv_tile_pack(tid) : tid & 15;   // 16 rows x 16 threads/row (32 values/thread)
 
     union H8 {
         uint4 v;
@@ -1396,7 +1403,15 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
         }
 
         // 5. Epilogue: unscale and store to kV2Slot partial buffer
-        float* po = part + ((size_t) (t * gN + g) * S_splits + s) * kV2Slot;
+        // A single online split writes normalized heads directly. Include the
+        // sink in the denominator only, in the same log2 domain as M_s.
+        float* po = part;
+        if constexpr (Online) {
+            if (tid < 16 && hb + tid < heads)
+                resc_s[tid] = 1.f / (L_s[tid] + exp2f(sink[hb + tid] * 1.4426950408889634f - M_s[tid]));
+            __syncthreads();
+            po += ((size_t) t * heads + hb) * 512;
+        } else po += ((size_t) (t * gN + g) * S_splits + s) * kV2Slot;
         const float unscale = 1.0f / (kV7SkPScale * kV7SkRowScale);
         float* ts = S_tmp + warp * 256;
 #pragma unroll
@@ -1410,11 +1425,16 @@ __device__ __forceinline__ void v7_fp16_attention(const float* __restrict__ q, c
                 v.y *= unscale;
                 v.z *= unscale;
                 v.w *= unscale;
+                if constexpr (Online) {
+                    if (hb + row >= heads) continue;
+                    const float inv = resc_s[row];
+                    v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
+                }
                 *(float4*) (po + row * 512 + warp * 64 + f * 16 + c4 * 4) = v;
             }
             __syncwarp();
         }
-        if (tid < 16) {
+        if (!Online && tid < 16) {
             po[kV2Heads * 512 + tid] = M_s[tid] * 0.6931471805599453f;
             po[kV2Heads * 512 + kV2Heads + tid] = L_s[tid];
             // Same writers reset the two arrays. The next tile's unpack barrier
@@ -1484,7 +1504,7 @@ __device__ __forceinline__ void v8_fetch(V8Raw<std::is_same_v<WBase, V2Ring>>& r
     }
 }
 
-template <class W>
+template <bool Pair = false, class W>
 __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, const W& win,
                                                   const uint8_t* __restrict__ ckv, const int* __restrict__ sel,
                                                   int sel_stride, const AttnRows& ar, int heads, int S_splits,
@@ -1493,13 +1513,11 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
     pdl_trigger();
 #if !defined(MAYA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
     namespace wm = nvcuda::wmma;
-    const int s = blockIdx.x, g = blockIdx.y, t = blockIdx.z, gN = gridDim.y;
+    const int first = blockIdx.x, g = blockIdx.y, t = blockIdx.z, gN = gridDim.y;
     int n_win, n_sel, w0;
     v2_rows(ar, t, n_win, n_sel, w0);
     const int total = n_win + n_sel, chunk = v2_chunk(total, S_splits);
-    const int rb = s * chunk;
-    if (rb >= total) return;
-    const int re = min(total, rb + chunk);
+    if (first * chunk >= total) return;
 
 #if defined(DS4_CUDA_CPU)
     unsigned char* const sk_smem = cuda_cpu::smem();
@@ -1550,9 +1568,6 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
         }
     }
 
-    wm::fragment<wm::accumulator, 16, 16, 16, float> o[4];
-#pragma unroll
-    for (int f = 0; f < 4; ++f) wm::fill_fragment(o[f], 0.0f);
     __syncthreads();
     uint8_t my_row[8];
     {
@@ -1565,7 +1580,8 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
     const auto wbase = v2_window(win, t, w0);
     const int* sl = sel + (size_t) t * sel_stride;
     const size_t crow = kv_row_bytes(kKvFp4, 512);
-    const int rr = tid >> 4, rp = tid & 15;
+    const int rr = Pair ? kv_tile_row(tid) : tid >> 4;
+    const int rp = Pair ? kv_tile_pack(tid) : tid & 15;
 
     union H8 {
         uint4 v;
@@ -1578,203 +1594,219 @@ __device__ __forceinline__ void v8_fp16_attention(const float* __restrict__ q, c
     };
 #endif
 
-    // Prime software pipeline: fetch tile 0 raw KV bytes into registers
-    constexpr bool kRing = std::is_same_v<std::decay_t<decltype(wbase)>, V2Ring>;
-    V8Raw<kRing> cur;
-    v8_fetch(cur, rb + rr, re, n_win, wbase, ckv, sl, crow, rp);
+    // Keep Q resident, but re-prime the pipeline and softmax for each split.
+#pragma unroll 1
+    for (int pass = 0; pass < (Pair ? 2 : 1); ++pass) {
+        const int s = first + pass * 8, rb = s * chunk;
+        if (rb >= total) break;
+        const int re = min(total, rb + chunk);
+        wm::fragment<wm::accumulator, 16, 16, 16, float> o[4];
+#pragma unroll
+        for (int f = 0; f < 4; ++f) wm::fill_fragment(o[f], 0.0f);
+        // Prime software pipeline: fetch tile 0 raw KV bytes into registers
+        constexpr bool kRing = std::is_same_v<std::decay_t<decltype(wbase)>, V2Ring>;
+        V8Raw<kRing> cur;
+        v8_fetch(cur, rb + rr, re, n_win, wbase, ckv, sl, crow, rp);
 
-    for (int r0 = rb; r0 < re; r0 += kV7Fp16Br) {
-        const int nr = min(kV7Fp16Br, re - r0);
-        // 1. Cooperative unpack of prefetched `cur` into KV[16][520] (__half scaled by 2^-4)
-        {
-            __half* dst = KV + rr * kV7Fp16LdQ + rp * 32;
-            if (cur.kind == 0) {
+        for (int r0 = rb; r0 < re; r0 += kV7Fp16Br) {
+            const int nr = min(kV7Fp16Br, re - r0);
+            // 1. Cooperative unpack of prefetched `cur` into KV[16][520] (__half scaled by 2^-4)
+            {
+                __half* dst = KV + rr * kV7Fp16LdQ + rp * 32;
+                if (cur.kind == 0) {
 #pragma unroll
-                for (int u = 0; u < 4; ++u) *(uint4*) (dst + 8 * u) = make_uint4(0u, 0u, 0u, 0u);
-            } else if (cur.kind == 3) {   // FP8 ring row: direct bit-shift E4M3 -> __half2 + __hmul2
-                const uint4 cs[2] = {cur.c0, cur.c1};
+                    for (int u = 0; u < 4; ++u) *(uint4*) (dst + 8 * u) = make_uint4(0u, 0u, 0u, 0u);
+                } else if (cur.kind == 3) {   // FP8 ring row: direct bit-shift E4M3 -> __half2 + __hmul2
+                    const uint4 cs[2] = {cur.c0, cur.c1};
 #if !defined(DS4_CUDA_CPU)
-                if (cur.sc >= 113u && cur.sc <= 138u) {
-                    const __half2 kh = __half2half2(__float2half_rn(ue8m0_val((uint8_t) cur.sc) * (256.0f * kV7SkRowScale)));
+                    if (cur.sc >= 113u && cur.sc <= 138u) {
+                        const __half2 kh = __half2half2(__float2half_rn(ue8m0_val((uint8_t) cur.sc) * (256.0f * kV7SkRowScale)));
 #pragma unroll
-                    for (int g2 = 0; g2 < 2; ++g2) {
-                        const uint32_t wv[4] = {cs[g2].x, cs[g2].y, cs[g2].z, cs[g2].w};
+                        for (int g2 = 0; g2 < 2; ++g2) {
+                            const uint32_t wv[4] = {cs[g2].x, cs[g2].y, cs[g2].z, cs[g2].w};
 #pragma unroll
-                        for (int u = 0; u < 2; ++u) {
+                            for (int u = 0; u < 2; ++u) {
+                                H8 out8;
+#pragma unroll
+                                for (int i = 0; i < 2; ++i) {
+                                    const uint32_t w = wv[2 * u + i];
+                                    const uint32_t c01 = ((w & 0x00000080u) << 8) | ((w & 0x0000007fu) << 7) |
+                                                         ((w & 0x00008000u) << 16) | ((w & 0x00007f00u) << 15);
+                                    const uint32_t c23 = ((w & 0x00800000u) >> 8) | ((w & 0x007f0000u) >> 9) |
+                                                         (w & 0x80000000u) | ((w & 0x7f000000u) >> 1);
+                                    U32H2 h01{c01}, h23{c23};
+                                    out8.h[2 * i] = __hmul2(h01.h, kh);
+                                    out8.h[2 * i + 1] = __hmul2(h23.h, kh);
+                                }
+                                *(uint4*) (dst + 8 * (2 * g2 + u)) = out8.v;
+                            }
+                        }
+                    } else
+#endif
+                    {
+                        const float k = ue8m0_val((uint8_t) cur.sc) * 256.0f;
+#pragma unroll
+                        for (int g2 = 0; g2 < 2; ++g2) {
+                            const uint4 c = cs[g2];
+                            const float4 f[4] = {v2_fp8x4(c.x, k), v2_fp8x4(c.y, k), v2_fp8x4(c.z, k), v2_fp8x4(c.w, k)};
+#pragma unroll
+                            for (int u = 0; u < 2; ++u) {
+                                H8 out8;
+#pragma unroll
+                                for (int i = 0; i < 2; ++i) {
+                                    const float4 v = f[2 * u + i];
+                                    out8.h[2 * i] = __floats2half2_rn(v.x * kV7SkRowScale, v.y * kV7SkRowScale);
+                                    out8.h[2 * i + 1] = __floats2half2_rn(v.z * kV7SkRowScale, v.w * kV7SkRowScale);
+                                }
+                                *(uint4*) (dst + 8 * (2 * g2 + u)) = out8.v;
+                            }
+                        }
+                    }
+                } else if (!kRing && cur.kind == 1) {
+                    if constexpr (!kRing) {
+                        const uint4 cs[4] = {cur.c0, cur.c1, cur.c2, cur.c3};
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            const uint16_t* bv = (const uint16_t*) &cs[u];
                             H8 out8;
 #pragma unroll
-                            for (int i = 0; i < 2; ++i) {
-                                const uint32_t w = wv[2 * u + i];
-                                const uint32_t c01 = ((w & 0x00000080u) << 8) | ((w & 0x0000007fu) << 7) |
-                                                     ((w & 0x00008000u) << 16) | ((w & 0x00007f00u) << 15);
-                                const uint32_t c23 = ((w & 0x00800000u) >> 8) | ((w & 0x007f0000u) >> 9) |
-                                                     (w & 0x80000000u) | ((w & 0x7f000000u) >> 1);
-                                U32H2 h01{c01}, h23{c23};
-                                out8.h[2 * i] = __hmul2(h01.h, kh);
-                                out8.h[2 * i + 1] = __hmul2(h23.h, kh);
-                            }
-                            *(uint4*) (dst + 8 * (2 * g2 + u)) = out8.v;
+                            for (int i = 0; i < 4; ++i)
+                                out8.h[i] = __floats2half2_rn(bf16f(bv[2 * i]) * kV7SkRowScale,
+                                                              bf16f(bv[2 * i + 1]) * kV7SkRowScale);
+                            *(uint4*) (dst + 8 * u) = out8.v;
                         }
                     }
-                } else
+                } else {   // cur.kind == 2: FP4 compressed row
+                    const uint32_t wv[4] = {cur.c0.x, cur.c0.y, cur.c0.z, cur.c0.w};
+#pragma unroll
+                    for (int grp = 0; grp < 2; ++grp) {
+#if !defined(DS4_CUDA_CPU)
+                        const __half2 ksh = __half2half2(__float2half_rn(
+                            e4m3_value((uint8_t) ((cur.sc >> (8 * grp)) & 0xffu)) * kV7SkRowScale));
+#else
+                        const float ks = e4m3_value((uint8_t) ((cur.sc >> (8 * grp)) & 0xffu)) * (16384.0f * kV7SkRowScale);
 #endif
-                {
-                    const float k = ue8m0_val((uint8_t) cur.sc) * 256.0f;
 #pragma unroll
-                    for (int g2 = 0; g2 < 2; ++g2) {
-                        const uint4 c = cs[g2];
-                        const float4 f[4] = {v2_fp8x4(c.x, k), v2_fp8x4(c.y, k), v2_fp8x4(c.z, k), v2_fp8x4(c.w, k)};
-#pragma unroll
-                        for (int u = 0; u < 2; ++u) {
+                        for (int w2 = 0; w2 < 2; ++w2) {
+                            const uint32_t word = wv[2 * grp + w2];
                             H8 out8;
 #pragma unroll
-                            for (int i = 0; i < 2; ++i) {
-                                const float4 v = f[2 * u + i];
-                                out8.h[2 * i] = __floats2half2_rn(v.x * kV7SkRowScale, v.y * kV7SkRowScale);
-                                out8.h[2 * i + 1] = __floats2half2_rn(v.z * kV7SkRowScale, v.w * kV7SkRowScale);
+                            for (int i = 0; i < 4; ++i) {
+                                const uint32_t b = (word >> (8 * i)) & 255u;
+#if !defined(DS4_CUDA_CPU)
+                                out8.h[i] = __hmul2(e2m1_pair[b], ksh);
+#else
+                                out8.h[i] = __floats2half2_rn(e2m1_val14(b) * ks, e2m1_val14(b >> 4) * ks);
+#endif
                             }
-                            *(uint4*) (dst + 8 * (2 * g2 + u)) = out8.v;
+                            *(uint4*) (dst + 8 * (2 * grp + w2)) = out8.v;
                         }
-                    }
-                }
-            } else if (!kRing && cur.kind == 1) {
-                if constexpr (!kRing) {
-                    const uint4 cs[4] = {cur.c0, cur.c1, cur.c2, cur.c3};
-#pragma unroll
-                    for (int u = 0; u < 4; ++u) {
-                        const uint16_t* bv = (const uint16_t*) &cs[u];
-                        H8 out8;
-#pragma unroll
-                        for (int i = 0; i < 4; ++i)
-                            out8.h[i] = __floats2half2_rn(bf16f(bv[2 * i]) * kV7SkRowScale,
-                                                          bf16f(bv[2 * i + 1]) * kV7SkRowScale);
-                        *(uint4*) (dst + 8 * u) = out8.v;
-                    }
-                }
-            } else {   // cur.kind == 2: FP4 compressed row
-                const uint32_t wv[4] = {cur.c0.x, cur.c0.y, cur.c0.z, cur.c0.w};
-#pragma unroll
-                for (int grp = 0; grp < 2; ++grp) {
-#if !defined(DS4_CUDA_CPU)
-                    const __half2 ksh = __half2half2(__float2half_rn(
-                        e4m3_value((uint8_t) ((cur.sc >> (8 * grp)) & 0xffu)) * kV7SkRowScale));
-#else
-                    const float ks = e4m3_value((uint8_t) ((cur.sc >> (8 * grp)) & 0xffu)) * (16384.0f * kV7SkRowScale);
-#endif
-#pragma unroll
-                    for (int w2 = 0; w2 < 2; ++w2) {
-                        const uint32_t word = wv[2 * grp + w2];
-                        H8 out8;
-#pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            const uint32_t b = (word >> (8 * i)) & 255u;
-#if !defined(DS4_CUDA_CPU)
-                            out8.h[i] = __hmul2(e2m1_pair[b], ksh);
-#else
-                            out8.h[i] = __floats2half2_rn(e2m1_val14(b) * ks, e2m1_val14(b >> 4) * ks);
-#endif
-                        }
-                        *(uint4*) (dst + 8 * (2 * grp + w2)) = out8.v;
                     }
                 }
             }
-        }
-        __syncthreads();
+            __syncthreads();
 
-        // Issue next tile's global HBM2 loads now so their latency overlaps Q*K^T WMMA + Softmax + P*V WMMA!
-        V8Raw<kRing> nxt;
-        const bool more = r0 + kV7Fp16Br < re;   // (the last tile fetches none: nxt holds nothing then, and is not read)
-        if (more) v8_fetch(nxt, r0 + kV7Fp16Br + rr, re, n_win, wbase, ckv, sl, crow, rp);
+            // On paired rings, keep the next tile out of the QK register peak.
+            // Fetch before the score barrier to overlap with softmax and PV.
+            constexpr bool late = Pair && kRing;
+            V8Raw<kRing> nxt;
+            const bool more = r0 + kV7Fp16Br < re;   // (the last tile fetches none: nxt holds nothing then, and is not read)
+            if (!late && more) v8_fetch(nxt, r0 + kV7Fp16Br + rr, re, n_win, wbase, ckv, sl, crow, rp);
 
-        // 2. Phase 1: S = Q * K^T (4 WMMAs/warp)
-        {
-            wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
-            wm::fill_fragment(acc, 0.0f);
+            // 2. Phase 1: S = Q * K^T (4 WMMAs/warp)
+            {
+                wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+                wm::fill_fragment(acc, 0.0f);
 #pragma unroll
-            for (int kk = 0; kk < 64; kk += 16) {
-                const int kc = warp * 64 + kk;
+                for (int kk = 0; kk < 64; kk += 16) {
+                    const int kc = warp * 64 + kk;
+                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
+                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
+                    wm::load_matrix_sync(ah, Qh + kc, kV7Fp16LdQ);
+                    wm::load_matrix_sync(b, KV + kc, kV7Fp16LdQ);
+                    wm::mma_sync(acc, ah, b, acc);
+                }
+                wm::store_matrix_sync(S_tmp + warp * 256, acc, 16, wm::mem_row_major);
+            }
+            if (late && more) v8_fetch(nxt, r0 + kV7Fp16Br + rr, re, n_win, wbase, ckv, sl, crow, rp);
+            __syncthreads();
+
+            // 3. Phase 2: Reduce 8 k-slices + Online FP32 softmax -> FP16 Ph
+            int resc = 0;   // (this lane's head raised its maximum past a tile already summed)
+            {
+                const float s_val = (S_tmp[tid] + S_tmp[256 + tid]) + (S_tmp[512 + tid] + S_tmp[768 + tid]) +
+                                    (S_tmp[1024 + tid] + S_tmp[1280 + tid]) + (S_tmp[1536 + tid] + S_tmp[1792 + tid]);
+                const int hh = tid >> 4, rl = tid & 15;
+                const float sv = rl < nr ? s_val * qf[hh] : -INFINITY;
+                float tm = sv;
+                for (int off = 8; off > 0; off >>= 1) tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, off));
+                const float m_old = M_s[hh];
+                const float m_new = fmaxf(m_old, tm);
+                const float p = rl < nr ? exp2f(sv - m_new) : 0.0f;
+                float psum = p;
+                for (int off = 8; off > 0; off >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, off);
+                Ph[tid] = __float2half_rn(p * kV7SkPScale);
+                if (rl == 0) {
+                    const float c = m_new > m_old ? exp2f(m_old - m_new) : 1.0f;
+                    resc_s[hh] = c;
+                    L_s[hh] = L_s[hh] * c + psum;
+                    M_s[hh] = m_new;
+                    if (r0 > rb && c != 1.0f) resc = 1;
+                }
+            }
+            const int any_resc = __syncthreads_or(resc);
+
+            // 4. Phase 3: Direct in-register O rescaling + O += P * V
+            if (any_resc != 0) {
+                float rc[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) rc[k] = resc_s[my_row[k]];
+#pragma unroll
+                for (int f = 0; f < 4; ++f) {
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) o[f].x[k] *= rc[k];
+                }
+            }
+            {
                 wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
-                wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
-                wm::load_matrix_sync(ah, Qh + kc, kV7Fp16LdQ);
-                wm::load_matrix_sync(b, KV + kc, kV7Fp16LdQ);
-                wm::mma_sync(acc, ah, b, acc);
+                wm::load_matrix_sync(ah, Ph, 16);
+#pragma unroll
+                for (int f = 0; f < 4; ++f) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::row_major> b;
+                    wm::load_matrix_sync(b, KV + warp * 64 + f * 16, kV7Fp16LdQ);
+                    wm::mma_sync(o[f], ah, b, o[f]);
+                }
             }
-            wm::store_matrix_sync(S_tmp + warp * 256, acc, 16, wm::mem_row_major);
+            __syncthreads();
+            if (more) cur = nxt;
         }
-        __syncthreads();
 
-        // 3. Phase 2: Reduce 8 k-slices + Online FP32 softmax -> FP16 Ph
-        int resc = 0;   // (this lane's head raised its maximum past a tile already summed)
-        {
-            const float s_val = (S_tmp[tid] + S_tmp[256 + tid]) + (S_tmp[512 + tid] + S_tmp[768 + tid]) +
-                                (S_tmp[1024 + tid] + S_tmp[1280 + tid]) + (S_tmp[1536 + tid] + S_tmp[1792 + tid]);
-            const int hh = tid >> 4, rl = tid & 15;
-            const float sv = rl < nr ? s_val * qf[hh] : -INFINITY;
-            float tm = sv;
-            for (int off = 8; off > 0; off >>= 1) tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, off));
-            const float m_old = M_s[hh];
-            const float m_new = fmaxf(m_old, tm);
-            const float p = rl < nr ? exp2f(sv - m_new) : 0.0f;
-            float psum = p;
-            for (int off = 8; off > 0; off >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, off);
-            Ph[tid] = __float2half_rn(p * kV7SkPScale);
-            if (rl == 0) {
-                const float c = m_new > m_old ? exp2f(m_old - m_new) : 1.0f;
-                resc_s[hh] = c;
-                L_s[hh] = L_s[hh] * c + psum;
-                M_s[hh] = m_new;
-                if (r0 > rb && c != 1.0f) resc = 1;
+        // 5. Epilogue
+        float* po = part + ((size_t) (t * gN + g) * S_splits + s) * kV2Slot;
+        const float unscale = 1.0f / (kV7SkPScale * kV7SkRowScale);
+        float* ts = S_tmp + warp * 256;
+#pragma unroll
+        for (int f = 0; f < 4; ++f) {
+            wm::store_matrix_sync(ts, o[f], 16, wm::mem_row_major);
+            __syncwarp();
+            for (int idx = lane; idx < 64; idx += 32) {
+                const int row = idx >> 2, c4 = idx & 3;
+                float4 v = ((const float4*) ts)[idx];
+                v.x *= unscale;
+                v.y *= unscale;
+                v.z *= unscale;
+                v.w *= unscale;
+                *(float4*) (po + row * 512 + warp * 64 + f * 16 + c4 * 4) = v;
             }
+            __syncwarp();
         }
-        const int any_resc = __syncthreads_or(resc);
-
-        // 4. Phase 3: Direct in-register O rescaling + O += P * V
-        if (any_resc != 0) {
-            float rc[8];
-#pragma unroll
-            for (int k = 0; k < 8; ++k) rc[k] = resc_s[my_row[k]];
-#pragma unroll
-            for (int f = 0; f < 4; ++f) {
-#pragma unroll
-                for (int k = 0; k < 8; ++k) o[f].x[k] *= rc[k];
-            }
+        if (tid < 16) {
+            po[kV2Heads * 512 + tid] = M_s[tid] * 0.6931471805599453f;
+            po[kV2Heads * 512 + kV2Heads + tid] = L_s[tid];
         }
-        {
-            wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> ah;
-            wm::load_matrix_sync(ah, Ph, 16);
-#pragma unroll
-            for (int f = 0; f < 4; ++f) {
-                wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::row_major> b;
-                wm::load_matrix_sync(b, KV + warp * 64 + f * 16, kV7Fp16LdQ);
-                wm::mma_sync(o[f], ah, b, o[f]);
-            }
+        if constexpr (Pair) {
+            if (tid < 16) M_s[tid] = -1e30f, L_s[tid] = 0.f;
         }
-        __syncthreads();
-        if (more) cur = nxt;
-    }
-
-    // 5. Epilogue
-    float* po = part + ((size_t) (t * gN + g) * S_splits + s) * kV2Slot;
-    const float unscale = 1.0f / (kV7SkPScale * kV7SkRowScale);
-    float* ts = S_tmp + warp * 256;
-#pragma unroll
-    for (int f = 0; f < 4; ++f) {
-        wm::store_matrix_sync(ts, o[f], 16, wm::mem_row_major);
-        __syncwarp();
-        for (int idx = lane; idx < 64; idx += 32) {
-            const int row = idx >> 2, c4 = idx & 3;
-            float4 v = ((const float4*) ts)[idx];
-            v.x *= unscale;
-            v.y *= unscale;
-            v.z *= unscale;
-            v.w *= unscale;
-            *(float4*) (po + row * 512 + warp * 64 + f * 16 + c4 * 4) = v;
-        }
-        __syncwarp();
-    }
-    if (tid < 16) {
-        po[kV2Heads * 512 + tid] = M_s[tid] * 0.6931471805599453f;
-        po[kV2Heads * 512 + kV2Heads + tid] = L_s[tid];
     }
 #else
     (void) q, (void) win, (void) ckv, (void) sel, (void) sel_stride, (void) ar, (void) heads, (void) S_splits,
