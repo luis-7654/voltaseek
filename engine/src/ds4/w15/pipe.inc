@@ -90,8 +90,8 @@ bool w15_check_pipe(w15::Id id, int value, std::string& why) {
                 ok = false;
                 break;
             }
-            gg::wait_late(flag, 1u, flag + 1, d.st, true);
-            if (cudaStreamSynchronize(d.st) != cudaSuccess || flag[1] != 0u) {
+            const bool queued = gg::wait_late(flag, 1u, flag + 1, d.st, true);
+            if (cudaStreamSynchronize(d.st) != cudaSuccess || !queued || flag[1] != 0u) {
                 why = "wait_late hw smoke test failed on CUDA" + std::to_string(d.id);
                 ok = false;
                 break;

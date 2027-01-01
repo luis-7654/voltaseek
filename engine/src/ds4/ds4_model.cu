@@ -3204,7 +3204,7 @@ struct Model::Impl {
     bool resp_dma = false;
     bool lane_combine_side = lane_flag("DS4_LANE_COMBINE_SIDE");
     bool multi_finish = lane_flag("DS4_MULTI_FINISH");
-    // TLLX_LIVE_wait_hw / DS4_WAIT_HW=1: with multi_finish GPU 0's side stream waits for the CPU lane's answer in hardware
+    // TLLX_LIVE_wait_hw / DS4_WAIT_HW=1: eager combines wait for the CPU lane's answer in hardware
     // (cuStreamWaitValue32), not with a kernel that polls beside the other half's attention. The same bits.
     bool wait_hw = lane_flag("DS4_WAIT_HW");
     // TLLX_LIVE_side_prio / DS4_SIDE_PRIO=1: that side stream at the layers' stream priority, not the default one below it.
@@ -8804,7 +8804,6 @@ struct Model::Impl {
                 return false;
             G.arb = G.ar;   // (a chunk's: two slots of chunk rows)
             G.arb.slots = 2;
-            G.arb.sig = kAr2OneMaxBlocks * G.ar.slots;   // (ar2_one's signal words after the windows' own)
             G.arb.stride = (size_t) chunk * g.dim;
             G.arb.data = G.arb.sums = nullptr;   // (G.ar's: the decode's - a chunk's are its own, or none)
             if (chunk > 0 && G.arb.nm > 1 && !gmap(G, G.arb.flags, (size_t) G.arb.nm * G.arb.slots * 32, err)) return false;
@@ -9556,6 +9555,15 @@ struct Model::Impl {
             std::memset((void*) reqs, 0, sizeof(Req) * kRing);
             std::memset((void*) resps, 0, sizeof(Resp) * kRing);
             near_lead.reset();
+            if (pk.gguf) {
+                for (const Dev& d : devs) {
+                    const check::OnDevice on(d.id);
+                    if (!on.ok || !gg::probe_response_wait(d.id, &resps[0].seq, d.st)) {
+                        err = "response wait capability probe failed";
+                        return false;
+                    }
+                }
+            }
             for (auto& x : layer_of) x.store({-1, 0});
             ahead_fl.assign(L.size() * 1024, 0);
             ahead_rank.assign(L.size() * 1024, 0);
@@ -36501,6 +36509,18 @@ struct Model::Impl {
     }
 #endif
 
+    bool ordinary_response(const x3::WinArgs& a, unsigned sq) const {
+        return sq && resps && gg::mapped_response(a, resps[sq % kRing], sq, g.dim);
+    }
+
+    gg::ResponsePlan inline_response(const x3::WinArgs& a, unsigned sq) const {
+        gg::ResponsePlan plan;
+        if (graphs::t_mode != graphs::Mode::kEager || !ordinary_response(a, sq)) return plan;
+        if (resp_inline_dma) plan.import = gg::ImportMode::Dma;
+        if (wait_hw && (!resp_inline_dma || w15::get(w15::pipe_idma_hw))) plan.wait = gg::WaitMode::Hardware;
+        return plan;
+    }
+
     bool run_lane_pipe(Dev& d, int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         const int D = g.dim, H = g.hc, mi = d.mi;
         const int* seq = wp.nrow ? wp.rseq : nullptr;
@@ -36588,32 +36608,27 @@ struct Model::Impl {
             x3::WinArgs& pa = pending[side];   // local copy, never the graph bucket's arguments
             if (early) pa.out = d.moe_out + ds4_lane_pipe::output_row(wp.lane_cut, side) * (size_t) D;
             const unsigned sq = side ? wp.seq_b[il] : wp.seq[il];
-            const int slot = (int) (sq % kRing);
-            const bool mapped = sq && pa.wait_ptr == &resps[slot].seq && pa.wait_val == sq &&
-                                pa.cpu_part == &resps[slot].part[0][0] && pa.cpu_flag == resps[slot].cpu &&
-                                !pa.cpu_picks && pa.T >= 1 && pa.T <= kWin && pa.n_embd == D;
+            const bool mapped = ordinary_response(pa, sq);
             if (!wp.multi_finish && !mapped) return true;
             CK(cudaEventRecord(d.dma_post[side], s));
             CK(cudaStreamWaitEvent(d.dma_st, d.dma_post[side], 0));
             if (tr && wp.multi_finish)
                 tr->waited[2 * il + side] = pa.wait_ptr ? ds4_trace::SplitWait : ds4_trace::SplitLocal;
+            gg::ResponsePlan plan;
+            if (wait_hw) plan.wait = gg::WaitMode::Hardware;
             if (resp_dma && mapped) {
-                gg::wait_late(&resps[slot].seq, sq, pa.wait_late, d.dma_st, wait_hw);
-                const size_t dma_row_bytes = (combine_fp16.load(std::memory_order_relaxed) && helper_n == 0)
-                                                 ? (size_t) D * 2 : (size_t) D * 4;
-                CK(cudaMemcpy2DAsync(d.dma_part[side], (size_t) D * 4, &resps[slot].part[0][0], (size_t) kMaxDim * 4,
-                                     dma_row_bytes, (size_t) pa.T, cudaMemcpyHostToDevice, d.dma_st));
-                CK(cudaMemcpyAsync(d.dma_flag[side], resps[slot].cpu, (size_t) pa.T * sizeof(int), cudaMemcpyHostToDevice,
-                                   d.dma_st));
-                pa.wait_ptr = nullptr;
-                pa.wait_late = nullptr;
-                pa.cpu_part = d.dma_part[side];
-                pa.cpu_stride = (size_t) D;
-                pa.cpu_flag = d.dma_flag[side];
+                plan.import = gg::ImportMode::Dma;
+                plan.part = d.dma_part[side];
+                plan.flags = d.dma_flag[side];
+                if (!plan.part || !plan.flags || !gg::prepare_response(pa, d.dma_st, plan)) {
+                    err = "split response import failed";
+                    return false;
+                }
             }
-            if (early) {
-                gg::win_combine(pa, d.dma_st, tr ? tr->half(il, side)[ds4_trace::Ready] : nullptr,
-                                tr ? &tr->valid : nullptr, wait_hw);
+            if (early && !gg::win_combine(pa, d.dma_st, tr ? tr->half(il, side)[ds4_trace::Ready] : nullptr,
+                                          tr ? &tr->valid : nullptr, plan)) {
+                err = "split response combine failed";
+                return false;
             }
             if (wp.multi_finish) {
                 if (tr) tr->mark(tr->half(il, side)[ds4_trace::Combined], d.dma_st);
@@ -36677,34 +36692,11 @@ struct Model::Impl {
             }
             if (forked[side]) CK(cudaStreamWaitEvent(s, d.dma_done[side], 0));
             if (!combined) {
-                // (Wave 8, TLLX_LIVE_resp_inline_dma=1): even under TLLX_LIVE_one_stream=2 (where can_fork is false),
-                // DMA-copy mapped CPU-lane answers to d.dma_part[side] on stream s before win_combine so GPU 1 avoids
-                // uncoalesced fine-grained PCIe/QPI reads in win_combine (100% bit-exact).
                 const unsigned sq = side ? wp.seq_b[il] : wp.seq[il];
-                const int slot = (int) (sq % kRing);
-                const bool inline_dma = resp_inline_dma && resp_dma && !forked[side] && d.dma_part[side] != nullptr &&
-                                        d.dma_flag[side] != nullptr && graphs::t_mode == graphs::Mode::kEager &&
-                                        sq != 0 && ca.wait_ptr == &resps[slot].seq && ca.wait_val == sq &&
-                                        ca.cpu_part == &resps[slot].part[0][0] && ca.cpu_flag == resps[slot].cpu &&
-                                        !ca.cpu_picks && ca.T >= 1 && ca.T <= kWin && ca.n_embd == D;
-                if (inline_dma) {
-                    gg::wait_late(&resps[slot].seq, sq, ca.wait_late, s,
-                                  w15::get(w15::pipe_idma_hw) ? wait_hw : false);
-                    if (tr && waited) tr->mark(m[ds4_trace::Ready], s);
-                    const size_t dma_row_bytes = (combine_fp16.load(std::memory_order_relaxed) && helper_n == 0)
-                                                     ? (size_t) D * 2 : (size_t) D * 4;
-                    CK(cudaMemcpy2DAsync(d.dma_part[side], (size_t) D * 4, &resps[slot].part[0][0], (size_t) kMaxDim * 4,
-                                         dma_row_bytes, (size_t) ca.T, cudaMemcpyHostToDevice, s));
-                    CK(cudaMemcpyAsync(d.dma_flag[side], resps[slot].cpu, (size_t) ca.T * sizeof(int),
-                                       cudaMemcpyHostToDevice, s));
-                    ca.wait_ptr = nullptr;
-                    ca.wait_late = nullptr;
-                    ca.cpu_part = d.dma_part[side];
-                    ca.cpu_stride = (size_t) D;
-                    ca.cpu_flag = d.dma_flag[side];
-                    gg::win_combine(ca, s, nullptr, nullptr);
-                } else {
-                    gg::win_combine(ca, s, tr && waited ? m[ds4_trace::Ready] : nullptr, tr ? &tr->valid : nullptr);
+                if (!gg::win_combine(ca, s, tr && waited ? m[ds4_trace::Ready] : nullptr, tr ? &tr->valid : nullptr,
+                                     inline_response(ca, sq))) {
+                    err = "inline response combine failed";
+                    return false;
                 }
             }
             if (tr) gpu_trace.submit(di, il, side, ds4_trace::Combined);
@@ -38405,7 +38397,8 @@ struct Model::Impl {
                                      mi < 2 && tp2s.slots[mi] > 0 && lay.fmt == gg::kFmtMXFP4;
                 if (separate || tp2_run) wa.do_combine = false;
                 const int sk = moe_skinny >= 2 ? moe_skinny : (pending && moe_skinny == 1 ? 1 : 0);
-                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, sk)
+                const auto response = pending ? gg::ResponsePlan{} : inline_response(wa, sq);
+                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, sk, response)
                                                : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
@@ -38441,13 +38434,19 @@ struct Model::Impl {
                         return false;
                     }
                     pcie::merge_plan(d.plan_ptr, tp2s.plan[mi], T * kPicks, s);
-                    if (!pending && !separate) gg::win_combine(wa, s);
+                    if (!pending && !separate && !gg::win_combine(wa, s, nullptr, nullptr, response)) {
+                        err = "tp2 response combine failed";
+                        return false;
+                    }
                 }
                 if (separate) {
                     if (!trace_post(ds4_trace::Posted)) return false;
                     if (wa.wait_ptr) solo_trace->waited[2 * L0.il] = ds4_trace::InlineWait;
                     cudaEvent_t ready = wa.wait_ptr && graphs::t_mode != graphs::Mode::kFill ? solo_trace->half(L0.il, 0)[ds4_trace::Ready] : nullptr;
-                    gg::win_combine(wa, s, ready, &solo_trace->valid);
+                    if (!gg::win_combine(wa, s, ready, &solo_trace->valid, response)) {
+                        err = "traced response combine failed";
+                        return false;
+                    }
                 }
                 prof_mark(d, 3);   // (DS4_PROF: a window's experts - without DS4_MOE_LATE_PART the host's answer waited
                                    //  for inside them)

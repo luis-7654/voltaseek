@@ -6613,6 +6613,7 @@ __device__ __forceinline__ void wait_piece(unsigned* flag, unsigned want, bool l
     // before this slot can be reused, so no later publication can be lost.
     if (last) {
         *(volatile unsigned*) flag = 0;
+        // Both publish the clear and acquire the peer payload after the successful poll.
         __threadfence_system();
     }
 }
@@ -7243,88 +7244,48 @@ __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* 
     }
 }
 
-// (TLLX_LIVE_ar2_one) ar2_kernel's exchange of a decode window's few rows by nx blocks of 512 threads (one, unless asked
-// for more), FP16 on the wire.  ar2_kernel cuts such a window into a block a 256 float4s - 15 for three rows - and each
-// fences its writes to the host's memory, writes a flag over PCIe and polls the other member's: here that happens nx
-// times.  A thread takes up to eight 16-byte pairs of float4s: its own rows rounded once and kept, the other member's
-// asked for all together before the first is used - one trip over the link, not one a pair.  Flags, slots, sequence and
-// sums are ar2_kernel's (its blocks 0 .. nx - 1), bit for bit.
-// kPost: the blocks from nx on are hc_post's, a thread a float4 as ar2_kernel<.., true> had them, on other
-// multiprocessors - one block's could not move the residual streams in the time the exchange saves.  They wait in the
-// device's memory for the nx words sig[b] = seq, set once block b's sums are written.  Blocks go out in order, so the
-// exchanging ones are never behind waiting ones.
-template <bool kPost, bool kBackoff = false>
-__global__ void __launch_bounds__(kAr2OneThreads) ar2_one_kernel(float* x, int n4, float* rows, size_t stride,
-                                                                 unsigned* pflags, int mi, int slot, int slots,
-                                                                 unsigned seq, int nx, unsigned* sig, HcPost hp) {
+// Each block owns a contiguous range of wire pairs. Pair the two halves
+// of the range so both float4 sweeps and the uint4 wire accesses are
+// contiguous across lanes. Both ranks use the same grid and permutation.
+template <bool kBackoff>
+__global__ void __launch_bounds__(kAr2OneThreads) ar2_transport(float* x, int n4, float* rows, size_t stride,
+                                                               unsigned* pflags, int mi, int slot, int slots, unsigned seq) {
     float4* x4 = (float4*) x;
-    const int b = blockIdx.x, tid = threadIdx.x;
-    if (kPost && b >= nx) {
-        if (tid == 0)
-            for (int e = 0; e < nx; ++e)
-                while (*(volatile const unsigned*) (sig + e) != seq) {}
-        __syncthreads();
-        __threadfence();
-        const int q = (b - nx) * kAr2OneThreads + tid;
-        if (q >= n4) return;
-        const int t = (4 * q) / hp.dim;
-        hc_post4(ld_fresh_v((const float4*) x4 + q), t, 4 * q - t * hp.dim, hp);
-        return;
-    }
+    const int b = blockIdx.x, tid = threadIdx.x, nx = gridDim.x;
     const int np = n4 / 2, per = (np + nx - 1) / nx, lo = min(np, b * per), hi = min(np, lo + per);
     uint4* mine = (uint4*) (rows + ((size_t) mi * slots + slot) * stride);
     const uint4* other = (const uint4*) (rows + ((size_t) (1 - mi) * slots + slot) * stride);
     auto flag = [&](int m) { return pflags + (((size_t) m * slots + slot) * kAr2Blocks + b) * 16; };
     const unsigned want = (seq << 12) + 1u;
-    constexpr int M = kAr2OneMax / 2 / kAr2OneThreads;   // pairs a thread at most
-    uint4 own[M], in[M];
-#pragma unroll
-    for (int g = 0; g < M; g += 4) {   // (four pairs' reads in flight at once)
-        float4 u[4], v[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int p = lo + tid + (g + i) * kAr2OneThreads;
-            if (p < hi) u[i] = x4[2 * p], v[i] = x4[2 * p + 1];
-        }
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int p = lo + tid + (g + i) * kAr2OneThreads;
-            if (p < hi) {
-                const uint2 a = to_h4(sat4(u[i])), c = to_h4(sat4(v[i]));
-                own[g + i] = make_uint4(a.x, a.y, c.x, c.y);
-                mine[p] = own[g + i];
-            }
-        }
+#pragma unroll 1
+    for (int p = lo + tid; p < hi; p += kAr2OneThreads) {
+        const uint2 a = to_h4(sat4(x4[lo + p])), c = to_h4(sat4(x4[hi + p]));
+        mine[p] = make_uint4(a.x, a.y, c.x, c.y);
     }
     __threadfence_system();
     __syncthreads();
     if (tid == 0) {
         *(volatile unsigned*) flag(mi) = want;
-        wait_piece<kBackoff>(flag(1 - mi), want, true);
+        wait_piece<kBackoff>(flag(1 - mi), want, true);   // clears and fences at system scope before CTA sync
     }
     __syncthreads();
-#pragma unroll
-    for (int i = 0; i < M; ++i) {
-        const int p = lo + tid + i * kAr2OneThreads;
-        if (p < hi) in[i] = ld_fresh_v(other + p);
-    }
     const auto sum = [&](uint2 a, uint2 o) {   // (member 0's partial plus member 1's)
         const float4 p = from_h4(mi == 0 ? a : o), r = from_h4(mi == 0 ? o : a);
         return make_float4(__fadd_rn(p.x, r.x), __fadd_rn(p.y, r.y), __fadd_rn(p.z, r.z), __fadd_rn(p.w, r.w));
     };
-#pragma unroll
-    for (int i = 0; i < M; ++i) {
-        const int p = lo + tid + i * kAr2OneThreads;
-        if (p < hi) {
-            x4[2 * p] = sum(make_uint2(own[i].x, own[i].y), make_uint2(in[i].x, in[i].y));
-            x4[2 * p + 1] = sum(make_uint2(own[i].z, own[i].w), make_uint2(in[i].z, in[i].w));
-        }
+#pragma unroll 1
+    for (int p = lo + tid; p < hi; p += kAr2OneThreads) {
+        const uint4 in = ld_fresh_v(other + p);
+        // Recreate our wire bits from unchanged local VRAM, avoiding a PCIe reread.
+        x4[lo + p] = sum(to_h4(sat4(x4[lo + p])), make_uint2(in.x, in.y));
+        x4[hi + p] = sum(to_h4(sat4(x4[hi + p])), make_uint2(in.z, in.w));
     }
-    if constexpr (kPost) {
-        __threadfence();
-        __syncthreads();
-        if (tid == 0) *(volatile unsigned*) (sig + b) = seq;
-    }
+}
+
+// Stream order makes every sum visible before any residual is updated.
+__global__ void ar2_post(const float4* x, HcPost hp) {
+    const int q = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (q < hp.dim / 4) hc_post4(x[t * (hp.dim / 4) + q], t, 4 * q, hp);
 }
 
 // cpu-test]
@@ -9968,9 +9929,7 @@ static std::atomic<int> g_ar2_one{0};
 static std::atomic<bool> g_ar2_backoff{false};
 void ar2_one_set(int blocks) { g_ar2_one.store(std::max(0, std::min(kAr2OneMaxBlocks, blocks)), std::memory_order_relaxed); }
 void ar2_backoff_set(bool on) { g_ar2_backoff.store(on, std::memory_order_relaxed); }
-// the blocks ar2_one_kernel exchanges n4 float4s with (0: ar2_kernel's) - the same answer on both members.
-// Wave 10B: each block holds up to kAr2OneMax float4s (M=8 pairs/thread * 512 threads * 2), so T=7..16 rows
-// (n4=8960..20480) use 2..3 blocks instead of falling back to 35..64 CTAs in ar2_kernel.
+// Keep the existing per-block work budget and fallback for larger windows.
 static int ar2_one_blocks(const ArGroup& a, int n4) {
     const int nx = g_ar2_one.load(std::memory_order_relaxed);
     if (nx <= 0 || a.ar2 != 2 || a.slots < 2 || n4 <= 0 || n4 % 2 != 0) return 0;
@@ -9978,24 +9937,21 @@ static int ar2_one_blocks(const ArGroup& a, int n4) {
     const int use = std::max(nx, need);
     return use <= kAr2OneMaxBlocks ? use : 0;
 }
-// the words of slot `slot` its fused hc_post's blocks wait for (cnt: kArCntWords)
-static unsigned* ar2_one_sig(const ArGroup& a, unsigned* cnt, int slot) {
-    const int w = kAr2OneWord + a.sig + slot * kAr2OneMaxBlocks;
-    return cnt != nullptr && a.sig >= 0 && w + kAr2OneMaxBlocks <= kArCntWords ? cnt + w : nullptr;
-}
-// two members' all-reduce (a.ar2, DS4_AR2: the put and the sums in one pipelined launch), kPost: with hp's hc_post in it.
 // max_blocks (DS4_AR_SLAB2_BLOCKS): fewer blocks - fewer SMs held while they wait for the other member; every member the
 // same grid, so the same ranges and flags; each value's sum the same __fadd_rn
 template <bool kPost>
-static void ar2_launch(float* x, int n4, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
+static void ar2_launch(float* x, int n4, const ArGroup& a, int mi, unsigned seq, cudaStream_t s,
                        int max_blocks, const HcPost& hp) {
     const int slot = (int) (seq % (unsigned) a.slots);
     const int nx = max_blocks > 0 ? 0 : ar2_one_blocks(a, n4);
     const bool bo = g_ar2_backoff.load(std::memory_order_relaxed);
-    if (unsigned* const sig = nx > 0 ? ar2_one_sig(a, cnt, slot) : nullptr; nx > 0 && (sig != nullptr || !kPost)) {
-        const int gr = nx + (kPost ? cdiv(n4, kAr2OneThreads) : 0);
-        if (bo) raw_launch(ar2_one_kernel<kPost, true>, gr, kAr2OneThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, nx, sig, hp);
-        else raw_launch(ar2_one_kernel<kPost, false>, gr, kAr2OneThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, nx, sig, hp);
+    if (nx > 0) {
+        if (bo) raw_launch(ar2_transport<true>, nx, kAr2OneThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq);
+        else raw_launch(ar2_transport<false>, nx, kAr2OneThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq);
+        if constexpr (kPost) {
+            const dim3 grid(cdiv(hp.dim / 4, kThreads), n4 / (hp.dim / 4));
+            raw_launch(ar2_post, grid, kThreads, 0, s, (const float4*) x, hp);
+        }
         return;
     }
     const int cap = max_blocks > 0 ? std::min(kAr2Blocks, max_blocks) : kAr2Blocks;
@@ -10030,7 +9986,7 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the collective's sequence and its slot)
     if (a.nm == 2 && a.ar2 > 0 && a.pflags != nullptr && hp.res != nullptr && hp.out != nullptr && hp.dim > 0 &&
         hp.dim % 4 == 0 && hp.hc >= 1 && hp.hc <= 8 && n % hp.dim == 0) {
-        ar2_launch<true>(x, n / 4, a, mi, seq, cnt, s, 0, hp);
+        ar2_launch<true>(x, n / 4, a, mi, seq, s, 0, hp);
         return true;
     }
     allreduce(x, n, a, mi, seq, cnt, s);
@@ -10040,7 +9996,7 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the collective's sequence and its slot)
     const int slot = (int) (seq % (unsigned) a.slots);
     if (a.nm == 2 && a.ar2 > 0 && a.pflags != nullptr) {   // (DS4_AR2)
-        ar2_launch<false>(x, n / 4, a, mi, seq, cnt, s, max_blocks, HcPost());
+        ar2_launch<false>(x, n / 4, a, mi, seq, s, max_blocks, HcPost());
         return;
     }
     if (a.nm > 2 && a.sums != nullptr && a.bflags != nullptr) {   // (the reduce-scatter: ar_rs_kernel)
@@ -10718,7 +10674,7 @@ bool direct_ring_check(int dev, cudaStream_t s, int heads, int sel_stride, const
 }
 
 bool ar2_one_check(const int devs[2], const cudaStream_t s[2], int blocks, std::string& err) {
-    constexpr int D = 5120, hc = 4, kSlots = 4, kMaxT = 6;
+    constexpr int D = 5120, hc = 4, kSlots = 4, kMaxT = 48;
     // (rows and words of its own: the group's sequence numbers stay as they are)
     ArGroup a;
     a.nm = 2, a.slots = kSlots, a.stride = (size_t) kMaxT * D, a.ar2 = 2;
@@ -10732,7 +10688,7 @@ bool ar2_one_check(const int devs[2], const cudaStream_t s[2], int blocks, std::
     const int was = g_ar2_one.load();
     std::atomic<int> met{0};
     std::atomic<bool> go{true};
-    // one member, a thread each: the same windows by ar2_kernel (side 0), then by ar2_one_kernel (side 1), plain and fused
+    // one member, a thread each: the same windows by ar2_kernel (side 0), then by the selected path (side 1), plain and with post
     const auto member = [&](int m) {
         const OnDevice on(devs[m]);
         int mine = 0;
@@ -10744,16 +10700,17 @@ bool ar2_one_check(const int devs[2], const cudaStream_t s[2], int blocks, std::
         for (int k = 0; k < m; ++k) (void) t.floats(977, 1.0f);   // (the members' rows differ)
         struct Win { int T, x, out; };
         std::vector<Win> wins;
-        for (int T : {1, 3, kMaxT})
+        for (int T : {1, 7, 3, 16, 6, 24, 1, 25, 3, 26, 6, 30, 1, kMaxT, 3})
             for (int post = 0; post < 2; ++post)
                 wins.push_back({T, t.floats((size_t) T * D, 30.0f, true), post ? t.floats((size_t) T * hc * D, 0.0f, true) : -1});
         const int res = t.floats((size_t) kMaxT * hc * D, 3.0f), post = t.floats((size_t) kMaxT * 8, 1.0f),
-                  comb = t.floats((size_t) kMaxT * 64, 1.0f), cnt = t.add<unsigned>(kArCntWords, false, [] { return 0u; });
+                  comb = t.floats((size_t) kMaxT * 64, 1.0f);
         cudaFuncAttributes fa;   // (the kernels' code on the device before one of them waits there)
         if (!on.ok || !t.ok() || cudaFuncGetAttributes(&fa, ar2_kernel<true, true>) != cudaSuccess ||
             cudaFuncGetAttributes(&fa, ar2_kernel<true, false>) != cudaSuccess ||
-            cudaFuncGetAttributes(&fa, ar2_one_kernel<true>) != cudaSuccess ||
-            cudaFuncGetAttributes(&fa, ar2_one_kernel<false>) != cudaSuccess || cudaStreamSynchronize(s[m]) != cudaSuccess)
+            cudaFuncGetAttributes(&fa, ar2_transport<true>) != cudaSuccess ||
+            cudaFuncGetAttributes(&fa, ar2_transport<false>) != cudaSuccess ||
+            cudaFuncGetAttributes(&fa, ar2_post) != cudaSuccess || cudaStreamSynchronize(s[m]) != cudaSuccess)
             go.store(false);
         meet();
         if (!go.load()) return;   // (both or none: a member alone would wait for ever)
@@ -10768,10 +10725,9 @@ bool ar2_one_check(const int devs[2], const cudaStream_t s[2], int blocks, std::
                     hp.res = t.at<float>(res, k), hp.post = t.at<float>(post, k), hp.comb = t.at<float>(comb, k), hp.dim = D,
                     hp.hc = hc, hp.out = t.at<float>(w.out, k);
                 float* const x = t.at<float>(w.x, k);
-                unsigned* const c = t.at<unsigned>(cnt, k);
                 ++seq;
-                if (w.out >= 0) ar2_launch<true>(x, w.T * D / 4, a, m, seq, c, s[m], 0, hp);
-                else ar2_launch<false>(x, w.T * D / 4, a, m, seq, c, s[m], 0, hp);
+                if (w.out >= 0) ar2_launch<true>(x, w.T * D / 4, a, m, seq, s[m], 0, hp);
+                else ar2_launch<false>(x, w.T * D / 4, a, m, seq, s[m], 0, hp);
             }
         }
         // (words that never come must not hold a GPU for ever: after three seconds the host writes them)

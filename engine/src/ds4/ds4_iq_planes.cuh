@@ -21,6 +21,15 @@
 
 constexpr int kGuSubs = 8192 / 32, kDnSubs = 2048 / 32;   // a row's sub-blocks at most
 
+template <class V>
+__device__ __forceinline__ V plane_load(const V* p) {
+#if defined(__CUDACC__) && !defined(MAYA_USE_HIP)
+    return __ldcs(p);
+#else
+    return __ldg(p);
+#endif
+}
+
 // where a lane's sub-blocks lie in a group of 8 rows: kb & 7 is the lane's own, so an offset is a start and a constant times
 // kb.  S: QS's bytes a sub-block, 4 in rows of 8 blocks or more, 32 in shorter ones (iqr::Place)
 template <int T, int S>
@@ -38,16 +47,16 @@ struct Lane {
     // extended into an address)
     __device__ __forceinline__ void load(const uint8_t* m, int kb, Raw1& r) const {
         if constexpr (T == kIQ1_SR) {
-            r.q4 = __ldg((const uint32_t*) (m + (uint32_t) (q + S * kb)));
-            r.h = __ldg((const uint16_t*) (m + (uint32_t) (h + S / 2 * kb)));
+            r.q4 = plane_load((const uint32_t*) (m + (uint32_t) (q + S * kb)));
+            r.h = plane_load((const uint16_t*) (m + (uint32_t) (h + S / 2 * kb)));
         } else {
-            const uint2 v = __ldg((const uint2*) (m + (uint32_t) (2 * (q + S * kb))));
+            const uint2 v = plane_load((const uint2*) (m + (uint32_t) (2 * (q + S * kb))));
             r.q4 = v.x;
             r.h = v.y;
-            if constexpr (T == kIQ2_XSR) r.s23 = __ldg(m + (uint32_t) (h + (S / 4) * kb));
-            else if constexpr (T == kIQ2_SR) r.s23 = __ldg((const uint16_t*) (m + (uint32_t) (h + (S / 2) * kb)));
+            if constexpr (T == kIQ2_XSR) r.s23 = plane_load(m + (uint32_t) (h + (S / 4) * kb));
+            else if constexpr (T == kIQ2_SR) r.s23 = plane_load((const uint16_t*) (m + (uint32_t) (h + (S / 2) * kb)));
         }
-        r.s01 = __ldg((const uint16_t*) (m + (uint32_t) (d + S / 2 * (kb >> 3))));
+        r.s01 = plane_load((const uint16_t*) (m + (uint32_t) (d + S / 2 * (kb >> 3))));
     }
 };
 template <int T>

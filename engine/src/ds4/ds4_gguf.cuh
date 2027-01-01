@@ -13,6 +13,7 @@
 #pragma once
 
 #include "maya/kernels/exl3.hpp"
+#include "ds4_response.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -116,13 +117,15 @@ void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s);
 /// roles' types in lay.gg_type, see expert_type).
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
-bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny = 0);
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny = 0, ResponsePlan plan = {});
 // The second half of win_experts for a deferred combine (do_combine=false).
-// hw_wait: the stream waits for the CPU lane's answer in hardware where the driver takes it (eager launches only).
-void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready = nullptr, bool* valid = nullptr,
-                 bool hw_wait = false);
+bool prepare_response(x3::WinArgs& a, cudaStream_t s, ResponsePlan plan);
+bool win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready = nullptr, bool* valid = nullptr,
+                 ResponsePlan plan = {});
+// Probe an already satisfied wait on a zeroed ring slot before serving requests.
+bool probe_response_wait(int dev, const unsigned* zero, cudaStream_t s);
 // Wait for *p == v on stream s and stamp *late = v when *p != v at wait entry (for resp_inline_dma / combine_side).
-void wait_late(const unsigned* p, unsigned v, unsigned* late, cudaStream_t s, bool hw_wait = false);
+bool wait_late(const unsigned* p, unsigned v, unsigned* late, cudaStream_t s, bool hw_wait = false);
 // TLLX_LIVE_combine_vec (off by default): float4-vectorized mx_combine (4x fewer blocks and PCIe loads, bit-identical).
 void combine_vec_set(bool on);
 bool combine_vec_on();

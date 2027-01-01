@@ -836,19 +836,15 @@ struct ArGroup {
     // (2: FP16 on the wire)
     unsigned* pflags = nullptr;
     int ar2 = 0;
-    int sig = 0;   // (ar2_one) the group's first signal word, from cnt + kAr2OneWord on: kAr2OneMaxBlocks a slot
 };
 constexpr int kArBlocks = 64;
 constexpr int kAr2Blocks = 64;
 constexpr int kAr2Piece = 8192;   // (float4s a piece: 128 KB of F32 rows, 64 KB on an FP16 wire)
-/// (TLLX_LIVE_ar2_one=1 .. 4) ar2_kernel's exchange of a decode window's rows - n / 4 <= kAr2OneMax float4s, FP16 on the
-/// wire - by that many blocks of 512 threads (one: one system fence, one flag out and one waited for, where ar2_kernel
-/// launches a block a 256 float4s, each with its own), 0: ar2_kernel.  Both members must launch alike: set between
-/// windows only.  The same sums; ar2_kernel's flags and sequence, so the two may follow each other.
+/// TLLX_LIVE_ar2_one=1..4 sets a minimum number of transport blocks, each
+/// handling up to kAr2OneMax float4s. Both ranks must select the same grid.
+/// Larger windows and setting 0 use ar2_kernel with the same flag protocol.
 constexpr int kAr2OneMax = 8192, kAr2OneThreads = 512, kAr2OneMaxBlocks = 4;
-/// the counter allreduce / allreduce_post get (cnt): word 0 xfer_put's, from kAr2OneWord on the fused hc_post's signals -
-/// each group's slots their own (ArGroup::sig: a chunk's and a window's all-reduce may be under way on two streams)
-constexpr int kArCntWords = 64, kAr2OneWord = 8;
+constexpr int kArCntWords = 64;   // keep counter storage stable for other collectives
 void ar2_one_set(int blocks);
 /// (Wave 9A, TLLX_LIVE_ar2_backoff=1) Exponential PCIe-x8 nanosleep backoff (100..800 ns) inside ar2 wait_piece.
 void ar2_backoff_set(bool on);

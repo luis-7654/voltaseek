@@ -13,7 +13,7 @@
 #include "ds4_par_exp.h"   // (DS4_LANE_PARITY: the CPU lane's MXFP4 rows reproduce this SwiGLU bit for bit)
 
 #if !defined(MAYA_USE_HIP)
-#include <cuda.h>   // (cuStreamWaitValue32's types: the function itself from the driver at run time, stream_wait_eq)
+#include <cuda.h>   // (cuStreamWaitValue32's types: the function itself from the driver at run time, wait_entry)
 #endif
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
@@ -1955,6 +1955,7 @@ struct Scratch {
     float *xd = nullptr, *hd = nullptr, *md = nullptr;     // [kMaxMvJobs * kMaxMvCols] inputs; their scales
     int2 *xs = nullptr, *hs = nullptr;                     // (Wave 11B) precomputed IQ1_S sub-block sums (-14*s, -18*s)
     bool gpuexp_zeroed = false;
+    float* cpu_part_d = nullptr;   // stream-local packed response rows
     int* cpu_flag_d = nullptr;   // [kMaxEnt]: VRAM mirror of host cpu_flag written by mx_wait_kernel
 };
 // Published contexts live for the process, as do the captured pointers.
@@ -1972,6 +1973,7 @@ struct StreamContext {
         release(scratch.hq); release(scratch.hd);
         release(scratch.mq); release(scratch.md);
         release(scratch.xs); release(scratch.hs);
+        release(scratch.cpu_part_d);
         release(scratch.cpu_flag_d);
     }
 };
@@ -1996,6 +1998,7 @@ Scratch* scratch(cudaStream_t s) {
         cudaMalloc(&sc.mq, nm) != cudaSuccess || cudaMalloc(&sc.md, nm / 32 * 4) != cudaSuccess ||
         cudaMalloc(&sc.xs, nx / 32 * sizeof(int2)) != cudaSuccess ||
         cudaMalloc(&sc.hs, nh / 32 * sizeof(int2)) != cudaSuccess ||
+        cudaMalloc(&sc.cpu_part_d, nx * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&sc.cpu_flag_d, (size_t) kMaxEnt * sizeof(int)) != cudaSuccess) {
         fail("scratch: cudaMalloc failed");
         return nullptr;
@@ -2805,7 +2808,7 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     check("moe_down");
 }
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny, ResponsePlan plan) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the wait / the answer's ring slot, both inside a)
     if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {
@@ -2880,7 +2883,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
         }
         if (const int done = iq::gpuexp_round(ia, groups, counters, s, ticket)) {
             if (done == 1 && !iq::down(ia, groups, entries, s, a.T)) return false;
-            if (a.do_combine) win_combine(a, s);
+            if (a.do_combine && !win_combine(a, s, nullptr, nullptr, plan)) return false;
             check("win_experts Q8_K");
             return true;
         }
@@ -2901,38 +2904,51 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
     }
     if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
     else iq::down(ia, groups, entries, s, a.T);
-    if (a.do_combine) win_combine(a, s);
+    if (a.do_combine && !win_combine(a, s, nullptr, nullptr, plan)) return false;
     check("win_experts");
     return true;
 }
 
 namespace {
-// The stream's own hardware waits until *p == v (host-mapped), so no kernel polls beside another stream's work. False
-// where the driver has no stream waits or refuses this one: nothing was queued, the caller launches its wait kernel.
-bool stream_wait_eq(const unsigned* p, unsigned v, cudaStream_t s) {
 #if !defined(MAYA_USE_HIP) && CUDART_VERSION >= 12050
-    using Wait = CUresult (*)(CUstream, CUdeviceptr, cuuint32_t, unsigned int);
-    static const Wait wait = []() -> Wait {
-        void* fp = nullptr;
-        cudaDriverEntryPointQueryResult q{};
-        if (cudaGetDriverEntryPointByVersion("cuStreamWaitValue32", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
-            q != cudaDriverEntryPointSuccess)
-            fp = nullptr;
-        return (Wait) fp;
-    }();
-    static std::atomic<int> refused{0};
-    if (wait == nullptr || refused.load(std::memory_order_relaxed)) return false;
-    const CUresult r = wait((CUstream) s, (CUdeviceptr) p, v, CU_STREAM_WAIT_VALUE_EQ);
-    static std::atomic<bool> said{false};
-    if (!said.exchange(true))
-        std::fprintf(stderr, "ds4: TLLX_LIVE_wait_hw: the driver %s stream waits (%d)\n",
-                     r == CUDA_SUCCESS ? "takes" : "refuses", (int) r);
-    if (r != CUDA_SUCCESS) refused.store(1, std::memory_order_relaxed);
-    return r == CUDA_SUCCESS;
-#else
-    (void) p, (void) v, (void) s;
-    return false;
+using Wait = CUresult (CUDAAPI *)(CUstream, CUdeviceptr, cuuint32_t, unsigned int);
+std::atomic<Wait> device_wait[64]{};
+Wait wait_entry() {
+    int dev;
+    if (!current_device(dev) || dev < 0 || dev >= 64) return nullptr;
+    return device_wait[dev].load(std::memory_order_relaxed);
+}
 #endif
+}  // namespace
+
+// Called before the first request with an idle, zeroed mapped response.
+// Probe v2 EQ itself: CAN_USE_STREAM_MEM_OPS_V1 describes the legacy API.
+bool probe_response_wait(int dev, const unsigned* zero, cudaStream_t s) {
+#if !defined(MAYA_USE_HIP) && CUDART_VERSION >= 12050
+    if (dev < 0 || dev >= 64) return true;
+    void* fp = nullptr;
+    cudaDriverEntryPointQueryResult q{};
+    const auto status = cudaGetDriverEntryPointByVersion("cuStreamWaitValue32", &fp, 12000, cudaEnableDefault, &q);
+    if (status == cudaErrorNotSupported || status == cudaErrorSymbolNotFound) return true;
+    if (status != cudaSuccess) return false;
+    if (q != cudaDriverEntryPointSuccess || !fp) return true;
+    const auto wait = (Wait) fp;
+    const CUresult r = wait((CUstream) s, (CUdeviceptr) zero, 0, CU_STREAM_WAIT_VALUE_EQ);
+    if (r == CUDA_ERROR_NOT_SUPPORTED) return true;
+    if (r != CUDA_SUCCESS || cudaStreamSynchronize(s) != cudaSuccess) return false;
+    device_wait[dev].store(wait, std::memory_order_relaxed);
+#else
+    (void) dev, (void) zero, (void) s;
+#endif
+    return true;
+}
+
+namespace {
+WaitMode resolve_wait(WaitMode mode) {
+#if !defined(MAYA_USE_HIP) && CUDART_VERSION >= 12050
+    if (mode == WaitMode::Hardware && graphs::t_mode == graphs::Mode::kEager && wait_entry()) return mode;
+#endif
+    return WaitMode::Software;
 }
 // mx_wait_kernel's stamp alone, for a wait that the hardware takes over.
 __global__ void mx_late_kernel(const unsigned* p, unsigned v, unsigned* late) {
@@ -3021,30 +3037,55 @@ bool combine_vec_check(int dev, std::string& err) {
     return true;
 }
 
-void wait_late(const unsigned* p, unsigned v, unsigned* late, cudaStream_t s, bool hw_wait) {
-    if (p == nullptr) return;
-    const bool hw = hw_wait && graphs::t_mode == graphs::Mode::kEager;
-    if (hw && late != nullptr) pdl_launch(mx_late_kernel, 1, 32, 0, s, p, v, late);
-    if (!hw || !stream_wait_eq(p, v, s))
-        pdl_launch(mx_wait_kernel, 1, 32, 0, s, p, v, late, nullptr, nullptr, 0);
+static bool enqueue_wait(const unsigned* p, unsigned v, unsigned* late, cudaStream_t s, WaitMode mode,
+                         const int* flags, int* mirror, int count) {
+#if !defined(MAYA_USE_HIP) && CUDART_VERSION >= 12050
+    if (mode == WaitMode::Hardware) {
+        if (late) pdl_launch(mx_late_kernel, 1, 32, 0, s, p, v, late);
+        const auto wait = wait_entry();
+        if (!wait) return false;
+        const CUresult r = wait((CUstream) s, (CUdeviceptr) p, v, CU_STREAM_WAIT_VALUE_EQ);
+        if (r != CUDA_SUCCESS) {
+            std::fprintf(stderr, "ds4: cuStreamWaitValue32 failed (%d)\n", (int) r);
+            return false;   // never retry an enqueued operation with a polling kernel
+        }
+        return true;
+    }
+#endif
+    pdl_launch(mx_wait_kernel, 1, 32, 0, s, p, v, late, mirror ? flags : nullptr, mirror, mirror ? count : 0);
+    return true;
 }
 
-void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* valid, bool hw_wait) {
-    graphs::Dyn dyn;
-    int* cached_flag = nullptr;
-    if (a.wait_ptr != nullptr) {
-        // (Never while a graph is captured. The stamp goes first: it must see whether the answer was there in time.)
-        const bool hw = hw_wait && graphs::t_mode == graphs::Mode::kEager;
-        if (hw && a.wait_late != nullptr) pdl_launch(mx_late_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val, a.wait_late);
-        if (!hw || !stream_wait_eq(a.wait_ptr, a.wait_val, s)) {
-            if (a.cpu_flag != nullptr && a.cpu_picks == nullptr && a.T > 0 && a.T <= kMaxEnt) {
-                if (Scratch* sc = scratch(s); sc != nullptr) cached_flag = sc->cpu_flag_d;
-            }
-            pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val, a.wait_late,
-                       cached_flag != nullptr ? a.cpu_flag : nullptr, cached_flag,
-                       cached_flag != nullptr ? a.T : 0);
-        }
+bool wait_late(const unsigned* p, unsigned v, unsigned* late, cudaStream_t s, bool hw_wait) {
+    WaitMode mode = hw_wait ? WaitMode::Hardware : WaitMode::Software;
+    return !p || enqueue_wait(p, v, late, s, resolve_wait(mode), nullptr, nullptr, 0);
+}
+
+bool prepare_response(x3::WinArgs& a, cudaStream_t s, ResponsePlan plan) {
+    if (!a.wait_ptr) return true;
+    if (graphs::t_mode != graphs::Mode::kEager) plan = {};
+    plan.wait = resolve_wait(plan.wait);
+    const bool ordinary = a.cpu_flag && !a.cpu_picks && a.T > 0 && a.T <= kMaxEnt;
+    if (plan.import == ImportMode::Dma && (!ordinary || a.n_embd > kMaxEmbd)) return false;
+    if (ordinary && !plan.flags && (plan.wait == WaitMode::Software || plan.import == ImportMode::Dma)) {
+        Scratch* sc = scratch(s);
+        if (!sc) return false;
+        plan.flags = sc->cpu_flag_d;
+        plan.part = sc->cpu_part_d;
     }
+    return prepare_response(a, plan, [&](WaitMode mode, int* mirror) {
+        return enqueue_wait(a.wait_ptr, a.wait_val, a.wait_late, s, mode, a.cpu_flag, mirror, a.T);
+    }, [&](float* dst, size_t dp, const float* src, size_t sp, size_t width, int height) {
+        return cudaMemcpy2DAsync(dst, dp, src, sp, width, height, cudaMemcpyHostToDevice, s) == cudaSuccess;
+    }, [&](int* dst, const int* src, size_t bytes) {
+        return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
+    });
+}
+
+bool win_combine(const x3::WinArgs& input, cudaStream_t s, cudaEvent_t ready, bool* valid, ResponsePlan plan) {
+    graphs::Dyn dyn;
+    x3::WinArgs a = input;
+    if (!prepare_response(a, s, plan)) return false;
     if (ready) {
         const bool ok = graphs::t_mode == graphs::Mode::kCapture ? ds4_trace::Rank::capture_event(ready, s)
                                                                : cudaEventRecord(ready, s) == cudaSuccess;
@@ -3056,7 +3097,7 @@ void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* 
     c.part = a.part;
     c.cpu_part = a.cpu_part;
     c.cpu_stride = a.cpu_stride != 0 ? a.cpu_stride : (size_t) a.n_embd;
-    c.cpu_flag = cached_flag != nullptr ? cached_flag : a.cpu_flag;
+    c.cpu_flag = a.cpu_flag;
     c.cpu_picks = a.cpu_picks;
     c.cpu_pick_stride = a.cpu_pick_stride;
     c.cpu_pmask = a.cpu_pmask;
@@ -3074,6 +3115,7 @@ void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* 
         pdl_launch(mx_combine_vec_kernel, dim3((unsigned) ((c.n_embd / 4 + 127) / 128), (unsigned) a.T), 128, 0, s, c);
     else
         pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
+    return true;
 }
 
 namespace {

@@ -329,7 +329,6 @@ struct Pair {
     int D, Tmax;
     Buf<float> data;
     Buf<unsigned> flags;
-    unsigned sig[2][kArCntWords] = {};
     size_t stride;
     Pair(int d, int t) : D(d), Tmax(t), data((size_t) 2 * kSlots * d * t), flags((size_t) 2 * kSlots * kAr2Blocks * 16), stride((size_t) d * t) {}
 };
@@ -348,12 +347,12 @@ ArOut ar_run(Pair& P, const Buf<float> (&x)[2], Buf<float>& res, Buf<float>& pos
             if (nx == 0) {
                 if (fuse) raw_launch(ar2_kernel<true, true>, blocks, kThreads, 0, nullptr, o.x[m].p(), n4, P.data.p(), P.stride, P.flags.p(), m, slot, Pair::kSlots, seq, hp);
                 else raw_launch(ar2_kernel<true, false>, blocks, kThreads, 0, nullptr, o.x[m].p(), n4, P.data.p(), P.stride, P.flags.p(), m, slot, Pair::kSlots, seq, hp);
-            } else if (fuse)
-                raw_launch(ar2_one_kernel<true>, nx + (n4 + kAr2OneThreads - 1) / kAr2OneThreads, kAr2OneThreads, 0, nullptr, o.x[m].p(), n4, P.data.p(),
-                           P.stride, P.flags.p(), m, slot, Pair::kSlots, seq, nx, P.sig[m] + kAr2OneWord, hp);
-            else
-                raw_launch(ar2_one_kernel<false>, nx, kAr2OneThreads, 0, nullptr, o.x[m].p(), n4, P.data.p(), P.stride, P.flags.p(), m, slot,
-                           Pair::kSlots, seq, nx, (unsigned*) nullptr, HcPost());
+            } else {
+                raw_launch(ar2_transport<true>, nx, kAr2OneThreads, 0, nullptr, o.x[m].p(), n4, P.data.p(),
+                           P.stride, P.flags.p(), m, slot, Pair::kSlots, seq);
+                if (fuse) raw_launch(ar2_post, dim3((P.D / 4 + kThreads - 1) / kThreads, T), kThreads, 0,
+                                     nullptr, (const float4*) o.x[m].p(), hp);
+            }
         });
     for (auto& t : th) t.join();
     for (int m = 0; m < 2; ++m)
@@ -399,15 +398,31 @@ void test_ar2() {
     Pair P(D, 64);
     unsigned seq = 0;
     int runs = 0;
-    for (int T : {1, 4, 12, 24, 25, 32, 48, 64}) {   // (25: 8000 float4s <= kAr2OneMax; 32..64: multi-block ar2_one)
-        const Buf<float> x[2] = {noise((size_t) T * D, 30.0f), noise((size_t) T * D, 30.0f)};
+    for (int T : {1, 7, 4, 16, 12, 24, 1, 25, 4, 26, 1, 30, 32, 48, 64}) {   // (25: 8000 float4s <= kAr2OneMax; 32..64: multi-block ar2_one)
+        Buf<float> x[2] = {noise((size_t) T * D, 30.0f), noise((size_t) T * D, 30.0f)};
+        x[0][0] = 90000.f, x[1][1] = -90000.f;
+        x[0][2] = 1.00048828125f, x[1][2] = -1.f;   // halfway to the next half
+        x[0][3] = x[1][3] = -0.f;
         Buf<float> res = noise((size_t) T * 4 * D, 2.0f), post = noise((size_t) T * 8, 1.0f), comb = noise((size_t) T * 64, 1.0f);
-        const Buf<float> want = ar_want(x, T * D);
+        Buf<float> want = ar_want(x, T * D), ref = res;
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < 4; ++k)
+                for (int e = 0; e < D; ++e) {
+                    float v = post[t * 8 + k] * want[t * D + e];
+                    for (int j = 0; j < 4; ++j)
+                        v = std::fma(comb[t * 64 + j * 4 + k], res[(t * 4 + j) * D + e], v);
+                    ref[(t * 4 + k) * D + e] = v;
+                }
+        Buf<float> in_place = res;
+        HcPost alias{in_place.p(), post.p(), comb.p(), D, 4, in_place.p()};
+        raw_launch(ar2_post, dim3((D / 4 + kThreads - 1) / kThreads, T), kThreads, 0, nullptr,
+                   (const float4*) want.p(), alias);
+        expect(same(in_place, ref), "ar2_post in place vs scalar reference");
         ArGroup ag{};
         ag.ar2 = 2, ag.slots = Pair::kSlots;
         for (bool fuse : {false, true}) {
             ArOut r = ar_run(P, x, res, post, comb, T, ++seq, 0, fuse);
-            expect(std::memcmp(r.x[0].p(), const_cast<Buf<float>&>(want).p(), (size_t) T * D * 4) == 0, "ar2_kernel's sums");
+            expect(same(r.x[0], want) && (!fuse || same(r.out[0], ref)), "ar2_kernel vs scalar reference");
             // Reuse the two FP16 rows ar2_kernel just sent. Split inside a row and update HC in place.
             for (int m = 0; m < 2; ++m) {
                 Buf<float> sum((size_t) T * D), h = res;
