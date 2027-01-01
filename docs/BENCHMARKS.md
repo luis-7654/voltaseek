@@ -1,5 +1,31 @@
 # Benchmarks
 
+## Wave 21 tuned eight-slot deployment, Jan 1, 2027
+
+[Report, mirrored ABAB screening, confirmation counters, parity and quality](data/2027-01-01-eight-slots-tuned/).
+Enabling Wave 21's boot settings (`DS4_PAGED_KV_MB=1024` reclaiming +157 VRAM
+experts, `DS4_ENGRAM_CACHE_MB=1024`, `q3x_iq1x` + `PLAN=gain` + Broadwell
+`calibrated.csv`) and seven bit-exact live switches (`q3xgpu`: `lane_q3x=2`,
+`iq1x_pf=1`, `iq1x_pair=1`, `gpuexp_iq1_lut4=1`, `gpuexp_ne4=2`,
+`draft_preconf_stop=2`, `pipe_pingpong=1`) improved same-window confirmation
+over the untuned Wave 21 baseline:
+
+| Workload | Untuned Wave 21 (`before-live`) | Tuned Wave 21 (`final-live`) | All 4 `q3xgpu` runs |
+|---|---:|---:|---:|
+| Eight users · code | 16.75 tok/s (285.5 ms/R) | **20.25 tok/s** (231.6 ms/R, +20.9%) | **21.07 tok/s** (230.3 ms/R) |
+| Eight users · reasoning | 12.21 tok/s (248.5 ms/R) | **13.12 tok/s** (234.4 ms/R, +7.5%) | **13.21 tok/s** (230.4 ms/R) |
+| Solo · code | 85.45 tok/s (57.6 ms/R) | **111.56 tok/s** (47.8 ms/R, +30.6%) | **103.16 tok/s** (45.7 ms/R) |
+| Solo · reasoning | 60.11 tok/s (48.4 ms/R) | **73.25 tok/s** (44.4 ms/R, +21.9%) | **74.00 tok/s** (43.6 ms/R) |
+
+In mirrored Stage 2 ABAB screening, `q3xgpu` cut 8-user round time by 3.81%
+over the tuned boot baseline (`238.5 / 234.3 ms` → `229.1 / 226.4 ms`).
+Fixed-routing parity matched **8/8 output hashes, 8/8 token sequences, and
+8/8 FP32 top-5 log-probability fingerprints** (`swaps=0`, `room_experts=0`).
+Checkable quality tasks scored **8/8** (0 truncated, `90.9 tok/s` total).
+Slowest confirmation slots reached 15.65 tok/s (code) and 10.43 (reasoning);
+one reasoning stream paused for 8.53 s. Both eight-user rates remain below
+the 32 tok/s goal.
+
 ## Wave 21 confirmation, Jan 1, 2027
 
 [Six groups on the deployed image](data/2027-01-01-eight-slots/confirmation.csv).

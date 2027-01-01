@@ -11,18 +11,23 @@
 | [Hardware](HARDWARE.md) | DL380 Gen9, two Broadwell E5-2680 v4, two Tesla V100 16 GB at 150 W and 1,053 MHz HBM |
 | Slots | Eight in the engine, bridge, readiness check, backend and console |
 | CPU | 38 pinned workers, container CPUs `0-12,14-26,28-35,42-49`, 262144 CPU shares |
-| Context | 262,144 tokens per slot, 48-row window, shared paged KV pool of 1,536 MiB per GPU |
-| Expert recoding | 8 GiB, `only_q3x`, profile planning, Engram cache disabled |
-| GPU | `DS4_DRAFT_SEED_GPU1=0`, VRAM pool and arena enabled, scratch mode 2 |
+| Context | 262,144 tokens per slot, 48-row window, shared paged KV pool of 1,024 MiB per GPU (`DS4_PAGED_KV_MB=1024`, ~1.17M active tokens) |
+| Expert recoding & Engram | 8 GiB, `q3x_iq1x`, `MAYA_DS4_Q4X_PLAN=gain` with Broadwell gain table (`calibrated.csv`, SHA256 `3ee32c53…`), 1,024 MiB Engram cache (`DS4_ENGRAM_CACHE_MB=1024`) |
+| GPU & VRAM | `DS4_DRAFT_SEED_GPU1=0`, VRAM pool and arena enabled, scratch mode 2, 1,786 trunk VRAM experts (+157 vs. 1,536 MiB KV) |
+| Live switches (added in Wave 21 tuning) | `lane_q3x=2`, `iq1x_pf=1`, `iq1x_pair=1`, `gpuexp_iq1_lut4=1`, `gpuexp_ne4=2`, `draft_preconf_stop=2`, `pipe_pingpong=1` (all bit-exact, 8/8 FP32 verified) |
 
-Admission reopened at 10:07 UTC after all five warm-ups, the CPU affinity
-check and [eight-slot confirmation](data/2027-01-01-eight-slots/). The
-release uses the same engine tree as merge commit `8e7c64f`. The previous
-live tuning file was restored byte for byte. No diagnostic mode remains on.
+Admission reopened at 10:56 UTC after the [tuned eight-slot confirmation](data/2027-01-01-eight-slots-tuned/)
+(5/5 warm-ups, 38/38 CPU worker pinning check, 8/8 fixed-routing FP32 parity,
+8/8 checkable quality tasks, 0 engine errors, 11.01 GiB host RAM free). The
+release uses the same engine tree as merge commit `8e7c64f`. No diagnostic mode
+remains on and no lossy switches were added (`verify_conf=2` stays off,
+`TLLX_LIVE_skip_auto=60` unchanged).
 
-The shared KV pool limits aggregate context. Eight slots do not guarantee eight
-simultaneous full-length prompts. The [W145 trial](data/2026-12-31-w145/)
-used a different setup before the backend supported eight slots.
+The shared 1,024 MiB/GPU KV pool limits aggregate context across the eight
+slots (safe after Wave 21 added `kv_trim()` to `slot_load()` and `restore()`).
+Eight slots do not guarantee eight simultaneous full-length prompts. The
+[initial Wave 21 check](data/2027-01-01-eight-slots/) (1,536 MiB KV, untuned)
+and the [W145 trial](data/2026-12-31-w145/) used earlier configurations.
 
 ## Source and deployment
 

@@ -15,27 +15,34 @@ A [Project Maya](https://github.com/mw00/project-maya) fork tuned for Volta GPUs
 
 ## Current speed vs. goal · January 1, 2027
 
-**Wave 21 is live** with eight slots, 38 CPU workers and two V100s at 150 W each.
-The [deployment check](docs/data/2027-01-01-eight-slots/) used synthetic requests
-through the local bridge on the production machine.
+**Wave 21 (tuned) is live** with eight slots, 38 CPU workers, two V100s at 150 W
+each, `DS4_PAGED_KV_MB=1024`, `DS4_ENGRAM_CACHE_MB=1024`, `q3x_iq1x` gain-planned
+recoding (`q4x-gain-broadwell.csv`), and seven verified bit-exact live switches
+(`q3xgpu`). The [tuning deployment check](docs/data/2027-01-01-eight-slots-tuned/)
+used synthetic requests through the local bridge on the production machine.
 
-| Output tokens/s per user | Wave 20 | Wave 21 first run | Wave 21 final check | Goal |
-|---|---:|---:|---:|---:|
-| Eight users · code | 17.41 | 18.68 | **17.92** | 32 |
-| Eight users · reasoning | 11.53 | 11.57 | **11.92** | 32 |
-| Solo · code | 66.23 | 68.87 | **81.53** | 100 |
-| Solo · reasoning | 61.80 | 63.83 | **65.57** | 100 |
+| Output tokens/s per user | Wave 20 | Wave 21 untuned (`before-live`) | Wave 21 tuned (confirmation) | Wave 21 tuned (all 4 runs) | Goal |
+|---|---:|---:|---:|---:|---:|
+| Eight users · code | 17.41 | 16.75 | **20.25** | **21.07** | 32 |
+| Eight users · reasoning | 11.53 | 12.21 | **13.12** | **13.21** | 32 |
+| Solo · code | 66.23 | 85.45 | **111.56** | **103.16** | 100 |
+| Solo · reasoning | 61.80 | 60.11 | **73.25** | **74.00** | 100 |
 
-Eight-user rates average two groups during full overlap. Solo rates cover
-one request each. The 192-token cap and different cache states limit the
-comparison. The slowest slot in the final check reached 14.13 tok/s for
-code and 8.69 for reasoning. One reasoning stream paused for 9.23 seconds.
-These runs do not establish a sustained speedup.
+Eight-user rates count only rounds with all eight slots decoding. Confirmation
+averages two groups per workload; the "all 4 runs" column adds the two mirrored
+ABAB passes of the winning `q3xgpu` bundle (and three solo runs per category).
+Compared to the same-window untuned Wave 21 baseline, full-occupancy round time
+fell from 285.5 to **231.6 ms** on code (−18.9%) and from 248.5 to **234.4 ms**
+on reasoning (−5.7%). In confirmation, the slowest individual slot reached
+15.65 tok/s for code and 10.43 for reasoning; one reasoning stream still paused
+for 8.53 s. Both eight-user averages remain below the 32 tok/s goal.
 
-[Correctness checks](docs/data/2027-01-01-eight-slots/#why-the-first-launch-rolled-back)
-matched all eight greedy token sequences with fixed routing. All eight solo
-probability fingerprints matched, as did five of eight in mixed groups.
-The original production tuning is back in effect.
+[Fixed-routing parity checks](docs/data/2027-01-01-eight-slots-tuned/parity.csv)
+matched **8/8 output hashes, 8/8 token sequences, and 8/8 FP32 top-5
+log-probability fingerprints** (`base` vs. `q3xgpu` with zero swaps and room
+hits). All **8/8** checkable quality tasks passed with zero truncations
+(`90.9 tok/s` total across 3 clients). Earlier [initial Wave 21 release data](docs/data/2027-01-01-eight-slots/)
+(17.92 / 11.92 tok/s untuned) remains archived separately.
 
 **Wave 21 CPU results.** The [38-worker replay](docs/data/2027-01-01-broadwell/dual/)
 on both Xeons took 112.71–114.88 ms per synthetic step with the base settings,
