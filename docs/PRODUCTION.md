@@ -4,24 +4,25 @@
 
 | Component | Deployed setting |
 |---|---|
-| Source | Wave 21 [`0d3bf14`](https://github.com/luis-7654/voltaseek/commit/0d3bf141d3743845b713312fe968c42600fc8c29) · [sm_70 build](https://github.com/luis-7654/voltaseek/actions/runs/53075116495) |
-| Image | `tllx-ds4-bridge:wave21-0d3bf141d374`, `sha256:63dd79523afad9a64976364f2f9393e1e67798827035603f1e8b624ad30a0e45` |
-| Engine SHA256 | `4158997032cbed12b6455cbcd412c3f673843b7f0bdcb80e1e161e4865193682` |
+| Source | Wave 21 + [KV sampler](https://github.com/luis-7654/voltaseek/commit/2766eba3c8e9c9b4f5e8ed80a5b5ec8953c7659a) · [sm_70 build](https://github.com/luis-7654/voltaseek/actions/runs/53139498893) |
+| Image | `tllx-ds4-bridge:flow-2766eba3c8e9`, `sha256:ae905d11100dbb997a8ad4d65db79757a1067688c28407bdb1d2cce385936dc5` |
+| Engine SHA256 | `89fd6420d2b342625c8722e4a1651e337cdf09c312c118759222eb380f5d664c` |
 | Server SHA256 | `42274eed90cf602c83044d63c85a0061689bf35ff6d0b8cdbce7e1002ff9ef12` |
+| Observation | `DS4_FLOW_DIR` on dedicated tmpfs, five lanes and 768 × 2 MiB pages per device |
 | [Hardware](HARDWARE.md) | DL380 Gen9, two Broadwell E5-2680 v4, two Tesla V100 16 GB at **250 W** and 1,053 MHz HBM |
 | Slots | Five in the engine, bridge, readiness check, backend and console |
 | CPU | 38 pinned workers, container CPUs `0-12,14-26,28-35,42-49`, 262144 CPU shares |
 | Context & KV pool | **524,288 tokens** per slot, 30-row window (`win_cap=30`), shared paged KV pool of **1,536 MiB** per GPU (`DS4_PAGED_KV_MB=1536`, ~1.27M active tokens) |
-| Prompt / slot cache | **60 GiB** on dedicated NVMe (`MAYA_DS4_SLOT_DIR=/nvme-slots`, `MAYA_DS4_SLOT_GB=60`, 575 sessions / 18.16 GB retained on boot) |
-| Expert recoding & Engram | 8 GiB, `q3x_iq1x`, `MAYA_DS4_Q4X_PLAN=gain` with Broadwell gain table (`calibrated.csv`, SHA256 `3ee32c53…`, 945 experts / 6.80 GiB preloaded), 1,024 MiB Engram cache (`DS4_ENGRAM_CACHE_MB=1024`) |
-| GPU & VRAM | `DS4_DRAFT_SEED_GPU1=0`, VRAM pool and arena enabled, scratch mode 2, **1,644** trunk VRAM experts (`CUDA0 1,712`, `CUDA1 1,715`, fingerprint `c2df2e3cc2e50d37`) |
-| Live switches (Wave 21 tuning) | `lane_q3x=2`, `iq1x_pf=1`, `iq1x_pair=1`, `gpuexp_iq1_lut4=1`, `gpuexp_ne4=2`, `draft_preconf_stop=2`, `pipe_pingpong=1` (all bit-exact, 8/8 FP32 verified) |
+| Prompt / slot cache | **60 GiB** on dedicated NVMe (`MAYA_DS4_SLOT_DIR=/nvme-slots`, `MAYA_DS4_SLOT_GB=60`, 575 sessions / 18.16 GB migrated at 11:56 UTC) |
+| Expert recoding & Engram | 8 GiB, `q3x_iq1x`, `MAYA_DS4_Q4X_PLAN=gain` with Broadwell gain table (`calibrated.csv`, SHA256 `3ee32c53…`, 930 experts / 6.80 GiB preloaded), 1,024 MiB Engram cache (`DS4_ENGRAM_CACHE_MB=1024`) |
+| GPU & VRAM | `DS4_DRAFT_SEED_GPU1=0`, VRAM pool and arena enabled, scratch mode 2, **1,639** trunk VRAM experts (`CUDA0 1,707`, `CUDA1 1,710`, fingerprint `41d656062d8fe5a8`) |
+| Live switches (Wave 21 tuning) | `lane_q3x=2`, `iq1x_pf=1`, `iq1x_pair=1`, `gpuexp_iq1_lut4=1`, `gpuexp_ne4=2`, `draft_preconf_stop=2`, `pipe_pingpong=1` (8/8 FP32 verified on the previous build) |
 
-Admission reopened at 11:56 UTC after the [5×512K confirmation](data/2027-01-01-five-slots-512k/)
+At 13:03:43 UTC admission reopened with the [local KV sampler](data/2027-01-01-live-kv/). The earlier release reopened at 11:56 UTC after the [5×512K confirmation](data/2027-01-01-five-slots-512k/)
 (5/5 warm-ups, 38/38 CPU worker pinning check, 8/8 checkable quality tasks,
 0 engine errors, 10.06 GiB host RAM free, 161/227 MiB VRAM free, 67 GiB NVMe
 free). Both V100s were restored from 150 W back to 250 W at 11:14 UTC after
-six-agent production traffic hit `sw_power_cap=Active`. The release uses the
+six-agent production traffic hit `sw_power_cap=Active`. That earlier check used the
 same verified binary and bit-exact `q3xgpu` switch set as merge commit `8e7c64f`
 and [the 8×262K tuned check](data/2027-01-01-eight-slots-tuned/). No diagnostic
 mode remains on and no lossy switches were added (`verify_conf=2` stays off,

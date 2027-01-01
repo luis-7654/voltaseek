@@ -20,6 +20,7 @@ slot), 38 CPU workers, two V100s at **250 W** each, `DS4_PAGED_KV_MB=1536`
 (~1.27M active KV tokens), a **60 GiB NVMe prompt cache**,
 `DS4_ENGRAM_CACHE_MB=1024`, `q3x_iq1x` gain-planned recoding
 (`q4x-gain-broadwell.csv`), and seven bit-exact live switches (`q3xgpu`).
+At 13:03:43 UTC the [live KV sampler](docs/data/2027-01-01-live-kv/) went live on `2766eba`. The table retains the last comparable measurements on `0d3bf14`.
 The [5×512K confirmation](docs/data/2027-01-01-five-slots-512k/) ran right after
 cold startup through the local bridge; the earlier
 [8×262K tuned check](docs/data/2027-01-01-eight-slots-tuned/) measured eight
@@ -40,7 +41,7 @@ lifting Group 2 to **28.69 tok/s** per user on code (`164.8 ms/R`, fastest slot
 slowest `14.11`, longest gap `5.77–6.09 s`). Both full-occupancy averages remain
 below 32 tok/s, especially in reasoning (~2.8–3.1 tokens/round).
 
-Same binary (`0d3bf14`) and bit-exact `q3xgpu` switch set verified in
+The previous binary (`0d3bf14`) and bit-exact `q3xgpu` switch set verified in
 [fixed-routing parity](docs/data/2027-01-01-eight-slots-tuned/parity.csv)
 (**8/8** output hashes, token sequences, and FP32 top-5 log-probability
 fingerprints). All **8/8** checkable quality tasks passed after the 5×512K

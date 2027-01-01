@@ -2,6 +2,8 @@
 
 ## 2027
 
+**Jan 1, 13:03:43 UTC.** Enabled [anonymous page and slot counters](data/2027-01-01-live-kv/) with `2766eba`. The two-card KV budget, 512K slot cap and inference settings stayed fixed.
+
 **Jan 1, 11:56 UTC.** Production switched on the same tuned Wave 21 binary
 (`0d3bf14`) from 8 slots × 262K to **5 slots × 512K** (`524,288` tokens/slot,
 `win_cap=30`), `DS4_PAGED_KV_MB=1536` (~1.27M active KV tokens, `1,644` trunk

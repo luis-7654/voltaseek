@@ -1,5 +1,9 @@
 # Benchmarks
 
+## Live slot and page counters, Jan 1, 2027
+
+[GPU acceptance](data/2027-01-01-live-kv/) on `2766eba` exercised two concurrent synthetic streams. The short check verifies telemetry only. The speed comparison below predates the sampler.
+
 ## Five slots × 512K + 60 GiB NVMe prompt cache, Jan 1, 2027
 
 [Report, confirmation counters, and quality check](data/2027-01-01-five-slots-512k/).

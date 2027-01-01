@@ -4,6 +4,10 @@
 
 Principle: **every idea gets implemented and measured, even if it promises 1–5 %.** Small wins add up. Decisions follow measurements, not estimates. Every change lands behind its own switch (default off), is A/B-measured on the real box, and is only enabled if it wins.
 
+## Live KV telemetry (Jan 1, 2027)
+
+[GPU smoke test](data/2027-01-01-live-kv/) on the five-slot release. Quantify observer overhead with matched routing and cache residency before attributing any throughput delta to sampling.
+
 ## Broadwell CPU lane (Jan 1, 2027)
 
 The [38-worker CPU replay](data/2027-01-01-broadwell/dual/) cut time per
