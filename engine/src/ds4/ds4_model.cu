@@ -827,6 +827,7 @@ struct Dev {
           *sh_out = nullptr, *cpu_part = nullptr, *eg_x = nullptr, *eg_kv = nullptr, *logits = nullptr,
           *freqs_win = nullptr, *freqs_comp = nullptr, *xe = nullptr, *xg = nullptr, *xu = nullptr, *xhh = nullptr,
           *ed = nullptr;
+    IndexQ8* iq8 = nullptr;
     float* glog_a = nullptr;   // lookahead: the next two layers' gate logits on this layer's FFN input (rows 1024 apart)
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *tok = nullptr;
     TopkScratch tks;                                   // a window's indexer top k over long rows (topk's segments)
@@ -949,6 +950,7 @@ struct Chunk {
           *scores = nullptr, *bm = nullptr, *mix = nullptr, *a_pre = nullptr, *a_post = nullptr, *a_comb = nullptr,
           *f_pre = nullptr, *f_post = nullptr, *f_comb = nullptr, *pre = nullptr, *glog = nullptr, *rw = nullptr,
           *sg = nullptr, *su = nullptr, *y = nullptr, *eg_x = nullptr, *eg_kv = nullptr;
+    IndexQ8* iq8 = nullptr;
     uint16_t *x16 = nullptr, *qr16 = nullptr, *o16 = nullptr, *oa16 = nullptr, *lat16 = nullptr, *sh16 = nullptr,
              *h16 = nullptr, *eg_x16 = nullptr, *ext = nullptr, *w16 = nullptr, *emb = nullptr;
     size_t w16_elems = 0;
@@ -8642,7 +8644,8 @@ struct Model::Impl {
                       dalloc(d, d.qr, W * g.q_lora, err) && dalloc(d, d.q, W * g.heads * g.hd, err) &&
                       dalloc(d, d.kvr, W * g.hd, err) && dalloc(d, d.ckr, W * g.hd, err) &&
                       dalloc(d, d.cgr, W * g.hd, err) && dalloc(d, d.latent, W * g.hd, err) &&
-                      dalloc(d, d.ikr, W * g.ix_hd, err) && dalloc(d, d.iq, W * g.ix_heads * g.ix_hd, err) &&
+                      dalloc(d, d.ikr, W * g.ix_hd, err) && dalloc(d, d.iq8, W, err) &&
+                      dalloc(d, d.iq, W * g.ix_heads * g.ix_hd, err) &&
                       dalloc(d, d.iw, W * 64, err) && dalloc(d, d.scores, W * cap, err) &&
                       dalloc(d, d.tks.val, kTksRows * tks_p() * g.ix_topk, err) &&
                       dalloc(d, d.tks.idx, kTksRows * tks_p() * g.ix_topk, err) &&
@@ -9838,7 +9841,7 @@ struct Model::Impl {
         if (part & 1) {
             put(c.q, A * HQ), put(c.o, A * HQ), put(c.o16, A * HQ), put(c.oa, A * OG * g.o_lora);
             put(c.oa16, A * OG * g.o_lora), put(c.iq, (size_t) c.AIM * g.ix_heads * g.ix_hd), put(c.scores, AI * ss);
-            put(c.bm, (size_t) c.AIM * bm_stride()), put(c.bounds, 2048), put(c.w16, c.w16_elems);
+            put(c.iq8, c.AIM), put(c.bm, (size_t) c.AIM * bm_stride()), put(c.bounds, 2048), put(c.w16, c.w16_elems);
             if (c.has_eg) put(c.eg_x, ES * cols * ehd), put(c.eg_x16, ES * cols * ehd), put(c.eg_kv, ES * vram_eg_width());
         }
         if ((part & 2) && lay_chunk_alias) {
@@ -30433,13 +30436,13 @@ struct Model::Impl {
                             Rows cl = lim;
                             cl.gen = 2;
                             index_score(c.iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, g.cand_topk * g.cand_blk,
-                                        cd, (int) cand_stride(), g.cand_blk, cl, c.scores, ssr, s);
+                                        cd, (int) cand_stride(), g.cand_blk, cl, c.scores, ssr, s, kKvFp4p, true, false, c.iq8);
                             Rows tr = lim;
                             tr.gen = 3;
                             topk(c.scores, ssr, na, tr, cd, (int) cand_stride(), g.cand_blk, tk, (int) topk_stride(), s);
                         } else {
                             index_score(c.iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, nlast, nullptr, 0, 1,
-                                        lim, c.scores, ssr, s);
+                                        lim, c.scores, ssr, s, kKvFp4p, true, false, c.iq8);
                             if (l.cand_src) {
                                 Rows cr = lim;
                                 cr.kcap = g.cand_topk;
@@ -37053,7 +37056,7 @@ struct Model::Impl {
                             nmax = std::max(nmax, wp.cand[l.il][original + t] * g.cand_blk);
                         }
                         index_score(iq_rows, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, cand_r,
-                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s, kKvFp4p, true, index_tile128);
+                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s, kKvFp4p, true, index_tile128, d.iq8);
                         if (index_check)
                             index_check_rows(d, l.il, iq_rows, d.iw, (*A.ik)[(size_t) l.dev], T, nmax, cand_r, g.cand_blk, cl, ss, s);
                         if (!trace_sub(l, half, ds4_trace::SubIdx, s)) return false;   // (index query and scores)
@@ -37066,7 +37069,7 @@ struct Model::Impl {
                              &d.tks);
                     } else {
                         index_score(iq_rows, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
-                                    lim, d.scores, ss, s, kKvFp4p, true, index_tile128);
+                                    lim, d.scores, ss, s, kKvFp4p, true, index_tile128, d.iq8);
                         if (index_check)
                             index_check_rows(d, l.il, iq_rows, d.iw, (*A.ik)[(size_t) l.dev], T, clen_max, nullptr, 1, lim, ss, s);
                         if (!trace_sub(l, half, ds4_trace::SubIdx, s)) return false;   // (index query and scores)
@@ -37373,11 +37376,11 @@ struct Model::Impl {
                 nmax = std::max(nmax, tr.n[t]);
             }
             index_score_rows(d.iq, d.iw, krows, g.ix_heads, g.ix_hd, T, nmax, d.cand, (int) cand_stride(),
-                             g.cand_blk, cl, d.scores, ss, s);
+                             g.cand_blk, cl, d.scores, ss, s, kKvFp4p, d.iq8);
             topk(d.scores, ss, T, tr, d.cand, (int) cand_stride(), g.cand_blk, d.topk, (int) topk_stride(), s, &d.tks);
         } else {
             index_score_rows(d.iq, d.iw, krows, g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1, lim, d.scores, ss,
-                             s);
+                             s, kKvFp4p, d.iq8);
             if (l.cand_src) {
                 Rows cr;
                 for (int t = 0; t < T; ++t) {
