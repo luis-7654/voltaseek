@@ -35,6 +35,13 @@ int main() {
 
     // Share first 2 pages of r0 with empty r1 (CoW refcount = 2).
     std::vector<int> shared;
+    const int small = tr.add_region(0, kGran);
+    CHECK(!tr.alloc_ensure(-1, 0, first, pages));
+    CHECK(!tr.alloc_ensure(99, 1, first, pages));
+    CHECK(!tr.alloc_ensure(r0, (16ull << 20) + 1, first, pages));
+    CHECK(!tr.share_prefix(small, r0, 2, shared));
+    CHECK(shared.empty() && tr.mapped_bytes(small) == 0 && tr.stats(0).shared_vpages == 0);
+    CHECK(tr.mapped_bytes(r0) == 3 * kGran && tr.stats(0).free_pages == 7);
     CHECK(tr.share_prefix(r1, r0, 2, shared));
     CHECK(shared.size() == 2 && tr.mapped_bytes(r1) == 4ull << 20);
     CHECK(tr.stats(0).free_pages == 7 && tr.stats(0).shared_vpages == 4);
@@ -53,6 +60,11 @@ int main() {
     CHECK(tr.stats(0).free_pages == 6 && tr.stats(0).shared_vpages == 2);
 
     CHECK(owners() == "9112000000");
+    // Inject a failed copy before committing the new mapping.
+    CHECK(tr.rollback_cow(r1, 1, old_p, new_p));
+    CHECK(!tr.rollback_cow(r1, 1, old_p, new_p));
+    CHECK(owners() == "9910000000" && tr.stats(0).free_pages == 7 && tr.stats(0).shared_vpages == 4);
+    CHECK(tr.cow_page(r1, 1, old_p, new_p, ok) && ok);
     // Second write on page 1 of r1 is already exclusive (no new page).
     CHECK(!tr.cow_page(r1, 1, old_p, new_p, ok) && ok);
 
@@ -76,6 +88,46 @@ int main() {
     CHECK(tr.stats(1).free_pages == 10 && tr.mapped_bytes(r2) == 0);
 
     CHECK(owners() == "0000000000");
+    // Use the production transaction and release path with synthetic CUDA failures.
+    struct FakePool {
+        PagedKvTracker& tracker;
+        int fail_unmap = -1;
+        size_t mapped_bytes(int rid) const { return tracker.mapped_bytes(rid); }
+        bool ensure(int rid, size_t bytes, std::string&) {
+            std::vector<int> fresh;
+            size_t start;
+            return tracker.alloc_ensure(rid, bytes, start, fresh);
+        }
+        bool trim(int rid, size_t bytes) {
+            return tracker.trim_checked(rid, bytes, [&](size_t i) { return rid != fail_unmap || i != 1; });
+        }
+    } pool{tr};
+    std::string err;
+    {
+        maya::ds4::KvAdmission<FakePool> txn(pool);
+        CHECK(txn.ensure(r0, kGran, err));
+        txn.commit();
+    }
+    for (bool fail : {false, true}) {
+        pool.fail_unmap = fail ? r2 : -1;
+        {
+            maya::ds4::KvAdmission<FakePool> txn(pool);
+            CHECK(txn.ensure(r0, 3 * kGran, err));
+            CHECK(txn.ensure(r2, 3 * kGran, err));
+            CHECK(!txn.ensure(r1, 10 * kGran, err)); // GPU 0 exhausted after GPU 1 grew
+        }
+        CHECK(tr.mapped_bytes(r0) == kGran && tr.stats(0).free_pages == 9);
+        CHECK(tr.mapped_bytes(r2) == (fail ? 2 * kGran : 0));
+        CHECK(tr.stats(1).free_pages == (fail ? 8u : 10u));
+    }
+    CHECK(!tr.usable(r2) && !pool.ensure(r2, kGran, err));
+    const int other = tr.add_region(1, 10 * kGran);
+    CHECK(!pool.ensure(other, 9 * kGran, err)); // no reuse of the failed mapping
+    CHECK(pool.ensure(other, 8 * kGran, err));
+    CHECK(!pool.trim(r2, 0) && tr.stats(1).free_pages == 0);
+    pool.fail_unmap = -1;
+    CHECK(pool.trim(r2, 0) && tr.stats(1).free_pages == 2);
+
     maya::ds4::flow::Rate rate{100};
     CHECK(rate.sample(500, 8) == 0);
     CHECK(rate.sample(1100, 20) == 200);

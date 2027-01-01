@@ -1327,6 +1327,17 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # libraries (src/ds4)
   # (CUDA, or HIP through include/maya/hip_compat as the GLM engine; Linux and Windows)
   if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+    if(MAYA_ENABLE_CUDA)
+      # DS4 uses only MoeWin grouping and its graph hook from glm_fast. The full
+      # object also pulls in glm_batch and the circular maya_glm_v100 dependency.
+      add_library(maya_ds4_kernels STATIC src/kernels/cuda/exl3.cu src/kernels/cuda/exl3_legacy.cu
+                                          src/kernels/cuda/sampler.cu src/kernels/cuda/glm_fast.cu)
+      target_compile_definitions(maya_ds4_kernels PRIVATE MAYA_DS4_GROUP_ONLY)
+      target_include_directories(maya_ds4_kernels PRIVATE third_party/ggml)
+      target_link_libraries(maya_ds4_kernels PUBLIC maya_core maya_artifact ${_maya_gpu_runtime_target})
+    else()
+      add_library(maya_ds4_kernels ALIAS maya_kernels)
+    endif()
     add_executable(maya-ds4 src/ds4/ds4_main.cpp src/ds4/ds4_model.cu src/ds4/ds4_kernels.cu src/ds4/ds4_vision.cu
                               src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
                               src/ds4/ds4_lane_parity.cpp
@@ -1344,7 +1355,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       VERBATIM)
     add_dependencies(maya-ds4 maya_build_id)
     target_include_directories(maya-ds4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
-    target_link_libraries(maya-ds4 PRIVATE maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
+    target_link_libraries(maya-ds4 PRIVATE maya_ds4_kernels maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
                           ${_maya_gpu_blas_target})
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's dense GEMMs: ds4_lt.cu)
       set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
@@ -1355,12 +1366,12 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       add_executable(ds4_peer_allreduce_test EXCLUDE_FROM_ALL tests/ds4_peer_allreduce_test.cu
                      src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_peer_calibrate.cu)
       target_include_directories(ds4_peer_allreduce_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
-      target_link_libraries(ds4_peer_allreduce_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
+      target_link_libraries(ds4_peer_allreduce_test PRIVATE maya_ds4_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
       # (local, 2026-12-01) a TP2 decode window's all-reduce latency: host / ar2 / peer transports, and exactness
       add_executable(ds4_ar_decode_latency EXCLUDE_FROM_ALL tests/ds4_ar_decode_latency.cu
                      src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_peer_calibrate.cu)
       target_include_directories(ds4_ar_decode_latency PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
-      target_link_libraries(ds4_ar_decode_latency PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
+      target_link_libraries(ds4_ar_decode_latency PRIVATE maya_ds4_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
     endif()
     if(MAYA_ENABLE_HIP)
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_peer_calibrate.cu)
@@ -1402,7 +1413,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     if(NOT MSVC)   # (its host side computes exp_portable too: no fused multiply-adds there either, as ds4_lane_parity.cpp)
       target_compile_options(ds4_gguf_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
     endif()
-    target_link_libraries(ds4_gguf_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
+    target_link_libraries(ds4_gguf_test PRIVATE maya_ds4_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
     if(MAYA_ENABLE_HIP)
       target_link_libraries(ds4_gguf_test PRIVATE maya_mmq)
     endif()
@@ -1410,7 +1421,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     # without it (needs a GPU, no model)
     add_executable(ds4_route_count_test tests/ds4_route_count_test.cu src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp)
     target_include_directories(ds4_route_count_test PRIVATE ${_maya_gpu_include_directories} include)
-    target_link_libraries(ds4_route_count_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
+    target_link_libraries(ds4_route_count_test PRIVATE maya_ds4_kernels ${_maya_gpu_runtime_target})
     add_test(NAME ds4_route_count COMMAND ds4_route_count_test)
     set_tests_properties(ds4_route_count PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     # DS4_MULTI_ATTN: a multi step's attention for all its rows in one launch a step against each conversation's run
@@ -1419,13 +1430,21 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_executable(ds4_multi_attn_test EXCLUDE_FROM_ALL tests/ds4_multi_attn_test.cu src/ds4/ds4_kernels.cu
                                        src/ds4/ds4_host_ar.cpp)
     target_include_directories(ds4_multi_attn_test PRIVATE ${_maya_gpu_include_directories} include)
-    target_link_libraries(ds4_multi_attn_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
+    target_link_libraries(ds4_multi_attn_test PRIVATE maya_ds4_kernels ${_maya_gpu_runtime_target})
     # DS4_INDEX_TC: the indexer's scores on the tensor cores (RDNA 3: WMMAs) against the CUDA cores' kernel, and their
     # times (needs a GPU, no model; built by name, run with DS4_INDEX_TC=1 - on CUDA it is opt-in, on RDNA 3 the default)
     add_executable(ds4_index_score_tc EXCLUDE_FROM_ALL tests/ds4_index_score_tc.cu src/ds4/ds4_kernels.cu
                                       src/ds4/ds4_host_ar.cpp)
     target_include_directories(ds4_index_score_tc PRIVATE ${_maya_gpu_include_directories} include src/ds4)
-    target_link_libraries(ds4_index_score_tc PRIVATE maya_kernels ${_maya_gpu_runtime_target})
+    target_link_libraries(ds4_index_score_tc PRIVATE maya_ds4_kernels ${_maya_gpu_runtime_target})
+    if(MAYA_ENABLE_CUDA AND "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "70")
+      # Only the single-architecture build can omit runtime PDL selection.
+      # The Q6 probes use their own generated IQ source and launch stubs.
+      target_compile_definitions(maya_ds4_kernels INTERFACE DS4_SM70_ONLY DS4_IQ_PERSIST_BUILD=0)
+      foreach(_probe ds4_q6k_bench ds4_q6k_paths_bench)
+        target_compile_definitions(${_probe} PRIVATE DS4_SM70_ONLY DS4_IQ_PERSIST_BUILD=0)
+      endforeach()
+    endif()
   endif()
 
   # MiniMax-M3.1-Flash (EXL3, tools/mm3/pack.py): its own engine (src/mm3), with its own copy of the EXL3 device kernels
@@ -2058,7 +2077,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   if(MAYA_ENABLE_CUDA)
     add_executable(ds4_verify_window_test tests/ds4_verify_window_test.cpp)
     target_include_directories(ds4_verify_window_test PRIVATE ${_maya_gpu_include_directories})
-    target_link_libraries(ds4_verify_window_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
+    target_link_libraries(ds4_verify_window_test PRIVATE maya_ds4_kernels ${_maya_gpu_runtime_target})
     add_test(NAME ds4_verify_window_test COMMAND ds4_verify_window_test)
   endif()
 
