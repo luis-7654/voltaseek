@@ -2882,8 +2882,10 @@ bool own_check(int type) {
 
 #if defined(IQ_X86)
 // q3x stores four consecutive 32-weight chunks in the same 32 bytes,
-// two bits per chunk. Signs stay in natural weight order. XS/S scales
-// keep their packed nibbles, XXS duplicates its one scale across both halves.
+// two bits per chunk. Byte j of the sign plane holds the signs of weight
+// j across all eight chunks, starting at bit 7. These rows are generated
+// in memory when the cache is filled. XS/S scales keep their packed nibbles,
+// XXS duplicates its one scale across both halves.
 constexpr size_t q3x_bytes = 106;
 
 template <size_t N>
@@ -2900,10 +2902,22 @@ void q3x_convert_row(const uint8_t* src, int n, uint8_t* dst) {
         else if constexpr (Type == GGML_TYPE_IQ2_XS) return q3x_table(iq2xs_grid);
         else return q3x_table(iq2s_grid);
     }();
+    // Fold the IQ2_XXS/XS parity lookup into the sign expansion. Each
+    // input bit lands at the top of a byte so the chunk shift stays local.
+    static const auto sign_bytes = [] {
+        constexpr int count = Type == GGML_TYPE_IQ2_S ? 256 : 128;
+        std::array<uint64_t, count> table{};
+        for (int i = 0; i < count; ++i) {
+            const unsigned mask = Type == GGML_TYPE_IQ2_S ? i : ksigns_iq2xs[i];
+            for (int j = 0; j < 8; ++j) table[i] |= uint64_t((mask >> j) & 1) << (j * 8 + 7);
+        }
+        return table;
+    }();
     constexpr bool xxs = Type == GGML_TYPE_IQ2_XXS, xs = Type == GGML_TYPE_IQ2_XS;
     constexpr size_t bb = xxs ? sizeof(block_iq2_xxs) : xs ? sizeof(block_iq2_xs) : sizeof(block_iq2_s);
     for (int i = 0; i < n / QK_K; ++i, src += bb, dst += q3x_bytes) {
         std::memcpy(dst + 104, src, 2);
+        uint64_t signs[4]{};
         for (int h = 0; h < 2; ++h) {
             uint64_t mag[4]{};
             for (int j = 0; j < 4; ++j) {
@@ -2915,23 +2929,37 @@ void q3x_convert_row(const uint8_t* src, int n, uint8_t* dst) {
                     unsigned idx, sign;
                     if constexpr (xxs) {
                         idx = q[k];
-                        sign = ksigns_iq2xs[(hi >> (7 * k)) & 127];
+                        sign = (hi >> (7 * k)) & 127;
                     } else if constexpr (xs) {
                         const unsigned v = q[2 * k] | (q[2 * k + 1] << 8);
                         idx = v & 511;
-                        sign = ksigns_iq2xs[v >> 9];
+                        sign = v >> 9;
                     } else {
                         idx = q[k] | ((hi << (8 - 2 * k)) & 768);
                         sign = q[32 + k];
                     }
                     mag[k] |= codes[idx] << (2 * j);
-                    dst[64 + c * 4 + k] = (uint8_t) sign;
+                    signs[k] |= sign_bytes[sign] >> c;
                 }
             }
             std::memcpy(dst + 32 * h, mag, sizeof mag);
         }
+        std::memcpy(dst + 64, signs, sizeof signs);
     }
 }
+
+struct Q3xScaleTable {
+    alignas(64) int16_t v[256][16];
+    constexpr Q3xScaleTable() : v{} {
+        for (int s = 0; s < 256; ++s) {
+            const int16_t lo = (int16_t) (2 * (s & 15) + 1);
+            const int16_t hi = (int16_t) (2 * (s >> 4) + 1);
+            for (int k = 0; k < 8; ++k) v[s][k] = lo;
+            for (int k = 8; k < 16; ++k) v[s][k] = hi;
+        }
+    }
+};
+static constexpr Q3xScaleTable kQ3xScaleLut{};
 
 template <int NT>
 IQ_AVX2 void q3x_dot(const uint8_t* w, int nb, const void* const* act, float* const* out, int r0, int r1) {
@@ -2942,16 +2970,21 @@ IQ_AVX2 void q3x_dot(const uint8_t* w, int nb, const void* const* act, float* co
         __m256 acc[NT]{};
         for (int i = 0; i < nb; ++i, b += q3x_bytes) {
             __m256i sum[NT]{};
+            __m256i signs = _mm256_loadu_si256((const __m256i*) (b + 64));
+#pragma GCC unroll 2
             for (int h = 0; h < 2; ++h) {
                 __m256i mag = _mm256_loadu_si256((const __m256i*) (b + 32 * h));
+#pragma GCC unroll 4
                 for (int j = 0; j < 4; ++j) {
                     const int c = h * 4 + j;
                     const __m256i m = _mm256_shuffle_epi8(lut, _mm256_and_si256(mag, mask));
                     mag = _mm256_srli_epi16(mag, 2);
-                    const __m256i v = _mm256_sign_epi8(m, sgn32(u32(b + 64 + 4 * c)));
-                    const int s = b[96 + c];
-                    const __m256i scale = _mm256_set_m128i(_mm_set1_epi16(2 * (s >> 4) + 1),
-                                                            _mm_set1_epi16(2 * (s & 15) + 1));
+                    // As in v3, keep a non-sign bit set for vpsignb.
+                    const auto neg = c == 0 ? _mm256_or_si256(signs, _mm256_set1_epi8(1)) : signs;
+                    if (c < 7) signs = _mm256_add_epi8(signs, signs);
+                    if (c == 0) signs = _mm256_or_si256(signs, _mm256_set1_epi8(1));
+                    const __m256i v = _mm256_sign_epi8(m, neg);
+                    const __m256i scale = _mm256_load_si256((const __m256i*) kQ3xScaleLut.v[b[96 + c]]);
                     for (int t = 0; t < NT; ++t) {
                         const auto* y = (const block_q8_K*) act[t];
                         const __m256i q = _mm256_loadu_si256((const __m256i*) (y[i].qs + 32 * c));
@@ -2984,7 +3017,7 @@ void q3x_scalar(const uint8_t* w, int nb, const void* act, float* out, int r0, i
                 const int code = (b[c / 4 * 32 + k % 32] >> (2 * (c % 4))) & 3;
                 const int mag = code == 0 ? 8 : code == 1 ? 25 : 43;
                 const int scale = 2 * ((b[96 + c] >> ((k & 16) ? 4 : 0)) & 15) + 1;
-                sum[k % 32 / 4] += y[i].qs[k] * scale * ((b[64 + k / 8] >> (k % 8)) & 1 ? -mag : mag);
+                sum[k % 32 / 4] += y[i].qs[k] * scale * ((b[64 + k % 32] >> (7 - c)) & 1 ? -mag : mag);
             }
             const float d = h2f(b[104] | (b[105] << 8)) * y[i].d;
             for (int l = 0; l < 8; ++l) a[l] = std::fma(d, (float) sum[l], a[l]);
@@ -2995,24 +3028,6 @@ void q3x_scalar(const uint8_t* w, int nb, const void* act, float* out, int r0, i
     }
 }
 
-struct Q3xScaleTable {
-    alignas(64) int16_t v[256][16];
-    constexpr Q3xScaleTable() : v{} {
-        for (int s = 0; s < 256; ++s) {
-            const int16_t lo = (int16_t) (2 * (s & 15) + 1);
-            const int16_t hi = (int16_t) (2 * (s >> 4) + 1);
-            for (int k = 0; k < 8; ++k) v[s][k] = lo;
-            for (int k = 8; k < 16; ++k) v[s][k] = hi;
-        }
-    }
-};
-static constexpr Q3xScaleTable kQ3xScaleLut{};
-
-alignas(32) static constexpr uint8_t kQ3xSgnShuf[32] = {
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
-    2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
-};
-
 // Unroll the eight chunks at every width. For wide calls the integer
 // sums stay live across chunks and the float sums only move once a block.
 template <int NT, bool kChunk>
@@ -3020,9 +3035,6 @@ IQ_F16C_NOINLINE void q3x_v3_pass(const uint8_t* w, int nb, const IqChunk<NT>* c
                                   const float* yd, float* const* out, int r0, int r1) {
     const __m256i lut = _mm256_set1_epi32(0x002b1908);
     const __m256i mask = _mm256_set1_epi8(3);
-    const __m256i bitsel = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
-    const __m256i k7f = _mm256_set1_epi8(0x7F);
-    const __m256i sgn_shuf = _mm256_load_si256((const __m256i*) kQ3xSgnShuf);
     const size_t row_b = (size_t) nb * q3x_bytes;
     for (int r = r0; r < r1; ++r) {
         const uint8_t* b = w + (size_t) r * row_b;
@@ -3041,14 +3053,19 @@ IQ_F16C_NOINLINE void q3x_v3_pass(const uint8_t* w, int nb, const IqChunk<NT>* c
             }
             __m256i sum[NT];
             for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_si256();
+            __m256i signs = _mm256_loadu_si256((const __m256i*) (b + 64));
             const auto half_step = [&](int h) IQ_F16C_IL {
                 __m256i mag = _mm256_loadu_si256((const __m256i*) (b + 32 * h));
                 const auto chunk = [&](int j) IQ_F16C_IL {
                     const int c = h * 4 + j;
                     const __m256i m = _mm256_shuffle_epi8(lut, _mm256_and_si256(mag, mask));
                     if (j < 3) mag = _mm256_srli_epi16(mag, 2);
-                    const __m256i sb = _mm256_set1_epi32((int) u32(b + 64 + 4 * c));
-                    const __m256i neg = _mm256_add_epi8(_mm256_and_si256(_mm256_shuffle_epi8(sb, sgn_shuf), bitsel), k7f);
+                    // vpsignb treats zero as a request to zero the input.
+                    // After consuming bit 7, insert a sentinel in bit 0.
+                    // It reaches bit 6 on the last chunk and never changes a sign.
+                    const auto neg = c == 0 ? _mm256_or_si256(signs, _mm256_set1_epi8(1)) : signs;
+                    if (c < 7) signs = _mm256_add_epi8(signs, signs);
+                    if (c == 0) signs = _mm256_or_si256(signs, _mm256_set1_epi8(1));
                     const __m256i scale = _mm256_load_si256((const __m256i*) kQ3xScaleLut.v[b[96 + c]]);
                     for (int t = 0; t < NT; ++t) {
                         __m256i q;
@@ -3216,7 +3233,7 @@ bool q4x_check() {
 // the q4x16 rows against ggml-cpu's IQ2_XS / IQ2_S dot (`type`), bit for bit: random blocks (every grid index, sign
 // and 4-bit scale field drawn; a small normal F16 scale) plus rows of all-extreme fields, Q8_K activations from ggml's
 // quantizer (uniform, and spiky ones: mostly zeros with a few +-127 a block), up to 16 tokens, 13 rows of 8 blocks
-bool q4x16_check(int type, bool q3x = false, int q3x_v2 = 0) {
+bool q4x16_check(int type, bool q3x = false, int q3x_v3 = 0) {
     ggml_cpu_init();
     const ggml_type t = (ggml_type) type;
     const int n = 2048, rows = 13;
@@ -3255,7 +3272,7 @@ bool q4x16_check(int type, bool q3x = false, int q3x_v2 = 0) {
                 ap[(size_t) k] = a.data() + ab * (size_t) k;
                 op[(size_t) k] = got.data() + (size_t) k * rows;
             }
-            if (q3x) q3x_rows(q.data(), n, ap.data(), nt, op.data(), 0, rows, q3x_v2);
+            if (q3x) q3x_rows(q.data(), n, ap.data(), nt, op.data(), 0, rows, q3x_v3);
             else q4x16_rows_n(q.data(), qb, n, ap.data(), nt, op.data(), 0, rows);
             for (int k = 0; k < nt; ++k)
                 for (int r = 0; r < rows; ++r)

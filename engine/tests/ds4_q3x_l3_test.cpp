@@ -32,7 +32,63 @@ static Bytes weights(ggml_type type, int rows, int n) {
         ggml_fp16_t d = ggml_fp32_to_fp16(i % 11 ? 0.00015f * (1 + rng() % 9) : -2.e-7f);
         std::memcpy(v.data() + i, &d, 2);
     }
+    // Exercise every possible sequence of eight signs at a fixed
+    // position in a 32-weight chunk. Use rows inside the tested range
+    // so the direct ggml comparison covers the dots as well as recoding.
+    if (type == GGML_TYPE_IQ2_S) {
+        CHECK(rows >= 12);
+        for (int r = 0; r < 8; ++r) {
+            auto* signs = v.data() + (r + 3) * rb + 2 + 32;
+            std::memset(signs, 0, 32);
+            for (int c = 0; c < 8; ++c)
+                for (int j = 0; j < 32; ++j)
+                    if ((32 * r + j) & (128 >> c)) signs[4 * c + j / 8] |= uint8_t(1 << (j % 8));
+        }
+    }
     return v;
+}
+
+// The v3 kernel uses a dynamic buffer beyond 20 blocks and splits
+// token batches into passes of at most eight. Exercise both boundaries.
+static void check_long_rows() {
+    constexpr int n = 21 * 256, rows = 13, tokens = 17;
+    constexpr auto type = GGML_TYPE_IQ2_S;
+    // Deliberately larger than the native pool. Supply the down kernel
+    // with its own buffers instead of requesting the pool's geometry.
+    gg::IqCpu f{};
+    f.n_ff = n;
+    f.d_row = ggml_row_size(type, n);
+    f.d_act = ggml_get_type_traits_cpu(type)->vec_dot_type;
+    const auto raw = weights(type, rows, n);
+    Bytes recoded(rows * gg::iq_cpu_q3x_row_bytes(type, n)), acts(4 * n * tokens + 4);
+    gg::iq_cpu_q3x_convert(type, raw.data(), f.d_row, rows, n, recoded.data());
+    const auto dot = ggml_get_type_traits_cpu(type)->vec_dot;
+    std::vector<float> x(n);
+    const void* ap[tokens];
+    float ref[tokens][rows]{}, got[tokens][rows]{};
+    float* out[tokens];
+    for (int t = 0; t < tokens; ++t) {
+        for (auto& v : x) v = (int(rng() % 2001) - 1000) * 0.001f;
+        auto* a = acts.data() + 4 + 4 * n * t;
+        gg::iq_cpu_quant(f.d_act, x.data(), n, a);
+        gg::lane_pack_qs(a, n / 256, 0, n / 256);
+        ap[t] = a;
+        out[t] = got[t];
+        for (int r = 2; r < rows - 1; ++r)
+            dot(n, &ref[t][r], 0, raw.data() + r * f.d_row, 0, a, 0, 1);
+    }
+    w15::g_val[w15::lane_q3x] = 2;
+    for (bool packed : {false, true}) {
+        f.lane.packed = packed;
+        for (int nt : {1, 4, 5, 8, 9, 15, 17}) {
+            std::memset(got, 0, sizeof got);
+            gg::iq_cpu_q3x_down(f, recoded.data(), ap, nt, out, 2, rows - 1);
+            CHECK(!std::memcmp(ref, got, nt * sizeof got[0]));
+            for (int t = nt; t < tokens; ++t)
+                for (float v : got[t]) CHECK(v == 0.f);
+        }
+    }
+    w15::g_val[w15::lane_q3x] = 0;
 }
 
 static void check(ggml_type tg, ggml_type td) {
@@ -241,6 +297,7 @@ int main() {
     for (auto t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ1_S}) check(t, t);
     check(GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS);
     check(GGML_TYPE_IQ2_XS, GGML_TYPE_IQ1_S);
+    check_long_rows();
     gg::l3_predec_report();
 #if defined(__GNUC__) && defined(__x86_64__)
     swiglu();
