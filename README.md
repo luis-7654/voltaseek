@@ -29,6 +29,11 @@ The early Maya build already included local CPU optimizations. Voltaseek decoded
 code in the solo test. The cold prompts were about 3,700 tokens for Maya and 13,280 for Voltaseek.
 The chart records the Dec 26 settings. The latest [Dec 29 window](docs/data/2026-12-29-w138/) kept Wave 14 in production.
 
+[Broadwell CPU replay, Jan 1](docs/data/2027-01-01-broadwell/dual/) ·
+On 38 workers across both sockets, the candidate cut CPU time per synthetic
+eight-slot step by 19.2–21.8% with Wave 20's base switches. Live tokens/s
+remain unmeasured on this build.
+
 ## Current speed
 
 Production runs [Wave 14](https://github.com/luis-7654/voltaseek/commit/d64bc02). On Dec 29, Wave 16 failed

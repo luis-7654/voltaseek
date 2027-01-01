@@ -17,9 +17,58 @@
 #include <string>
 #include <vector>
 
+#if defined(__CUDACC__) && !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+#include <mutex>
+#endif
+
 namespace maya::ds4 {
 
-constexpr int kWin = 16;      // tokens a window takes at most (the EXL3 GEMV's activations per job)
+#if defined(__CUDACC__) && !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+// The host FLy guard copies a dense vocabulary. Check its current settings
+// at each restore, including live reloads that leave sampler_fast unchanged.
+// Restrict compact output to the registered model's verification buffer.
+struct SparseHeadPolicy {
+    inline static std::mutex mutex;
+    inline static SparseHeadPolicy* active = nullptr;
+    const float* logits = nullptr;
+    const int* window = nullptr;
+    const bool* gpu = nullptr;
+
+    void bind(const float* l, const int& w, const bool& g) {
+        std::lock_guard<std::mutex> lock(mutex);
+        logits = l, window = &w, gpu = &g;
+        active = this;
+    }
+    ~SparseHeadPolicy() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (active == this) active = nullptr;
+    }
+    static bool allows(const float* l) {
+        std::lock_guard<std::mutex> lock(mutex);
+        return active && active->logits == l && (!*active->window || *active->gpu);
+    }
+};
+
+// The next dense projection always overwrites the prefix. Include the
+// address so copying an arbitrary NaN row cannot create a compact view.
+struct SparseHeadRow {
+    unsigned tag[4];
+    int id[130];
+    float score[130];
+    __device__ void mark() {
+        tag[0] = 0x7fda5731u, tag[1] = 0xffda5732u;
+        tag[2] = (unsigned) (uintptr_t) this, tag[3] = (unsigned) ((uintptr_t) this >> 32);
+    }
+    __device__ static const SparseHeadRow* view(const float* l, int vocab) {
+        if (vocab < (int) (sizeof(SparseHeadRow) / sizeof(float))) return nullptr;
+        const auto* r = (const SparseHeadRow*) l;
+        return r->tag[0] == 0x7fda5731u && r->tag[1] == 0xffda5732u &&
+               r->tag[2] == (unsigned) (uintptr_t) l && r->tag[3] == (unsigned) ((uintptr_t) l >> 32) ? r : nullptr;
+    }
+};
+#endif
+
+constexpr int kWin = 48;      // tokens a window takes at most (Wave 20: up to 8 slots x 6 rows)
 constexpr int kPicks = 8;     // routed experts a token can take at most
 
 /// The caches' rows: DeepSeek's own roundings kept as codes and scales - lossless, the values are on those grids already
@@ -274,6 +323,13 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 /// (Wave 4 / Wave 6, TLLX_LIVE_index_v7=0|1|2): 0=tile128 FP32, 1=Volta FP16 WMMA, 2=Volta INT8 __dp4a (62.8 TOPS).
 /// 3: mode 2's bits, the keys decoded in registers.
 void index_v7_set(int mode);
+bool index_v7_tc_check(int dev, cudaStream_t s, std::string& err);
+bool router_t16_check(int dev, cudaStream_t s, std::string& err);
+bool hc_mix_f16_fused_check(int dev, cudaStream_t s, std::string& err);
+/// With index_v7 >= 2, tile multi-user and T>kWin prefill scores. 1: W14 FP32, 2: dp4a_v7. Solo decode unchanged.
+void index_v7_wide_set(int mode);
+/// Compare every score bit against a separate untiled launch for each query.
+bool index_v7_wide_check(int dev, cudaStream_t s, std::string& err, int mode = 1);
 /// index_score's FP32 kernel for kKvFp4p keys (hd 128) whatever is switched on: what the checks measure a mode against
 void index_score_ref(const float* q, const float* w, const void* k, int heads, int T, int n, const int* cand, int cand_stride,
                      int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s);
@@ -325,8 +381,9 @@ void cand_blocks(const float* score, long long stride, int T, const Rows& r, int
 struct AttnScratch {
     uint16_t* rows = nullptr;   // [max_t * cap][512] BF16
     int max_t = 0, cap = 0;     // queries, rows a query (at least the sel_stride)
-    float* v2 = nullptr;        // (DS4_SPARSE_V2_SPLITS) sparse v2's partials for the fixed split count at kWin queries
+    float* v2 = nullptr;        // (DS4_SPARSE_V2_SPLITS) sparse v2's partials for the fixed split count at win_cap queries
     size_t v2_floats = 0;
+    int v2_max_t = 16;
 };
 constexpr int kAttnScratchT = 7;   // (the staged kernel wins from 8 queries: V100, Sun)
 // heads_per_block kAttnWmma (a prompt chunk's queries): on RDNA 3/4 (gfx11/gfx12), 16 heads a block on matrix cores - the
@@ -353,6 +410,8 @@ void set_pp_sparse_fp16(bool on);
 void sparse_v2_mode_set(int mode);
 /// (Wave 6, TLLX_LIVE_v2_splits=N): live override for DS4_SPARSE_V2_SPLITS (0 = env default, 1..64 = override).
 void sparse_v2_splits_set(int splits);
+/// TLLX_LIVE_index_v2_pair=1: eight CTAs for mode 4's fixed 16 logical splits.
+void sparse_v2_pair_set(bool on);
 /// (Wave 6, TLLX_LIVE_fly_gpu=1): GPU-side FLy guard (100% bit-identical to fly_guard_host, writes 1 int 0/1 to `out`).
 void fly_guard_gpu(const float* logits, int V, int tok, float temperature, int topk, float min_p, int* out,
                    cudaStream_t s);
@@ -376,7 +435,9 @@ bool sparse_v2_rows_takes(int T, int heads, const AttnScratch& scr);
 bool direct_ring_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err);
 /// (TLLX_LIVE_sparse_v2=2 and up) the mode set now against mode 1's FP32, within the mode's tolerance: the window buffer and
 /// the rings, a few selected rows and 512 of them (true for mode 1, and where no window takes sparse v2)
-bool sparse_v2_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err);
+/// pair: check paired and ordinary 16-split mode 4 byte for byte against solo queries, T=1..16.
+bool sparse_v2_check(int dev, cudaStream_t s, int heads, int sel_stride, const AttnScratch& scr, std::string& err,
+                     bool pair = false);
 /// (rw: the window's rows from there, `win` unread - only where sparse_v2_takes said so)
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
@@ -519,6 +580,10 @@ struct Combine {
     float w[kWin][kPicks];
     int cpu[kWin];
 };
+static_assert(sizeof(Combine) <= 4096, "Combine kernel arg must fit CUDA 4 KB parameter limit");
+static_assert(sizeof(Gather) <= 4096, "Gather kernel arg must fit CUDA 4 KB parameter limit");
+static_assert(sizeof(RingWin) <= 4096, "RingWin kernel arg must fit CUDA 4 KB parameter limit");
+static_assert(sizeof(RingRuns) <= 4096, "RingRuns kernel arg must fit CUDA 4 KB parameter limit");
 void combine(const float* ed, const float* cpu, const float* sh, const Combine& c, int T, int dim, float* out,
              cudaStream_t s);
 
@@ -608,7 +673,8 @@ void route_pub_fold_set(int mode);
 /// (=2, before its first use) that launch against the ones it stands for, on GPU dev and stream s: false (err) where any
 /// byte differs.  dim: the model's; pub_cnt: the device's arrival count; group: moe_win_group's launch into g's grp_ fields.
 using GroupLaunch = void (*)(const RoutePair& g, cudaStream_t s);
-bool route_group_check(int dev, cudaStream_t s, int dim, float route_scale, unsigned* pub_cnt, GroupLaunch group, std::string& err);
+bool route_group_check(int dev, cudaStream_t s, int dim, float route_scale, unsigned* pub_cnt, GroupLaunch group, std::string& err,
+                       bool noreq = false);
 void set_resident_skip(float w, int k);
 void route_vec_set(bool on);
 /// (Wave 10, TLLX_LIVE_pub_fp16=1) write FP16 into req->x (halves GPU->host PCIe bytes; per-request x_fmt flag)
@@ -681,13 +747,18 @@ void markov_share_q8(float* logits, const uint8_t* Hq, const uint16_t* erow, int
 void markov_dp4a_set(bool on);
 /// (TLLX_LIVE_mk_sample) batched markov_share_q8 over 1..4 conversations at once: each Q8_0 block of Hq read once.
 struct MkMultiArgs {
-    float* logits[4] = {};
-    const uint16_t* erow[4] = {};
+    float* logits[8] = {};
+    const uint16_t* erow[8] = {};
     int na = 0;
 };
 void markov_share_q8_multi(const MkMultiArgs& a, const uint8_t* Hq, int vn, int R, cudaStream_t s);
 struct MkTopkSlot;
 struct MarkSampleParams;
+struct MkDrawBatch;
+void draft_topk_batch(const MkDrawBatch& a, int n, const float* logits, int stride, int vn, int v0,
+                      MkTopkSlot* slots, int nm, unsigned seq, cudaStream_t s);
+void draft_draw_batch(const MkDrawBatch& a, int n, const MkTopkSlot* slots, int nm, unsigned seq,
+                      void* lists, int* tok, unsigned* bcast, const uint16_t* E, uint16_t* erow, int R, cudaStream_t s);
 /// (TLLX_LIVE_mk_sample) shard top-k selection (exact composite key matching sampler.cu), host-mapped slot + seq.
 /// (Wave 9C, #22, TLLX_LIVE_topk_fast=1) optional 16*64-entry uint64_t device scratch enables 16-SM 2-stage top-k.
 void topk_share(const float* row, int vn, int v0, int k, MkTopkSlot* slot, unsigned seq, cudaStream_t s,
@@ -700,6 +771,17 @@ void markov_sample_pick(const MkTopkSlot* slots, int nm, unsigned seq, const Mar
 /// (TLLX_LIVE_mk_sample) non-lead member waits on bcast_slot, writes *tok, and loads E[pick] into erow.
 void markov_follow(const unsigned* bcast_slot, unsigned seq, int* tok, const uint16_t* E, uint16_t* erow,
                    int R, cudaStream_t s);
+/// (Wave 19) Indirect-parameter variants for cached draft_preconf conditional graphs (bit-identical to direct kernels).
+void argmax_share_dyn(const float* row, int vn, int v0, unsigned* slot, const unsigned* p_seq, cudaStream_t s);
+void markov_pick_dyn(const unsigned* slots, int nm, const unsigned* p_seq, int* tok, const uint16_t* E,
+                     uint16_t* erow, int R, cudaStream_t s);
+void topk_share_dyn(const float* row, int vn, int v0, int k, MkTopkSlot* slot, const unsigned* p_seq,
+                    cudaStream_t s, uint64_t* scratch = nullptr);
+void markov_sample_pick_dyn(const MkTopkSlot* slots, int nm, const unsigned* p_seq, const MarkSampleParams* p_mp,
+                            void* ql_spec_list, int* tok, unsigned* bcast_slot, const uint16_t* E, uint16_t* erow,
+                            int R, cudaStream_t s);
+void markov_follow_dyn(const unsigned* bcast_slot, const unsigned* p_seq, int* tok, const uint16_t* E,
+                       uint16_t* erow, int R, cudaStream_t s);
 /// The DSpark confidence: out[t] = sigmoid(w . [x[t] | E[tok[t]]]) (x rows dim floats, w F32 [dim + R]).
 void confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out,
                 cudaStream_t s);
@@ -779,6 +861,11 @@ struct HcPost {
     int dim = 0, hc = 0;
     float* out = nullptr;
 };
+// Prompt TP2: the two halves of scratch hold the local and the incoming FP16 rows.
+#if !defined(MAYA_USE_HIP)
+cudaError_t ar2dup_pack(const float* x, uint2* tx, int n4, cudaStream_t s);
+cudaError_t ar2dup_sum(float* x, const uint2* tx, const uint2* rx, int q0, int q1, int mi, const HcPost& hp, cudaStream_t s);
+#endif
 /// allreduce, and where it takes the two members' pipelined kernel (DS4_AR2) hc_post(y = x, hp) in its sums' loop -
 /// hc_post_kernel's expression on each summed value, the same bits; false where it did not (the caller runs hc_post)
 /// (DS4_LATE_POST) add_part_rows and then hc_post(y = out, hp) in one launch, the same bits; false (nothing launched) where

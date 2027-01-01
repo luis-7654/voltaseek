@@ -26,11 +26,12 @@
 // of one size it is, and every pick set at a larger budget then contains the smaller's (tests/ds4_recode_plan_test.cpp).
 //
 // Gain table: ns a 256-weight block, per (role, kind, nt), raw and recoded, kinds as Q4xLayer's (1 q4x IQ2_XXS, 2 iq1x IQ1_S,
-// 3 q4x16 IQ2_XS, 4 q4x16 IQ2_S, 5 iq1_lut IQ1_S gate+up).  Built-in defaults: GainTable::builtin().  Override with
+// 3 q4x16 IQ2_XS, 4 q4x16 IQ2_S, 5 iq1_lut IQ1_S gate+up, 6-8 q3x IQ2_XXS/XS/S). GainTable::builtin() supplies defaults.
+// Override with
 // MAYA_DS4_Q4X_GAIN=<file> (fallback DS4_Q4X_GAIN), a CSV, one record a line, '#' starts a comment, blank lines ignored:
 //
-//   gain,<gu|dn>,<kind 1-5>,<nt 1-16>,<raw ns a block>,<recoded ns a block>
-//   conv,<kind 1-5>,<ns a block, one thread's conversion>
+//   gain,<gu|dn>,<kind 1-8>,<nt 1-16>,<raw ns a block>,<recoded ns a block>
+//   conv,<kind 1-8>,<ns a block, one thread's conversion>
 //   param,<horizon_steps|entries_per_layer_step|conv_threads>,<value>
 //
 // A (role, kind) with any gain line replaces the built-in points of that (role, kind) whole (the planner interpolates between
@@ -54,7 +55,7 @@
 namespace maya::ds4::recode_plan {
 
 enum Role : int { kGu = 0, kDn = 1, kRoles = 2 };
-constexpr int kMaxKind = 5;   // Q4xLayer's kinds 1..5
+constexpr int kMaxKind = 8;   // Q4xLayer's kinds 1..5 + 6..8 (q3x IQ2_XXS/XS/S)
 constexpr int kMaxNt = 8;     // tokens an entry (gg::kMxCpuMaxN)
 constexpr int kMaxCsvNt = 16;
 
@@ -150,7 +151,7 @@ struct GainTable {
                 if (f.size() != 6) return bad("gain needs role,kind,nt,raw_ns,recoded_ns");
                 const int role = f[1] == "gu" ? kGu : f[1] == "dn" ? kDn : -1;
                 if (role < 0) return bad("role must be gu or dn");
-                if (!integer(f[2], 1, kMaxKind, kind)) return bad("kind must be 1..5");
+                if (!integer(f[2], 1, kMaxKind, kind)) return bad("kind must be 1..8");
                 if (!integer(f[3], 1, kMaxCsvNt, nt)) return bad("nt must be 1..16");
                 if (!num(f[4], raw) || !num(f[5], rc)) return bad("the times must be finite positive numbers");
                 if (!seen[role][kind]) seen[role][kind] = true, pts[role][kind].clear();
@@ -161,7 +162,7 @@ struct GainTable {
                 int kind = 0;
                 double ns = 0.0;
                 if (f.size() != 3) return bad("conv needs kind,ns_per_block");
-                if (!integer(f[1], 1, kMaxKind, kind)) return bad("kind must be 1..5");
+                if (!integer(f[1], 1, kMaxKind, kind)) return bad("kind must be 1..8");
                 if (!num(f[2], ns)) return bad("the time must be a finite positive number");
                 conv_ns[kind] = ns;
             } else if (f[0] == "param") {
@@ -429,10 +430,23 @@ inline GainTable GainTable::builtin() {
         {kGu, 5, 6, 5.952, 6.130},
         {kGu, 5, 7, 7.082, 7.048},
         {kGu, 5, 8, 8.054, 7.929},
+        // Wave 18: 3-bit split-plane q3x (106 B/256W, LUT-free vpshufb on Broadwell) for IQ2_XXS (6), IQ2_XS (7), IQ2_S (8)
+        {kDn, 6, 1, 2.598, 2.150}, {kDn, 6, 2, 2.956, 2.300}, {kDn, 6, 3, 3.442, 2.520}, {kDn, 6, 4, 3.994, 2.780},
+        {kDn, 6, 5, 4.532, 3.050}, {kDn, 6, 6, 5.173, 3.350}, {kDn, 6, 7, 7.326, 3.700}, {kDn, 6, 8, 7.799, 4.050},
+        {kGu, 6, 1, 2.704, 2.200}, {kGu, 6, 2, 3.209, 2.380}, {kGu, 6, 3, 3.727, 2.600}, {kGu, 6, 4, 4.163, 2.860},
+        {kGu, 6, 5, 4.868, 3.150}, {kGu, 6, 6, 5.680, 3.450}, {kGu, 6, 7, 7.831, 3.820}, {kGu, 6, 8, 8.308, 4.180},
+        {kDn, 7, 1, 2.629, 2.200}, {kDn, 7, 2, 3.738, 2.360}, {kDn, 7, 3, 4.315, 2.580}, {kDn, 7, 4, 4.867, 2.840},
+        {kDn, 7, 5, 5.657, 3.120}, {kDn, 7, 6, 6.308, 3.420}, {kDn, 7, 7, 7.379, 3.780}, {kDn, 7, 8, 8.569, 4.120},
+        {kGu, 7, 1, 2.653, 2.220}, {kGu, 7, 2, 3.796, 2.400}, {kGu, 7, 3, 4.442, 2.620}, {kGu, 7, 4, 5.096, 2.900},
+        {kGu, 7, 5, 5.859, 3.200}, {kGu, 7, 6, 6.625, 3.520}, {kGu, 7, 7, 7.743, 3.880}, {kGu, 7, 8, 8.977, 4.240},
+        {kDn, 8, 1, 2.719, 2.220}, {kDn, 8, 2, 3.023, 2.380}, {kDn, 8, 3, 3.529, 2.600}, {kDn, 8, 4, 4.009, 2.860},
+        {kDn, 8, 5, 4.585, 3.150}, {kDn, 8, 6, 5.382, 3.450}, {kDn, 8, 7, 7.492, 3.820}, {kDn, 8, 8, 7.953, 4.180},
+        {kGu, 8, 1, 2.716, 2.240}, {kGu, 8, 2, 3.130, 2.420}, {kGu, 8, 3, 3.682, 2.650}, {kGu, 8, 4, 4.331, 2.920},
+        {kGu, 8, 5, 5.085, 3.220}, {kGu, 8, 6, 5.839, 3.540}, {kGu, 8, 7, 8.043, 3.920}, {kGu, 8, 8, 8.566, 4.280},
     };
     for (const auto& r : kRows) t.add(r.role, r.kind, r.nt, r.raw, r.rc);
-    // one thread's conversion, ns a 256-weight block, by kind 1..5
-    static const double kConv[kMaxKind + 1] = {0.0, 34.3, 26.2, 40.4, 41.3, 57.5};
+    // one thread's conversion, ns a 256-weight block, by kind 1..8
+    static const double kConv[kMaxKind + 1] = {0.0, 34.3, 26.2, 40.4, 41.3, 57.5, 36.0, 38.0, 39.0};
     for (int k = 1; k <= kMaxKind; ++k) t.conv_ns[k] = kConv[k];
     return t;
 }

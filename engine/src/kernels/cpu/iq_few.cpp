@@ -28,6 +28,7 @@
 
 #if defined(__GNUC__) || defined(__clang__)
 #define FEW_ATTR __attribute__((target("avx2,fma,f16c")))
+#define FEW_NOINLINE __attribute__((noinline, target("avx2,fma,f16c")))
 #define FEW_FI inline __attribute__((always_inline, target("avx2,fma,f16c")))
 #define FEW_INLINE __attribute__((always_inline, target("avx2,fma,f16c")))   // (a lambda)
 #define FEW_UNROLL(n) _Pragma(FEW_STR(GCC unroll n))
@@ -41,6 +42,7 @@
     } while (0)
 #else
 #define FEW_ATTR
+#define FEW_NOINLINE
 #define FEW_FI __forceinline
 #define FEW_INLINE
 #define FEW_UNROLL(n)
@@ -112,21 +114,16 @@ FEW_FI __m256i parity(const K2& K, __m256i s) {   // 7 sign bits a byte -> the 8
 }
 FEW_FI __m256i spread(const K2& K, __m256i s) { return _mm256_permute4x64_epi64(_mm256_shuffle_epi8(s, K.tsh), 0xD8); }
 
+// Gate and up reuse yd and qs in separate calls to the same loop. With
+// five or more tokens, keep Broadwell's 16 YMM registers free for integer sums.
 template <int TY, int NT>
-FEW_ATTR void iq2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
+FEW_NOINLINE void iq2_pass(const uint8_t* w, size_t rb, int nb, const float (&yd)[NT][kPad],
+                           const int8_t* const* qs, float* const* out, int r0, int r1, Options opt) {
     using B = std::conditional_t<TY == kXxs, block_iq2_xxs, std::conditional_t<TY == kXs, block_iq2_xs, block_iq2_s>>;
     const K2 K;
     alignas(32) uint8_t signs[kNb][32], scales[kNb][32];
     alignas(32) uint16_t ix[TY == kXxs ? 1 : kNb][32];
-    alignas(32) float d[NT][kPad], yd[NT][kPad] = {};
-    // (Wave 10B, Astra #2 #3) block_q8_K is 292 B so 44.4% of AVX2 qs loads cross a 64 B cacheline on Broadwell;
-    // copy qs once per job into a 64-byte-aligned L1 buffer -> 0 cacheline splits (100% bit-exact).
-    alignas(64) int8_t qs[NT][kNb][256];
-    for (int t = 0; t < NT; ++t)
-        for (int i = 0; i < nb; ++i) {
-            yd[t][i] = y[t][i].d;
-            std::memcpy(qs[t][i], y[t][i].qs, 256);
-        }
+    alignas(32) float d[NT][kPad];
     const char* const grid = (const char*) (TY == kXxs ? iq2xxs_grid : TY == kXs ? iq2xs_grid : iq2s_grid);
     // IQ2_XXS: a dword's four 7-bit fields to its bytes, in two steps
     const __m256i f0 = _mm256_set1_epi32(0x00003FFF), f1 = _mm256_set1_epi32(0x0FFFC000);
@@ -177,12 +174,26 @@ FEW_ATTR void iq2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* 
             for (int t = 0; t < NT; ++t) _mm_store_ps(d[t] + i4, _mm_mul_ps(dx, _mm_load_ps(yd[t] + i4)));
         }
         std::atomic_signal_fence(std::memory_order_seq_cst);   // (the prologue's stores stay before the dots' loads)
-        __m256 acc[NT];
-        for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+        alignas(32) float acc_m[NT][8];
+        __m256 acc[NT <= 4 ? NT : 1];
+        if constexpr (NT <= 4) {
+            for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+        } else {
+            for (int t = 0; t < NT; ++t) _mm256_store_ps(acc_m[t], _mm256_setzero_ps());
+        }
         const char* next = (const char*) x + (r + 2 < r1 ? 2 * rb : 0);
-        for (int i = 0; i < nb; ++i, next += sizeof(B)) {
+        if (opt.lines && r + 2 < r1) {
+            // A 66-byte block almost always shares its last line with the next block.
+            const size_t bytes = nb * sizeof(B);
             _mm_prefetch(next, _MM_HINT_T0);
-            if constexpr (sizeof(B) > 64) _mm_prefetch(next + sizeof(B) - 1, _MM_HINT_T0);   // (blocks past a line's 64 bytes: covers IQ2_XXS 66 B too)
+            for (size_t j = 64 - ((uintptr_t) next & 63); j < bytes; j += 64)
+                _mm_prefetch(next + j, _MM_HINT_T0);
+        }
+        for (int i = 0; i < nb; ++i, next += sizeof(B)) {
+            if (!opt.lines) {
+                _mm_prefetch(next, _MM_HINT_T0);
+                if constexpr (sizeof(B) > 64) _mm_prefetch(next + sizeof(B) - 1, _MM_HINT_T0);
+            }
             const __m256i sg = load(signs[i]), Z = load(scales[i]);
             __m256i sum[NT];
             for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_si256();
@@ -204,15 +215,47 @@ FEW_ATTR void iq2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* 
                 const __m256i neg = _mm256_add_epi8(_mm256_and_si256(s, K.bitsel), K.k7f);   // (negative where the bit is set)
                 FEW_UNROLL(8)
                 for (int t = 0; t < NT; ++t) {
-                    const __m256i p = _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_load_si256((const __m256i*) (qs[t][i] + 32 * c)), neg));
+                    const __m256i p = _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_load_si256((const __m256i*) (qs[t] + 256 * i + 32 * c)), neg));
                     sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(p, cv));
                     FEW_CHAIN(NT, sum[t]);
                 }
             }
-            for (int t = 0; t < NT; ++t) acc[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(d[t] + i), _mm256_cvtepi32_ps(sum[t]), acc[t]);
+            for (int t = 0; t < NT; ++t) {
+                if constexpr (NT <= 4) {
+                    acc[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(d[t] + i), _mm256_cvtepi32_ps(sum[t]), acc[t]);
+                } else {
+                    const __m256 av = _mm256_fmadd_ps(_mm256_broadcast_ss(d[t] + i), _mm256_cvtepi32_ps(sum[t]),
+                                                      _mm256_load_ps(acc_m[t]));
+                    _mm256_store_ps(acc_m[t], av);
+                }
+            }
         }
-        for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.125f * hsum(acc[t]);
+        for (int t = 0; t < NT; ++t) {
+            if constexpr (NT <= 4) out[t][r - r0] = 0.125f * hsum(acc[t]);
+            else out[t][r - r0] = 0.125f * hsum(_mm256_load_ps(acc_m[t]));
+        }
     }
+}
+
+template <int TY, int NT, bool PAIR = false>
+FEW_ATTR void iq2(const uint8_t* w0, const uint8_t* w1, size_t rb, int nb, const block_q8_K* const* y,
+                  float* const* out0, float* const* out1, int r0, int r1, Options opt) {
+    if (r1 <= r0) return;
+    alignas(32) float yd[NT][kPad] = {};
+    // Packed rows can be 20,480 bytes apart and map to the same L1 sets.
+    // For wide calls, spread the inputs across sets with a 5,120-byte stride.
+    alignas(64) int8_t local[NT][kNb * 256];
+    const bool use_packed = opt.packed && NT <= 4;
+    const int8_t* qs[NT];
+    for (int t = 0; t < NT; ++t) qs[t] = use_packed ? packed_qs(y[t], nb) : local[t];
+    for (int t = 0; t < NT; ++t)
+        for (int i = 0; i < nb; ++i) {
+            yd[t][i] = y[t][i].d;
+            if (!use_packed) std::memcpy(local[t] + 256 * i, y[t][i].qs, 256);
+        }
+    iq2_pass<TY, NT>(w0, rb, nb, yd, qs, out0, r0, r1, opt);
+    if constexpr (PAIR)
+        iq2_pass<TY, NT>(w1, rb, nb, yd, qs, out1, r0, r1, opt);
 }
 
 // ---- IQ1_S (d | qs[32]: the indices' low bytes | qh[8]: a chunk's four 3-bit high parts, scale s (3 bits), delta sign)
@@ -310,28 +353,57 @@ bool has(int type) { return type == kIq1s || type == kXxs || type == kXs || type
 
 namespace {
 template <int NT>
-void pick(int type, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1, int fma) {
+void pick(int type, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1, int fma, Options opt) {
     switch (type) {
         case kIq1s: return iq1s<NT>(w, rb, nb, y, out, r0, r1, fma);
-        case kXxs: return iq2<kXxs, NT>(w, rb, nb, y, out, r0, r1);
-        case kXs: return iq2<kXs, NT>(w, rb, nb, y, out, r0, r1);
-        default: return iq2<kS, NT>(w, rb, nb, y, out, r0, r1);
+        case kXxs: return iq2<kXxs, NT, false>(w, nullptr, rb, nb, y, out, nullptr, r0, r1, opt);
+        case kXs: return iq2<kXs, NT, false>(w, nullptr, rb, nb, y, out, nullptr, r0, r1, opt);
+        default: return iq2<kS, NT, false>(w, nullptr, rb, nb, y, out, nullptr, r0, r1, opt);
+    }
+}
+template <int NT>
+void pick_pair(int type, const uint8_t* g, const uint8_t* u, size_t rb, int nb, const block_q8_K* const* y,
+               float* const* go, float* const* uo, int r0, int r1, int fma, Options opt) {
+    switch (type) {
+        case kIq1s:
+            iq1s<NT>(g, rb, nb, y, go, r0, r1, fma);
+            iq1s<NT>(u, rb, nb, y, uo, r0, r1, fma);
+            return;
+        case kXxs: return iq2<kXxs, NT, true>(g, u, rb, nb, y, go, uo, r0, r1, opt);
+        case kXs: return iq2<kXs, NT, true>(g, u, rb, nb, y, go, uo, r0, r1, opt);
+        default: return iq2<kS, NT, true>(g, u, rb, nb, y, go, uo, r0, r1, opt);
     }
 }
 }  // namespace
 
-void rows(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1, int fma) {
+void rows(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1, int fma, Options opt) {
     const block_q8_K* y[kMaxNt];
     for (int t = 0; t < nt; ++t) y[t] = (const block_q8_K*) act[t];
     switch (nt) {
-        case 1: return pick<1>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
-        case 2: return pick<2>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
-        case 3: return pick<3>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
-        case 4: return pick<4>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
-        case 5: return pick<5>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
-        case 6: return pick<6>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
-        case 7: return pick<7>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
-        default: return pick<8>(type, w, rb, n / QK_K, y, out, r0, r1, fma);
+        case 1: return pick<1>(type, w, rb, n / QK_K, y, out, r0, r1, fma, opt);
+        case 2: return pick<2>(type, w, rb, n / QK_K, y, out, r0, r1, fma, opt);
+        case 3: return pick<3>(type, w, rb, n / QK_K, y, out, r0, r1, fma, opt);
+        case 4: return pick<4>(type, w, rb, n / QK_K, y, out, r0, r1, fma, opt);
+        case 5: return pick<5>(type, w, rb, n / QK_K, y, out, r0, r1, fma, opt);
+        case 6: return pick<6>(type, w, rb, n / QK_K, y, out, r0, r1, fma, opt);
+        case 7: return pick<7>(type, w, rb, n / QK_K, y, out, r0, r1, fma, opt);
+        default: return pick<8>(type, w, rb, n / QK_K, y, out, r0, r1, fma, opt);
+    }
+}
+
+void rows_pair(int type, const uint8_t* gate, const uint8_t* up, size_t rb, int n, const void* const* act, int nt,
+               float* const* go, float* const* uo, int r0, int r1, int fma, Options opt) {
+    const block_q8_K* y[kMaxNt];
+    for (int t = 0; t < nt; ++t) y[t] = (const block_q8_K*) act[t];
+    switch (nt) {
+        case 1: return pick_pair<1>(type, gate, up, rb, n / QK_K, y, go, uo, r0, r1, fma, opt);
+        case 2: return pick_pair<2>(type, gate, up, rb, n / QK_K, y, go, uo, r0, r1, fma, opt);
+        case 3: return pick_pair<3>(type, gate, up, rb, n / QK_K, y, go, uo, r0, r1, fma, opt);
+        case 4: return pick_pair<4>(type, gate, up, rb, n / QK_K, y, go, uo, r0, r1, fma, opt);
+        case 5: return pick_pair<5>(type, gate, up, rb, n / QK_K, y, go, uo, r0, r1, fma, opt);
+        case 6: return pick_pair<6>(type, gate, up, rb, n / QK_K, y, go, uo, r0, r1, fma, opt);
+        case 7: return pick_pair<7>(type, gate, up, rb, n / QK_K, y, go, uo, r0, r1, fma, opt);
+        default: return pick_pair<8>(type, gate, up, rb, n / QK_K, y, go, uo, r0, r1, fma, opt);
     }
 }
 
@@ -340,6 +412,7 @@ void rows(int type, const uint8_t* w, size_t rb, int n, const void* const* act, 
 #else
 namespace maya::kernels::cpu::iq_few {
 bool has(int) { return false; }
-void rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, int) {}
+void rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, int, Options) {}
+void rows_pair(int, const uint8_t*, const uint8_t*, size_t, int, const void* const*, int, float* const*, float* const*, int, int, int, Options) {}
 }  // namespace maya::kernels::cpu::iq_few
 #endif

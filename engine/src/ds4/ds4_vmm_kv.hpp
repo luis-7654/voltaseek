@@ -1,0 +1,392 @@
+// src/ds4/ds4_vmm_kv.hpp - CUDA VMM hardware-MMU demand-paged KV pool (DS4_PAGED_KV_MB, Wave 20).
+//
+// Each slot's ckv/ik buffers reserve contiguous virtual addresses (0 B physical VRAM via cuMemAddressReserve)
+// backed lazily by a shared pool of 2 MiB physical VRAM pages (cuMemCreate + cuMemMap + cuMemSetAccess).
+// Every CUDA kernel (index_score, sparse_attn, finish, prefill, slot_save/restore) keeps its exact contiguous
+// pointer and 0-ULP bit-identity while --parallel 6..8 shares the same VRAM budget as 3 static slots.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU) && defined(__CUDACC__)
+#include "ds4_peer_vmm.hpp"
+#define DS4_VMM_KV_CUDA 1
+#else
+#define DS4_VMM_KV_CUDA 0
+#endif
+
+namespace maya::ds4 {
+
+// Pure C++ page-pool state machine (unit-tested without GPU in tests/ds4_vmm_kv_test.cpp).
+class PagedKvTracker {
+public:
+    struct DevPool {
+        size_t gran = 2ull << 20;
+        size_t total_pages = 0;
+        std::vector<int> free_pages;
+        std::vector<int> refcount;
+    };
+    struct Region {
+        int di = 0;
+        size_t va_bytes = 0;
+        std::vector<int> pages;   // physical page index per mapped virtual page
+    };
+    struct Stats {
+        size_t total_pages = 0;
+        size_t free_pages = 0;
+        size_t mapped_vpages = 0;
+        size_t shared_vpages = 0;
+        size_t gran = 0;
+    };
+
+    void init(const std::vector<size_t>& pages_per_dev, size_t gran) {
+        devs_.clear();
+        regions_.clear();
+        devs_.resize(pages_per_dev.size());
+        for (size_t di = 0; di < pages_per_dev.size(); ++di) {
+            DevPool& dp = devs_[di];
+            dp.gran = gran;
+            dp.total_pages = pages_per_dev[di];
+            dp.refcount.assign(dp.total_pages, 0);
+            dp.free_pages.resize(dp.total_pages);
+            for (size_t i = 0; i < dp.total_pages; ++i) dp.free_pages[i] = (int) (dp.total_pages - 1 - i);
+        }
+    }
+
+    int add_region(int di, size_t va_bytes) {
+        const size_t gran = devs_[(size_t) di].gran;
+        const size_t aligned = (va_bytes + gran - 1) / gran * gran;
+        regions_.push_back({di, aligned, {}});
+        return (int) regions_.size() - 1;
+    }
+
+    size_t mapped_bytes(int rid) const noexcept {
+        if (rid < 0 || (size_t) rid >= regions_.size()) return 0;
+        const Region& r = regions_[(size_t) rid];
+        return r.pages.size() * devs_[(size_t) r.di].gran;
+    }
+
+    size_t region_va_bytes(int rid) const noexcept {
+        return (rid >= 0 && (size_t) rid < regions_.size()) ? regions_[(size_t) rid].va_bytes : 0;
+    }
+
+    // Reserve physical pages needed to cover [0, need_bytes). Returns false if pool exhausted (state unchanged).
+    bool alloc_ensure(int rid, size_t need_bytes, size_t& first_page, std::vector<int>& new_pages) {
+        new_pages.clear();
+        if (rid < 0 || (size_t) rid >= regions_.size()) return false;
+        Region& r = regions_[(size_t) rid];
+        DevPool& dp = devs_[(size_t) r.di];
+        const size_t capped = std::min(need_bytes, r.va_bytes);
+        const size_t want_pages = (capped + dp.gran - 1) / dp.gran;
+        first_page = r.pages.size();
+        if (want_pages <= first_page) return true;
+        const size_t need = want_pages - first_page;
+        if (dp.free_pages.size() < need) return false;
+        new_pages.reserve(need);
+        for (size_t i = 0; i < need; ++i) {
+            const int p = dp.free_pages.back();
+            dp.free_pages.pop_back();
+            dp.refcount[(size_t) p] = 1;
+            r.pages.push_back(p);
+            new_pages.push_back(p);
+        }
+        return true;
+    }
+
+    // Roll back a failed map of pages just returned by alloc_ensure.
+    void rollback_ensure(int rid, size_t first_page) {
+        if (rid < 0 || (size_t) rid >= regions_.size()) return;
+        Region& r = regions_[(size_t) rid];
+        DevPool& dp = devs_[(size_t) r.di];
+        while (r.pages.size() > first_page) {
+            const int p = r.pages.back();
+            r.pages.pop_back();
+            if (--dp.refcount[(size_t) p] == 0) dp.free_pages.push_back(p);
+        }
+    }
+
+    // Trim mapped pages above keep_bytes. Returns first page index unmapped and count of unmapped pages.
+    size_t trim(int rid, size_t keep_bytes, size_t& first_unmap) {
+        if (rid < 0 || (size_t) rid >= regions_.size()) return 0;
+        Region& r = regions_[(size_t) rid];
+        DevPool& dp = devs_[(size_t) r.di];
+        const size_t keep_pages = (std::min(keep_bytes, r.va_bytes) + dp.gran - 1) / dp.gran;
+        if (keep_pages >= r.pages.size()) {
+            first_unmap = r.pages.size();
+            return 0;
+        }
+        first_unmap = keep_pages;
+        const size_t removed = r.pages.size() - keep_pages;
+        for (size_t i = keep_pages; i < r.pages.size(); ++i) {
+            const int p = r.pages[i];
+            if (--dp.refcount[(size_t) p] == 0) dp.free_pages.push_back(p);
+        }
+        r.pages.resize(keep_pages);
+        return removed;
+    }
+
+    // Share full prefix pages [0, n_pages) from src into empty dst (CoW refcount++).
+    bool share_prefix(int dst_rid, int src_rid, size_t n_pages, std::vector<int>& shared_pages) {
+        shared_pages.clear();
+        if (dst_rid < 0 || src_rid < 0 || (size_t) dst_rid >= regions_.size() || (size_t) src_rid >= regions_.size())
+            return false;
+        Region& dst = regions_[(size_t) dst_rid];
+        const Region& src = regions_[(size_t) src_rid];
+        if (dst.di != src.di || !dst.pages.empty() || n_pages > src.pages.size()) return false;
+        DevPool& dp = devs_[(size_t) dst.di];
+        shared_pages.reserve(n_pages);
+        for (size_t i = 0; i < n_pages; ++i) {
+            const int p = src.pages[i];
+            ++dp.refcount[(size_t) p];
+            dst.pages.push_back(p);
+            shared_pages.push_back(p);
+        }
+        return true;
+    }
+
+    // Break CoW on page `page_idx` of `rid` before writing into it.
+    // Returns true if a copy is needed (filling old_phys and new_phys), false if already exclusive or OOM (ok=false).
+    bool cow_page(int rid, size_t page_idx, int& old_phys, int& new_phys, bool& ok) {
+        ok = true;
+        if (rid < 0 || (size_t) rid >= regions_.size()) { ok = false; return false; }
+        Region& r = regions_[(size_t) rid];
+        if (page_idx >= r.pages.size()) { ok = false; return false; }
+        DevPool& dp = devs_[(size_t) r.di];
+        const int cur = r.pages[page_idx];
+        if (dp.refcount[(size_t) cur] <= 1) return false;
+        if (dp.free_pages.empty()) { ok = false; return false; }
+        const int np = dp.free_pages.back();
+        dp.free_pages.pop_back();
+        --dp.refcount[(size_t) cur];
+        dp.refcount[(size_t) np] = 1;
+        r.pages[page_idx] = np;
+        old_phys = cur;
+        new_phys = np;
+        return true;
+    }
+
+    Stats stats(int di) const noexcept {
+        Stats s{};
+        if (di < 0 || (size_t) di >= devs_.size()) return s;
+        const DevPool& dp = devs_[(size_t) di];
+        s.total_pages = dp.total_pages;
+        s.free_pages = dp.free_pages.size();
+        s.gran = dp.gran;
+        for (const Region& r : regions_) {
+            if (r.di != di) continue;
+            s.mapped_vpages += r.pages.size();
+            for (int p : r.pages)
+                if (dp.refcount[(size_t) p] > 1) ++s.shared_vpages;
+        }
+        return s;
+    }
+
+private:
+    std::vector<DevPool> devs_;
+    std::vector<Region> regions_;
+};
+
+#if DS4_VMM_KV_CUDA
+class VmmKvPool {
+public:
+    bool active = false;
+
+    ~VmmKvPool() { destroy(); }
+
+    bool init(const std::vector<int>& dev_ids, size_t mb_per_gpu, std::string& err) {
+        destroy();
+        if (mb_per_gpu == 0 || dev_ids.empty()) return true;
+        const vmm::Api& a = vmm::api();
+        if (!a.ok) {
+            err = "DS4_PAGED_KV_MB: CUDA VMM unavailable (" + a.why + ")";
+            return false;
+        }
+        int saved_dev = 0;
+        (void) cudaGetDevice(&saved_dev);
+        dev_ids_ = dev_ids;
+        phys_.resize(dev_ids.size());
+        std::vector<size_t> pages_per_dev(dev_ids.size(), 0);
+        gran_ = 0;
+        for (size_t di = 0; di < dev_ids.size(); ++di) {
+            const int id = dev_ids[di];
+            if (cudaSetDevice(id) != cudaSuccess) {
+                err = "DS4_PAGED_KV_MB: cudaSetDevice failed";
+                destroy();
+                (void) cudaSetDevice(saved_dev);
+                return false;
+            }
+            (void) cudaFree(nullptr);
+            CUmemAllocationProp prop{};
+            prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+            prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            prop.location.id = id;
+            size_t g = 0;
+            const CUresult rg = a.granularity(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+            if (rg != CUDA_SUCCESS || g == 0) {
+                err = "DS4_PAGED_KV_MB: cuMemGetAllocationGranularity failed on GPU" + std::to_string(id);
+                destroy();
+                (void) cudaSetDevice(saved_dev);
+                return false;
+            }
+            if (gran_ == 0) gran_ = g;
+            else if (gran_ != g) {
+                err = "DS4_PAGED_KV_MB: mismatched VMM granularity across GPUs";
+                destroy();
+                (void) cudaSetDevice(saved_dev);
+                return false;
+            }
+            const size_t n_pages = std::max<size_t>(1, (mb_per_gpu << 20) / gran_);
+            phys_[di].reserve(n_pages);
+            for (size_t i = 0; i < n_pages; ++i) {
+                CUmemGenericAllocationHandle h = 0;
+                const CUresult rc = a.create(&h, gran_, &prop, 0);
+                if (rc != CUDA_SUCCESS) {
+                    err = "DS4_PAGED_KV_MB: cuMemCreate failed at page " + std::to_string(i) + "/" +
+                          std::to_string(n_pages) + " on GPU" + std::to_string(id);
+                    destroy();
+                    (void) cudaSetDevice(saved_dev);
+                    return false;
+                }
+                phys_[di].push_back(h);
+            }
+            pages_per_dev[di] = n_pages;
+        }
+        (void) cudaSetDevice(saved_dev);
+        tracker_.init(pages_per_dev, gran_);
+        active = true;
+        return true;
+    }
+
+    size_t pool_bytes(size_t di) const noexcept {
+        return di < phys_.size() ? phys_[di].size() * gran_ : 0;
+    }
+    size_t granularity() const noexcept { return gran_; }
+
+    int reserve_buf(int di, size_t bytes, uint8_t*& out_ptr, std::string& err) {
+        out_ptr = nullptr;
+        if (!active || di < 0 || (size_t) di >= dev_ids_.size() || bytes == 0) return -1;
+        const vmm::Api& a = vmm::api();
+        const size_t aligned = (bytes + gran_ - 1) / gran_ * gran_;
+        CUdeviceptr ptr = 0;
+        const CUresult r = a.reserve(&ptr, aligned, gran_, 0, 0);
+        if (r != CUDA_SUCCESS) {
+            err = "DS4_PAGED_KV_MB: cuMemAddressReserve failed (CUresult " + std::to_string((int) r) + ")";
+            return -1;
+        }
+        const int rid = tracker_.add_region(di, aligned);
+        va_.push_back({di, ptr, aligned});
+        out_ptr = (uint8_t*) ptr;
+        return rid;
+    }
+
+    bool ensure(int rid, size_t need_bytes, std::string& err) {
+        if (!active || rid < 0 || (size_t) rid >= va_.size()) return true;
+        if (need_bytes <= tracker_.mapped_bytes(rid)) return true;
+        const vmm::Api& a = vmm::api();
+        size_t first_page = 0;
+        std::vector<int> pages;
+        if (!tracker_.alloc_ensure(rid, need_bytes, first_page, pages)) {
+            const auto st = tracker_.stats(va_[(size_t) rid].di);
+            err = "DS4_PAGED_KV_MB pool exhausted on GPU" + std::to_string(dev_ids_[(size_t) va_[(size_t) rid].di]) +
+                  " (" + std::to_string(st.total_pages * st.gran / (1 << 20)) + " MiB)";
+            return false;
+        }
+        const VaRec& vr = va_[(size_t) rid];
+        const int dev = dev_ids_[(size_t) vr.di];
+        CUmemAccessDesc acc{};
+        acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        acc.location.id = dev;
+        acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        size_t mapped = 0;
+        for (size_t i = 0; i < pages.size(); ++i) {
+            const CUdeviceptr addr = vr.ptr + (first_page + i) * gran_;
+            const CUresult rm = a.map(addr, gran_, 0, phys_[(size_t) vr.di][(size_t) pages[i]], 0);
+            if (rm != CUDA_SUCCESS) {
+                for (size_t j = 0; j < mapped; ++j) (void) a.unmap(vr.ptr + (first_page + j) * gran_, gran_);
+                tracker_.rollback_ensure(rid, first_page);
+                err = "DS4_PAGED_KV_MB: cuMemMap failed (CUresult " + std::to_string((int) rm) + ")";
+                return false;
+            }
+            ++mapped;
+        }
+        const CUresult rs = a.set_access(vr.ptr + first_page * gran_, pages.size() * gran_, &acc, 1);
+        if (rs != CUDA_SUCCESS) {
+            for (size_t j = 0; j < mapped; ++j) (void) a.unmap(vr.ptr + (first_page + j) * gran_, gran_);
+            tracker_.rollback_ensure(rid, first_page);
+            err = "DS4_PAGED_KV_MB: cuMemSetAccess failed (CUresult " + std::to_string((int) rs) + ")";
+            return false;
+        }
+        return true;
+    }
+
+    // Caller must synchronize the GPU stream before trimming active KV pages.
+    void trim(int rid, size_t keep_bytes) {
+        if (!active || rid < 0 || (size_t) rid >= va_.size()) return;
+        if (keep_bytes >= tracker_.mapped_bytes(rid)) return;
+        const vmm::Api& a = vmm::api();
+        size_t first_unmap = 0;
+        const size_t removed = tracker_.trim(rid, keep_bytes, first_unmap);
+        if (removed == 0) return;
+        const VaRec& vr = va_[(size_t) rid];
+        for (size_t i = 0; i < removed; ++i)
+            (void) a.unmap(vr.ptr + (first_unmap + i) * gran_, gran_);
+    }
+
+    PagedKvTracker::Stats stats(int di) const noexcept { return tracker_.stats(di); }
+
+    void destroy() {
+        const vmm::Api& a = vmm::api();
+        if (a.ok) {
+            for (size_t rid = 0; rid < va_.size(); ++rid) {
+                size_t first = 0;
+                const size_t rem = tracker_.trim((int) rid, 0, first);
+                for (size_t i = 0; i < rem; ++i) (void) a.unmap(va_[rid].ptr + (first + i) * gran_, gran_);
+                if (va_[rid].ptr) (void) a.addr_free(va_[rid].ptr, va_[rid].bytes);
+            }
+            for (auto& v : phys_)
+                for (CUmemGenericAllocationHandle h : v)
+                    if (h) (void) a.release(h);
+        }
+        va_.clear();
+        phys_.clear();
+        dev_ids_.clear();
+        gran_ = 0;
+        active = false;
+    }
+
+private:
+    struct VaRec {
+        int di = 0;
+        CUdeviceptr ptr = 0;
+        size_t bytes = 0;
+    };
+    std::vector<int> dev_ids_;
+    std::vector<std::vector<CUmemGenericAllocationHandle>> phys_;
+    std::vector<VaRec> va_;
+    PagedKvTracker tracker_;
+    size_t gran_ = 0;
+};
+#else
+class VmmKvPool {
+public:
+    bool active = false;
+    bool init(const std::vector<int>&, size_t, std::string& err) {
+        err = "DS4_PAGED_KV_MB requires CUDA build";
+        return false;
+    }
+    size_t pool_bytes(size_t) const noexcept { return 0; }
+    size_t granularity() const noexcept { return 0; }
+    int reserve_buf(int, size_t, uint8_t*& p, std::string&) { p = nullptr; return -1; }
+    bool ensure(int, size_t, std::string&) { return true; }
+    void trim(int, size_t) {}
+    PagedKvTracker::Stats stats(int) const noexcept { return {}; }
+    void destroy() { active = false; }
+};
+#endif
+
+}  // namespace maya::ds4

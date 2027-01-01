@@ -122,6 +122,12 @@ foreach(_avx2 0 1)
            "-DARGS=${_ds4_replay_args}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds4_lane_replay_det.cmake)
   set_tests_properties(ds4_lane_replay_check${_sfx} ds4_lane_replay_abba${_sfx} ds4_lane_replay_det${_sfx}
                        PROPERTIES TIMEOUT 120 ENVIRONMENT "${_env}")
+  # The few/wide row path takes priority even when IQ2_FAST is enabled.
+  add_test(NAME ds4_lane_replay_few_first${_sfx}
+           COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:ds4_lane_bench>
+           -DPROFILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ds4_lane_profile_ci.txt
+           -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds4_lane_replay_work.cmake)
+  set_tests_properties(ds4_lane_replay_few_first${_sfx} PROPERTIES TIMEOUT 120 ENVIRONMENT "${_env}")
   # Both B paths must see real jobs, including raw down rows outside the recode budget.
   set_tests_properties(ds4_lane_replay_check${_sfx} ds4_lane_replay_abba${_sfx}
                        PROPERTIES FAIL_REGULAR_EXPRESSION "jobs arm B: lut=0;jobs arm B: lut=[0-9]+ iq2_fast=0")
@@ -132,7 +138,28 @@ foreach(_avx2 0 1)
   ds4_gain_replay_test(ds4_lane_replay_gain${_sfx} any any --recode iq1x --recode-pct 60)
   ds4_gain_replay_test(ds4_lane_replay_gain_all${_sfx} pos pos --recode iq1_lut --recode-pct 60 --recode-gain ${_gd}/ds4_recode_gain_all.csv)
   ds4_gain_replay_test(ds4_lane_replay_gain_dn${_sfx} zero pos --recode iq1x --recode-pct 100 --recode-gain ${_gd}/ds4_recode_gain_dn.csv)
+  # The CI profile has IQ1_S gate/up and IQ2 down. Preload both roles,
+  # then have the test table reject every gate/up copy at dispatch.
+  add_test(NAME ds4_lane_replay_nt_gate${_sfx} COMMAND ds4_lane_bench
+           --replay ${_gd}/ds4_lane_profile_ci.txt --experts-per-layer 2 --steps 2 --threads 2 --check
+           --recode q3x_iq1x --recode-pct 100 --recode-policy prof --recode-gain ${_gd}/ds4_recode_gain_dn.csv
+           --nt-gate --w15 lane_q3x=2,lane_pack=1)
+  set_tests_properties(ds4_lane_replay_nt_gate${_sfx} PROPERTIES TIMEOUT 120 ENVIRONMENT "${_env}"
+                       FAIL_REGULAR_EXPRESSION "jobs arm A: .*iq1x=[1-9];jobs arm A: .*q3x=0;MISMATCH"
+                       PASS_REGULAR_EXPRESSION "jobs arm A: .*iq1x=0 q3x=[1-9][0-9]* .*raw_iq1_s=[1-9]")
+  ds4_gain_replay_test(ds4_lane_replay_q3x_iq1x${_sfx} pos pos --recode q3x_iq1x --recode-pct 75
+                       --nt-gate --w15 lane_q3x=2,lane_pack=1)
 endforeach()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # A single-socket CI worker can exercise strict placement and the split check.
+  add_test(NAME ds4_lane_replay_smt COMMAND ds4_lane_bench ${_ds4_replay_args} --smt --threads 1 --check)
+  add_test(NAME ds4_lane_replay_odd_split COMMAND ds4_lane_bench
+           --replay ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ds4_lane_profile_ci.txt
+           --experts-per-layer 2 --steps 1 --threads 3 --parts 2 --smt --first-touch --check)
+  set_tests_properties(ds4_lane_replay_smt PROPERTIES TIMEOUT 120)
+  set_tests_properties(ds4_lane_replay_odd_split PROPERTIES TIMEOUT 30
+                       PASS_REGULAR_EXPRESSION "need a positive, even split")
+endif()
 set_tests_properties(ds4_lane_replay_check ds4_lane_replay_check_avx2 PROPERTIES PASS_REGULAR_EXPRESSION "check: ALL OK")
 set_tests_properties(ds4_lane_replay_abba ds4_lane_replay_abba_avx2 PROPERTIES PASS_REGULAR_EXPRESSION "B/A ratio")
 # the recode plan (MAYA_DS4_Q4X_PLAN=gain, src/ds4/ds4_recode_plan.hpp): scoring, the greedy under the byte budget, the gain table's CSV,
@@ -220,6 +247,23 @@ set_tests_properties(ds4_iq2_rows_select PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE
 add_executable(ds4_reader_cpus_test tests/ds4_reader_cpus_test.cpp)
 target_include_directories(ds4_reader_cpus_test PRIVATE src)
 add_test(NAME ds4_reader_cpus_test COMMAND ds4_reader_cpus_test)
+
+# Wave 19: persistent draft_preconf conditional graph cache & quiesced q4x LRU + VRAM-reclaim allocator (CPU only).
+add_executable(ds4_draft_cache_test tests/ds4_draft_cache_test.cpp)
+target_include_directories(ds4_draft_cache_test PRIVATE src/ds4)
+add_test(NAME ds4_draft_cache COMMAND ds4_draft_cache_test)
+set_tests_properties(ds4_draft_cache PROPERTIES TIMEOUT 60)
+
+add_executable(ds4_q4x_lru_test tests/ds4_q4x_lru_test.cpp)
+target_include_directories(ds4_q4x_lru_test PRIVATE src/ds4)
+target_link_libraries(ds4_q4x_lru_test PRIVATE Threads::Threads)
+add_test(NAME ds4_q4x_lru COMMAND ds4_q4x_lru_test)
+set_tests_properties(ds4_q4x_lru PROPERTIES TIMEOUT 60)
+
+add_executable(ds4_vmm_kv_test tests/ds4_vmm_kv_test.cpp)
+target_include_directories(ds4_vmm_kv_test PRIVATE src/ds4)
+add_test(NAME ds4_vmm_kv COMMAND ds4_vmm_kv_test)
+set_tests_properties(ds4_vmm_kv PROPERTIES TIMEOUT 60)
 
 # The production line's host-side checks (Dec 19, 2026; no GPU, no model, header code only, a few seconds in all).
 # They use assert(): built without NDEBUG whatever the build type.

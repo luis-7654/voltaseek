@@ -1,0 +1,2 @@
+// Wave 15, the prompt's all-reduce through the copy engines.
+W15(ar2dup_duplex, "TLLX_LIVE_ar2dup_duplex", 0, 2, "FP16 TP2 prompt exchange by DMA: 1 whole chunks, 2 overlap attention slabs")

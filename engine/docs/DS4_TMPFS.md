@@ -17,7 +17,7 @@ other model tensors still load independently, before the CPU cache is checked.
   index. A missing volume, a competing owner, a changed source or incompatible
   layout fails startup. Reuse never falls back to a complete cold CPU copy.
 - `DS4_COPY_REFILL_MB` limits requested CPU payload on reuse in decimal MB
-  (0 by default, maximum 8192). Zero permits only complete hits. Swaps and
+  (0 by default, maximum 262144). Zero permits only complete hits. Swaps and
   changed placement normally cause some misses. The limit excludes filesystem
   read-ahead, GPU loading and other reads. It is not a host I/O throttle.
 - Use `--mmap-experts off`, `DS4_COPY_HUGETLB=0`, full copies, no RAM tier,

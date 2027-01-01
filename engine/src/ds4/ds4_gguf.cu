@@ -1,7 +1,10 @@
 // src/ds4/ds4_gguf.cu - a GGUF's BF16 matrices and MXFP4 experts on the device (see ds4_gguf.cuh).
 #include "ds4_gguf.cuh"
+#include "ds4_w15.hpp"
+#include "ds4_twin_check.cuh"
 #include "ds4_moe_skinny.hpp"
 #include "ds4_pdl.cuh"
+#include "ds4_step_trace.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 
 #include "ds4_iq.cuh"
@@ -48,7 +51,8 @@ void fail(const char* what) {
 }
 
 constexpr int kWarps = 8, kThreads = kWarps * 32;
-constexpr int kMaxEnt = 16;   // a group's entries in one pass (a window's tokens at most)
+constexpr int kMaxEnt = 48;   // a group's entries in one pass (a window's tokens at most)
+constexpr int kDs4MaxMvCols = 48;   // activations a GGUF mv job takes at most (Wave 20: 6-8 slots)
 
 __device__ __forceinline__ float warp_sum(float v) {
 #if defined(MAYA_USE_HIP) && defined(__gfx906__)
@@ -770,8 +774,29 @@ __device__ __forceinline__ int4 q8r_ldcs4(const int4* p) {
 #endif
 }
 static std::atomic<int> g_q8r_rows_mode{0};
-template <int NC, int R>
-__global__ void __launch_bounds__(kThreads) q8r_mv_kernel(const BfJobs J) {
+// Exchange the half of the columns owned by the other lane. After log2(W)
+// steps each subwarp owns one column. Finish warp_sum's tree within it.
+template <int W>
+__device__ __forceinline__ void q8r_scatter(const BfJob& b, int row, int first, int lane, float* v) {
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) {
+        const int half = W * mask / 32;
+        if (half) {
+            const bool upper = (lane & mask) != 0;
+#pragma unroll
+            for (int i = 0; i < half; ++i) {
+                const float send = upper ? v[i] : v[i + half], keep = upper ? v[i + half] : v[i];
+                const float peer = __shfl_xor_sync(0xffffffffu, send, mask);
+                v[i] = upper ? peer + keep : keep + peer;
+            }
+        } else v[0] += __shfl_xor_sync(0xffffffffu, v[0], mask);
+    }
+    const int c = first + lane / (32 / W);
+    if (lane % (32 / W) == 0 && c < b.ncol)
+        b.y[(size_t) c * b.ycs + row] = b.alpha * v[0] + (b.bias != nullptr ? b.bias[row] : 0.0f);
+}
+template <int NC, int R, bool Scatter>
+__device__ __forceinline__ void q8r_mv_body(const BfJobs& J) {
     pdl_wait();
     pdl_trigger();
     const BfJob& b = J.j[blockIdx.y];
@@ -820,6 +845,16 @@ __global__ void __launch_bounds__(kThreads) q8r_mv_kernel(const BfJobs J) {
                 }
             }
     }
+    if constexpr (Scatter) {
+        constexpr int W = NC < 8 ? NC : 8;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (r < nr)
+#pragma unroll
+                for (int first = 0; first < NC; first += W)
+                    if (first < b.ncol) q8r_scatter<W>(b, row0 + r, first, lane, acc[r] + first);
+        return;
+    }
 #pragma unroll
     for (int r = 0; r < R; ++r)
         if (r < nr) {
@@ -831,6 +866,186 @@ __global__ void __launch_bounds__(kThreads) q8r_mv_kernel(const BfJobs J) {
                         b.y[(size_t) c * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
                 }
         }
+}
+
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+// 16 rows x 16 tokens, eight warps split K. Warp w keeps the original
+// dp4a lanes w, w+8, w+16, w+24 distinct through the last scale FMA.
+__global__ void __launch_bounds__(256) q8r_wmma_kernel(BfJobs jobs) {
+    pdl_wait();
+    pdl_trigger();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    namespace wm = nvcuda::wmma;
+    __shared__ __align__(32) __half ab[8][32][32];
+    __shared__ __align__(32) float dot[8][256];
+    const BfJob& b = jobs.j[blockIdx.y];
+    const int row = blockIdx.x * 16, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (row >= b.n) return;
+    const int nb = b.k / 32;
+    const uint8_t* W = (const uint8_t*) b.w + (size_t) row * b.ld;
+    float acc[4][8] = {};
+    for (int base = 0; base < nb; base += 32) {
+#pragma unroll 1
+        for (int l = 0; l < 4; ++l) {
+            const int kb = base + warp + l * 8;
+            if (kb >= nb) break;
+            const int r = min(lane, b.n - row - 1), c = min(lane & 15, b.ncol - 1);
+            const uint8_t* src = lane < 16 ? W + r * b.ld : (const uint8_t*) b.xq + (size_t) c * b.k;
+            const uint32_t* bytes = (const uint32_t*) (src + kb * 32);
+            const float scale = lane < 16 ?
+                __half2float(__ushort_as_half(((const uint16_t*) (src + b.k))[kb])) : b.xd[c * nb + kb];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t v = bytes[j] ^ 0x80808080u;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const unsigned u = v >> (16 * i);
+                    const __half2 f = __halves2half2(__ushort_as_half(0x6400 | (u & 255)),
+                                                     __ushort_as_half(0x6400 | ((u >> 8) & 255)));
+                    *(__half2*) &ab[warp][lane][4 * j + 2 * i] = __hsub2(f, __float2half2_rn(1152.f));
+                }
+            }
+            __syncwarp();
+            wm::fragment<wm::accumulator, 16, 16, 16, float> sum;
+            wm::fill_fragment(sum, 0.f);
+#pragma unroll
+            for (int k = 0; k < 32; k += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> a;
+                wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> x;
+                wm::load_matrix_sync(a, &ab[warp][0][k], 32);
+                wm::load_matrix_sync(x, &ab[warp][16][k], 32);
+                wm::mma_sync(sum, a, x, sum);
+            }
+            wm::store_matrix_sync(dot[warp], sum, 16, wm::mem_col_major);
+            __syncwarp();
+            const float dw = __shfl_sync(0xffffffffu, scale, lane & 15);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float dx = __shfl_sync(0xffffffffu, scale, 16 + 2 * i + lane / 16);
+                acc[l][i] = fmaf(dw * dx, dot[warp][32 * i + lane], acc[l][i]);
+            }
+            __syncwarp();
+        }
+    }
+    // Same XOR tree (16,8,4,2,1) and epilogue as q8r_mv_body<16,1>.
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        dot[warp][32 * i + lane] = (acc[0][i] + acc[2][i]) + (acc[1][i] + acc[3][i]);
+    __syncthreads();
+    const int r = row + tid % 16, c = tid / 16;
+    if (r < b.n && c < b.ncol) {
+        const float v0 = dot[0][tid] + dot[4][tid], v1 = dot[1][tid] + dot[5][tid];
+        const float v2 = dot[2][tid] + dot[6][tid], v3 = dot[3][tid] + dot[7][tid];
+        const float v = (v0 + v2) + (v1 + v3);
+        b.y[(size_t) c * b.ycs + r] = b.alpha * v + (b.bias ? b.bias[r] : 0.f);
+    }
+#endif
+}
+// Wave 20: Fused Wide-M Q8_0_R WMMA (MT=2 -> 17..32 cols, MT=3 -> 33..48 cols).
+// Unpacks 16 weight rows ONCE per K-block into ab_w, then runs MT x 16 token tiles (24 KiB SMEM, 0 B spills).
+template <int MT>
+__global__ void __launch_bounds__(256) q8r_wmma_wide_kernel(BfJobs jobs) {
+    pdl_wait();
+    pdl_trigger();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    namespace wm = nvcuda::wmma;
+    __shared__ __align__(32) __half ab_w[8][16][32];
+    __shared__ __align__(32) __half ab_x[8][16][32];
+    __shared__ __align__(32) float dot[8][256];
+    const BfJob& b = jobs.j[blockIdx.y];
+    const int row = blockIdx.x * 16, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (row >= b.n) return;
+    const int nb = b.k / 32;
+    const uint8_t* W = (const uint8_t*) b.w + (size_t) row * b.ld;
+    float acc[MT][8] = {};
+    for (int kb = warp; kb < nb; kb += 8) {
+        float dw_lane = 0.f;
+        if (lane < 16) {
+            const int r = min(lane, b.n - row - 1);
+            const uint8_t* src = W + (size_t) r * b.ld;
+            const uint32_t* bytes = (const uint32_t*) (src + (size_t) kb * 32);
+            dw_lane = __half2float(__ushort_as_half(((const uint16_t*) (src + b.k))[kb]));
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t v = bytes[j] ^ 0x80808080u;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const unsigned u = v >> (16 * i);
+                    const __half2 f = __halves2half2(__ushort_as_half(0x6400 | (u & 255)),
+                                                     __ushort_as_half(0x6400 | ((u >> 8) & 255)));
+                    *(__half2*) &ab_w[warp][lane][4 * j + 2 * i] = __hsub2(f, __float2half2_rn(1152.f));
+                }
+            }
+        }
+        const float dw = __shfl_sync(0xffffffffu, dw_lane, lane & 15);
+        wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> a0, a1;
+        __syncwarp();
+        wm::load_matrix_sync(a0, &ab_w[warp][0][0], 32);
+        wm::load_matrix_sync(a1, &ab_w[warp][0][16], 32);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            float dx_lane = 0.f;
+            if (lane >= 16) {
+                const int c = min(mt * 16 + (lane & 15), b.ncol - 1);
+                const uint8_t* src = (const uint8_t*) b.xq + (size_t) c * b.k;
+                const uint32_t* bytes = (const uint32_t*) (src + (size_t) kb * 32);
+                dx_lane = b.xd[(size_t) c * nb + kb];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t v = bytes[j] ^ 0x80808080u;
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const unsigned u = v >> (16 * i);
+                        const __half2 f = __halves2half2(__ushort_as_half(0x6400 | (u & 255)),
+                                                         __ushort_as_half(0x6400 | ((u >> 8) & 255)));
+                        *(__half2*) &ab_x[warp][lane & 15][4 * j + 2 * i] = __hsub2(f, __float2half2_rn(1152.f));
+                    }
+                }
+            }
+            __syncwarp();
+            wm::fragment<wm::accumulator, 16, 16, 16, float> sum;
+            wm::fill_fragment(sum, 0.f);
+            wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> x0, x1;
+            wm::load_matrix_sync(x0, &ab_x[warp][0][0], 32);
+            wm::mma_sync(sum, a0, x0, sum);
+            wm::load_matrix_sync(x1, &ab_x[warp][0][16], 32);
+            wm::mma_sync(sum, a1, x1, sum);
+            wm::store_matrix_sync(dot[warp], sum, 16, wm::mem_col_major);
+            __syncwarp();
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float dx = __shfl_sync(0xffffffffu, dx_lane, 16 + 2 * i + lane / 16);
+                acc[mt][i] = fmaf(dw * dx, dot[warp][32 * i + lane], acc[mt][i]);
+            }
+            __syncwarp();
+        }
+    }
+    const int r = row + tid % 16;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) dot[warp][32 * i + lane] = acc[mt][i];
+        __syncthreads();
+        const int c = mt * 16 + tid / 16;
+        if (r < b.n && c < b.ncol) {
+            const float v0 = dot[0][tid] + dot[4][tid], v1 = dot[1][tid] + dot[5][tid];
+            const float v2 = dot[2][tid] + dot[6][tid], v3 = dot[3][tid] + dot[7][tid];
+            const float v = (v0 + v2) + (v1 + v3);
+            b.y[(size_t) c * b.ycs + r] = b.alpha * v + (b.bias ? b.bias[r] : 0.f);
+        }
+        __syncthreads();
+    }
+#endif
+}
+#endif
+
+template <int NC, int R>
+__global__ void __launch_bounds__(kThreads) q8r_mv_kernel(const BfJobs J) {
+    q8r_mv_body<NC, R, false>(J);
+}
+template <int NC, int R>
+__global__ void __launch_bounds__(kThreads) q8r_xor_kernel(const BfJobs J) {
+    q8r_mv_body<NC, R, true>(J);
 }
 
 // DS4_Q8MV_TC=1 (default off): q8_mv on the tensor cores (sm_80+ mma m16n8k32 s8): a CTA 16 MT rows of a job, 8 warps.  A block's int32 sums are
@@ -1736,6 +1951,7 @@ struct Scratch {
     int8_t *xq = nullptr, *hq = nullptr, *mq = nullptr;   // int8 rows: x [kMaxEnt], h [kMaxEnt * 8], the GEMVs'
     float *xd = nullptr, *hd = nullptr, *md = nullptr;     // [kMaxMvJobs * kMaxMvCols] inputs; their scales
     int2 *xs = nullptr, *hs = nullptr;                     // (Wave 11B) precomputed IQ1_S sub-block sums (-14*s, -18*s)
+    bool gpuexp_zeroed = false;
     int* cpu_flag_d = nullptr;   // [kMaxEnt]: VRAM mirror of host cpu_flag written by mx_wait_kernel
 };
 std::mutex g_mu;
@@ -1751,7 +1967,7 @@ Scratch* scratch(cudaStream_t s) {
     if (it != g_scratch.end()) return &it->second;
     Scratch sc;
     const size_t nx = (size_t) kMaxEnt * kMaxEmbd, nh = (size_t) kMaxEnt * 8 * kMaxEmbd,
-                 nm = (size_t) x3::kMaxMvJobs * x3::kMaxMvCols * kMaxQK;
+                 nm = (size_t) x3::kMaxMvJobs * kDs4MaxMvCols * kMaxQK;
     if (cudaMalloc(&sc.part, (size_t) 8 * kMaxEmbd * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&sc.xq, nx) != cudaSuccess || cudaMalloc(&sc.xd, nx / 32 * 4) != cudaSuccess ||
         cudaMalloc(&sc.hq, nh) != cudaSuccess || cudaMalloc(&sc.hd, nh / 32 * 4) != cudaSuccess ||
@@ -2163,8 +2379,33 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
         } else if (vec) pdl_launch(q8_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
         else pdl_launch(q8_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
     } else if (f == 3) {   // planar Q8_0_R (MAYA_DS4_Q8_REPACK=1)
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+        if constexpr (NC >= 10) {
+            if (w15::get(w15::index_q8r_wmma)) {
+                bool ok = true;
+                for (int j = 0; j < nj; ++j)
+                    ok &= J.j[j].ncol >= 10 && J.j[j].ncol <= 16 && J.j[j].k % 32 == 0;
+                if (ok) {
+                    pdl_launch(q8r_wmma_kernel, dim3((max_n + 15) / 16, nj), 256, 0, s, J);
+                    return;
+                }
+            }
+        }
+#endif
         const int rm = g_q8r_rows_mode.load(std::memory_order_relaxed);
         const bool r2 = NC <= 8 && (rm == 2 || (rm == 0 && (long long) max_n * nj >= 256));
+        if constexpr (NC > 1) {
+            if (w15::get(w15::gpuexp_q8xor)) {
+                if constexpr (NC <= 8)
+                    if (r2) {
+                        const dim3 g2((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
+                        pdl_launch(q8r_xor_kernel<NC, 2>, g2, kThreads, 0, s, J);
+                        return;
+                    }
+                pdl_launch(q8r_xor_kernel<NC, 1>, grid, kThreads, 0, s, J);
+                return;
+            }
+        }
         if (r2) {
             const dim3 g2((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
             pdl_launch(q8r_mv_kernel<NC, 2>, g2, kThreads, 0, s, J);
@@ -2199,6 +2440,38 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
 }
 void mv_set(int f, const BfJobs& J, int nj, int max_n, int max_c, bool vec, cudaStream_t s) {
     if (nj == 0) return;
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    if (f == 3 && max_c > 16 && w15::get(w15::index_q8r_wmma)) {
+        bool ok = true;
+        for (int j = 0; j < nj; ++j) ok &= J.j[j].ncol >= 10 && J.j[j].ncol <= 48 && J.j[j].k % 32 == 0;
+        if (ok) {
+            if (max_c <= 32) pdl_launch(q8r_wmma_wide_kernel<2>, dim3((max_n + 15) / 16, nj), 256, 0, s, J);
+            else pdl_launch(q8r_wmma_wide_kernel<3>, dim3((max_n + 15) / 16, nj), 256, 0, s, J);
+            return;
+        }
+    }
+#endif
+    if (max_c > 16) {
+        for (int c0 = 0; c0 < max_c; c0 += 16) {
+            BfJobs sub{};
+            int sn = 0, smax_n = 0, smax_c = 1;
+            for (int j = 0; j < nj; ++j) {
+                if (c0 >= J.j[j].ncol) continue;
+                BfJob b = J.j[j];
+                const int nc = std::min(16, b.ncol - c0);
+                b.ncol = nc;
+                if (b.x) b.x += (size_t) c0 * b.xcs;
+                if (b.xq) b.xq += (size_t) c0 * b.k;
+                if (b.xd) b.xd += (size_t) c0 * (b.k / 32);
+                b.y += (size_t) c0 * b.ycs;
+                sub.j[sn++] = b;
+                smax_n = std::max(smax_n, b.n);
+                smax_c = std::max(smax_c, nc);
+            }
+            if (sn > 0) mv_set(f, sub, sn, smax_n, smax_c, vec, s);
+        }
+        return;
+    }
     if (max_c <= 1) mv_launch<1>(f, J, nj, max_n, vec, s);
     else if (max_c <= 2) mv_launch<2>(f, J, nj, max_n, vec, s);
     else if (max_c <= 4) mv_launch<4>(f, J, nj, max_n, vec, s);
@@ -2243,13 +2516,13 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
         if (m.fmt == kFmtGG) {   // the activations rounded to int8 (job i's rows of the scratch), then ds4_iq's GEMV
             Scratch* sc = scratch(s);
             if (sc == nullptr || m.raw == nullptr || q.xf == nullptr || q.y == nullptr || q.ncol < 1 ||
-                q.ncol > x3::kMaxMvCols || m.k > kMaxQK || type_row_bytes(m.gg_type, m.k) == 0) {
+                q.ncol > kDs4MaxMvCols || m.k > kMaxQK || type_row_bytes(m.gg_type, m.k) == 0) {
                 std::fprintf(stderr, "ds4 gguf mv: job %d unsupported (type %s k %d n %d)\n", i, type_name(m.gg_type), m.k,
                              m.n);
                 g_errors.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
-            const size_t at = (size_t) i * x3::kMaxMvCols * kMaxQK;
+            const size_t at = (size_t) i * kDs4MaxMvCols * kMaxQK;
             // (per 32: a dense matrix - the CPU lane computes only experts, so Q8_K's rounding, a scale per 256, would only
             //  lose precision here)
             iq::MvJob& b = IJ[nij++];
@@ -2271,7 +2544,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
         }
         const int f = m.fmt == kFmtMXFP4 ? 1 : m.fmt == kFmtQ8_0 ? 2 : m.fmt == kFmtQ8_0R ? 3 : 0;
         if ((m.fmt != kFmtBF16 && m.fmt != kFmtMXFP4 && m.fmt != kFmtQ8_0 && m.fmt != kFmtQ8_0R) || m.raw == nullptr ||
-            q.xf == nullptr || q.y == nullptr || q.ncol < 1 || q.ncol > x3::kMaxMvCols || m.k <= 0 || m.n <= 0 ||
+            q.xf == nullptr || q.y == nullptr || q.ncol < 1 || q.ncol > kDs4MaxMvCols || m.k <= 0 || m.n <= 0 ||
             (f != 0 && m.k % kMxBlock != 0) || (f == 3 && m.k % 256 != 0)) {
             std::fprintf(stderr, "ds4 gguf mv: job %d unsupported (fmt %d k %d n %d, %d activations)\n", i, m.fmt, m.k,
                          m.n, q.ncol);
@@ -2304,7 +2577,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
                 fail("mv: Q8_0 inputs past the scratch");
                 return false;
             }
-            const size_t at = (size_t) i * x3::kMaxMvCols * kMaxQK;
+            const size_t at = (size_t) i * kDs4MaxMvCols * kMaxQK;
             QR.add(q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32, b.xq, b.xd,
                    s);
             vec[f] = vec[f] && b.ld % 4 == 0 && ((uintptr_t) b.w & 3u) == 0 && (m.k / 32) % 2 == 0;
@@ -2556,12 +2829,34 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
         iq_act_quant(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s, x_sums ? sc->xs : nullptr);
     // NE begrenzt nur die Einträge je Durchlauf. Beide IQ-Kernel iterieren
     // bis grp_start[g+1], auch wenn mehrere Zeilen denselben Experten wählen.
-    const bool compact = moe_skinny::use(skinny >= 1, a.T, a.k, a.n_embd, a.n_ff) && !mx_gu && !mx_d && iq_q8k();
+    const bool compact = moe_skinny::use(skinny >= 1, a.T, a.k, a.n_embd, a.n_ff,
+                                          w15::get(w15::gpuexp_skinny_fix) != 0) && !mx_gu && !mx_d && iq_q8k();
     const int entries = skinny == 3 ? std::min(a.T, 2)
                       : skinny == 2 ? (compact ? 1 : std::min(a.T, 2))
                       : (compact ? 1 : a.T);
+    // Window scratch is stream-local. The last 4 KiB of hs are unused for
+    // FF <= 2048. A wider window can overwrite them, so re-arm afterwards.
+    if (a.n_ff > 2048) sc->gpuexp_zeroed = false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL) && !defined(DS4_Q6_BENCH)
+    if (w15::get(w15::gpuexp_hist) && a.grp_start && a.n_groups)
+        iq::gpuexp_count(a.grp_start, a.n_groups, s);
+    const bool ticket = w15::get(w15::gpuexp_ticket) != 0;
+    if ((ticket || w15::get(w15::gpuexp_q8k)) && !mx_gu && h_sums && a.n_ff <= 2048 && graphs::t_mode == graphs::Mode::kEager) {
+        auto* counters = reinterpret_cast<unsigned*>(sc->hs + (size_t) kMaxEnt * 8 * kMaxEmbd / 32) - 1024;
+        if (!sc->gpuexp_zeroed) {
+            if (cudaMemsetAsync(counters, 0, 4096, s) != cudaSuccess) return false;
+            sc->gpuexp_zeroed = true;
+        }
+        if (const int done = iq::gpuexp_round(ia, groups, counters, s, ticket)) {
+            if (done == 1 && !iq::down(ia, groups, entries, s, a.T)) return false;
+            if (a.do_combine) win_combine(a, s);
+            check("win_experts Q8_K");
+            return true;
+        }
+    }
+#endif
     if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
-    else iq::gate_up(ia, groups, entries, s);
+    else iq::gate_up(ia, groups, entries, s, a.T);
     // (rows of picks not on the device: unused)
     if (compact) {
         pdl_launch(q8k_quant_kernel<true>, dim3((unsigned) (a.n_ff / 256), (unsigned) (a.T * 6)), 256, 0, s,
@@ -2574,7 +2869,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, int skinny) {
         else iq_act_quant(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s, h_sums ? sc->hs : nullptr);
     }
     if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
-    else iq::down(ia, groups, entries, s);
+    else iq::down(ia, groups, entries, s, a.T);
     if (a.do_combine) win_combine(a, s);
     check("win_experts");
     return true;
@@ -2719,7 +3014,11 @@ void win_combine(const x3::WinArgs& a, cudaStream_t s, cudaEvent_t ready, bool* 
                        cached_flag != nullptr ? a.T : 0);
         }
     }
-    if (ready && cudaEventRecord(ready, s) != cudaSuccess && valid) *valid = false;
+    if (ready) {
+        const bool ok = graphs::t_mode == graphs::Mode::kCapture ? ds4_trace::Rank::capture_event(ready, s)
+                                                               : cudaEventRecord(ready, s) == cudaSuccess;
+        if (!ok && valid) *valid = false;
+    }
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
     c.plan_w = a.plan_w;
@@ -2919,6 +3218,75 @@ bool q8r_repack(uint8_t* w, int n, int k) {
 
 void q8r_rows_mode_set(int mode) {
     g_q8r_rows_mode.store(mode == 1 || mode == 2 ? mode : 0, std::memory_order_relaxed);
+}
+
+template <int NC, int R>
+static bool q8r_xor_twins(cudaStream_t s) {
+    constexpr int n = 17, k = 1280, stride = n + 3;
+    maya::ds4::check::Twins t(s);
+    const auto byte = [&] { return (uint8_t) t.bits(); };
+    int w = t.add<uint8_t>(n * (k / 32) * 34, false, byte);
+    int q = t.add<uint8_t>(NC * k, false, byte), d = t.floats(NC * k / 32, 0.01f);
+    int bias = t.floats(n, 2.0f), y = t.floats(NC * NC * stride, 1.0f, true);
+    if (!t.ok()) return false;
+    const dim3 grid((n + kWarps * R - 1) / (kWarps * R));
+    for (int side = 0; side < 2; ++side) {
+        BfJobs jobs{};
+        BfJob& b = jobs.j[0];
+        b.k = k, b.n = n, b.ld = k / 32 * 34, b.w = t.at<uint8_t>(w, side);
+        b.xq = t.at<int8_t>(q, side), b.xd = t.at<float>(d, side);
+        b.alpha = 0.75f, b.ycs = stride;
+        for (int c = 1; c <= NC; ++c) {
+            b.ncol = c, b.bias = c & 1 ? nullptr : t.at<float>(bias, side);
+            b.y = t.at<float>(y, side) + (c - 1) * NC * stride;
+            if (side) pdl_launch(q8r_xor_kernel<NC, R>, grid, kThreads, 0, s, jobs);
+            else pdl_launch(q8r_mv_kernel<NC, R>, grid, kThreads, 0, s, jobs);
+        }
+    }
+    return cudaGetLastError() == cudaSuccess && t.same();
+}
+
+bool q8r_wmma_check(int dev, cudaStream_t s, std::string& err) {
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    const check::OnDevice on(dev);
+    int major = 0;
+    if (!on.ok || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major < 7)
+        return err = "Q8_0_R: FP16 WMMA unavailable", false;
+    constexpr int n = 19, k = 1280, ld = 34 * (k / 32), pitch = 23;
+    check::Twins t(s);
+    int pos = 0;
+    int w = t.add<uint8_t>(n * ld, false, [&] {
+        const int i = pos++ % ld;
+        return (uint8_t) (i >= k && (i & 1) ? 0x30u + (t.bits() & 3u) : t.bits());
+    });
+    int q = t.add<int8_t>(16 * k, false, [&] { return (int8_t) t.bits(); });
+    int d = t.floats(16 * k / 32, .01f), bias = t.floats(n, .5f), y = t.floats(16 * pitch, 1.f, true);
+    if (!t.ok()) return err = "Q8_0_R: no scratch", false;
+    for (int T = 10; T <= 16; ++T) {
+        BfJobs jobs{};
+        auto& b = jobs.j[0];
+        b.k = k, b.n = n, b.ld = ld, b.w = t.at<uint8_t>(w, 0);
+        b.xq = t.at<int8_t>(q, 0), b.xd = t.at<float>(d, 0);
+        b.alpha = .75f, b.ycs = pitch, b.ncol = T, b.bias = T & 1 ? nullptr : t.at<float>(bias, 0);
+        b.y = t.at<float>(y, 0);
+        pdl_launch(q8r_mv_kernel<16, 1>, (n + 7) / 8, kThreads, 0, s, jobs);
+        b.y = t.at<float>(y, 1);
+        pdl_launch(q8r_wmma_kernel, (n + 15) / 16, 256, 0, s, jobs);
+        if (cudaGetLastError() != cudaSuccess || !t.same()) return err = "Q8_0_R: WMMA differs from dp4a", false;
+    }
+    return true;
+#else
+    return err = "Q8_0_R WMMA requires CUDA", false;
+#endif
+}
+
+bool q8r_xor_check(int dev, cudaStream_t s, std::string& err) {
+    const maya::ds4::check::OnDevice on(dev);
+    if (!on.ok || !q8r_xor_twins<2, 1>(s) || !q8r_xor_twins<2, 2>(s) ||
+        !q8r_xor_twins<4, 1>(s) || !q8r_xor_twins<4, 2>(s) ||
+        !q8r_xor_twins<8, 1>(s) || !q8r_xor_twins<8, 2>(s) || !q8r_xor_twins<16, 1>(s))
+        return err = "CUDA" + std::to_string(dev) + ": Q8_0_R scatter mismatch or launch failed", false;
+    return true;
 }
 
 bool q8r_check(int dev, cudaStream_t s, std::string& err) {

@@ -85,6 +85,30 @@ void sample_verify_window(const float* logits, int n_drafts, int n_vocab, const 
                           int q_rows, const int* draft, int* out, void* stream, const int* history = nullptr,
                           int history_len = 0, SpecList* target = nullptr);
 
+// The sampler truncates to <= 64 before top-p. FLy also reads the
+// unfiltered draft score, even for a tie outside the shortlist.
+struct alignas(16) HeadList {
+    float score[65];
+    int id[65];
+};
+struct HeadDrafts { int id[48]; };
+bool head_shortlist(const float* logits, int rows, int pitch, int first, int width, HeadDrafts drafts,
+                    HeadList* lists, void* stream);
+bool head_restore(float* logits, int rows, int vocab, const HeadList* left, const HeadList* right, void* stream);
+
+// A full DSpark group. IDs travel in the launch parameters. Each run's
+// history and q point to its own first row, independent of physical order.
+struct VerifyBatch {
+    struct Run {
+        SamplerParams p;
+        const int* history;
+        const SpecList* q;
+        int base, drafts, q_rows, history_len;
+    } run[8];
+    int owner[48], draft[48];
+};
+bool sample_verify_multi(const float* logits, int rows, int vocab, const VerifyBatch& batch, int* out, void* stream);
+
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.
 // `tail` is what the state consumed before the window, `window[0]` the fed-back token and `window[1..]` the

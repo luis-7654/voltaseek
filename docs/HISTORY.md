@@ -1,6 +1,25 @@
 # History
 
-Times in UTC, 2026.
+**Jan 1, 2027.** [The 38-worker CPU replay](data/2027-01-01-broadwell/dual/)
+on both Xeon sockets used 19.2–21.8% less time per synthetic step than the
+Wave 20 kernels at base settings. All 48 timed segments matched by input.
+The serving process and its CPU reservation stayed in place.
+
+**Jan 1, 2027.** [Sharing activation packing between gate and up](data/2027-01-01-broadwell/limits/)
+and prefetching two rows ahead cut a further 10.0–10.9% from the previous
+Q3x base path on four Broadwell workers. With the same benchmark and base
+settings, CPU time fell by 28.4–29.8% against Wave 20 across three synthetic
+eight-slot sequences. Production stayed on Wave 20.
+
+**Jan 1, 2027.** The [Broadwell CPU replay](data/2027-01-01-broadwell/)
+led to a [second build](data/2027-01-01-broadwell/followup/) with a new
+in-memory Q3x sign layout. With four workers on a synthetic eight-slot
+profile, it cut CPU step time by 20.2% at the base settings and 27.3% with
+matching mixed-cache settings. The deployed service stayed on Wave 20.
+
+## 2026
+
+Times in UTC.
 
 **Dec 29, 02:04–03:33 UTC.** [Window 138](data/2026-12-29-w138/) measured production on `d64bc02` and tested
 `4c82de4` on both V100s. The W14 diagnostic reference repeated all eight responses exactly. W16 repeated six.

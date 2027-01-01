@@ -1,0 +1,9 @@
+// Wave 15, the DSpark drafter.
+// W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with draft_, 0 is off and the default
+W15(draft_vram, "TLLX_LIVE_draft_vram", 0, 1, "CHANGES THE ANSWERS: restrict asynchronous DSpark proposals to resident experts and skip their CPU requests")
+W15(draft_multi, "TLLX_LIVE_draft_multi", 0, 1, "batch the exact sharded top-k, draw and broadcast for two or three sampled DSpark conversations")
+W15(draft_seed, "TLLX_LIVE_draft_seed", 0, 1, "project the full verification window on GPU 1 alongside sampling and seed only accepted prefixes")
+W15(draft_marks, "TLLX_LIVE_draft_marks", 0, 63, "diagnostic: GPU intervals for every Nth non-lazy DSpark pass, including the preceding seed")
+W15(draft_asym_chain, "TLLX_LIVE_draft_asym_chain", 0, 1, "Asymmetric 1-slot Block-2 DSpark chaining in draft_multi_ when kWin has room (KL=0)")
+W15(draft_chain_full, "TLLX_LIVE_draft_chain_full", 0, 2, "Allow confidence-gated DS4_DSPARK_CHAIN=2 in full/prod mode (1: boot chain, 2: force live chain=2; T<=16, KL=0)")
+W15(draft_preconf_stop, "TLLX_LIVE_draft_preconf_stop", 0, 2, "Causal pre-head conf[0] gate and GPU per-step early-stop in draft_multi_ (1: per-slot, 2: batched LM-head n<=8; bit-exact)")

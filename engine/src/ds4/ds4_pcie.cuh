@@ -17,7 +17,7 @@ namespace maya::ds4::pcie {
 /// expert in pinned memory (0: not streamed), laid out as its blob (gate, up, down at the layer's offsets);
 /// ready[i][r] == seq once its matrix r is read (bad[i]: a read failed - the pick is left out, its weight lost); done ==
 /// seq once the device pulled every one (the host times the stream lane by it).
-constexpr int kPullEnt = 16 * 8;   // a window's entries (kWin tokens x 8 picks)
+constexpr int kPullEnt = 48 * 8;   // a window's entries (kWin tokens x 8 picks)
 constexpr int kSlots = 16;          // a pull's streamed experts at most (a window's; a token's: its picks)
 struct Pull {
     unsigned seq;
@@ -159,6 +159,18 @@ inline void stream_fetch_win(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vr
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p - the pull's ring slot - and its seq)
     raw_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0,
                (unsigned long long*) nullptr, (unsigned long long*) nullptr, kSlots, wplan, T * 8);
+}
+
+// Merge disjoint non-zero streamed expert pointers from `src` into `dst` (TP2 PCIe hybrid streaming).
+__global__ void merge_plan_kernel(unsigned long long* __restrict__ dst, const unsigned long long* __restrict__ src,
+                                  int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const unsigned long long v = src[i];
+        if (v != 0ull) dst[i] = v;
+    }
+}
+inline void merge_plan(unsigned long long* dst, const unsigned long long* src, int n, cudaStream_t s) {
+    if (n > 0) raw_launch(merge_plan_kernel, 1, 256, 0, s, dst, src, n);
 }
 
 }  // namespace maya::ds4::pcie

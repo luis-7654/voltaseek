@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+namespace ds4_trace { struct BlockEstimate; }
+
 namespace maya::ds4 {
 
 struct Options {
@@ -155,7 +157,8 @@ struct Stats {
     double layer_ms = 0.0, head_ms = 0.0, engram_ms = 0.0;   // the layers' host time in all; the head's wait; Engram reads
     int64_t eg_rows = 0, eg_hits = 0, eg_reads = 0;   // consumer Engram lookups: cache hits, on-demand reads
     int64_t eg_pf_rows = 0, eg_pf_hits = 0, eg_pf_reads = 0;   // the same accounting for the prompt prefetcher
-    double eg_io_ms = 0.0;                            // the windows' Engram reads, issue to last done (mostly hidden)
+    double eg_io_ms = 0.0;                            // issue to last done, or exposed decode wait with engram_wait
+    int64_t eg_flight_reads = 0, eg_shares = 0, eg_row_shares = 0, eg_cut_groups = 0, eg_first_groups = 0;
     double eg_pf_io_ms = 0.0, eg_pf_wait_ms = 0.0;    // prefetch read span and worker wait, cumulative
     int64_t eg_cached = 0, eg_cache_cap = 0;          // the row cache's rows held, its capacity
     int64_t eg_cache_row_bytes = 0;                   // each cached row's payload bytes
@@ -185,6 +188,14 @@ struct Stats {
     int64_t ahead_picks = 0, ahead_hit_k = 0, ahead_hit = 0, ahead_hit2 = 0;
     int64_t ahead_cold = 0, ahead_cold_hit = 0, ahead_pf = 0;
     int64_t ahead_rank_n[16] = {}, ahead_rank_hit[16] = {};   // the next-layer guesses by rank, and how many were picked
+    double prefetch_wait_since(const Stats& before) const {
+        const auto n = trace_windows - before.trace_windows;
+        return n > 0 ? (eg_pf_wait_ms - before.eg_pf_wait_ms) / n : 0;
+    }
+    int64_t rounds_since(const Stats& before, bool physical) const {
+        return physical ? trace_windows - before.trace_windows : drafts_rounds - before.drafts_rounds;
+    }
+    int64_t trace_windows = 0;   // physical steps, independent of proposal batches and slots
     int64_t drafts_offered = 0, drafts_accepted = 0, drafts_rounds = 0;
     // per draft position (the 1st .. 8th of a round): verified with all the drafts before it accepted, and accepted
     int64_t draft_reached[8] = {}, draft_kept[8] = {};
@@ -333,6 +344,12 @@ public:
     int pipeline_stages() const;
     /// Called from feed() while a run of chunks goes through the layers, with the tokens done so far.
     void set_prompt_reused(bool reused);
+    // Serve only, for the last chunk. Drain on publication, cancellation or failure, before another feed.
+    void serve_cut(bool on);
+    void finish_cuts(bool defer);
+    void serve_final(bool on);
+    bool settle_pending() const;
+    void finish_settle();
     void set_progress(std::function<void(int64_t)> f);
     /// Asked while a run of chunks goes through the layers: true (a Stop) ends it early - one GPU after the layer it is
     /// on, several at a chunk all of them reach - and feed() returns false with cancelled() true.  The state past the
@@ -393,7 +410,8 @@ public:
     /// verdict as verify()'s (the drafts as points: the drafter's argmax), with the penalties set_penalties() set over
     /// its conversation's tokens; the conversation keeps y and the accepted drafts, and its drafter rings are seeded
     /// with them.  The bound conversation stays bound.
-    bool step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
+    bool step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err,
+                         bool shortlist = false);
     /// Whether the serving loop may balance three speculative windows before step_multi_spec.
     bool balance_three() const;
     /// Pipelined decode (MAYA_DS4_PIPE=1) on a layer split: two of step_multi's steps in flight, each GPU taking them in
@@ -437,6 +455,7 @@ public:
     /// verify_multi of physical run i, or of the last solo verify (i < 0). set_draft_scales: the solo drafter's scale
     /// for the next block's rows (0 = default), decided before drawing and used once.
     void set_qcal(bool on);
+    ds4_trace::BlockEstimate trace_block_last() const;
     const std::vector<QcalRow>& qcal_last(int i) const;
     void set_draft_scales(const float* scales, int n);
 
@@ -454,6 +473,7 @@ public:
     /// besides the three above: restore() and a slot go back to these too.  At most marks_cap() a conversation
     /// (MAYA_DS4_RESTORE_POINTS, 4; 0: none kept), the least recently used giving way; each check_bytes() of host RAM.
     void mark(bool shared = false);
+    bool mark_generated();
     /// DS4_DSTEST_CANCEL_KEEP: the state at the read's piece boundary ahead of the running piece (resume_snap before
     /// a run of chunks); a Stop keeps it as a restore point at that boundary and restores the state there (keep_resume),
     /// so the next prompt a request's piece read so far shares reads on from that point instead of reading it again.
@@ -534,6 +554,8 @@ public:
     /// says the numbers it went by.
     static int mixed_plan(const std::string& pack, int reserve_mib, double margin_gb, std::string& msg,
                           std::string& err);
+    void trace_begin(double t, int users, int every, int experts);
+    void trace_end(bool ok);
     const Stats& stats() const;
     std::string describe() const;
     /// INFO / VRAM lines for the server's Monitor.

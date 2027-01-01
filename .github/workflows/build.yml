@@ -15,6 +15,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  frontend:
+    runs-on: ubuntu-24.04   # (gcc 13: CUDA 12.9 takes up to 14)
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/cuda-front
+          key: cuda-front-12.9.1
+      - name: nvcc's front end over the CUDA sources (syntax and types, no code)
+        run: engine/tools/ci/cuda_frontend.sh
+
   server:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -178,3 +190,14 @@ jobs:
         run: cmake --build build --target maya-ds4 -j 2
       - name: Version
         run: ./build/maya-ds4 --version || true
+      - name: Registers, stack and shared memory of every kernel
+        run: |
+          python3 engine/tools/ds4/kernel_table.py build/maya-ds4 > build/kernels.tsv
+          wc -l build/kernels.tsv
+      - name: Keep the kernel table
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ds4-kernel-table
+          path: build/kernels.tsv
+          retention-days: 14

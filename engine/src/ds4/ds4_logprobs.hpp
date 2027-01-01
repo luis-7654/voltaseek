@@ -118,17 +118,19 @@ inline void logprob_row_host(const float* row, int V, const int32_t* hist, int h
 
 /// The protocol line after the token's `T` line: `LP [<rid> ]<id> <logprob> <id>:<logprob> ...` (rid >= 0: --parallel's
 /// tag, as on its T lines); -inf and nan as printf spells them
-inline std::string lp_line(long long rid, const LogprobRow& r) {
+inline std::string lp_line(long long rid, const LogprobRow& r, bool exact = false) {
+    // Nine significant decimal digits round-trip a finite binary32. Preserve the normal wire format.
+    const int digits = exact ? 9 : 7;
     std::string s = "LP";
     char b[48];
     if (rid >= 0) {
         std::snprintf(b, sizeof b, " %lld", rid);
         s += b;
     }
-    std::snprintf(b, sizeof b, " %d %.7g", (int) r.id, (double) r.lp);
+    std::snprintf(b, sizeof b, " %d %.*g", (int) r.id, digits, (double) r.lp);
     s += b;
     for (int j = 0; j < r.n && j < kTopLogprobs; ++j) {
-        std::snprintf(b, sizeof b, " %d:%.7g", (int) r.top[j], (double) r.top_lp[j]);
+        std::snprintf(b, sizeof b, " %d:%.*g", (int) r.top[j], digits, (double) r.top_lp[j]);
         s += b;
     }
     return s;

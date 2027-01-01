@@ -1,0 +1,10 @@
+// Wave 15, the prompt's experts, their stream and its readers.
+// W15(id, "TLLX_LIVE_...", lowest, highest, "what it does")   - ids start with ppexp_, 0 is off and the default
+W15(ppexp_native, "TLLX_LIVE_ppexp_native", 0, 1, "Round three products per eight native IQ weights in prompt tiles")
+W15(ppexp_gpu, "TLLX_LIVE_ppexp_gpu", 0, 1, "Rank prompt prefetches by observed GPU assignments after the CPU split")
+W15(ppexp_short, "TLLX_LIVE_ppexp_short", 0, 2, "Prefetch at 256-767 prompt rows: 1 needs 12 rows, max 8 experts; 2 needs 8, max 16")
+W15(ppexp_epoch, "TLLX_LIVE_ppexp_epoch", 0, 1, "Observe the reader completion epoch before pumping the prompt ring")
+W15(ppexp_numa, "TLLX_LIVE_ppexp_numa", 0, 1, "Bind prompt readers to RAM nodes and prefer jobs from their own part")
+W15(ppexp_x32, "TLLX_LIVE_ppexp_x32", 0, 1, "Use pitch 32 for RM=2 IQ1_S and IQ2_S gate/up activation tiles to fit two stages")
+W15(ppexp_early, "TLLX_LIVE_ppexp_early", 0, 2, "Wait for each ring run separately; 2 also pipelines two halves into the same combine")
+W15(ppexp_lane, "TLLX_LIVE_ppexp_lane", 0, 1, "Return the first 128 hybrid CPU rows through the idle input gather buffer")

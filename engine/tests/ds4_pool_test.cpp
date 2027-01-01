@@ -99,12 +99,20 @@ void test_io_queue(bool iocp_direct) {
             j.bad = &bad;
             if (is_mem[i]) j.mem = data.data() + offs[i];
         }
+        const auto seen = io.completion_epoch();
         // Push first half as demand and second half as prefetch.
         io.push(jobs.data(), kJobs / 2);
         io.push_prefetch(jobs.data() + kJobs / 2, kJobs - kJobs / 2);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (left.load(std::memory_order_acquire) > 0 && std::chrono::steady_clock::now() < deadline)
-            io.wait_any(200);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto epoch = io.completion_epoch();
+            if (!left.load(std::memory_order_acquire)) break;
+            io.wait_since(epoch, 200);
+        }
+        // No further work: an epoch captured before push must already be observable.
+        if (io.completion_epoch() == seen) fail("lost completion epoch", kJobs, 0);
+        io.wait_since(seen, 500);
+        if (!left.load()) io.wait_left(left, true, 500);
         if (left.load() != 0 || bad.load()) fail("IoQueue jobs did not complete cleanly", left.load(), bad.load() ? 1 : 0);
         for (int i = 0; i < kJobs; ++i) {
             const uint64_t lead = is_mem[i] ? 0 : (offs[i] % os::kDirectAlign);
@@ -214,13 +222,17 @@ void shared_cores(int rounds) {
         for (int r = 0; r < count && !failures.load(); ++r) {
             const int n = 1 + (int) (rng() % 64);
             for (auto& h : hit) h.store(0);
-            pool.run(n, [&](int i) {
+            const int sum = r & 1 ? std::min(n, 10) : 0;
+            const std::function<void(int)> job = [&](int i) {
                 hit[(size_t) i].fetch_add(1);
                 if (us > 0) std::this_thread::sleep_for(std::chrono::microseconds(us));
                 std::lock_guard<std::mutex> lk(mu);
                 any.insert(std::this_thread::get_id());
-                if (i >= n - 5) last.insert(std::this_thread::get_id());
-            });
+                if (i >= n - 5 - sum) last.insert(std::this_thread::get_id());
+            };
+            pool.start(n, job, sum);
+            pool.help();
+            pool.wait();
             for (int i = 0; i < 64; ++i)
                 if (hit[(size_t) i].load() != (i < n ? 1 : 0)) fail("shared cores: a job ran not exactly once", i, hit[(size_t) i].load());
         }
@@ -274,7 +286,38 @@ bool within(std::thread& t, std::atomic<bool>& done, int seconds) {
 
 }  // namespace
 
+// A worker must steal before its wait() returns. A separate caller-only
+// pool exercises help() even when no worker can claim a local ticket.
+static void fetch_steal() {
+    using maya::ds4::Pool;
+    const char* v = std::getenv("MAYA_DS4_POOL_FETCH");
+    if (!v) v = std::getenv("DS4_POOL_FETCH");
+    if (!v || std::strcmp(v, "1")) return;
+    for (int workers : {0, 2}) {
+        Pool b(0), a(workers);
+        a.set_siblings({&b});
+        Pool::lane_steal().store(3);
+        for (int fix : {0, 1}) {
+            Pool::lane_steal_fix().store(fix);
+            std::atomic<int> hits[9]{};
+            std::function<void(int)> remote = [&](int i) { ++hits[i]; };
+            std::function<void(int)> local = [](int) {};
+            b.start(9, remote);
+            a.start(9, local);
+            if (!workers) a.help();
+            a.wait();
+            if (a.stolen() != (fix ? 7u : 0u)) fail("steal threshold", (int) a.stolen(), workers);
+            b.help();
+            b.wait();
+            for (int i = 0; i < 9; ++i) if (hits[i] != 1) fail("remote ticket count", i, hits[i]);
+        }
+    }
+    Pool::lane_steal().store(0);
+    Pool::lane_steal_fix().store(0);
+}
+
 int main(int argc, char** argv) {
+    fetch_steal();
     const int rounds = argc > 1 ? std::atoi(argv[1]) : 20000;
     {   // one caller, short spins (the workers sleep and wake between batches) and long ones
         for (int spin : {0, 50, 200}) {

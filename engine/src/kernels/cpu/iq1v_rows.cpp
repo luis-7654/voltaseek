@@ -5,6 +5,80 @@
 // -ffp-contract=off.
 #include "maya/kernels/cpu/iq1v_rows.hpp"
 
+#include "../../ds4/ds4_gguf_cpu.hpp"
+#include "../../ds4/ds4_w15.hpp"
+#include <cmath>
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+
+namespace maya::ds4::gguf {
+namespace {
+// exp(x) = 2^k exp(r), |r| <= log(2)/2. Split log(2) keeps range
+// reduction accurate. Use libm for exceptional lanes and the final tail.
+__attribute__((target("avx2,fma")))
+void swiglu8(const float* gate, const float* up, float* dst, int n, float limit) {
+    const __m256 one = _mm256_set1_ps(1.f), lim = _mm256_set1_ps(limit);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 g = _mm256_loadu_ps(gate + i), u = _mm256_loadu_ps(up + i);
+        if (limit > 0) {
+            g = _mm256_min_ps(g, lim);
+            u = _mm256_min_ps(_mm256_max_ps(u, _mm256_set1_ps(-limit)), lim);
+        }
+        const __m256 x = _mm256_sub_ps(_mm256_setzero_ps(), g);
+        if (_mm256_movemask_ps(_mm256_cmp_ps(_mm256_andnot_ps(_mm256_set1_ps(-0.f), x),
+                                              _mm256_set1_ps(87.f), _CMP_NLE_UQ))) break;
+        const __m256 k = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504089f)),
+                                          _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m256 r = _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693359375f), x);
+        r = _mm256_fmadd_ps(k, _mm256_set1_ps(0.00021219444005469f), r);
+        __m256 p = _mm256_set1_ps(1.f / 40320);
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.f / 5040));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.f / 720));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.f / 120));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.f / 24));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.f / 6));
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(.5f));
+        p = _mm256_fmadd_ps(p, r, one);
+        p = _mm256_fmadd_ps(p, r, one);
+        const __m256 scale = _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_add_epi32(_mm256_cvttps_epi32(k), _mm256_set1_epi32(127)), 23));
+        const __m256 denom = _mm256_add_ps(one, _mm256_mul_ps(p, scale));
+        _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_div_ps(g, denom), u));
+    }
+    for (; i < n; ++i) {
+        const float g = limit > 0 ? std::fmin(gate[i], limit) : gate[i];
+        const float u = limit > 0 ? std::fmin(std::fmax(up[i], -limit), limit) : up[i];
+        dst[i] = (g / (1.f + std::exp(-g))) * u;
+    }
+}
+} // namespace
+
+bool lane_swiglu_avx2(const float* gate, const float* up, float* dst, int n, float limit) {
+    if (!w15::get(w15::lane_swiglu_avx2) || n < 8 || limit < 0 ||
+        !__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) return false;
+    swiglu8(gate, up, dst, n, limit);
+    return true;
+}
+
+bool lane_swiglu_check() {
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) return false;
+    float g[513], u[513], out[513];
+    for (int i = 0; i < 513; ++i) g[i] = (i - 256) / 8.f, u[i] = (i % 31 - 15) / 8.f;
+    swiglu8(g, u, out, 513, 0);
+    for (int i = 0; i < 513; ++i)
+        if (!(std::fabs(out[i] - (g[i] / (1.f + std::exp(-g[i]))) * u[i]) < 1e-6f)) return false;
+    return true;
+}
+} // namespace maya::ds4::gguf
+#else
+namespace maya::ds4::gguf {
+bool lane_swiglu_check() { return false; }
+bool lane_swiglu_avx2(const float*, const float*, float*, int, float) { return false; }
+}
+#endif
+
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(MAYA_NO_AVX512VNNI)
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -83,6 +157,7 @@ inline void swiglu_epilogue(const float (&gbuf)[NT][kGuTile], const float (&ubuf
     if (limit > 0.0f) {
         for (int t = 0; t < NT; ++t) {
             float* dst = ff[t] + rb0;
+            if (maya::ds4::gguf::lane_swiglu_avx2(gbuf[t], ubuf[t], dst, nr, limit)) continue;
             for (int rr = 0; rr < nr; ++rr) {
                 const float g = std::fmin(gbuf[t][rr], limit);
                 const float u = std::fmin(std::fmax(ubuf[t][rr], -limit), limit);
@@ -92,6 +167,7 @@ inline void swiglu_epilogue(const float (&gbuf)[NT][kGuTile], const float (&ubuf
     } else {
         for (int t = 0; t < NT; ++t) {
             float* dst = ff[t] + rb0;
+            if (maya::ds4::gguf::lane_swiglu_avx2(gbuf[t], ubuf[t], dst, nr, limit)) continue;
             for (int rr = 0; rr < nr; ++rr) {
                 const float g = gbuf[t][rr];
                 dst[rr] = (g / (1.0f + std::exp(-g))) * ubuf[t][rr];

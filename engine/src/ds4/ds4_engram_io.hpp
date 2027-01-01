@@ -10,6 +10,11 @@
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/resource.h>
+#if defined(__linux__)
+#include <sys/file.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
+#endif
 #endif
 
 #include "ds4_os.hpp"
@@ -40,11 +45,30 @@ inline int64_t now_ns() {
         .count();
 }
 
+// A flight and a demand read must agree even at a picture or the start
+// of a conversation. Do not fetch any earlier token after either boundary.
+template<class Lookback>
+inline void eg_products(int64_t (&prod)[8], int n, int pad, const int64_t* mult, Lookback at) {
+    bool blocked = false;
+    for (int s = 0; s < n; ++s) {
+        const int64_t token = blocked ? -1 : at(s);
+        blocked = token < 0;
+        prod[s] = (blocked ? pad : token) * mult[s];
+    }
+}
+
+// Preserve existing snapshot keys for models with up to eight tables.
+inline uint64_t eg_row_key(int64_t row, int layer, int layers) {
+    return (uint64_t) row * (uint64_t) std::max(8, layers) + (uint64_t) layer;
+}
+
 /// Rows already fetched: key -> `bytes` of payload, at most `cap` rows (grown on demand in blocks), clock eviction.
 /// Flat power-of-two open-addressed index table (4 B/slot, zero per-entry heap nodes). Not thread-safe (the caller locks).
 class EgRowCache {
 public:
-    void init(size_t cap, size_t bytes) {
+    ~EgRowCache() { close_store(); }
+    void init(size_t cap, size_t bytes, bool preindex = false) {
+        close_store();
         cap_ = cap;
         bytes_ = bytes;
         hand_ = 0;
@@ -54,13 +78,72 @@ public:
         tab_.clear();
         if (cap_ == 0 || bytes_ == 0) return;
         size_t want = 1024;
-        const size_t initial_cap = std::min<size_t>(cap_, 1u << 20);
+        const size_t initial_cap = preindex ? cap_ : std::min<size_t>(cap_, 1u << 20);
         while (want * 7 < initial_cap * 10 && want < (size_t{1} << 29)) want <<= 1;
+        if (preindex) {
+            keys_.reserve(cap_);
+            ref_.reserve(cap_);
+            blocks_.reserve((cap_ + kBlock - 1) / kBlock);
+        }
         tab_.assign(want, 0u);
     }
+    size_t index_slots() const { return tab_.size(); }
     size_t capacity() const { return cap_; }
     size_t size() const { return keys_.size(); }
     size_t row_bytes() const { return bytes_; }
+#if defined(__linux__)
+    // The mapping replaces anonymous blocks. Only a clean stop publishes a snapshot.
+    // Keep exclusive ownership until unmap, and never truncate an unrelated file.
+    bool persist(const char* path, uint64_t model) {
+        if (!cap_ || !bytes_ || size() || mapped_ || cap_ > UINT32_MAX ||
+            bytes_ > (INT64_MAX - kPage) / cap_ - sizeof(uint64_t)) return false;
+        const std::string name(path);
+        struct statfs fs{};
+        if (name.empty() || name.front() != '/' ||
+            ::statfs(name.substr(0, name.rfind('/') + 1).c_str(), &fs) || fs.f_type != TMPFS_MAGIC) return false;
+        const int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+        int fd = ::open(path, flags | O_CREAT | O_EXCL, 0600);
+        const bool fresh = fd >= 0;
+        if (!fresh && errno == EEXIST) fd = ::open(path, flags);
+        if (fd < 0) return false;
+        const auto fail = [&] { ::close(fd); return false; };
+        struct stat st{};
+        if (::flock(fd, LOCK_EX | LOCK_NB) || ::fstat(fd, &st) || ::fstatfs(fd, &fs) ||
+            fs.f_type != TMPFS_MAGIC || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
+            st.st_nlink != 1 || (st.st_mode & 0077)) return fail();
+        Snapshot h{};
+        if (!fresh && (::pread(fd, &h, sizeof h, 0) != sizeof h || h.magic != kMagic)) return fail();
+        const size_t span = cap_ * bytes_;
+        const off_t tail = (off_t) (kPage + span);
+        const bool reuse = h.model == model && h.row == bytes_ && h.cap == cap_ && h.count && h.count <= cap_ &&
+                           st.st_size == tail + (off_t) (h.count * sizeof(uint64_t));
+        const Snapshot dirty{kMagic, model, bytes_, cap_, 0, 0};
+        if (::pwrite(fd, &dirty, sizeof dirty, 0) != sizeof dirty) return fail();
+        if (!reuse && (::ftruncate(fd, kPage) || ::ftruncate(fd, tail))) return fail();
+        void* base = ::mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_SHARED, fd, kPage);
+        if (base == MAP_FAILED) return fail();
+        mapped_ = (uint8_t*) base;
+        file_ = fd;
+        model_ = model;
+        if (reuse) {
+            keys_.resize(h.count);
+            const size_t n = keys_.size() * sizeof(uint64_t);
+            if (::pread(fd, keys_.data(), n, tail) != (ssize_t) n ||
+                !reserve_rows(keys_.size()) || checksum() != h.sum) {
+                keys_.clear();
+                std::fprintf(stderr, "ds4: Engram snapshot invalid, starting cold\n");
+            } else {
+                size_t want = tab_.size();
+                while (want * 7 < keys_.size() * 10) want <<= 1;
+                if (want != tab_.size()) tab_.assign(want, 0u);
+                ref_.resize(keys_.size(), 0);
+                for (uint32_t s = 0; s < size(); ++s) tab_insert(keys_[s], s);
+            }
+            (void) ::ftruncate(fd, tail);   // release the on-file copy of the keys
+        }
+        return true;
+    }
+#endif
     /// The row's payload, or nullptr (a hit marks it recently used).
     const uint8_t* find(uint64_t key) {
         const uint32_t s = find_slot(key);
@@ -77,7 +160,9 @@ public:
         if (keys_.size() < cap_) {
             if ((keys_.size() + 1) * 10 > tab_.size() * 7) grow();
             s = (uint32_t) keys_.size();
-            if (s % kBlock == 0) blocks_.emplace_back(new uint8_t[(size_t) kBlock * bytes_]);
+            if (mapped_) {
+                if (reserved_ == SIZE_MAX || (s >= reserved_ && !reserve_rows((size_t) s + 1))) return nullptr;
+            } else if (s % kBlock == 0) blocks_.emplace_back(new uint8_t[(size_t) kBlock * bytes_]);
             keys_.push_back(key);
             ref_.push_back(0);
         } else {
@@ -143,7 +228,67 @@ private:
         tab_.assign(next, 0u);
         for (uint32_t s = 0; s < (uint32_t) keys_.size(); ++s) tab_insert(keys_[s], s);
     }
-    uint8_t* at(uint32_t s) { return blocks_[s / kBlock].get() + (size_t) (s % kBlock) * bytes_; }
+    uint8_t* at(uint32_t s) {
+        if (mapped_) return mapped_ + (size_t) s * bytes_;
+        return blocks_[s / kBlock].get() + (size_t) (s % kBlock) * bytes_;
+    }
+    uint8_t* mapped_ = nullptr;
+    size_t reserved_ = 0;
+#if defined(__linux__)
+    struct Snapshot { uint64_t magic, model, row, cap, count, sum; };
+    static constexpr uint64_t kMagic = 0x4547524f57530001ull;
+    static constexpr size_t kPage = 4096;
+    int file_ = -1;
+    uint64_t model_ = 0;
+    uint64_t checksum() const {
+        uint64_t sum = hash_key(model_ ^ size());
+        const auto fold = [&](const uint8_t* p, size_t n) {
+            while (n >= 8) {
+                uint64_t x;
+                std::memcpy(&x, p, 8);
+                sum = (sum ^ hash_key(x)) * 1099511628211ull;
+                p += 8;
+                n -= 8;
+            }
+            while (n--) sum = (sum ^ *p++) * 1099511628211ull;
+        };
+        fold((const uint8_t*) keys_.data(), size() * sizeof(uint64_t));
+        fold(mapped_, size() * bytes_);
+        return sum;
+    }
+#endif
+    // An unreserved tmpfs page can SIGBUS on a write. Stop growing on ENOSPC.
+    bool reserve_rows(size_t n) {
+#if defined(__linux__)
+        if (reserved_ == SIZE_MAX) return false;
+        const size_t end = std::min(cap_, ((n + kBlock - 1) / kBlock) * kBlock);
+        if (::posix_fallocate(file_, (off_t) (kPage + reserved_ * bytes_), (off_t) ((end - reserved_) * bytes_))) {
+            std::fprintf(stderr, "ds4: Engram tmpfs allocation failed at %zu rows\n", reserved_);
+            reserved_ = SIZE_MAX;
+            return false;
+        }
+        reserved_ = end;
+        return true;
+#else
+        (void) n;
+        return false;
+#endif
+    }
+    void close_store() {
+#if defined(__linux__)
+        if (!mapped_) return;
+        const off_t tail = (off_t) (kPage + cap_ * bytes_);
+        const size_t n = size() * sizeof(uint64_t);
+        const Snapshot h{kMagic, model_, bytes_, cap_, size(), checksum()};
+        if (::pwrite(file_, keys_.data(), n, tail) != (ssize_t) n ||
+            ::pwrite(file_, &h, sizeof h, 0) != sizeof h)
+            std::fprintf(stderr, "ds4: Engram snapshot not saved\n");
+        ::munmap(mapped_, cap_ * bytes_);
+        ::close(file_);
+        mapped_ = nullptr;
+        reserved_ = 0;
+#endif
+    }
     size_t cap_ = 0, bytes_ = 0;
     uint32_t hand_ = 0;
     std::vector<uint32_t> tab_;
@@ -181,10 +326,15 @@ struct EgBatch {
     std::vector<std::pair<int, std::pair<uint8_t*, uint8_t*>>> dups;   // read i -> another (codes, scales)
     std::vector<uint8_t> ok;                                            // 0 pending/failed, 1 read, 2 sorted duplicate
     std::atomic<int> left{0};                                           // reads not yet done
+    // Flights only. A window may need just a prefix, even when the tail stalls.
+    std::unique_ptr<std::atomic<int>[]> ready;
+    size_t ready_cap = 0;
+    bool by_row = false;
     std::atomic<int> post{0};                                           // 0 pending, 1 finishing, 2 finished
     int64_t t0 = 0;                                                     // submitted (now_ns())
     std::atomic<int64_t> t1{0};                                         // the last read done
     bool live = false;                                                  // submitted and not yet finished
+    bool time_wait = false;                                             // time the decode consumer, including shares
     int64_t lookups = 0;                                                // logical lookups before sorted dedup
     int io_reads = 0;                                                   // canonical read attempts submitted (after dedup)
     void clear() {
@@ -195,8 +345,13 @@ struct EgBatch {
         left.store(0);
         post.store(0);
         live = false;
+        time_wait = false;
+        by_row = false;
         lookups = 0;
         io_reads = 0;
+    }
+    int64_t io_ns(int64_t start, int64_t end) const {
+        return time_wait ? (reads.empty() && shared.empty() ? 0 : end - start) : t1.load() - t0;
     }
 };
 
@@ -281,7 +436,15 @@ public:
     }
     int threads() const { return (int) th_.size(); }
     bool ram_only() const { return ram_only_; }
-    void submit(EgBatch& b, int prio = kEgNow) {
+    void submit(EgBatch& b, int prio = kEgNow, bool by_row = false) {
+        b.by_row = by_row;
+        if (by_row) {
+            if (b.ready_cap < b.reads.size()) {
+                b.ready.reset(new std::atomic<int>[b.reads.size()]);
+                b.ready_cap = b.reads.size();
+            }
+            for (size_t i = 0; i < b.reads.size(); ++i) b.ready[i].store(0, std::memory_order_relaxed);
+        }
         b.io_reads = (int) b.reads.size();
         b.ok.assign(b.reads.size(), 0);
         b.post.store(0);
@@ -481,13 +644,24 @@ public:
         std::unique_lock<std::mutex> lk(done_mu_);
         done_cv_.wait(lk, [&] { return b.left.load(std::memory_order_acquire) == 0; });
     }
+    void wait_all(const std::vector<std::unique_ptr<EgBatch>>& batches) {
+        const auto done = [&] {
+            for (const auto& b : batches)
+                if (b->left.load(std::memory_order_acquire)) return false;
+            return true;
+        };
+        if (done()) return;
+        std::unique_lock<std::mutex> lk(done_mu_);
+        done_cv_.wait(lk, done);
+    }
     /// b's shared rows (EgBatch::Share), each waited for and copied: code bytes to dst, scale bytes to scales (ns 0:
     /// none).  One whose read failed is read again here, for b alone, as b's own read would have been; failed again:
     /// zeros, as a window's failed read.
     void take_shared(EgBatch& b, size_t nd, size_t ns) {
         EgBatch again;
         for (const EgBatch::Share& h : b.shared) {
-            wait(*h.src);
+            if (h.src->by_row) h.src->ready[(size_t) h.read].wait(0, std::memory_order_acquire);
+            else wait(*h.src);
             const EgRead& r = h.src->reads[(size_t) h.read];
             if (h.src->ok[(size_t) h.read] == 1) {
                 std::memcpy(h.dst, r.dst, nd);
@@ -539,6 +713,14 @@ private:
             if (job.zone) {
                 read_zone(fds, ufds, buf, b, job);
                 done = (int) job.rows.size();
+            } else if (b.by_row) {
+                for (int i = job.i0; i < job.i1; ++i) {
+                    b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
+                    // Publish failures too. Harvest still waits for left, including this notification.
+                    b.ready[(size_t) i].store(1, std::memory_order_release);
+                    b.ready[(size_t) i].notify_all();
+                }
+                done = job.i1 - job.i0;
             } else {
                 for (int i = job.i0; i < job.i1; ++i) b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
                 done = job.i1 - job.i0;
@@ -693,7 +875,7 @@ public:
 /// harvest(), which the caller runs only while no window's batch is open (its shares taken).
 class EgFlight {
 public:
-    static constexpr int kBatches = 24;   // (a round issues two to six; more in flight: that round reads no further ahead)
+    static constexpr int kBatches = 32;   // (a round issues two to six; more in flight: that round reads no further ahead)
     struct Fly {
         EgBatch b;
         std::vector<uint8_t> buf;

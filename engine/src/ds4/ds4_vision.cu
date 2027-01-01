@@ -16,6 +16,10 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cstdlib>
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+#include <cuda_fp16.h>
+#endif
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -46,6 +50,33 @@ constexpr size_t kWs = 16u << 20;        // cuBLAS workspace
 
 __device__ __forceinline__ float bf(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
 __device__ __forceinline__ uint16_t bfr(float f) { return bf16_rn(f); }
+
+// Only GEMM operands change format. Norm weights, biases and the final
+// embedding remain BF16, and the residual stream stays in FP32.
+bool vision_fp16_tc() {
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    static const bool enabled = [] {
+        const char* v = std::getenv("DS4_VISION_FP16_TC");
+        return v && std::atoi(v) == 1;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+__global__ void vision_half_kernel(uint16_t* v, size_t count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    const size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x;
+    if (i < count) v[i] = __half_as_ushort(__float2half_rn(bf(v[i])));
+#endif
+}
+#endif
+void vision_operand(uint16_t* v, size_t count, cudaStream_t s) {
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    if (vision_fp16_tc()) vision_half_kernel<<<(unsigned) ((count + 255) / 256), 256, 0, s>>>(v, count);
+#endif
+}
 
 __device__ float block_reduce(float v, bool is_max) {
     __shared__ float red[32];
@@ -184,6 +215,13 @@ int cdiv(int a, int b) { return (a + b - 1) / b; }
 bool gemm(cublasHandle_t h, const uint16_t* W, int ldw, const uint16_t* x, int ldx, void* y, cudaDataType yt, int ldy,
           int rows, int in, int out, float alpha, std::string& err) {
     const float beta = 0.0f;
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    if (vision_fp16_tc()) {
+        VB(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in, &alpha, W, CUDA_R_16F, ldw, x, CUDA_R_16F, ldx,
+                        &beta, y, yt, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        return true;
+    }
+#endif
     VB(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in, &alpha, W, CUDA_R_16BF, ldw, x, CUDA_R_16BF, ldx, &beta,
                     y, yt, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
     return true;
@@ -516,6 +554,14 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
     a16_ = un_ + (size_t) lay_.cells * D * M * M;
     outb_ = a16_ + (size_t) lay_.cells * g.out;
     VK(cudaMemcpyAsync(room, pre_host_, lay_.pre, cudaMemcpyHostToDevice, s));
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    if (vision_fp16_tc()) {
+        int major = 0;
+        VK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev_));
+        if (major < 7) return err = "vision FP16 tensor cores require SM70 or newer", false;
+    }
+#endif
+    vision_operand(pe_w_, (size_t) D * 3 * P * P, s);
     VB(cublasSetWorkspace(h, ws_, kWs));
     // the weights in the order the encode takes them: the blocks, then the aligner's in pieces of a slot
     std::vector<Piece> pcs;
@@ -538,6 +584,7 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
         src = host_stage_[k];
 #endif
         VK(cudaMemcpyAsync(slot_[k], src, bytes, cudaMemcpyHostToDevice, cs));
+        vision_operand(slot_[k], pcs[i].n, cs);
         VK(cudaEventRecord((cudaEvent_t) copied_[k], cs));
         return true;
     };
@@ -560,24 +607,44 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
     // the patches
     VK(cudaMemcpyAsync(rgb_, rgb, (size_t) N * 3 * P * P, cudaMemcpyHostToDevice, s));
     patchify_kernel<<<N, 3 * P * P, 0, s>>>(rgb_, width, gw, P, patch_);
+    vision_operand(patch_, (size_t) N * 3 * P * P, s);
     if (!gemm(h, pe_w_, 3 * P * P, patch_, 3 * P * P, x_, CUDA_R_32F, D, N, 3 * P * P, D, 1.0f, err)) return false;
     add_rows_kernel<<<N, kT, 0, s>>>(x_, nullptr, 0, pe_b_, D);
 
     const float scale = 1.0f / std::sqrt((float) hd);
-    const int qb = (int) std::max<size_t>(1, std::min<size_t>((size_t) N, (size_t) qb_ * max_n_ / (size_t) N));
+    // Divide the existing score/probability room over heads, keeping the
+    // strided batch inside the original memory budget even at max_n_.
+    const int batch = vision_fp16_tc() ? g.heads : 1;
+    const int qb = (int) std::min<size_t>(N, (size_t) qb_ * max_n_ / N / batch);
+    if (!qb) return err = "vision: attention tile does not fit", false;
     for (int l = 0; l < g.layers; ++l) {
         const uint16_t* wqkv = take();
         if (wqkv == nullptr) return false;
         const uint16_t *wo = wqkv + (size_t) H3 * D, *w1 = wo + (size_t) D * D, *w2 = w1 + (size_t) 2 * I * D;
         rmsnorm_kernel<<<N, kT, 0, s>>>(x_, n1_[l], D, g.eps, xn_);
+        vision_operand(xn_, (size_t) N * D, s);
         for (int r0 = 0; r0 < N; r0 += rb_) {
             const int nr = std::min(rb_, N - r0);
             if (!gemm(h, wqkv, D, xn_ + (size_t) r0 * D, D, y_, CUDA_R_32F, H3, nr, D, H3, 1.0f, err)) return false;
             qkv_rope_kernel<<<nr, kT, 0, s>>>(y_, bqkv_[l], r0, gw, inv_freq_, g.heads, hd, qkv_);
         }
+        vision_operand(qkv_, (size_t) N * H3, s);
         for (int q0 = 0; q0 < N; q0 += qb) {
             const int nq = std::min(qb, N - q0);
             const float one = 1.0f, zero = 0.0f;
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+            if (vision_fp16_tc()) {
+                const long long scores = (long long) nq * N;
+                VB(cublasGemmStridedBatchedEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, nq, hd, &scale,
+                    qkv_ + D, CUDA_R_16F, H3, hd, qkv_ + (size_t) q0 * H3, CUDA_R_16F, H3, hd,
+                    &zero, s_, CUDA_R_32F, N, scores, batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                softmax_kernel<<<nq * batch, kSmT, 0, s>>>(s_, N, p_);
+                vision_operand(p_, scores * batch, s);
+                VB(cublasGemmStridedBatchedEx(h, CUBLAS_OP_N, CUBLAS_OP_N, hd, nq, N, &one,
+                    qkv_ + 2 * D, CUDA_R_16F, H3, hd, p_, CUDA_R_16F, N, scores,
+                    &zero, o_, CUDA_R_16F, D, hd, batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            } else
+#endif
             for (int hh = 0; hh < g.heads; ++hh) {
                 // S^T (keys x queries, column-major) = K Q^T: row-major S [query][key]
                 VB(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, nq, hd, &scale, qkv_ + D + hh * hd, CUDA_R_16BF, H3,
@@ -593,10 +660,12 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
             add_rows_kernel<<<nq, kT, 0, s>>>(x_ + (size_t) q0 * D, y_, D, bo_[l], D);
         }
         rmsnorm_kernel<<<N, kT, 0, s>>>(x_, n2_[l], D, g.eps, xn_);
+        vision_operand(xn_, (size_t) N * D, s);
         for (int r0 = 0; r0 < N; r0 += rb_) {
             const int nr = std::min(rb_, N - r0);
             if (!gemm(h, w1, D, xn_ + (size_t) r0 * D, D, y_, CUDA_R_32F, 2 * I, nr, D, 2 * I, 1.0f, err)) return false;
             silu_mul_kernel<<<dim3(cdiv(I, kT), nr), kT, 0, s>>>(y_, I, mid_);
+            vision_operand(mid_, (size_t) nr * I, s);
             if (!gemm(h, w2, I, mid_, I, y_, CUDA_R_32F, D, nr, I, D, 1.0f, err)) return false;
             add_rows_kernel<<<nr, kT, 0, s>>>(x_ + (size_t) r0 * D, y_, D, nullptr, D);
         }
@@ -606,6 +675,7 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
 
     // the aligner
     unfold_kernel<<<L, kT, 0, s>>>(xn_, gh, gw, M, D, n_w, un_);
+    vision_operand(un_, (size_t) L * in1, s);
     for (int o0 = 0; o0 < g.out; o0 += r1) {
         const uint16_t* w = take();
         if (w == nullptr) return false;
@@ -614,6 +684,7 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
         done();
     }
     bias_act_kernel<<<dim3(cdiv(g.out, kT), L), kT, 0, s>>>(y_, al1_b_, g.out, 1, a16_);
+    vision_operand(a16_, (size_t) L * g.out, s);
     for (int o0 = 0; o0 < g.out; o0 += r2) {
         const uint16_t* w = take();
         if (w == nullptr) return false;
