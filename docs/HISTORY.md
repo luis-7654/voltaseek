@@ -2,6 +2,16 @@
 
 ## 2027
 
+**Jan 1, 10:56 UTC.** Tuned Wave 21 eight-slot configuration went live on the
+same `0d3bf14` binary (`DS4_PAGED_KV_MB=1024` reclaiming +157 VRAM experts,
+`DS4_ENGRAM_CACHE_MB=1024`, `q3x_iq1x` + `PLAN=gain` + Broadwell gain table,
+plus seven bit-exact `q3xgpu` live switches). [Confirmation](data/2027-01-01-eight-slots-tuned/)
+lifted eight-user code from 16.75 to **20.25 tok/s** per user (21.07 across all
+four `q3xgpu` groups, 285.5 → 231.6 ms/R), eight-user reasoning from 12.21 to
+**13.12 tok/s** (13.21 across all four), solo code to **111.56 tok/s**, and solo
+reasoning to **73.25 tok/s**. Fixed-routing parity matched 8/8 FP32 log-prob
+fingerprints and 8/8 checkable tasks passed.
+
 **Jan 1, 10:07 UTC.** Wave 21 went live on eight slots with the previous
 serving settings. [Final check](data/2027-01-01-eight-slots/confirmation.csv)
 at full occupancy averaged 17.92 tok/s per user for code and 11.92 for reasoning.

@@ -1,0 +1,32 @@
+{
+  "title": "Wave 21 before vs. tuned",
+  "kind": "Bridge test",
+  "subtitle": "2 × V100 at 150 W · output tokens/s per user (same-window confirmation)",
+  "before": "Wave 21 untuned",
+  "after": "Wave 21 tuned (q3xgpu)",
+  "unit": "",
+  "decimals": 2,
+  "lower_is_better": false,
+  "rows": [
+    [
+      "8 users · code",
+      16.748525,
+      20.2451
+    ],
+    [
+      "8 users · reasoning",
+      12.20527,
+      13.12139
+    ],
+    [
+      "Solo · code",
+      85.44726,
+      111.56304
+    ],
+    [
+      "Solo · reasoning",
+      60.11271,
+      73.25448
+    ]
+  ]
+}

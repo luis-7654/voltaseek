@@ -14,10 +14,15 @@ with longer prompts and reversed order.
 
 ## Targets
 
-At eight users the [January 1 check](data/2027-01-01-eight-slots/) reached
-17.92 tok/s each on code and 11.92 on reasoning. Target at least 32 per
-user. Investigate long gaps and measure the slowest slot over sustained
-five-second intervals. The older targets below retain their original baselines.
+At eight users the [January 1 tuned deployment](data/2027-01-01-eight-slots-tuned/)
+reached **20.25 tok/s** per user on code (21.07 across all four `q3xgpu` runs)
+and **13.12 tok/s** on reasoning (13.21 across all four), up from 16.75 / 12.21
+untuned (`before-live`), with solo code at **111.56 tok/s** and solo reasoning
+at **73.25 tok/s**. Target at least 32 per user at eight slots. Investigate
+long reasoning stream gaps (8.53 s max), measure the slowest slot over
+sustained five-second intervals, and address the ~88–90% unrecoded CPU expert
+tail in diverse eight-user batches. The older targets below retain their
+original baselines.
 
 | Metric | Dec 17 baseline | [Dec 26 snapshot](data/2026-12-26-production/) | Target | Measured with |
 |---|---|---|---|---|

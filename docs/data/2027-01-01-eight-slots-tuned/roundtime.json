@@ -1,0 +1,32 @@
+{
+  "title": "Round time before vs. tuned",
+  "kind": "Bridge test",
+  "subtitle": "2 × V100 at 150 W · milliseconds per decode round (lower is better)",
+  "before": "Wave 21 untuned",
+  "after": "Wave 21 tuned (q3xgpu)",
+  "unit": " ms",
+  "decimals": 1,
+  "lower_is_better": true,
+  "rows": [
+    [
+      "8 users · code",
+      285.46110999999996,
+      231.57015
+    ],
+    [
+      "8 users · reasoning",
+      248.49445500000002,
+      234.35299
+    ],
+    [
+      "Solo · code",
+      57.6,
+      47.8
+    ],
+    [
+      "Solo · reasoning",
+      48.4,
+      44.4
+    ]
+  ]
+}
