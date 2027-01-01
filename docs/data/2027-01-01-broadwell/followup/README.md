@@ -1,5 +1,7 @@
 # Broadwell CPU lane after changing the Q3x sign layout
 
+[The third report](../limits/) measures shared packing on top of this build.
+
 [0e73b33](https://github.com/luis-7654/voltaseek/commit/0e73b333c9141ace1a38f4da40267024fe4fdd3e)
 reduced CPU time by **20.2% with the base settings**. This is the comparison
 closest to the switches used by Wave 20. Production still uses 38 workers on

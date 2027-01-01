@@ -1,5 +1,11 @@
 # History
 
+**Jan 1, 2027.** [Sharing activation packing between gate and up](data/2027-01-01-broadwell/limits/)
+and prefetching two rows ahead cut a further 10.0–10.9% from the previous
+Q3x base path on four Broadwell workers. With the same benchmark and base
+settings, CPU time fell by 28.4–29.8% against Wave 20 across three synthetic
+eight-slot sequences. Production stayed on Wave 20.
+
 **Jan 1, 2027.** The [Broadwell CPU replay](data/2027-01-01-broadwell/)
 led to a [second build](data/2027-01-01-broadwell/followup/) with a new
 in-memory Q3x sign layout. With four workers on a synthetic eight-slot

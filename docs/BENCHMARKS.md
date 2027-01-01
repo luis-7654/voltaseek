@@ -4,18 +4,20 @@
 
 ## Broadwell CPU lane, Jan 1, 2027
 
-After [the first build](data/2027-01-01-broadwell/), the candidate changed
-how Q3x signs are stored in memory. In the [follow-up](data/2027-01-01-broadwell/followup/),
-four Broadwell threads replayed a synthetic eight-slot profile across 40
-layers with a 246 MiB cache cap. With Wave 20's base switches, median CPU
-time fell from 754.4 to 602.2 ms per step (−20.2%). With Q3x mode 2 on both
-builds, it fell from 735.4 to 516.1 ms (−29.8%). With the same mixed
-IQ1x/Q3x plan it fell from 646.6 to 470.3 ms (−27.3%).
+On four Xeon E5-2680 v4 workers, [the third build](data/2027-01-01-broadwell/limits/)
+reduced median CPU time by **28.4–29.8%** across three synthetic eight-slot
+sequences with the same benchmark, base switches and 246 MiB cache cap.
+The eight-step run took 533.0 ms per step, down from 759.0 ms on Wave 20.
+With identical mixed IQ1x/Q3x settings on both arms, time fell from 654.5
+to 474.0 ms per step (−27.6%). All 224 timed segments matched by seed.
+GPU wait time and per-user throughput remain unmeasured on this build.
 
-On the final candidate alone, switching only `lane_q3x` from 0 to 2 cut CPU
-time by 13.7%. The largest result (−37.5%) includes a change of cache
-policy. All 88 output hashes matched per seed. GPU wait time and user
-throughput remain unmeasured on this build.
+The [first build](data/2027-01-01-broadwell/) addressed wide rows.
+The [second](data/2027-01-01-broadwell/followup/) changed the Q3x sign
+layout. The third shares activation packing and prefetches future rows
+in the base path. Use `--check` to see logical block and weight counts
+by role, source type, cache kind and token count. These counters also
+distinguish few/wide down jobs from the lower-priority IQ2_FAST paths.
 
 Use `--w15 lane_q3x=2,lane_pack=1` for both calibration and replay. Replay
 accepts `--recode only_q3x` or `--recode q3x_iq1x`. Add `--nt-gate` to
