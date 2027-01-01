@@ -149,7 +149,7 @@ uint8_t* vram_target(const Swap& sw, const Layer& l, const Layer& x) const {
 }
 
 // Only the owner retires a slot. Both streams must finish reading it before a worker can reuse it.
-void vram_retire(const Swap& sw, Layer& l) {
+void vram_prepare_copy(const Swap& sw, Layer& l) {
     if (sw.pool < 0) return;
     if (sw.ready) {
         const int slot = l.slot[sw.out];
@@ -167,9 +167,7 @@ void vram_retire(const Swap& sw, Layer& l) {
             std::fprintf(stderr, "ds4: shared spare copy failed - the expert tables are unknown\n");
             std::abort();
         }
-        l.spare_vram = slot;
     }
-    vram_busy[sw.pool] = false;
 }
 
 // Drain every submitted stream, including when the other rank could not start.

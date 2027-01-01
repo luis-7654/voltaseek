@@ -57,6 +57,24 @@ const char* type_name(int type);
 
 /// The per-stream scratch of the MXFP4 experts on the current device (once per stream, as x3::prepare).
 bool prepare(cudaStream_t s);
+
+// Scope only a single-rank submission. Outside it callers (including tests)
+// may freely change devices, including for the shared default stream handle.
+inline thread_local int t_bound_dev = -1;
+struct DeviceScope {
+    int previous = t_bound_dev;
+    cudaError_t status;
+    explicit DeviceScope(int id) : status(previous == id ? cudaSuccess : cudaSetDevice(id)) {
+        if (status == cudaSuccess) t_bound_dev = id;
+    }
+    ~DeviceScope() {
+        if (previous >= 0 && previous != t_bound_dev && cudaSetDevice(previous) != cudaSuccess)
+            previous = -1;
+        t_bound_dev = previous;
+    }
+    DeviceScope(const DeviceScope&) = delete;
+    DeviceScope& operator=(const DeviceScope&) = delete;
+};
 /// mv()'s int8 inputs a launch a call (DS4_Q8_BATCH=0: a launch a job), and a job reading the same input (x, stride,
 /// rows, k) as an earlier one of the call reads that one's int8 rows (DS4_Q8_SHARE=0: each rounds its own) - the same
 /// int8 values either way (a line when one is off, the first time it is asked: the load asks both).

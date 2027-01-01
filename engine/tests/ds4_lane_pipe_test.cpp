@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <thread>
 #include <vector>
 
 #define REQUIRE(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); std::abort(); } } while (0)
@@ -843,7 +844,37 @@ static void unsplit_v2_policy_test() {
     }
 }
 
+static void generations() {
+    using namespace ds4_progress;
+    for (uint64_t boundary : {lane_period, uint64_t(1) << 32, 2 * lane_period}) {
+        for (uint64_t gen = boundary - 16; gen <= boundary + 16; ++gen) {
+            const unsigned seq = wire(gen);
+            REQUIRE(seq && seq % 256 == gen % 256);
+            REQUIRE(seq == (wire(gen - 1) == lane_period ? 1u : wire(gen - 1) + 1u));
+            REQUIRE(lp::publishes(0, false, 0, seq, false));
+            REQUIRE(lp::consumes(0, false, 0, 0, seq));
+        }
+    }
+    const uint64_t issued = lane_period + 1;
+    std::atomic<uint64_t> service{issued - 1};
+    std::atomic<bool> response_ready{false}, resume{false};
+    int heat = 0;
+    std::thread worker([&] {
+        response_ready.store(true);
+        while (!resume.load()) std::this_thread::yield();
+        heat = 42;
+        service.store(issued, std::memory_order_release);
+    });
+    while (!response_ready.load()) std::this_thread::yield();
+    REQUIRE(!retired(service, issued));
+    resume.store(true);
+    while (!retired(service, issued)) std::this_thread::yield();
+    REQUIRE(heat == 42);
+    worker.join();
+}
+
 int main() {
+    generations();
     slot_rates();
     balance_three();
     unsplit_v2_policy_test();

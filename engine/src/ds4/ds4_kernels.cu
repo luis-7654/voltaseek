@@ -6595,7 +6595,7 @@ __device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq
 // minutes of small windows - one conversation decoding - the first larger one went on at once and summed rows the other
 // member had not written yet.)
 template <bool kBackoff = false>
-__device__ __forceinline__ void wait_piece(const unsigned* flag, unsigned want) {
+__device__ __forceinline__ void wait_piece(unsigned* flag, unsigned want, bool last) {
     const unsigned left = 4096u - (want & 4095u);   // (the pieces from this one to the all-reduce's last possible)
     unsigned ns = 100u;
     while (*(volatile const unsigned*) flag - want >= left) {
@@ -6608,6 +6608,13 @@ __device__ __forceinline__ void wait_piece(const unsigned* flag, unsigned want) 
         (void) ns;
 #endif
     }
+    // One consumer per word. Retire even blocks that may be inactive for
+    // the next 2^20 generations. The following collective joins both ranks
+    // before this slot can be reused, so no later publication can be lost.
+    if (last) {
+        *(volatile unsigned*) flag = 0;
+        __threadfence_system();
+    }
 }
 
 // cpu-test]
@@ -6619,6 +6626,49 @@ __global__ void __launch_bounds__(kThreads) xfer_get_kernel(const Xfer x, const 
     xfer_copy(x, true);
 }
 
+// [cpu-test: xfer-one
+// A block stays in one row. Select the widest safe unit independently
+// for each row, including odd pitches and unaligned byte tails.
+template<bool Get>
+__device__ __forceinline__ void xfer_copy_1(const unsigned char* src, unsigned char* dst, size_t bytes) {
+    const size_t a = (size_t) src | (size_t) dst | bytes;
+    const unsigned unit = !(a & 15) ? 16 : !(a & 3) ? 4 : 1;
+    for (size_t i = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) * unit; i < bytes;
+         i += (size_t) gridDim.x * blockDim.x * unit) {
+        if (unit == 16) {
+            const auto* p = (const uint4*) (src + i);
+            *(uint4*) (dst + i) = Get ? ld_fresh(p) : *p;
+        } else if (unit == 4) {
+            const auto* p = (const unsigned*) (src + i);
+            *(unsigned*) (dst + i) = Get ? ld_fresh(p) : *p;
+        } else dst[i] = Get ? ld_fresh_byte(src + i) : src[i];
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) xfer_put_1_kernel(const unsigned char* src, size_t sp,
+        unsigned char* dst, size_t dp, size_t bytes, unsigned* flag, unsigned seq, unsigned* cnt) {
+    pdl_wait();
+    pdl_trigger();
+    xfer_copy_1<false>(src + blockIdx.y * sp, dst + blockIdx.y * dp, bytes);
+    __threadfence_system();
+    __syncthreads();
+    if (!threadIdx.x && atomicAdd(cnt, 1u) == gridDim.x * gridDim.y - 1) {
+        *cnt = 0;
+        __threadfence_system();
+        *(volatile unsigned*) flag = seq;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) xfer_get_1_kernel(const unsigned char* src, size_t sp,
+        unsigned char* dst, size_t dp, size_t bytes, const unsigned* flag, unsigned seq) {
+    pdl_wait();
+    if (!threadIdx.x) wait_at_least(flag, seq);
+    __syncthreads();
+    pdl_trigger();
+    xfer_copy_1<true>(src + blockIdx.y * sp, dst + blockIdx.y * dp, bytes);
+}
+
+// cpu-test]
 __global__ void wait_flags_kernel(const unsigned* flags, int n, int stride, unsigned seq) {
     pdl_wait();
     if (threadIdx.x != 0) return;
@@ -7173,7 +7223,7 @@ __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* 
             if (threadIdx.x == 0) *(volatile unsigned*) flag(mi) = base + (unsigned) k + 1u;
         }
         if (k > 0) {   // sum piece k - 1, once the other member flagged it
-            if (threadIdx.x == 0) wait_piece<kBackoff>(flag(1 - mi), base + (unsigned) k);
+            if (threadIdx.x == 0) wait_piece<kBackoff>(flag(1 - mi), base + (unsigned) k, k == np);
             __syncthreads();
             const int q1 = min(hi, lo + k * kAr2Piece);
             for (int q = lo + (k - 1) * kAr2Piece + (int) threadIdx.x; q < q1; q += blockDim.x) {
@@ -7250,7 +7300,7 @@ __global__ void __launch_bounds__(kAr2OneThreads) ar2_one_kernel(float* x, int n
     __syncthreads();
     if (tid == 0) {
         *(volatile unsigned*) flag(mi) = want;
-        wait_piece<kBackoff>(flag(1 - mi), want);
+        wait_piece<kBackoff>(flag(1 - mi), want, true);
     }
     __syncthreads();
 #pragma unroll
@@ -9836,6 +9886,25 @@ void gather_cols(const uint8_t* src, size_t pitch, size_t col0, size_t width, in
 void combine(const float* ed, const float* cpu, const float* sh, const Combine& c, int T, int dim, float* out,
              cudaStream_t s) {
     pdl_launch(combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, ed, cpu, sh, c, dim, out);
+}
+
+static dim3 xfer_grid_1(size_t bytes, int rows) {
+    const size_t blocks = (bytes + 16 * kThreads - 1) / (16 * kThreads);
+    return dim3((unsigned) std::max<size_t>(1, std::min<size_t>(64 / rows, blocks)), rows);
+}
+
+void xfer_put_1(const void* src, size_t sp, void* dst, size_t dp, size_t bytes, int rows,
+                unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s) {
+    graphs::Dyn dyn;
+    pdl_launch(xfer_put_1_kernel, xfer_grid_1(bytes, rows), kThreads, 0, s, (const unsigned char*) src,
+               sp, (unsigned char*) dst, dp, bytes, flag, seq, cnt);
+    win_submit(s);
+}
+void xfer_get_1(const void* src, size_t sp, void* dst, size_t dp, size_t bytes, int rows,
+                const unsigned* flag, unsigned seq, cudaStream_t s) {
+    graphs::Dyn dyn;
+    pdl_launch(xfer_get_1_kernel, xfer_grid_1(bytes, rows), kThreads, 0, s, (const unsigned char*) src,
+               sp, (unsigned char*) dst, dp, bytes, flag, seq);
 }
 
 void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s) {
