@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstring>
+#include <stdexcept>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -208,7 +209,8 @@ inline void pdl_launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem,
 #if !defined(MAYA_DS4_IQ_ONLY)
     if (graphs::t_mode != graphs::Mode::kEager && graphs::hook(kernel, grid, block, smem, s, args...)) return;
 #endif
-#if !defined(MAYA_USE_HIP)
+    // A multi-arch binary still selects PDL at runtime, even if its first target is Volta.
+#if !defined(MAYA_USE_HIP) && !defined(DS4_SM70_ONLY)
     if (pdl_on()) {
         cudaLaunchConfig_t cfg = {};
         cfg.gridDim = grid;
@@ -220,7 +222,8 @@ inline void pdl_launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem,
         at[0].val.programmaticStreamSerializationAllowed = 1;
         cfg.attrs = at;
         cfg.numAttrs = 1;
-        (void) cudaLaunchKernelEx(&cfg, kernel, std::forward<A>(args)...);
+        const cudaError_t rc = cudaLaunchKernelEx(&cfg, kernel, std::forward<A>(args)...);
+        if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
         return;
     }
 #endif

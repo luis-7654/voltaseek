@@ -2304,7 +2304,11 @@ struct Model::Impl {
     std::vector<std::vector<std::vector<int>>> kv_ckv_rid, kv_ik_rid;   // [seq][src][dev] VMM region IDs (-1: static)
     bool kv_ensure(int seq, int64_t end_pos, std::string& err) {
         if (!vmm_kv.active || end_pos <= 0) return true;
-        if (seq < 0 || (size_t) seq >= kv_ckv_rid.size()) return true;
+        if (seq < 0 || (size_t) seq >= kv_ckv_rid.size()) {
+            err = "DS4_PAGED_KV_MB: invalid sequence";
+            return false;
+        }
+        KvAdmission<VmmKvPool> admission(vmm_kv);
         for (size_t j = 0; j < srcs.size(); ++j) {
             const int ratio = std::max(1, srcs[j].ratio);
             const size_t rows = (size_t) ((end_pos + ratio - 1) / ratio) + 1;
@@ -2312,11 +2316,12 @@ struct Model::Impl {
             const size_t ib = rows * ik_rb();
             for (size_t di = 0; di < devs.size(); ++di) {
                 const int cr = kv_ckv_rid[(size_t) seq][j][di];
-                if (cr >= 0 && !vmm_kv.ensure(cr, cb, err)) return false;
+                if (cr >= 0 && !admission.ensure(cr, cb, err)) return false;
                 const int ir = kv_ik_rid[(size_t) seq][j][di];
-                if (ir >= 0 && !vmm_kv.ensure(ir, ib, err)) return false;
+                if (ir >= 0 && !admission.ensure(ir, ib, err)) return false;
             }
         }
+        admission.commit();
         return true;
     }
     void kv_trim(int seq, int64_t keep_pos) {
@@ -17153,8 +17158,34 @@ struct Model::Impl {
         return sqs.empty() || s == sq_bound ? toks : sqs[(size_t) s].toks;
     }
 
+    // Keep the first error but drain every device, including after a failed
+    // enqueue. Host buffers must outlive all copies already in flight.
+    struct CheckIO {
+        cudaError_t error = cudaSuccess;
+        bool check(cudaError_t rc) {
+            if (error == cudaSuccess) error = rc;
+            return rc == cudaSuccess;
+        }
+        bool finish(std::vector<Dev>& devices) {
+            for (Dev& d : devices)
+                if (check(cudaSetDevice(d.id))) check(cudaStreamSynchronize(d.st));
+            return error == cudaSuccess;
+        }
+    };
+
     void reset() {
         if (part_link()) part_mirror(part::kReset, part::Writer());
+        CheckIO io;
+        for (Layer& l0 : L)
+            for (int m = 0; m < l0.nm; ++m) {
+                Layer& l = member(l0, m);
+                Dev& d = devs[(size_t) l.dev];
+                if (!io.check(cudaSetDevice(d.id))) continue;
+                io.check(cudaMemsetAsync(l.win, 0, (size_t) g.win * win_rb(), d.st));
+                if (l.c_kv) io.check(cudaMemsetAsync(l.c_kv, 0, (size_t) l.ratio * g.hd * 4, d.st));
+                if (l.c_score) io.check(cudaMemsetAsync(l.c_score, 0, (size_t) l.ratio * g.hd * 4, d.st));
+            }
+        if (!io.finish(devs)) throw std::runtime_error(std::string("reset: ") + cudaGetErrorString(io.error));
         pos = 0;
         swa.clear();
         toks.clear();
@@ -17165,19 +17196,6 @@ struct Model::Impl {
         resume.pos = -1;
         resume.win.clear();
         resume.comp.clear();
-        for (Layer& l0 : L)
-            for (int m = 0; m < l0.nm; ++m) {
-                Layer& l = member(l0, m);
-                Dev& d = devs[(size_t) l.dev];
-                cudaSetDevice(d.id);
-                cudaMemsetAsync(l.win, 0, (size_t) g.win * win_rb(), d.st);
-                if (l.c_kv) cudaMemsetAsync(l.c_kv, 0, (size_t) l.ratio * g.hd * 4, d.st);
-                if (l.c_score) cudaMemsetAsync(l.c_score, 0, (size_t) l.ratio * g.hd * 4, d.st);
-            }
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
-        }
         kv_trim(sq_bound, 0);
     }
 
@@ -17191,29 +17209,10 @@ struct Model::Impl {
             part_mirror(part::kCheckpoint, w);
         }
     }
+    Check staging;  // reusable, never visible to best_check() or slot serialization
     void snap_into(Check& c) {
-        c.pos = pos;
-        c.swa = swa;
-        c.win.resize(L.size());
-        c.comp.resize(L.size() * 2);
-        for (size_t i = 0; i < L.size(); ++i) {
-            Layer& l = L[i];
-            Dev& d = devs[(size_t) l.dev];
-            cudaSetDevice(d.id);
-            c.win[i].resize((size_t) g.win * win_rb());
-            cudaMemcpyAsync(c.win[i].data(), l.win, c.win[i].size(), cudaMemcpyDeviceToHost, d.st);
-            if (l.c_kv) {
-                c.comp[2 * i].resize((size_t) l.ratio * g.hd);
-                c.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
-                cudaMemcpyAsync(c.comp[2 * i].data(), l.c_kv, c.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, d.st);
-                cudaMemcpyAsync(c.comp[2 * i + 1].data(), l.c_score, c.comp[2 * i + 1].size() * 4,
-                                cudaMemcpyDeviceToHost, d.st);
-            }
-        }
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
-        }
+        std::string err;
+        if (!snap_check(c, pos, -1, err)) throw std::runtime_error(err);
     }
 
     // the restore points a conversation keeps besides its three (MAYA_DS4_RESTORE_POINTS, 4; 0: a request's marks= and
@@ -17228,7 +17227,8 @@ struct Model::Impl {
     // the state at pos as a restore point a request asked for (shared: the end of a shared start, given up last); one
     // at this position already is kept (it holds the same state), else the one mark_victim() picks makes room
     void mark(bool shared) {
-        if (Check* c = mark_room(pos, shared)) snap_into(*c);
+        std::string err;
+        if (!snap_mark(pos, shared, -1, err)) throw std::runtime_error(err);
         if (part_link()) {
             part::Writer w;
             w.put<uint8_t>(shared ? 1 : 0);
@@ -17253,11 +17253,23 @@ struct Model::Impl {
             k = (size_t) (lv >= 0 ? lv : mark_victim(u));
         } else
             mk.emplace_back();
-        Check& c = mk[k];   // (one given up: its buffers taken over)
+        return &mk[k];
+    }
+    void publish_mark(Check& c, bool shared) {
         c.shared = shared;
         c.used = ++mark_clock;
         slot_held = false;   // (a slot taken before holds no such point)
-        return &c;
+    }
+    bool snap_mark(int64_t at, bool shared, int ix, std::string& err) {
+        const size_t count = mk.size();
+        Check* c = mark_room(at, shared);
+        if (!c) return true;
+        if (!snap_check(*c, at, ix, err)) {
+            if (mk.size() > count) mk.pop_back();
+            return false;
+        }
+        publish_mark(*c, shared);
+        return true;
     }
     // checkpoint i of best_check()'s: ck[0..2], then the marks
     const Check& check_at(int i) const { return i < 3 ? ck[i] : mk[(size_t) i - 3]; }
@@ -17307,21 +17319,22 @@ struct Model::Impl {
         const int b = best_check(limit);
         if (b < 0) return false;
         const Check& c = check_at(b);
+        CheckIO io;
         for (size_t i = 0; i < L.size(); ++i)
             for (int m = 0; m < L[i].nm; ++m) {   // (a group's members hold the same state: the lead's copy)
                 Layer& l = member(L[i], m);
                 Dev& d = devs[(size_t) l.dev];
-                cudaSetDevice(d.id);
-                cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st);
+                if (!io.check(cudaSetDevice(d.id))) continue;
+                io.check(cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st));
                 if (l.c_kv) {
-                    cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st);
-                    cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
-                                    cudaMemcpyHostToDevice, d.st);
+                    io.check(cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st));
+                    io.check(cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
+                                    cudaMemcpyHostToDevice, d.st));
                 }
             }
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+        if (!io.finish(devs)) {
+            std::fprintf(stderr, "restore: %s\n", cudaGetErrorString(io.error));
+            return false;
         }
         pos = c.pos;
         kv_trim(sq_bound, pos);
@@ -17351,6 +17364,7 @@ struct Model::Impl {
             c->pos = at;
             c->win = std::move(resume.win);
             c->comp = std::move(resume.comp);
+            publish_mark(*c, false);
         }
         resume.pos = -1;
         resume.win.clear();
@@ -17375,8 +17389,8 @@ struct Model::Impl {
 
     // the slot's bytes: the header, the tokens, the pictures' marks, every layer's ring and partial group, every
     // source's rows, the end
-    size_t slot_bytes(size_t n_pics) const {
-        size_t n = floor_bytes() + 8 + 8 + slot_identity().size() + 8 + (size_t) pos * 4;
+    size_t slot_bytes(size_t n_pics, size_t identity_bytes) const {
+        size_t n = floor_bytes() + 8 + 8 + identity_bytes + 8 + (size_t) pos * 4;
         n += 8 + n_pics * 24;   // (a picture: start, hash, len)
         for (const Layer& l : L) n += 8 + (size_t) g.win * win_rb() + 8 + (l.c_kv ? 2 * (size_t) l.ratio * g.hd * 4 : 0);
         for (const Src& s : srcs) n += 8 + (size_t) src_rows(s) * (ckv_rb() + ik_rb());
@@ -17407,7 +17421,7 @@ struct Model::Impl {
             }
         }
         const std::string id = slot_identity();
-        out.assign(slot_bytes(pics.size()), 0);
+        out.assign(slot_bytes(pics.size(), id.size()), 0);
         uint8_t* p = out.data();
         size_t off = 0;
         const auto put = [&](const void* s, size_t b) {
@@ -17794,8 +17808,23 @@ struct Model::Impl {
         for (int v : g.ix_src) id << v << ",";
         id << " ds4.txt:" << size_of(pk.dir + "/ds4.txt") << " engram.bin:" << size_of(pk.dir + "/engram.bin")
            << " tensors.txt:" << size_of(pk.dir + "/tensors.txt");
-        for (size_t i = 0; i < pk.files.size(); ++i)
-            id << " " << pk.files[i] << ":" << os::file_size(pk.fds[i]);
+        const char* raw_epoch = ds4_env("DS4_PREFIX_EPOCH");
+        const std::string epoch = raw_epoch ? raw_epoch : "";
+        id << " epoch=" << epoch.size() << ":" << epoch;
+        for (size_t i = 0; i < pk.files.size(); ++i) {
+            id << " " << pk.files[i] << ":";
+#ifdef MAYA_DS4_TMPFS_CACHE
+            // Same open-shard identity as the expert cache (inode, size,
+            // nanosecond mtime and ctime), even when that cache is disabled.
+            std::string source;
+            if (!copy_cache::source(source, (int) pk.fds[i]))
+                throw std::runtime_error("cannot identify slot model shard");
+            id << source;
+#else
+            id << os::file_size(pk.fds[i]) << ":"
+               << std::filesystem::last_write_time(pk.model_dir + "/" + pk.files[i]).time_since_epoch().count();
+#endif
+        }
         return id.str();
     }
 
@@ -34330,9 +34359,8 @@ struct Model::Impl {
         // feed_marks' restore points the run went past (a yield's: those before where it stopped), in order, as mark()
         // keeps them; then feed_mark's checkpoint `snap_slot` - each from what the layers kept of it
         for (size_t j = 0; inner != nullptr && j < inner->size(); ++j)
-            if ((*inner)[j].first < pos)
-                if (Check* c = mark_room((*inner)[j].first, (*inner)[j].second))
-                    if (!snap_check(*c, (*inner)[j].first, (int) j, err)) return false;
+            if ((*inner)[j].first < pos && !snap_mark((*inner)[j].first, (*inner)[j].second, (int) j, err))
+                return false;
         if (snap_slot >= 0 && took == n &&
             !snap_check(ck[snap_slot & 1], run.snap_pos.back(), (int) run.snap_pos.size() - 1, err))
             return false;
@@ -34349,32 +34377,43 @@ struct Model::Impl {
     // the state before position `at` from the layers' snapshot set ix (the drafter's blocks: as they are - the next
     // feed seeds them again from its own rows, past this position)
     bool snap_check(Check& ckp, int64_t at, int ix, std::string& err) {
-        ckp.pos = at;
-        ckp.swa = swa;
-        for (auto& f : ckp.swa) f = std::min(f, at);
-        ckp.win.resize(L.size());
-        ckp.comp.resize(L.size() * 2);
+        // ix == -1 snapshots the current rings. Allocate all storage before
+        // enqueueing so an allocation failure cannot strand a pending copy.
+        Check& next = staging;
+        next.swa = swa;
+        if (ix >= 0) for (auto& f : next.swa) f = std::min(f, at);
+        next.win.resize(L.size());
+        next.comp.resize(L.size() * 2);
+        for (size_t i = 0; i < L.size(); ++i) {
+            const Layer& l = L[i];
+            next.win[i].resize((size_t) g.win * win_rb());
+            const size_t n = l.c_kv ? (size_t) l.ratio * g.hd : 0;
+            next.comp[2 * i].resize(n);
+            next.comp[2 * i + 1].resize(n);
+        }
+        CheckIO io;
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             Dev& dv = devs[(size_t) l.dev];
-            cudaSetDevice(dv.id);
-            const bool kept = !l.mtp && l.snap_win[ix] != nullptr;
-            ckp.win[i].resize((size_t) g.win * win_rb());
-            CK(cudaMemcpyAsync(ckp.win[i].data(), kept ? l.snap_win[ix] : l.win, ckp.win[i].size(),
-                               cudaMemcpyDeviceToHost, dv.st));
+            if (!io.check(cudaSetDevice(dv.id))) continue;
+            const bool kept = ix >= 0 && !l.mtp && l.snap_win[ix] != nullptr;
+            io.check(cudaMemcpyAsync(next.win[i].data(), kept ? l.snap_win[ix] : l.win, next.win[i].size(),
+                                     cudaMemcpyDeviceToHost, dv.st));
             if (l.c_kv) {
-                ckp.comp[2 * i].resize((size_t) l.ratio * g.hd);
-                ckp.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
-                CK(cudaMemcpyAsync(ckp.comp[2 * i].data(), kept && l.snap_kv[ix] ? l.snap_kv[ix] : l.c_kv,
-                                   ckp.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, dv.st));
-                CK(cudaMemcpyAsync(ckp.comp[2 * i + 1].data(), kept && l.snap_sc[ix] ? l.snap_sc[ix] : l.c_score,
-                                   ckp.comp[2 * i + 1].size() * 4, cudaMemcpyDeviceToHost, dv.st));
+                io.check(cudaMemcpyAsync(next.comp[2 * i].data(), kept && l.snap_kv[ix] ? l.snap_kv[ix] : l.c_kv,
+                                         next.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, dv.st));
+                io.check(cudaMemcpyAsync(next.comp[2 * i + 1].data(), kept && l.snap_sc[ix] ? l.snap_sc[ix] : l.c_score,
+                                         next.comp[2 * i + 1].size() * 4, cudaMemcpyDeviceToHost, dv.st));
             }
         }
-        for (Dev& dv : devs) {
-            cudaSetDevice(dv.id);
-            CK(cudaStreamSynchronize(dv.st));
+        if (!io.finish(devs)) {
+            err = std::string("checkpoint: ") + cudaGetErrorString(io.error);
+            return false;
         }
+        ckp.win.swap(next.win);
+        ckp.comp.swap(next.comp);
+        ckp.swa.swap(next.swa);
+        ckp.pos = at;
         return true;
     }
 

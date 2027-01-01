@@ -1563,8 +1563,8 @@ __global__ void mx_wait_kernel(const unsigned* p, unsigned v, unsigned* late,
         __threadfence_system();
     }
     __syncwarp();
-    if (d_flag != nullptr && h_flag != nullptr && tid < n_flag) {
-        d_flag[tid] = *(volatile const int*) (h_flag + tid);
+    if (d_flag != nullptr && h_flag != nullptr) {
+        for (int i = tid; i < n_flag; i += blockDim.x) d_flag[i] = *(volatile const int*) (h_flag + i);
     }
     __syncwarp();
     if (tid == 0) pdl_trigger();   // (only after the wait and flag mirror: ds4_pdl.cuh)

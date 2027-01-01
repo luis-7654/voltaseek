@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #if defined(__linux__)
+#include <cstdlib>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -76,9 +77,9 @@ inline bool publish(const std::string& dir, const Frame& frame) {
     if (dir.empty() || dir.front() != '/') return false;
     const auto body = frame.json();
     if (body.empty() || body.size() > 32768) return false;
-    const std::string tmp = dir + "/.flow.tmp", path = dir + "/flow.json";
-    ::unlink(tmp.c_str());
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL, 0600);
+    const std::string path = dir + "/flow.json";
+    std::string tmp = dir + "/.flow.XXXXXX";
+    const int fd = ::mkostemp(tmp.data(), O_CLOEXEC);
     if (fd < 0) return false;
     bool ok = ::write(fd, body.data(), body.size()) == (ssize_t) body.size() && ::fchmod(fd, 0644) == 0;
     if (::close(fd) != 0) ok = false;
