@@ -23,6 +23,17 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 | Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | ~5 GB available in the window | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
 | Correctness | — | — | pair = solo bit-exact, needle test passes | pair check, `--opt15-check`, needle |
 
+## Status (Dec 29, 2026)
+
+[Window 138](data/2026-12-29-w138/) measured W14 at 107.0 tok/s for short code completions, 64.9 for reasoning,
+44.3 per user with two active and 32.3 with three active. W14 remains live. The table above records the Dec 26 baseline.
+
+1. Reproduce the two mismatches within the W16 three-user group. Record the initial expert placement and
+   the order in which the requests enter the batch. Zero swaps alone did not establish equivalent execution.
+2. Resolve the W14 vs. W16 FP32 differences before attributing speed to a particular switch.
+3. Revisit duplex transfers for longer inputs and the Q6 plane cap for parallel decode only after parity holds.
+   Include the cached-context regression when evaluating a wider indexer.
+
 ## Status (Dec 27, 2026)
 
 Production runs `d64bc02`. [Current speed](data/2026-12-26-production/): solo code **96.9 tok/s**, solo reasoning **69.4**, two users

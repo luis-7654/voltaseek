@@ -27,36 +27,42 @@ Same [HPE DL380 Gen9](docs/HARDWARE.md), same DeepSeek V4.1 Flash 1214 weights (
 These December 2026 measurements used different workloads and routing settings.
 The early Maya build already included local CPU optimizations. Voltaseek decoded Python
 code in the solo test. The cold prompts were about 3,700 tokens for Maya and 13,280 for Voltaseek.
-Both Voltaseek values use the settings production runs.
+The chart records the Dec 26 settings. The latest [Dec 29 window](docs/data/2026-12-29-w138/) kept Wave 14 in production.
 
 ## Current speed
 
-Production runs [`d64bc02`](https://github.com/luis-7654/voltaseek/commit/d64bc02) since Dec 26, 15:03 UTC.
-Output tokens/s **per user**, measured with production's settings:
+Production runs [Wave 14](https://github.com/luis-7654/voltaseek/commit/d64bc02). On Dec 29, Wave 16 failed
+the [bit comparison](docs/data/2026-12-29-w138/#why-the-rollout-stopped) before individual switch trials.
+No candidate setting went live.
 
-| | Dec 23 | Dec 25 | **Now** | Goal |
-|---|---:|---:|---:|---:|
-| Solo code | 83.5 | 92.3 | **96.9** | 100 |
-| Solo reasoning | 57.0 | 61.8 | **69.4** | 100 |
-| Two users, each | 44.5 | 45.4 | **46.0** | 45 |
-| Three users, each | 31.7 | 37.2 | **36.6** ¹ | 40–50 |
+Output tokens/s **per user** on two Tesla V100s
 
-Complete solo edits copy unchanged text and reached 162.1 tok/s on Dec 25. They were not measured on the current build.
+| Workload | Dec 23 | Dec 25 | Dec 26 | **Dec 29 · live W14** | Goal |
+|---|---:|---:|---:|---:|---:|
+| Solo code | 83.5 | 92.3 | 96.9 | **107.0** | 100 |
+| Solo reasoning | 57.0 | 61.8 | 69.4 | **64.9** | 100 |
+| Two users, each | 44.5 | 45.4 | 46.0 | **44.3** | 45 |
+| Three users, each | 31.7 | 37.2 | 36.6 ¹ | **32.3** | 40–50 |
 
-| New prompt, nothing cached | Read rate | First token |
-|---|---:|---:|
-| 380–820 tokens | 463 tok/s | 1.28 s |
-| 7,020–7,460 tokens | 1,884 tok/s | 3.80 s |
-| 13,280 tokens | **2,004 tok/s** (Dec 25: 1,724) | 6.76 s |
+The [Dec 29 measurements](docs/data/2026-12-29-w138/) use two warmed passes capped at 96 output tokens.
+Parallel rates count only rounds with all requested users decoding. Older windows used different answer lengths
+and sometimes included partially occupied rounds. The 107.0 tok/s result covers four short code completions.
+Long generations can have different rates.
 
-**Quality:** 24 of 24 test tasks right with three users at a time. Against exact routing the KL is 0.082 and
-the most likely token is the same 91.1 % of the time.
+| Cold prompt length | Read rate | Median time to first token | Production sample |
+|---|---:|---:|---|
+| 372–811 tokens | 398 tok/s | 1.42 s | Dec 29 |
+| 7,020–7,460 tokens | 1,884 tok/s | 3.80 s | Dec 26 |
+| 13,280 tokens | 2,004 tok/s | 6.76 s | Dec 26 |
+
+**Quality on Dec 26.** Production answered 24 of 24 test tasks correctly. Against exact routing the KL was
+0.082 and the most likely token matched 91.1% of the time. The Dec 29 task and edit tests ran on a separate
+[experimental W16 setup](docs/data/2026-12-29-w138/#separate-startup-experiment).
 
 ¹ Without one group that waited 12 s for a disk. With it, 33.6.
 
-[Measurements and raw counters](docs/data/2026-12-26-production/) · [Dec 25](docs/data/2026-12-25-wave8/) ·
-[Dec 23](docs/data/2026-12-23-wave5/) · [History](docs/HISTORY.md). The columns come from separate test windows with
-different answer lengths, so small differences mean little.
+[Dec 29 data](docs/data/2026-12-29-w138/) · [Dec 26](docs/data/2026-12-26-production/) · [Dec 25](docs/data/2026-12-25-wave8/) ·
+[Dec 23](docs/data/2026-12-23-wave5/) · [History](docs/HISTORY.md)
 
 ## How it works
 

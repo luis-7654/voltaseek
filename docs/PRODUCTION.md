@@ -1,7 +1,12 @@
 # Production configuration
 
-What the production box runs, read on **27 December 2026**. The build is `d64bc02`, live since 26 December, 15:03 UTC, and how to build the engine binary. Keys,
-tokens and other secrets are left out on purpose. Update this file with every production change.
+**Verified 29 December 2026.** The box runs `d64bc02`. After [window 138](data/2026-12-29-w138/)
+the image, engine binary, server code and four deployment files matched the pre-window state. All three
+slots were ready when service reopened at 03:33 UTC. No W16 switch or experimental startup option was retained.
+
+The detailed inventory below is the 27 December snapshot. The live tuning changed on 28 December
+before this window. The [Dec 29 production sample](data/2026-12-29-w138/#production-and-candidate-timing)
+uses that later state. The startup profile is regenerated from current expert residency on restart.
 
 ## Box
 
