@@ -68,6 +68,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -511,13 +512,35 @@ struct EntRec {
 
 struct Exposure {
     size_t kind[recode_plan::kMaxKind + 1] = {}, fast[3] = {};
+    size_t few_dn = 0;
     std::map<std::string, size_t> raw;
+    // --check only. Count each selected weight matrix once per entry,
+    // irrespective of row tiling and NUMA partitioning. These are logical
+    // reads, not hardware counters (cache hits and rereads are invisible).
+    bool detail = false;
+    struct Work { uint64_t blocks = 0, bytes = 0; };
+    std::map<std::tuple<int, int, int, int>, Work> work;
+
+    void add_work(int role, int type, int recode, int nt, size_t raw_rb) {
+        const int n = role == rp::kGu ? E : FF;
+        const uint64_t rows = role == rp::kGu ? 2 * FF : E;
+        auto& w = work[{role, type, recode, nt}];
+        w.blocks += rows * (n / 256);
+        w.bytes += rows * (recode ? kind_rb(recode, n) : raw_rb);
+    }
 
     void print(char arm) const {
         std::printf("jobs arm %c: lut=%zu iq2_fast=%zu iq2_fast2=%zu iq1x=%zu q3x=%zu q4x=%zu q4x16=%zu",
                     arm, kind[5], fast[1], fast[2], kind[2], kind[6] + kind[7] + kind[8], kind[1], kind[3] + kind[4]);
+        std::printf(" few_dn=%zu", few_dn);
         for (const auto& kv : raw) std::printf(" raw_%s=%zu", kv.first.c_str(), kv.second);
         std::printf("\n");
+        for (const auto& [key, w] : work) {
+            const auto [role, type, recode, nt] = key;
+            std::printf("work arm %c: %s type=%d kind=%d nt=%d blocks=%llu weight_bytes=%llu\n",
+                        arm, role == rp::kGu ? "gu" : "dn", type, recode, nt,
+                        (unsigned long long) w.blocks, (unsigned long long) w.bytes);
+        }
     }
 };
 
@@ -667,14 +690,20 @@ struct Exec {
         // Every band of an entry takes the same dispatch on both nodes. Count on the
         // caller after timing, with the live switches still fixed for this segment.
         for (const Ent& en : cp.ents) {
-            if (rc_on && use_gu_kind(pr.gu_kind, en.n) && nt_gate(rp::kGu, pr.gu_kind, en.n) && pr.rc_has_gu[(size_t) en.slot])
-                jobs.kind[pr.gu_kind] += NH * GB;
+            const bool gu = rc_on && use_gu_kind(pr.gu_kind, en.n) && nt_gate(rp::kGu, pr.gu_kind, en.n) &&
+                            pr.rc_has_gu[(size_t) en.slot];
+            const bool dn = rc_on && pr.dn_kind && nt_gate(rp::kDn, pr.dn_kind, en.n) && pr.rc_has_dn[(size_t) en.slot];
+            if (gu) jobs.kind[pr.gu_kind] += NH * GB;
             else jobs.raw[lr.p->gu] += NH * GB;
-            if (rc_on && pr.dn_kind && nt_gate(rp::kDn, pr.dn_kind, en.n) && pr.rc_has_dn[(size_t) en.slot])
-                jobs.kind[pr.dn_kind] += NH * DB;
+            if (dn) jobs.kind[pr.dn_kind] += NH * DB;
+            else if (gg::iq_cpu_uses_few_rows(pr.td, fm.n_ff, en.n)) jobs.few_dn += NH * DB;
             else if (const int k = gg::iq_cpu_iq2_down_kernel(pr.td, en.n))
                 jobs.fast[k] += NH * DB;
             else jobs.raw[lr.p->dn] += NH * DB;
+            if (jobs.detail) {
+                jobs.add_work(rp::kGu, pr.tg, gu ? pr.gu_kind : 0, en.n, pr.gr);
+                jobs.add_work(rp::kDn, pr.td, dn ? pr.dn_kind : 0, en.n, pr.dr);
+            }
         }
         if (er != nullptr)
             for (int j = 0; j < ne; ++j)
@@ -1182,6 +1211,7 @@ inline int replay_main(int argc, char** argv) {
     auto run_seg = [&](int arm, int round, bool rc_on, bool keep) {
         Segment sg;
         sg.arm = arm, sg.round = round;
+        sg.jobs.detail = check;
         uint64_t h = 0x84222325cbf29ce4ull;
         const double t0 = now_ms();
         for (const auto& step : seq.steps) {

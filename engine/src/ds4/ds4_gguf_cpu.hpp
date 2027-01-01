@@ -184,6 +184,8 @@ bool iq_cpu_iq2_select_parse(const char* spec, uint32_t masks[3], std::string* e
 bool iq_cpu_iq2_select_live(const char* spec);
 /// The AVX2 down kernel for (type, nt) of one down call: 0 the lane's usual rows, 1 IQ2_FAST's, 2 IQ2_FAST2's.
 int iq_cpu_iq2_down_kernel(int type, int nt);
+/// The few/wide row path takes precedence over IQ2_FAST and IQ2_FAST2.
+bool iq_cpu_uses_few_rows(int type, int n, int nt);
 /// IQ1_S gate/up recode. Allocate row_bytes(n) * round_up(rows, 16).
 bool iq_cpu_iq1_lut_ok(int type);
 size_t iq_cpu_iq1_lut_row_bytes(int n);

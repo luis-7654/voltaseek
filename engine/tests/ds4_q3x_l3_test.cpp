@@ -48,6 +48,46 @@ static Bytes weights(ggml_type type, int rows, int n) {
     return v;
 }
 
+// Negating -128 as a signed byte wraps. Use -64 as a reference and
+// double its dot. Place the exceptional value at the end of each pass.
+static void check_min_q8() {
+    constexpr int n = 512, rows = 13;
+    constexpr auto type = GGML_TYPE_IQ2_S;
+    gg::IqCpu f{};
+    std::string err;
+    CHECK(gg::iq_cpu_fmt(type, type, E, n, f, err));
+    const auto raw = weights(type, rows, n);
+    Bytes recoded(rows * gg::iq_cpu_q3x_row_bytes(type, n));
+    gg::iq_cpu_q3x_convert(type, raw.data(), f.d_row, rows, n, recoded.data());
+    const auto dot = ggml_get_type_traits_cpu(type)->vec_dot;
+    const size_t block = ggml_type_size(GGML_TYPE_Q8_K);
+    Bytes a(ggml_row_size(GGML_TYPE_Q8_K, n));
+    const float d = 1.f;
+    std::memcpy(a.data() + block, &d, sizeof d);
+    auto& q = a[block + sizeof d + 255];
+    q = uint8_t(-64);
+    float ref[rows]{};
+    for (int r = 1; r < rows; ++r)
+        dot(n, &ref[r], 0, raw.data() + r * f.d_row, 0, a.data(), 0, 1);
+    CHECK(ref[1] > 0.f);
+    Bytes extreme = a;
+    extreme[block + sizeof d + 255] = uint8_t(-128);
+    const void* ap[N];
+    float got[N][rows]{};
+    float* out[N];
+    w15::g_val[w15::lane_q3x] = 0;
+    for (int nt = 1; nt <= N; ++nt) {
+        for (int t = 0; t < nt; ++t) {
+            ap[t] = t == nt - 1 ? extreme.data() : a.data();
+            out[t] = got[t];
+        }
+        gg::iq_cpu_q3x_down(f, recoded.data(), ap, nt, out, 1, rows);
+        for (int t = 0; t < nt; ++t)
+            for (int r = 0; r < rows; ++r)
+                CHECK(got[t][r] == ref[r] * (t == nt - 1 ? 2.f : 1.f));
+    }
+}
+
 // The v3 kernel uses a dynamic buffer beyond 20 blocks and splits
 // token batches into passes of at most eight. Exercise both boundaries.
 static void check_long_rows() {
@@ -298,6 +338,7 @@ int main() {
     check(GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS);
     check(GGML_TYPE_IQ2_XS, GGML_TYPE_IQ1_S);
     check_long_rows();
+    check_min_q8();
     gg::l3_predec_report();
 #if defined(__GNUC__) && defined(__x86_64__)
     swiglu();

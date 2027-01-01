@@ -122,6 +122,12 @@ foreach(_avx2 0 1)
            "-DARGS=${_ds4_replay_args}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds4_lane_replay_det.cmake)
   set_tests_properties(ds4_lane_replay_check${_sfx} ds4_lane_replay_abba${_sfx} ds4_lane_replay_det${_sfx}
                        PROPERTIES TIMEOUT 120 ENVIRONMENT "${_env}")
+  # The few/wide row path takes priority even when IQ2_FAST is enabled.
+  add_test(NAME ds4_lane_replay_few_first${_sfx}
+           COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:ds4_lane_bench>
+           -DPROFILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ds4_lane_profile_ci.txt
+           -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds4_lane_replay_work.cmake)
+  set_tests_properties(ds4_lane_replay_few_first${_sfx} PROPERTIES TIMEOUT 120 ENVIRONMENT "${_env}")
   # Both B paths must see real jobs, including raw down rows outside the recode budget.
   set_tests_properties(ds4_lane_replay_check${_sfx} ds4_lane_replay_abba${_sfx}
                        PROPERTIES FAIL_REGULAR_EXPRESSION "jobs arm B: lut=0;jobs arm B: lut=[0-9]+ iq2_fast=0")

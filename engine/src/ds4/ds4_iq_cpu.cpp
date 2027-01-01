@@ -2961,14 +2961,20 @@ struct Q3xScaleTable {
 };
 static constexpr Q3xScaleTable kQ3xScaleLut{};
 
-template <int NT>
-IQ_AVX2 void q3x_dot(const uint8_t* w, int nb, const void* const* act, float* const* out, int r0, int r1) {
+template <int NT, bool SignQ>
+IQ_AVX2 void q3x_dot_pass(const uint8_t* w, int nb, const void* const* act, const IqChunk<NT>* packed,
+                          float* const* out, int r0, int r1) {
     const __m256i lut = _mm256_set1_epi32(0x002b1908);
     const __m256i mask = _mm256_set1_epi8(3);
     for (int r = r0; r < r1; ++r) {
         const uint8_t* b = w + (size_t) r * nb * q3x_bytes;
         __m256 acc[NT]{};
         for (int i = 0; i < nb; ++i, b += q3x_bytes) {
+            if (r + 2 < r1) {
+                const char* pf = (const char*) (b + (size_t) 2 * nb * q3x_bytes);
+                _mm_prefetch(pf, _MM_HINT_T0);
+                _mm_prefetch(pf + 64, _MM_HINT_T0);
+            }
             __m256i sum[NT]{};
             __m256i signs = _mm256_loadu_si256((const __m256i*) (b + 64));
 #pragma GCC unroll 2
@@ -2986,10 +2992,10 @@ IQ_AVX2 void q3x_dot(const uint8_t* w, int nb, const void* const* act, float* co
                     const __m256i v = _mm256_sign_epi8(m, neg);
                     const __m256i scale = _mm256_load_si256((const __m256i*) kQ3xScaleLut.v[b[96 + c]]);
                     for (int t = 0; t < NT; ++t) {
-                        const auto* y = (const block_q8_K*) act[t];
-                        const __m256i q = _mm256_loadu_si256((const __m256i*) (y[i].qs + 32 * c));
+                        const __m256i q = packed[i * 8 + c].q[t];
                         // abs(-128) is 128 as an unsigned byte. The signed operand is <= 43.
-                        const __m256i d = _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(v, q));
+                        const __m256i d = SignQ ? _mm256_maddubs_epi16(m, _mm256_sign_epi8(q, neg))
+                                                 : _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(v, q));
                         sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(d, scale));
                         IQ_CHAIN(NT > 1, sum[t]);
                     }
@@ -3002,6 +3008,33 @@ IQ_AVX2 void q3x_dot(const uint8_t* w, int nb, const void* const* act, float* co
             }
         }
         for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.125f * hsum_ggml(acc[t]);
+    }
+}
+
+// Pack once per band, sharing the copy between gate and up. vpsignb
+// cannot negate -128. Detect it while packing and sign the weight
+// instead in that case, preserving the full input range.
+template <int NT>
+IQ_AVX2 void q3x_dot(const uint8_t* w, int nb, const void* const* act, float* const* out, int r0, int r1,
+                     const uint8_t* up, float* const* uo) {
+    if (r1 <= r0) return;
+    thread_local std::vector<IqChunk<NT>> packed;
+    packed.resize((size_t) nb * 8);
+    __m256i mn = _mm256_setzero_si256();
+    for (int i = 0; i < nb; ++i)
+        for (int c = 0; c < 8; ++c)
+            for (int t = 0; t < NT; ++t) {
+                const auto* y = (const block_q8_K*) act[t];
+                const auto q = _mm256_loadu_si256((const __m256i*) (y[i].qs + c * 32));
+                packed[i * 8 + c].q[t] = q;
+                mn = _mm256_min_epi8(mn, q);
+            }
+    if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(mn, _mm256_set1_epi8(-128)))) {
+        q3x_dot_pass<NT, false>(w, nb, act, packed.data(), out, r0, r1);
+        if (up) q3x_dot_pass<NT, false>(up, nb, act, packed.data(), uo, r0, r1);
+    } else {
+        q3x_dot_pass<NT, true>(w, nb, act, packed.data(), out, r0, r1);
+        if (up) q3x_dot_pass<NT, true>(up, nb, act, packed.data(), uo, r0, r1);
     }
 }
 
@@ -3175,19 +3208,27 @@ void q3x_rows_v3(const uint8_t* gate, const uint8_t* up, int n, const void* cons
 }
 
 void q3x_rows(const uint8_t* w, int n, const void* const* act, int nt, float* const* out, int r0, int r1,
-              int force_v3 = -1, LaneOptions opt = {}) {
+              int force_v3 = -1, LaneOptions opt = {}, const uint8_t* up = nullptr, float* const* uo = nullptr) {
     const int nb = n / QK_K;
     if (!isa().avx2) {
         for (int t = 0; t < nt; ++t) q3x_scalar(w, nb, act[t], out[t], r0, r1);
+        if (up) for (int t = 0; t < nt; ++t) q3x_scalar(up, nb, act[t], uo[t], r0, r1);
         return;
     }
     const bool use_v3 = isa().f16c && (force_v3 >= 0 ? force_v3 != 0 : maya::ds4::w15::get(maya::ds4::w15::lane_q3x) >= 2);
+    if (use_v3 && up) return q3x_rows_v3<true>(w, up, n, act, nt, out, uo, r0, r1, opt);
     if (use_v3) return q3x_rows_v3<false>(w, nullptr, n, act, nt, out, nullptr, r0, r1, opt);
-    // Broadwell has 16 YMM registers. Limit each pass to four live pairs of sums.
-    for (; nt >= 4; nt -= 4, act += 4, out += 4) q3x_dot<4>(w, nb, act, out, r0, r1);
-    if (nt == 3) q3x_dot<3>(w, nb, act, out, r0, r1);
-    if (nt == 2) q3x_dot<2>(w, nb, act, out, r0, r1);
-    if (nt == 1) q3x_dot<1>(w, nb, act, out, r0, r1);
+    // Limit each pass to four live pairs of sums on Broadwell.
+    while (nt >= 4) {
+        q3x_dot<4>(w, nb, act, out, r0, r1, up, uo);
+        nt -= 4;
+        act += 4;
+        out += 4;
+        if (up) uo += 4;
+    }
+    if (nt == 3) q3x_dot<3>(w, nb, act, out, r0, r1, up, uo);
+    if (nt == 2) q3x_dot<2>(w, nb, act, out, r0, r1, up, uo);
+    if (nt == 1) q3x_dot<1>(w, nb, act, out, r0, r1, up, uo);
 }
 
 // the 4-bit rows against ggml-cpu's IQ2_XXS dot, bit for bit: random blocks (a small normal F16 scale), Q8_K
@@ -4379,10 +4420,19 @@ static void lane_swiglu(const float* gate, const float* up, float* dst, int n, f
     }
 }
 
+bool iq_cpu_uses_few_rows(int type, int n, int nt) {
+#if defined(IQ_X86)
+    return rows_few_use(type, n, nt) || rows_wide_use(type, n, nt);
+#else
+    (void) type; (void) n; (void) nt;
+    return false;
+#endif
+}
+
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit) {
 #if defined(IQ_X86)
-    if (r1 > r0 && limit >= 0.0f && (rows_few_use(f.tg, f.n_embd, nt) || rows_wide_use(f.tg, f.n_embd, nt))) {
+    if (r1 > r0 && limit >= 0.0f && iq_cpu_uses_few_rows(f.tg, f.n_embd, nt)) {
         const int nr = r1 - r0;   // (the epilogue below, on the same values)
         thread_local std::vector<float> buf;
         buf.resize((size_t) 2 * std::min(nt, kc::iq_few::kMaxNt) * nr);
@@ -4511,7 +4561,7 @@ bool iq_cpu_iq2_fast_use(int type, int nt) { return iq_cpu_iq2_down_kernel(type,
 
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
 #if defined(IQ_X86)
-    if (r1 > r0 && (rows_few_use(f.td, f.n_ff, nt) || rows_wide_use(f.td, f.n_ff, nt)))
+    if (r1 > r0 && iq_cpu_uses_few_rows(f.td, f.n_ff, nt))
         return iq_few_passes(nt, [&](int t0, int c) {
             float* o[kc::iq_few::kMaxNt];
             for (int t = 0; t < c; ++t) o[t] = out[t0 + t] + r0;
@@ -4922,6 +4972,7 @@ bool iq_cpu_iq2_fast_ok(int) { return false; }
 bool iq_cpu_iq2_fast_use(int, int) { return false; }
 bool iq_cpu_iq2_fast2_ok(int) { return false; }
 int iq_cpu_iq2_down_kernel(int, int) { return 0; }
+bool iq_cpu_uses_few_rows(int, int, int) { return false; }
 bool iq_cpu_iq1_lut_ok(int) { return false; }
 size_t iq_cpu_iq1_lut_row_bytes(int) { return 0; }
 void iq_cpu_iq1_lut_convert(const uint8_t*, size_t, int, int, uint8_t*) {}
@@ -4981,19 +5032,13 @@ void iq_cpu_q3x_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, 
                         float* const* ff, int r0, int r1, float limit) {
     if (r1 <= r0) return;
     const int nr = r1 - r0;
-    const bool use_v3 = maya::ds4::w15::get(maya::ds4::w15::lane_q3x) >= 2 && isa().avx2 && isa().f16c;
     thread_local std::vector<float> buf;
     buf.resize((size_t) 2 * std::min(nt, kMxCpuMaxN) * nr);
     for (int t0 = 0; t0 < nt; t0 += kMxCpuMaxN) {
         const int c = std::min(kMxCpuMaxN, nt - t0);
         float *go[kMxCpuMaxN], *uo[kMxCpuMaxN];
         for (int t = 0; t < c; ++t) go[t] = buf.data() + (size_t) t * nr, uo[t] = buf.data() + (size_t) (c + t) * nr;
-        if (use_v3) {
-            q3x_rows_v3<true>(gate, up, f.n_embd, act + t0, c, go, uo, r0, r1, f.lane);
-        } else {
-            q3x_rows(gate, f.n_embd, act + t0, c, go, r0, r1, -1, f.lane);
-            q3x_rows(up, f.n_embd, act + t0, c, uo, r0, r1, -1, f.lane);
-        }
+        q3x_rows(gate, f.n_embd, act + t0, c, go, r0, r1, -1, f.lane, up, uo);
         for (int t = 0; t < c; ++t) lane_swiglu(go[t], uo[t], ff[t0 + t] + r0, nr, limit);
     }
 }
