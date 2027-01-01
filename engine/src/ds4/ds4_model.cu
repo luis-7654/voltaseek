@@ -40339,6 +40339,23 @@ bool Model::ablating() const {
     return !p_->abl_on.empty() && p_->abl_on[(size_t) (p_->sqs.empty() ? 0 : p_->sq_bound)] != 0;
 }
 int Model::seq_bound() const { return p_->sq_bound; }
+std::vector<flow::Device> Model::kv_devices() const {
+    std::vector<flow::Device> devices;
+    const auto& pool = p_->vmm_kv;
+    if (!pool.active) return devices;
+    for (size_t di = 0; di < p_->devs.size(); ++di) {
+        const auto info = pool.stats((int) di);
+        if (info.total_pages > 8192) return {};
+        std::string map(info.total_pages, '0');
+        for (const auto* regions : {&p_->kv_ckv_rid, &p_->kv_ik_rid})
+            for (size_t s = 0; s < regions->size(); ++s)
+                for (const auto& src : (*regions)[s])
+                    if (di < src.size()) pool.mark_pages(src[di], (char) ('1' + s), map);
+        if ((size_t) std::count(map.begin(), map.end(), '0') != info.free_pages) return {};
+        devices.push_back({info.gran, std::move(map)});
+    }
+    return devices;
+}
 int64_t Model::seq_pos(int s) const { return p_->seq_pos(s); }
 const std::vector<int32_t>& Model::seq_tokens(int s) const { return p_->seq_tokens(s); }
 bool Model::step_multi(const int* seqs, const int* tokens, int n, std::string& err) {

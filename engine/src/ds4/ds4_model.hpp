@@ -13,6 +13,7 @@
 #pragma once
 
 #include "ds4_logprobs.hpp"
+#include "ds4_flow.hpp"
 #include "ds4_full_draft.hpp"
 #include "ds4_qcal.hpp"
 
@@ -391,6 +392,7 @@ public:
 
     /// --parallel's conversations (Options::seqs): each its own state.  seq_bind(s): every call of this class acts on
     /// conversation s from here - feed, step, draft / verify, sample, checkpoints, slots, reset, tokens (0 at load).
+    std::vector<flow::Device> kv_devices() const;
     int seq_count() const;
     void seq_bind(int s);
     int seq_bound() const;
