@@ -7,6 +7,7 @@ bool w15_check_index(w15::Id id, int value, std::string& why) {
             if (id == w15::index_hc_chunk_fuse && !hc_mix_f16_fused_check(d.id, d.st, why)) return false;
             if (id == w15::index_router_t16 && !router_t16_check(d.id, d.st, why)) return false;
             if (id == w15::index_q8r_wmma && !gguf::q8r_wmma_check(d.id, d.st, why)) return false;
+            if (id == w15::index_tp2 && !index_tp2_check(d.id, d.st, &d.tks, why)) return false;
         }
     }
     if (id == w15::index_v7_wide && value != 0) {

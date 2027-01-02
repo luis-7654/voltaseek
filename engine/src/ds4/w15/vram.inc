@@ -68,14 +68,33 @@ bool w15_check_vram(w15::Id id, int value, std::string& why) {
         if (plan.size() != 2 || plan[0].at[0] != 256 || plan[1].at[0] != 0)
             return why = "top-down room packing order", false;
     }
+    if (id == w15::vram_vmm_lend && value != 0) {
+        if (!vmm_kv.active || !pk.gguf || !copy_mode || copy_swap || devs.size() != 2 || groups.size() != 1 ||
+            groups[0].mem.size() != 2 || part_srv || part_link())
+            return why = "needs DS4_PAGED_KV_MB on TP2 GGUF copy_mode without copy_swap", false;
+        VmmLendPlanner pl;
+        const size_t lim[2] = {8ull << 20, 8ull << 20};
+        if (pl.push(0, 1, 3ull << 20, 3ull << 20, lim) != 0 || pl.push(0, 2, 4ull << 20, 4ull << 20, lim) != 1 ||
+            pl.push(0, 3, 2ull << 20, 2ull << 20, lim) != -1)
+            return why = "VmmLendPlanner pack invariant", false;
+        std::vector<VmmLendPut> ev;
+        const size_t keep[2] = {4ull << 20, 4ull << 20};
+        pl.shrink_to(keep, ev);
+        if (ev.size() != 1 || ev[0].expert != 2 || pl.items.size() != 1 ||
+            pl.needed_mapped(0, 2ull << 20) != (4ull << 20))
+            return why = "VmmLendPlanner shrink invariant", false;
+    }
     return true;
 }
-void w15_applied_vram(w15::Id id, int) {
+void w15_applied_vram(w15::Id id, int value) {
     if (id == w15::vram_rank) vram_wait.clear();
     if (id == w15::vram_heat || id == w15::vram_room_partial) (void) room_shut();
     if (id == w15::vram_room) {
         const char* why = nullptr;
         if (room_shut() && !room_spans(why)) room.on = false;
+    }
+    if (id == w15::vram_vmm_lend) {
+        if (value == 0) vmm_lend_shut();
     }
 }
 
@@ -149,7 +168,7 @@ uint8_t* vram_target(const Swap& sw, const Layer& l, const Layer& x) const {
 }
 
 // Only the owner retires a slot. Both streams must finish reading it before a worker can reuse it.
-void vram_retire(const Swap& sw, Layer& l) {
+void vram_prepare_copy(const Swap& sw, Layer& l) {
     if (sw.pool < 0) return;
     if (sw.ready) {
         const int slot = l.slot[sw.out];
@@ -167,9 +186,7 @@ void vram_retire(const Swap& sw, Layer& l) {
             std::fprintf(stderr, "ds4: shared spare copy failed - the expert tables are unknown\n");
             std::abort();
         }
-        l.spare_vram = slot;
     }
-    vram_busy[sw.pool] = false;
 }
 
 // Drain every submitted stream, including when the other rank could not start.

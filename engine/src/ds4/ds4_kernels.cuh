@@ -310,6 +310,9 @@ struct Rows {
     long long p0 = 0;
 };
 
+// One per query, owned by the caller so simultaneous streams and graph replays stay independent.
+struct alignas(16) IndexQ8 { int32_t v[32 * 32]; float scale[32 * 4]; };
+
 /// The indexer's scores, row t: out[t][i] = sum_h relu(q[t][h] . k[p]) w[t][h] for i < n (the widest query's), p = i, or
 /// with candidates p = cand[t][i / blk] * blk + i % blk for i < lim.k[t] * blk; positions >= lim.n[t] (or past the
 /// query's candidates) -> -inf.  q rows heads * hd apart, w rows 64, cand rows cand_stride, out rows out_stride; the keys
@@ -318,7 +321,7 @@ struct Rows {
 /// DS4_INDEX_TC=0 off; CUDA (8.0+) with DS4_INDEX_TC=1. The same products, FP32 sums in another order.
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
-                 int kfmt = kKvFp4p, bool tc = true, bool tile128 = false);
+                 int kfmt = kKvFp4p, bool tc = true, bool tile128 = false, IndexQ8* scratch = nullptr);
 /// (Wave 4, TLLX_LIVE_index_v7=1) Volta sm_70 FP16-WMMA tensor-core indexer for kKvFp4p (heads=32, hd=128).
 /// (Wave 4 / Wave 6, TLLX_LIVE_index_v7=0|1|2): 0=tile128 FP32, 1=Volta FP16 WMMA, 2=Volta INT8 __dp4a (62.8 TOPS).
 /// 3: mode 2's bits, the keys decoded in registers.
@@ -326,7 +329,7 @@ void index_v7_set(int mode);
 bool index_v7_tc_check(int dev, cudaStream_t s, std::string& err);
 bool router_t16_check(int dev, cudaStream_t s, std::string& err);
 bool hc_mix_f16_fused_check(int dev, cudaStream_t s, std::string& err);
-/// With index_v7 >= 2, tile multi-user and T>kWin prefill scores. 1: W14 FP32, 2: dp4a_v7. Solo decode unchanged.
+/// With index_v7 >= 2, tile multi-user and T>kWin prefill scores. 1: W14 FP32, 2: dp4a_v7. Mode 2 also shares keys across solo verify rows.
 void index_v7_wide_set(int mode);
 /// Compare every score bit against a separate untiled launch for each query.
 bool index_v7_wide_check(int dev, cudaStream_t s, std::string& err, int mode = 1);
@@ -347,7 +350,7 @@ struct KeyRows {
 /// calls
 bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
                       const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
-                      cudaStream_t s, int kfmt = kKvFp4p);
+                      cudaStream_t s, int kfmt = kKvFp4p, IndexQ8* scratch = nullptr);
 /// whether index_score_rows serves this device now (the tensor cores' kernel off): false, its caller falls back
 bool index_rows_ok();
 /// The top r.k[t] of vals[t][0, r.n[t]) (row t at vals + t * stride): their positions (with candidates
@@ -371,6 +374,22 @@ void topk(const float* vals, long long stride, int T, const Rows& r, const int* 
 /// query sees; the block of its newest position is pinned; the top r.k[t] blocks -> out[t] (bm: scratch rows bm_stride).
 void cand_blocks(const float* score, long long stride, int T, const Rows& r, int blk, float* bm, long long bm_stride,
                  int* out, int out_stride, cudaStream_t s);
+/// (TLLX_LIVE_index_tp2) Host-mapped TP2 50/50 full-scan indexer top-k & block-max exchange ring (bit-exact).
+struct IndexTp2 {
+    int slots = 0, max_t = 0, max_k = 0, max_bm = 0;
+    float* val[2] = {nullptr, nullptr};      // [rank][slots * max_t * max_k]
+    int* idx[2] = {nullptr, nullptr};        // [rank][slots * max_t * max_k]
+    int* cnt[2] = {nullptr, nullptr};        // [rank][slots * max_t]
+    uint32_t* kth[2] = {nullptr, nullptr};   // [rank][slots * max_t]
+    float* bm[2] = {nullptr, nullptr};       // [rank][slots * max_t * max_bm]
+    unsigned* flag[2] = {nullptr, nullptr};  // [rank][slots * 32]
+    unsigned* ack[2] = {nullptr, nullptr};   // [rank][slots * 32]
+};
+void topk_tp2_exchange(const float* vals, long long stride, int T, const Rows& global_r, const Rows& local_r,
+                       int idx_off, int mid_blk, int blk, bool cand_src, const IndexTp2& ix, int mi, unsigned seq,
+                       int* topk_out, int topk_stride, float* bm_out, long long bm_stride, cudaStream_t s,
+                       const TopkScratch* sc = nullptr);
+bool index_tp2_check(int dev, cudaStream_t s, const TopkScratch* sc, std::string& err);
 
 /// Sparse attention, query t: heads x d values of q[t] against win rows win0[t] .. win0[t] + nwin[t] - 1 of the window
 /// buffer (d BF16 each) and the nsel[t] compressed rows ckv[sel[t][i]] (format ckv_fmt: the cache's kKvFp4, or kKvBf16);
@@ -802,6 +821,10 @@ struct Xfer {
     size_t bytes[4] = {0, 0, 0, 0};
     int n = 0;
 };
+void xfer_put_1(const void* src, size_t sp, void* dst, size_t dp, size_t bytes, int rows,
+                unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s);
+void xfer_get_1(const void* src, size_t sp, void* dst, size_t dp, size_t bytes, int rows,
+                const unsigned* flag, unsigned seq, cudaStream_t s);
 void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s);
 // Windows (WDDM, CUDA and HIP alike) holds launches back until the host waits or queries the stream: the work queued on
 // `s` submitted now (cudaStreamQuery, which does not wait).  Elsewhere nothing.  DS4_WIN_SUBMIT=0: off (A/B tests)

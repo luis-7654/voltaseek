@@ -574,7 +574,7 @@ __device__ __forceinline__ void sampler_row(int t, const float* __restrict__ log
             const SpecList* q = MODE == 3 && t >= q_rows ? nullptr : ql + t;
             // (optional) the target's kept list for this row, for the proposal
             // calibration on the host. Written only, never read here.
-            if constexpr (TARGET) {   // (a separate instantiation: the plain kernels compile as before)
+            if constexpr (TARGET) if (tl) {
                 SpecList* pt = tl + t;
                 pt->n = n_keep;
                 for (int i = 0; i < n_keep; ++i) { pt->ids[i] = sel_ids[i]; pt->p[i] = w[i]; }
@@ -689,8 +689,8 @@ __global__ void __launch_bounds__(512) verify_multi_kernel(const float* logits, 
         greedy_row(t, logits, vocab, r.history, r.history_len, r.p, 0, r.p.penalty_last_n, out, fast);
     else
         // A compact window simply doesn't launch the last (bonus) block.
-        sampler_row<3, false, true>(t, logits, vocab, r.drafts + 1, r.history, r.history_len, r.p, out,
-                       const_cast<SpecList*>(r.q), batch.draft + r.base, r.q_rows, nullptr, scratch, nullptr, 0, -1, fast);
+        sampler_row<3, true, true>(t, logits, vocab, r.drafts + 1, r.history, r.history_len, r.p, out,
+                       const_cast<SpecList*>(r.q), batch.draft + r.base, r.q_rows, r.target, scratch, nullptr, 0, -1, fast);
 }
 #endif
 

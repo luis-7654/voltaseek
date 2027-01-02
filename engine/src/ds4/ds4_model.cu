@@ -827,6 +827,7 @@ struct Dev {
           *sh_out = nullptr, *cpu_part = nullptr, *eg_x = nullptr, *eg_kv = nullptr, *logits = nullptr,
           *freqs_win = nullptr, *freqs_comp = nullptr, *xe = nullptr, *xg = nullptr, *xu = nullptr, *xhh = nullptr,
           *ed = nullptr;
+    IndexQ8* iq8 = nullptr;
     float* glog_a = nullptr;   // lookahead: the next two layers' gate logits on this layer's FFN input (rows 1024 apart)
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *tok = nullptr;
     TopkScratch tks;                                   // a window's indexer top k over long rows (topk's segments)
@@ -949,6 +950,7 @@ struct Chunk {
           *scores = nullptr, *bm = nullptr, *mix = nullptr, *a_pre = nullptr, *a_post = nullptr, *a_comb = nullptr,
           *f_pre = nullptr, *f_post = nullptr, *f_comb = nullptr, *pre = nullptr, *glog = nullptr, *rw = nullptr,
           *sg = nullptr, *su = nullptr, *y = nullptr, *eg_x = nullptr, *eg_kv = nullptr;
+    IndexQ8* iq8 = nullptr;
     uint16_t *x16 = nullptr, *qr16 = nullptr, *o16 = nullptr, *oa16 = nullptr, *lat16 = nullptr, *sh16 = nullptr,
              *h16 = nullptr, *eg_x16 = nullptr, *ext = nullptr, *w16 = nullptr, *emb = nullptr;
     size_t w16_elems = 0;
@@ -1302,6 +1304,7 @@ struct Layer {
     std::array<uint8_t*, 4> spare_host = {nullptr, nullptr, nullptr, nullptr};
     std::vector<float> heat;
     std::vector<uint8_t> room_mark;             // (Impl::RoomCache) expert -> 1 while the room holds or awaits its copy
+    std::vector<uint8_t> vmm_mark;              // (Impl::VmmLendCache) expert -> 1 while lent VMM KV pages hold/await it
     std::vector<int> cpu_hits;                  // CPU-lane experts used since the cache last looked
     bool swap_pending = false;
     int sw_in = -1;                             // the expert a pending swap brings in (the recent slots leave it be)
@@ -1434,6 +1437,8 @@ struct Group {
     float* lg_stage = nullptr;
     unsigned *lg_flag = nullptr, *lg_ack = nullptr;
     EngramTp2 eg, egb;   // (Wave 9B, DS4_EG_TP2=1: decode 4-slot & prefill 2-slot host-mapped Engram gate exchange)
+    IndexTp2 ix;         // (TLLX_LIVE_index_tp2: 4-slot host-mapped TP2 50/50 full-scan indexer exchange)
+    unsigned ix_seq[2] = {0, 0};
     std::shared_ptr<HostReducer> hred;   // a chunk's all-reduces summed on the host (5 members or more)
 };
 
@@ -1468,6 +1473,7 @@ struct WinPlan {
     bool one_stream = false;     // (TLLX_LIVE_one_stream) no layer of this window puts anything on a second stream
     const MaPlan* paired_attn[2] = {};  // multi-run halves (side 0 / side 1), shared by both ranks
     bool tp2_stream = false;            // (Wave 20, TLLX_LIVE_pipe_pcie_hybrid) asymmetric TP2 PCIe cold-expert streaming
+    int idx_tp2 = 0;                    // (TLLX_LIVE_index_tp2) snapshotted per window so both TP2 ranks stay in lockstep
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
 
@@ -2304,7 +2310,12 @@ struct Model::Impl {
     std::vector<std::vector<std::vector<int>>> kv_ckv_rid, kv_ik_rid;   // [seq][src][dev] VMM region IDs (-1: static)
     bool kv_ensure(int seq, int64_t end_pos, std::string& err) {
         if (!vmm_kv.active || end_pos <= 0) return true;
-        if (seq < 0 || (size_t) seq >= kv_ckv_rid.size()) return true;
+        if (seq < 0 || (size_t) seq >= kv_ckv_rid.size()) {
+            err = "DS4_PAGED_KV_MB: invalid sequence";
+            return false;
+        }
+        vmm_lend_reclaim_for_kv(seq, end_pos);
+        KvAdmission<VmmKvPool> admission(vmm_kv);
         for (size_t j = 0; j < srcs.size(); ++j) {
             const int ratio = std::max(1, srcs[j].ratio);
             const size_t rows = (size_t) ((end_pos + ratio - 1) / ratio) + 1;
@@ -2312,11 +2323,12 @@ struct Model::Impl {
             const size_t ib = rows * ik_rb();
             for (size_t di = 0; di < devs.size(); ++di) {
                 const int cr = kv_ckv_rid[(size_t) seq][j][di];
-                if (cr >= 0 && !vmm_kv.ensure(cr, cb, err)) return false;
+                if (cr >= 0 && !admission.ensure(cr, cb, err)) return false;
                 const int ir = kv_ik_rid[(size_t) seq][j][di];
-                if (ir >= 0 && !vmm_kv.ensure(ir, ib, err)) return false;
+                if (ir >= 0 && !admission.ensure(ir, ib, err)) return false;
             }
         }
+        admission.commit();
         return true;
     }
     void kv_trim(int seq, int64_t keep_pos) {
@@ -2494,11 +2506,16 @@ struct Model::Impl {
     // (DS4_SELF_ANSWER=0: the device always waits for the service thread's, as before)
     unsigned* lane_done = nullptr;
     bool self_answer = std::getenv("DS4_SELF_ANSWER") == nullptr || std::atoi(std::getenv("DS4_SELF_ANSWER")) != 0;
-    unsigned seq_issued = 0;
+    uint64_t issued_gen = 0;
+    std::atomic<uint64_t> service_retired{0};
+    void drain_lane_until(uint64_t target) const {
+        while (!ds4_progress::retired(service_retired, target)) std::this_thread::yield();
+    }
     // A window can now reserve 2*kMaxL tags before the first publish.
     // The device ring itself still has at most two pending combines, plus
     // self-answers (throttled at kRing/2). Do not grow pinned allocations.
     static constexpr unsigned kTags = 4 * kRing;
+    static_assert(ds4_progress::lane_period % kTags == 0);
     static_assert(kTags >= 2 * kMaxL + kRing);
     struct LaneTag {
         short layer;
@@ -2508,7 +2525,7 @@ struct Model::Impl {
     static_assert(sizeof(LaneTag) == 4 && kWin <= 127);
     std::atomic<LaneTag> layer_of[kTags];
     unsigned reserve_lane(int il, int cut = 0, bool second = false, int regime = 0, int tracing = 0) {
-        const unsigned seq = ++seq_issued;
+        const unsigned seq = ds4_progress::wire(++issued_gen);
         const unsigned char flags = (unsigned char) ((second ? 1 : 0) | ((regime & 3) << 1) |
                                                        (trace_round.active ? 8 : 0) | (trace_experts.active ? 16 : 0) | tracing);
         layer_of[seq % kTags].store({(short) il, (signed char) cut, flags}, std::memory_order_release);
@@ -2771,7 +2788,7 @@ struct Model::Impl {
     std::vector<uint8_t> ahead_fl;     // [layer][1024]: 1 the top-k guess, 2 any guess, a layer before; 4 two layers before;
                                        // 8 asked for (prefetch)
     std::vector<uint8_t> ahead_rank;   // [layer][1024]: 1 + the expert's rank in the guess a layer before (0: not guessed)
-    std::vector<unsigned> ahead_for;   // [layer]: the request (seq) its flags are for
+    std::vector<uint64_t> ahead_for;   // [layer]: the request (seq) its flags are for
     std::thread pf_th;
     std::mutex pf_mu;
     std::condition_variable pf_cv;
@@ -4528,6 +4545,7 @@ struct Model::Impl {
     }
     bool in_ram(const Layer& l, int e) const {   // (DISK_SKIP_W) expert e's pages in RAM now
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) return true;
+        if (q4x_is_inplace(l.il, e)) return true;
         if (store && store->has(l.il, e)) return true;
         if (l.lay.fmt == gg::kFmtMXFP4) {
             for (int r = 0; r < 3; ++r)
@@ -4602,6 +4620,7 @@ struct Model::Impl {
     // between requests (the serve loop, the CLI's prompt): the switch back on, when the page cache lost most of what
     // the last answer left in it
     void begin_request() {
+        drain_lane_until(issued_gen);
         live_tune_reload();
         if (!room.asked && !room.on && !w15::get(w15::trace_parity) && lane_flag("DS4_ROOM_CACHE"))
             room.on = room_setup();   // (no live-tune file)
@@ -4720,6 +4739,11 @@ struct Model::Impl {
         std::unique_ptr<std::atomic<uint8_t>[]> enq;
         std::unique_ptr<std::atomic<uint8_t>[]> in_vram;
         std::unique_ptr<std::atomic<uint64_t>[]> last_use;
+        std::unique_ptr<uint8_t[]> inplace;   // [n_exp] 1: pinned in q4x_ip_slab with raw tmpfs slot punched
+        std::unique_ptr<int[]> ip_slot;       // [n_exp] punched tmpfs slot index (-1: none or handed back to copy_spare)
+    };
+    struct Q4xIpRec {
+        int il = 0, e = 0, slot = -1;
     };
     struct Q4xJob {
         int il = 0, e = 0;
@@ -4736,7 +4760,32 @@ struct Model::Impl {
     int q4x_l20_pct = 38;
     int q4x_hits_thresh = 2;
     size_t q4x_slab_b = 0, q4x_off = 0, q4x_n_done = 0, q4x_dyn_done = 0;
+    size_t q4x_ip_slab_b = 0, q4x_ip_off = 0, q4x_ip_done = 0;
+    bool q4x_ip_restore = true;
+    std::array<uint8_t*, kMaxNH> q4x_ip_slab{};
+    std::vector<Q4xIpRec> q4x_ip_records;
     uint64_t q4x_burst_calls = 0, q4x_burst_logs = 0;
+    bool q4x_is_inplace(int il, int e) const noexcept {
+        if (!q4x_on || il < 0 || (size_t) il >= q4x_L.size() || e < 0) return false;
+        const Q4xLayer& ql = q4x_L[(size_t) il];
+        return ql.inplace && (size_t) e < L[(size_t) il].n_exp && ql.inplace[(size_t) e] != 0;
+    }
+    static bool q4x_is_inplace_layer(const Q4xLayer* ql, int e) noexcept {
+        return ql && ql->inplace && e >= 0 && ql->inplace[(size_t) e] != 0;
+    }
+    int q4x_ip_slot_of(int il, int e) const noexcept {
+        if (!q4x_on || il < 0 || (size_t) il >= q4x_L.size() || e < 0) return -1;
+        const Q4xLayer& ql = q4x_L[(size_t) il];
+        return (ql.ip_slot && (size_t) e < L[(size_t) il].n_exp) ? ql.ip_slot[(size_t) e] : -1;
+    }
+    int q4x_take_ip_slot(int il, int e) noexcept {
+        if (!q4x_on || il < 0 || (size_t) il >= q4x_L.size() || e < 0) return -1;
+        Q4xLayer& ql = q4x_L[(size_t) il];
+        if (!ql.ip_slot || (size_t) e >= L[(size_t) il].n_exp) return -1;
+        const int s = ql.ip_slot[(size_t) e];
+        ql.ip_slot[(size_t) e] = -1;
+        return s;
+    }
     std::array<uint8_t*, kMaxNH> q4x_slab{};
     std::vector<Q4xLayer> q4x_L;
     std::atomic<bool> q4x_has_room{false};
@@ -4774,7 +4823,7 @@ struct Model::Impl {
         };
         const auto expert = [&](int il, int e, LaneCensus::Expert& o) {
             const Layer& l = L[(size_t) il];
-            o.in_ram = e < (int) l.ram.size() && l.ram[(size_t) e] >= 0;
+            o.in_ram = (e < (int) l.ram.size() && l.ram[(size_t) e] >= 0) || q4x_is_inplace(il, e);
             if (q4x_on && (size_t) il < q4x_L.size() && e < l.n_exp) {
                 const Q4xLayer& ql = q4x_L[(size_t) il];
                 o.rc_gu = ql.gu_kind && ql.gu_p[(size_t) e * kMaxNH].load(std::memory_order_relaxed) != nullptr;
@@ -5256,12 +5305,16 @@ struct Model::Impl {
             ql.enq.reset(new std::atomic<uint8_t>[(size_t) l.n_exp]);
             ql.in_vram.reset(new std::atomic<uint8_t>[(size_t) l.n_exp]);
             ql.last_use.reset(new std::atomic<uint64_t>[(size_t) l.n_exp]);
+            ql.inplace.reset(new uint8_t[(size_t) l.n_exp]);
+            ql.ip_slot.reset(new int[(size_t) l.n_exp]);
             for (int e = 0; e < l.n_exp; ++e) {
                 ql.hits[(size_t) e].store(0, std::memory_order_relaxed);
                 ql.enq[(size_t) e].store(0, std::memory_order_relaxed);
                 const bool res = (size_t) e < l.slot.size() && l.slot[(size_t) e] >= 0;
                 ql.in_vram[(size_t) e].store(res ? 1 : 0, std::memory_order_relaxed);
                 ql.last_use[(size_t) e].store(0, std::memory_order_relaxed);
+                ql.inplace[(size_t) e] = 0;
+                ql.ip_slot[(size_t) e] = -1;
             }
         }
         if (n_gu_lut + n_gu_q4 + n_dn_q4 + n_gu_i1 + n_dn_i1 + n_gu_q16 + n_dn_q16 + n_gu_q3 + n_dn_q3 == 0) { q4x_L.clear(); return; }
@@ -5293,7 +5346,175 @@ struct Model::Impl {
             q4x_L.clear();
             return;
         }
-        q4x_slab_b = (size_t) ((budget / (uint64_t) NH) & ~uint64_t(4095));
+        // Optional Selective In-Place-Recode (MAYA_DS4_Q4X_INPLACE=1|<delta_gb>):
+        // Replaces raw tmpfs copies of top-value CPU experts with pinned recoded slabs and punches their strictly
+        // interior tmpfs pages via MADV_REMOVE in small waves so net host RAM stays within budget (~2.5-3x more
+        // recoded experts for the same RAM). All raw readers see l.ram[e] = -1 and fall back safely to immutable NVMe.
+        uint64_t ip_net_used = 0;
+#ifdef MAYA_DS4_TMPFS_CACHE
+        const char* ip_env = cs_env("Q4X_INPLACE");
+        const double ip_val = (ip_env != nullptr && ip_env[0] != '\0') ? std::atof(ip_env) : 0.0;
+        const char* ip_rst_env = cs_env("Q4X_INPLACE_RESTORE");
+        q4x_ip_restore = ip_rst_env == nullptr || ip_rst_env[0] == '\0' || std::atoi(ip_rst_env) != 0;
+        if (ip_val > 0.0 && copy_mode && copy_index != nullptr) {
+            int ip_frac = 75;
+            if (const char* fv = cs_env("Q4X_INPLACE_FRAC"); fv != nullptr && fv[0] != '\0')
+                ip_frac = std::max(10, std::min(100, std::atoi(fv)));
+            uint64_t ip_delta_budget = ip_val <= 1.0001
+                ? (uint64_t) ((double) budget * (double) ip_frac / 100.0)
+                : std::min<uint64_t>(budget, (uint64_t) (ip_val * 1024.0 * 1024.0 * 1024.0));
+            const size_t ip_delta_per_node = (size_t) (ip_delta_budget / (uint64_t) NH);
+            const size_t max_ip_slab_per_node = (48ull << 30) / (size_t) NH;
+            const std::vector<char> ip_in_room = q4x_room_marks();
+            struct IpCand {
+                double score = 0.0;
+                int il = 0, e = 0, slot = -1;
+                size_t rc_bytes = 0, raw_punch = 0, delta = 0, off = 0;
+            };
+            std::vector<double> lay_mass(L.size(), 0.0);
+            for (const Layer& l : L) {
+                if (l.mtp || l.il < 0 || (size_t) l.il >= q4x_L.size() || l.ram.empty()) continue;
+                for (int e = 0; e < l.n_exp; ++e) {
+                    if (l.ram[(size_t) e] < 0) continue;
+                    const size_t pidx = (size_t) l.il * (size_t) g.n_exp + (size_t) e;
+                    lay_mass[(size_t) l.il] += pidx < prof.size() ? (double) prof[pidx] + 1.0 : 1.0;
+                }
+            }
+            const size_t os_page = (size_t) sysconf(_SC_PAGESIZE);
+            const recode_plan::NtHist hist{};
+            const double hsum = std::max(1e-9, hist.sum());
+            auto role_save_us = [&](int role, int kind, uint64_t blks) {
+                double acc = 0.0;
+                for (int nt = 1; nt <= recode_plan::kMaxNt; ++nt) {
+                    double gn = 0.0;
+                    if (table.gain_ns(role, kind, nt, gn)) acc += (hist.w[nt - 1] / hsum) * gn;
+                }
+                return acc * (double) blks * 1e-3;
+            };
+            std::vector<IpCand> ip_cands;
+            for (const Layer& l : L) {
+                if (l.mtp || l.il < 0 || (size_t) l.il >= q4x_L.size() || l.ram.empty()) continue;
+                const Q4xLayer& ql = q4x_L[(size_t) l.il];
+                // Require both GU and DN recodable so in-place experts never fall back to disk in CPU decode.
+                if (!ql.gu_kind || !ql.dn_kind) continue;
+                const size_t rc_b = 2 * ql.gu_half + ql.dn_half;
+                const size_t raw_part_b = cp_lay[(size_t) l.il][3];
+                const size_t raw_p = raw_part_b > 2 * os_page ? ((raw_part_b - 2 * os_page) & ~(os_page - 1)) : 0;
+                const size_t delta = rc_b > raw_p ? rc_b - raw_p : os_page;
+                const double w = Q4xLruCache::preload_layer_weight(ql.gu_kind, ql.dn_kind, rc_b, false);
+                const uint64_t gu_blks = (uint64_t) 2 * (uint64_t) (g.ff / NH) * (uint64_t) (g.dim / 256);
+                const uint64_t dn_blks = (uint64_t) (g.dim / NH) * (uint64_t) (g.ff / 256);
+                const double gu_save = role_save_us(recode_plan::kGu, ql.gu_kind, gu_blks);
+                const double dn_save = role_save_us(recode_plan::kDn, ql.dn_kind, dn_blks);
+                const double save_us = gu_save + dn_save;
+                if (save_us <= 0.0) continue;
+                const double denom = std::max(1.0, lay_mass[(size_t) l.il]);
+                for (int e = 0; e < l.n_exp; ++e) {
+                    const int sl = l.ram[(size_t) e];
+                    if (sl < 0) continue;
+                    const size_t pidx = (size_t) l.il * (size_t) g.n_exp + (size_t) e;
+                    if (pidx < ip_in_room.size() && ip_in_room[pidx]) continue;
+                    const double cnt = pidx < prof.size() ? (double) prof[pidx] + 1.0 : 1.0;
+                    const double value = (cnt / denom) * save_us * w / (double) delta;
+                    ip_cands.push_back({value, l.il, e, sl, rc_b, raw_p, delta, 0});
+                }
+            }
+            std::sort(ip_cands.begin(), ip_cands.end(), [](const IpCand& a, const IpCand& b) { return a.score > b.score; });
+            std::vector<IpCand> ip_chosen;
+            size_t ip_delta_sum = 0, ip_slab_need = 0;
+            for (IpCand& c : ip_cands) {
+                if (ip_delta_sum + c.delta > ip_delta_per_node) continue;
+                if (ip_slab_need + c.rc_bytes > max_ip_slab_per_node) break;
+                c.off = ip_slab_need;
+                ip_slab_need += c.rc_bytes;
+                ip_delta_sum += c.delta;
+                ip_chosen.push_back(c);
+            }
+            if (!ip_chosen.empty()) {
+                q4x_ip_slab_b = (ip_slab_need + 4095) & ~size_t(4095);
+                bool ip_ok = true;
+                for (int X = 0; X < NH && ip_ok; ++X) {
+                    q4x_ip_slab[(size_t) X] = (uint8_t*) node_map(q4x_ip_slab_b, X, NH, false);
+                    ip_ok = q4x_ip_slab[(size_t) X] != nullptr;
+                }
+                if (!ip_ok) {
+                    for (int X = 0; X < NH; ++X) {
+                        if (q4x_ip_slab[(size_t) X] != nullptr) os::anon_free(q4x_ip_slab[(size_t) X], q4x_ip_slab_b);
+                        q4x_ip_slab[(size_t) X] = nullptr;
+                    }
+                    q4x_ip_slab_b = 0;
+                    std::fprintf(stderr, "ds4: in-place recode: virtual reservation failed (%.2f GiB), falling back to normal Q4X\n",
+                                 (double) ip_slab_need * (double) NH / (1024.0 * 1024.0 * 1024.0));
+                } else {
+                    const double tip0 = now_ms();
+                    const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH;
+                    constexpr size_t kWave = 64;
+                    size_t total_punched_bytes = 0;
+                    q4x_ip_records.reserve(ip_chosen.size());
+                    for (size_t w0 = 0; w0 < ip_chosen.size(); w0 += kWave) {
+                        const size_t w1 = std::min(ip_chosen.size(), w0 + kWave);
+                        std::atomic<size_t> wnext{w0};
+                        const int nth = std::min<int>(16, std::max<int>(4, (int) (w1 - w0)));
+                        std::vector<std::thread> workers;
+                        workers.reserve((size_t) nth);
+                        for (int ti = 0; ti < nth; ++ti) {
+                            workers.emplace_back([&] {
+                                for (size_t idx; (idx = wnext.fetch_add(1)) < w1;) {
+                                    const IpCand& it = ip_chosen[idx];
+                                    const Layer& l = L[(size_t) it.il];
+                                    Q4xLayer& ql = q4x_L[(size_t) it.il];
+                                    const size_t gu_rb = mx_row_b(l, 0), dn_rb = mx_row_b(l, 2);
+                                    for (int X = 0; X < NH; ++X) {
+                                        const uint8_t* base = ram_part[(size_t) it.slot][(size_t) X];
+                                        uint8_t* dst = q4x_ip_slab[(size_t) X] + it.off;
+                                        q4x_kind_convert(ql.gu_kind, base + cp_lay[(size_t) l.il][0], gu_rb, FFh, E, dst);
+                                        q4x_kind_convert(ql.gu_kind, base + cp_lay[(size_t) l.il][1], gu_rb, FFh, E, dst + ql.gu_half);
+                                        ql.gu_p[(size_t) it.e * kMaxNH + (size_t) X].store(dst, std::memory_order_release);
+                                        dst += 2 * ql.gu_half;
+                                        q4x_kind_convert(ql.dn_kind, base + cp_lay[(size_t) l.il][2], dn_rb, Eh, FF, dst);
+                                        ql.dn_p[(size_t) it.e * kMaxNH + (size_t) X].store(dst, std::memory_order_release);
+                                    }
+                                    ql.inplace[(size_t) it.e] = 1;
+                                    ql.ip_slot[(size_t) it.e] = it.slot;
+                                    ql.enq[(size_t) it.e].store(1, std::memory_order_relaxed);
+                                }
+                            });
+                        }
+                        for (auto& wt : workers) wt.join();
+                        // Invalidate CRC, detach raw slot from l.ram, and punch strictly interior tmpfs pages.
+                        for (size_t idx = w0; idx < w1; ++idx) {
+                            const IpCand& it = ip_chosen[idx];
+                            Layer& l = L[(size_t) it.il];
+                            copy_index[it.il].invalidate(it.slot);
+                            l.ram[(size_t) it.e] = -1;
+                            q4x_ip_records.push_back({it.il, it.e, it.slot});
+                            for (int X = 0; X < NH; ++X)
+                                total_punched_bytes += copy_cache::punch_slot_pages(ram_part[(size_t) it.slot][(size_t) X],
+                                                                                    cp_lay[(size_t) it.il][3]);
+                        }
+                    }
+                    q4x_ip_off = ip_slab_need;
+                    q4x_ip_done = ip_chosen.size();
+                    q4x_n_done += ip_chosen.size();
+                    q4x_on = true;
+                    const uint64_t rc_tot = (uint64_t) ip_slab_need * (uint64_t) NH;
+                    ip_net_used = rc_tot > total_punched_bytes ? rc_tot - total_punched_bytes : 0;
+                    std::fprintf(stderr,
+                                 "ds4: in-place recode: %zu experts pinned (%.2f GiB recoded, %.2f GiB raw punched from tmpfs, "
+                                 "net +%.2f GiB RAM, restore=%d) in %.0f ms\n",
+                                 q4x_ip_done, (double) rc_tot / 1073741824.0, (double) total_punched_bytes / 1073741824.0,
+                                 (double) ip_net_used / 1073741824.0, int(q4x_ip_restore), now_ms() - tip0);
+                }
+            }
+        }
+#endif
+        const uint64_t lru_budget = budget > ip_net_used ? budget - ip_net_used : 0;
+        if (lru_budget < (256ull << 20)) {
+            if (!q4x_on) q4x_L.clear();
+            else q4x_gate_said();
+            return;
+        }
+        q4x_slab_b = (size_t) ((lru_budget / (uint64_t) NH) & ~uint64_t(4095));
         bool ok = true;
         for (int X = 0; X < NH && ok; ++X) {
             q4x_slab[(size_t) X] = (uint8_t*) node_map(q4x_slab_b, X, NH, false);
@@ -6106,6 +6327,7 @@ struct Model::Impl {
         for (RoomCache::Stage& s : room.stage)
             for (int m = 0; m < 2; ++m)
                 if (s.st[m] != nullptr && cudaSetDevice(devs[(size_t) room.dev[m]].id) == cudaSuccess) cudaStreamDestroy(s.st[m]);
+        vmm_lend_stop();
         {   // (DS4_HELPER_RECENT) its fill thread: a copy under way ends bounded (hr_loop) - then the pool may go
             std::lock_guard<std::mutex> lk(hr_mu);
             hr_quit = true;
@@ -6143,9 +6365,51 @@ struct Model::Impl {
         }
         for (int X = 0; X < kMaxNH; ++X) {
             if (q4x_slab[(size_t) X] != nullptr) os::anon_free(q4x_slab[(size_t) X], q4x_slab_b);
+            if (q4x_ip_slab[(size_t) X] != nullptr) os::anon_free(q4x_ip_slab[(size_t) X], q4x_ip_slab_b);
             if (c_aq_n[(size_t) X] != nullptr) os::anon_free(c_aq_n[(size_t) X], c_aq_nb);
             if (c_xhd_n[(size_t) X] != nullptr) os::anon_free(c_xhd_n[(size_t) X], c_xhd_nb);
         }
+#ifdef MAYA_DS4_TMPFS_CACHE
+        // Restore punched tmpfs slots on clean shutdown (after freeing q4x_ip_slab so RAM never spikes)
+        // so /ram/experts stays 100% valid with intact CRCs for any subsequent restart or rollback.
+        if (!q4x_ip_records.empty() && q4x_ip_restore && copy_index != nullptr) {
+            const double tr0 = now_ms();
+            std::atomic<size_t> ri{0};
+            std::atomic<size_t> restored{0};
+            const int nth = std::min<int>(12, std::max<int>(2, (int) q4x_ip_records.size()));
+            std::vector<std::thread> rths;
+            rths.reserve((size_t) nth);
+            for (int t = 0; t < nth; ++t) {
+                rths.emplace_back([&] {
+                    for (size_t idx; (idx = ri.fetch_add(1)) < q4x_ip_records.size();) {
+                        const Q4xIpRec& rec = q4x_ip_records[idx];
+                        const Layer& l = L[(size_t) rec.il];
+                        // Skip slots already taken over and re-published by session_swap.
+                        if (copy_index[rec.il].identify(rec.slot, ram_part[(size_t) rec.slot].data()) >= 0) {
+                            restored.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
+                        bool ok = true;
+                        for (int r = 0; r < 3 && ok; ++r) {
+                            const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
+                            for (int X = 0; X < NH && ok; ++X) {
+                                const uint64_t off = l.mx_off[r] + (uint64_t) rec.e * l.mx_stride[r] + (uint64_t) X * nb;
+                                uint8_t* dst = ram_part[(size_t) rec.slot][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r];
+                                ok = pk.read_at(l.mx_file[r], off, nb, dst);
+                            }
+                        }
+                        if (ok) {
+                            copy_index[rec.il].publish(rec.slot, rec.e, ram_part[(size_t) rec.slot].data());
+                            restored.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+            for (auto& rt : rths) rt.join();
+            std::fprintf(stderr, "ds4: in-place recode: restored %zu/%zu raw tmpfs slots in %.0f ms\n",
+                         restored.load(), q4x_ip_records.size(), now_ms() - tr0);
+        }
+#endif
         {
             std::lock_guard<std::mutex> lk(pf_mu);
         }
@@ -6203,6 +6467,8 @@ struct Model::Impl {
         }
         rc_cv.notify_all();
         if (rc_th.joinable()) rc_th.join();
+        for (auto ev : tab_ev) if (ev) cudaEventDestroy(ev);
+        for (auto ev : rc_go) if (ev) cudaEventDestroy(ev);
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             for (void* p : d.allocs) cudaFree(p);
@@ -8629,7 +8895,8 @@ struct Model::Impl {
                       dalloc(d, d.qr, W * g.q_lora, err) && dalloc(d, d.q, W * g.heads * g.hd, err) &&
                       dalloc(d, d.kvr, W * g.hd, err) && dalloc(d, d.ckr, W * g.hd, err) &&
                       dalloc(d, d.cgr, W * g.hd, err) && dalloc(d, d.latent, W * g.hd, err) &&
-                      dalloc(d, d.ikr, W * g.ix_hd, err) && dalloc(d, d.iq, W * g.ix_heads * g.ix_hd, err) &&
+                      dalloc(d, d.ikr, W * g.ix_hd, err) && dalloc(d, d.iq8, W, err) &&
+                      dalloc(d, d.iq, W * g.ix_heads * g.ix_hd, err) &&
                       dalloc(d, d.iw, W * 64, err) && dalloc(d, d.scores, W * cap, err) &&
                       dalloc(d, d.tks.val, kTksRows * tks_p() * g.ix_topk, err) &&
                       dalloc(d, d.tks.idx, kTksRows * tks_p() * g.ix_topk, err) &&
@@ -8859,6 +9126,23 @@ struct Model::Impl {
                         return false;
                 }
                 std::fprintf(stderr, "ds4: DS4_EG_TP2=1: engram.wkv sharded across TP=2 (12,800 rows/GPU, bit-exact exchange)\n");
+            }
+            if (G.ar.nm == 2 && g.ix_topk > 0 && g.ix_topk <= 2048) {
+                const int bm_half = std::max(1, (int) ((bm_stride() + 1) / 2) + 2);
+                G.ix.slots = 4;
+                G.ix.max_t = kWin;
+                G.ix.max_k = g.ix_topk;
+                G.ix.max_bm = bm_half;
+                for (int r = 0; r < 2; ++r) {
+                    if (!hmap(G.ix.val[r], (size_t) G.ix.slots * G.ix.max_t * G.ix.max_k, err) ||
+                        !hmap(G.ix.idx[r], (size_t) G.ix.slots * G.ix.max_t * G.ix.max_k, err) ||
+                        !hmap(G.ix.cnt[r], (size_t) G.ix.slots * G.ix.max_t, err) ||
+                        !hmap(G.ix.kth[r], (size_t) G.ix.slots * G.ix.max_t, err) ||
+                        !hmap(G.ix.bm[r], (size_t) G.ix.slots * G.ix.max_t * G.ix.max_bm, err) ||
+                        !hmap(G.ix.flag[r], (size_t) G.ix.slots * 32, err) ||
+                        !hmap(G.ix.ack[r], (size_t) G.ix.slots * 32, err))
+                        return false;
+                }
             }
         }
         if (ar2() < 0) {
@@ -9552,6 +9836,10 @@ struct Model::Impl {
                 return false;
             if (hc_msn_on && !(hc_msn_check(err, 1) && hc_msn_check(err, 3) && hc_msn_check(err, win_cap)))
                 return false;   // (DS4_HC_MSN: no request yet)
+            if (!tab_bufs()) {
+                err = "expert table events or mapped input allocation failed";
+                return false;
+            }
             tiers_start();
             if (attn_pf != 0 && !pf_build(err)) return false;   // (DS4_ATTN_PF)
             if (route_fuse && !route_fuse_check(err)) return false;   // (no request yet)
@@ -9821,7 +10109,7 @@ struct Model::Impl {
         if (part & 1) {
             put(c.q, A * HQ), put(c.o, A * HQ), put(c.o16, A * HQ), put(c.oa, A * OG * g.o_lora);
             put(c.oa16, A * OG * g.o_lora), put(c.iq, (size_t) c.AIM * g.ix_heads * g.ix_hd), put(c.scores, AI * ss);
-            put(c.bm, (size_t) c.AIM * bm_stride()), put(c.bounds, 2048), put(c.w16, c.w16_elems);
+            put(c.iq8, c.AIM), put(c.bm, (size_t) c.AIM * bm_stride()), put(c.bounds, 2048), put(c.w16, c.w16_elems);
             if (c.has_eg) put(c.eg_x, ES * cols * ehd), put(c.eg_x16, ES * cols * ehd), put(c.eg_kv, ES * vram_eg_width());
         }
         if ((part & 2) && lay_chunk_alias) {
@@ -17153,8 +17441,34 @@ struct Model::Impl {
         return sqs.empty() || s == sq_bound ? toks : sqs[(size_t) s].toks;
     }
 
+    // Keep the first error but drain every device, including after a failed
+    // enqueue. Host buffers must outlive all copies already in flight.
+    struct CheckIO {
+        cudaError_t error = cudaSuccess;
+        bool check(cudaError_t rc) {
+            if (error == cudaSuccess) error = rc;
+            return rc == cudaSuccess;
+        }
+        bool finish(std::vector<Dev>& devices) {
+            for (Dev& d : devices)
+                if (check(cudaSetDevice(d.id))) check(cudaStreamSynchronize(d.st));
+            return error == cudaSuccess;
+        }
+    };
+
     void reset() {
         if (part_link()) part_mirror(part::kReset, part::Writer());
+        CheckIO io;
+        for (Layer& l0 : L)
+            for (int m = 0; m < l0.nm; ++m) {
+                Layer& l = member(l0, m);
+                Dev& d = devs[(size_t) l.dev];
+                if (!io.check(cudaSetDevice(d.id))) continue;
+                io.check(cudaMemsetAsync(l.win, 0, (size_t) g.win * win_rb(), d.st));
+                if (l.c_kv) io.check(cudaMemsetAsync(l.c_kv, 0, (size_t) l.ratio * g.hd * 4, d.st));
+                if (l.c_score) io.check(cudaMemsetAsync(l.c_score, 0, (size_t) l.ratio * g.hd * 4, d.st));
+            }
+        if (!io.finish(devs)) throw std::runtime_error(std::string("reset: ") + cudaGetErrorString(io.error));
         pos = 0;
         swa.clear();
         toks.clear();
@@ -17165,19 +17479,6 @@ struct Model::Impl {
         resume.pos = -1;
         resume.win.clear();
         resume.comp.clear();
-        for (Layer& l0 : L)
-            for (int m = 0; m < l0.nm; ++m) {
-                Layer& l = member(l0, m);
-                Dev& d = devs[(size_t) l.dev];
-                cudaSetDevice(d.id);
-                cudaMemsetAsync(l.win, 0, (size_t) g.win * win_rb(), d.st);
-                if (l.c_kv) cudaMemsetAsync(l.c_kv, 0, (size_t) l.ratio * g.hd * 4, d.st);
-                if (l.c_score) cudaMemsetAsync(l.c_score, 0, (size_t) l.ratio * g.hd * 4, d.st);
-            }
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
-        }
         kv_trim(sq_bound, 0);
     }
 
@@ -17191,29 +17492,10 @@ struct Model::Impl {
             part_mirror(part::kCheckpoint, w);
         }
     }
+    Check staging;  // reusable, never visible to best_check() or slot serialization
     void snap_into(Check& c) {
-        c.pos = pos;
-        c.swa = swa;
-        c.win.resize(L.size());
-        c.comp.resize(L.size() * 2);
-        for (size_t i = 0; i < L.size(); ++i) {
-            Layer& l = L[i];
-            Dev& d = devs[(size_t) l.dev];
-            cudaSetDevice(d.id);
-            c.win[i].resize((size_t) g.win * win_rb());
-            cudaMemcpyAsync(c.win[i].data(), l.win, c.win[i].size(), cudaMemcpyDeviceToHost, d.st);
-            if (l.c_kv) {
-                c.comp[2 * i].resize((size_t) l.ratio * g.hd);
-                c.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
-                cudaMemcpyAsync(c.comp[2 * i].data(), l.c_kv, c.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, d.st);
-                cudaMemcpyAsync(c.comp[2 * i + 1].data(), l.c_score, c.comp[2 * i + 1].size() * 4,
-                                cudaMemcpyDeviceToHost, d.st);
-            }
-        }
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
-        }
+        std::string err;
+        if (!snap_check(c, pos, -1, err)) throw std::runtime_error(err);
     }
 
     // the restore points a conversation keeps besides its three (MAYA_DS4_RESTORE_POINTS, 4; 0: a request's marks= and
@@ -17228,7 +17510,8 @@ struct Model::Impl {
     // the state at pos as a restore point a request asked for (shared: the end of a shared start, given up last); one
     // at this position already is kept (it holds the same state), else the one mark_victim() picks makes room
     void mark(bool shared) {
-        if (Check* c = mark_room(pos, shared)) snap_into(*c);
+        std::string err;
+        if (!snap_mark(pos, shared, -1, err)) throw std::runtime_error(err);
         if (part_link()) {
             part::Writer w;
             w.put<uint8_t>(shared ? 1 : 0);
@@ -17253,11 +17536,23 @@ struct Model::Impl {
             k = (size_t) (lv >= 0 ? lv : mark_victim(u));
         } else
             mk.emplace_back();
-        Check& c = mk[k];   // (one given up: its buffers taken over)
+        return &mk[k];
+    }
+    void publish_mark(Check& c, bool shared) {
         c.shared = shared;
         c.used = ++mark_clock;
         slot_held = false;   // (a slot taken before holds no such point)
-        return &c;
+    }
+    bool snap_mark(int64_t at, bool shared, int ix, std::string& err) {
+        const size_t count = mk.size();
+        Check* c = mark_room(at, shared);
+        if (!c) return true;
+        if (!snap_check(*c, at, ix, err)) {
+            if (mk.size() > count) mk.pop_back();
+            return false;
+        }
+        publish_mark(*c, shared);
+        return true;
     }
     // checkpoint i of best_check()'s: ck[0..2], then the marks
     const Check& check_at(int i) const { return i < 3 ? ck[i] : mk[(size_t) i - 3]; }
@@ -17307,21 +17602,22 @@ struct Model::Impl {
         const int b = best_check(limit);
         if (b < 0) return false;
         const Check& c = check_at(b);
+        CheckIO io;
         for (size_t i = 0; i < L.size(); ++i)
             for (int m = 0; m < L[i].nm; ++m) {   // (a group's members hold the same state: the lead's copy)
                 Layer& l = member(L[i], m);
                 Dev& d = devs[(size_t) l.dev];
-                cudaSetDevice(d.id);
-                cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st);
+                if (!io.check(cudaSetDevice(d.id))) continue;
+                io.check(cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st));
                 if (l.c_kv) {
-                    cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st);
-                    cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
-                                    cudaMemcpyHostToDevice, d.st);
+                    io.check(cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st));
+                    io.check(cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
+                                    cudaMemcpyHostToDevice, d.st));
                 }
             }
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+        if (!io.finish(devs)) {
+            std::fprintf(stderr, "restore: %s\n", cudaGetErrorString(io.error));
+            return false;
         }
         pos = c.pos;
         kv_trim(sq_bound, pos);
@@ -17351,6 +17647,7 @@ struct Model::Impl {
             c->pos = at;
             c->win = std::move(resume.win);
             c->comp = std::move(resume.comp);
+            publish_mark(*c, false);
         }
         resume.pos = -1;
         resume.win.clear();
@@ -17375,8 +17672,8 @@ struct Model::Impl {
 
     // the slot's bytes: the header, the tokens, the pictures' marks, every layer's ring and partial group, every
     // source's rows, the end
-    size_t slot_bytes(size_t n_pics) const {
-        size_t n = floor_bytes() + 8 + 8 + slot_identity().size() + 8 + (size_t) pos * 4;
+    size_t slot_bytes(size_t n_pics, size_t identity_bytes) const {
+        size_t n = floor_bytes() + 8 + 8 + identity_bytes + 8 + (size_t) pos * 4;
         n += 8 + n_pics * 24;   // (a picture: start, hash, len)
         for (const Layer& l : L) n += 8 + (size_t) g.win * win_rb() + 8 + (l.c_kv ? 2 * (size_t) l.ratio * g.hd * 4 : 0);
         for (const Src& s : srcs) n += 8 + (size_t) src_rows(s) * (ckv_rb() + ik_rb());
@@ -17407,7 +17704,7 @@ struct Model::Impl {
             }
         }
         const std::string id = slot_identity();
-        out.assign(slot_bytes(pics.size()), 0);
+        out.assign(slot_bytes(pics.size(), id.size()), 0);
         uint8_t* p = out.data();
         size_t off = 0;
         const auto put = [&](const void* s, size_t b) {
@@ -17794,8 +18091,23 @@ struct Model::Impl {
         for (int v : g.ix_src) id << v << ",";
         id << " ds4.txt:" << size_of(pk.dir + "/ds4.txt") << " engram.bin:" << size_of(pk.dir + "/engram.bin")
            << " tensors.txt:" << size_of(pk.dir + "/tensors.txt");
-        for (size_t i = 0; i < pk.files.size(); ++i)
-            id << " " << pk.files[i] << ":" << os::file_size(pk.fds[i]);
+        const char* raw_epoch = ds4_env("DS4_PREFIX_EPOCH");
+        const std::string epoch = raw_epoch ? raw_epoch : "";
+        id << " epoch=" << epoch.size() << ":" << epoch;
+        for (size_t i = 0; i < pk.files.size(); ++i) {
+            id << " " << pk.files[i] << ":";
+#ifdef MAYA_DS4_TMPFS_CACHE
+            // Same open-shard identity as the expert cache (inode, size,
+            // nanosecond mtime and ctime), even when that cache is disabled.
+            std::string source;
+            if (!copy_cache::source(source, (int) pk.fds[i]))
+                throw std::runtime_error("cannot identify slot model shard");
+            id << source;
+#else
+            id << os::file_size(pk.fds[i]) << ":"
+               << std::filesystem::last_write_time(pk.model_dir + "/" + pk.files[i]).time_since_epoch().count();
+#endif
+        }
         return id.str();
     }
 
@@ -19281,8 +19593,9 @@ struct Model::Impl {
             int64_t rows = 0, rg = 0, rd = 0;
             for (const Ent& en : ents) {
                 rows += en.n;
-                if (q4x_use_gu(q4l, en.n) && q4l->gu_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rg += en.n;
-                if (q4x_use_dn(q4l, en.n) && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rd += en.n;
+                const bool ip_e = q4x_is_inplace_layer(q4l, en.e);
+                if ((ip_e || q4x_use_gu(q4l, en.n)) && q4l->gu_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rg += en.n;
+                if ((ip_e || q4x_use_dn(q4l, en.n)) && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rd += en.n;
                 else if (gg::iq_cpu_iq2_fast_use(fm.td, en.n)) st.lane_fast_rows += en.n;
             }
             st.lane_rows += rows, st.lane_rc_gu += rg, st.lane_rc_dn += rd;
@@ -19291,8 +19604,9 @@ struct Model::Impl {
         if (census.on()) {   // (DS4_LANE_CENSUS: the same test per entry, by layer and expert)
             census.call(l.il);
             for (const Ent& en : ents) {
-                const bool cg = q4x_use_gu(q4l, en.n) && q4l->gu_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed);
-                const bool cd = q4x_use_dn(q4l, en.n) && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed);
+                const bool ip_e = q4x_is_inplace_layer(q4l, en.e);
+                const bool cg = (ip_e || q4x_use_gu(q4l, en.n)) && q4l->gu_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed);
+                const bool cd = (ip_e || q4x_use_dn(q4l, en.n)) && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed);
                 census.ent(l.il, en.e, en.n, cg, cd);
             }
             if (census.due(now_ms())) census_write();
@@ -19302,7 +19616,7 @@ struct Model::Impl {
             // DS4_IQ_PF_ALL=1: every range, as before)
             std::vector<std::pair<const void*, size_t>> want;
             for (const Ent& en : ents)
-                if ((l.ram.empty() || l.ram[(size_t) en.e] < 0) && en.src[0] == nullptr)   // (not the store's)
+                if ((l.ram.empty() || l.ram[(size_t) en.e] < 0) && !q4x_is_inplace_layer(q4l, en.e) && en.src[0] == nullptr)
                     for (int r = 0; r < 3; ++r) want.push_back({mx_mat(l, en.e, r), mx_part_bytes(l, r)});
             static const bool pf_all = std::getenv("DS4_IQ_PF_ALL") != nullptr && std::atoi(std::getenv("DS4_IQ_PF_ALL")) != 0;
             if (pf_all) os::prefetch(want);
@@ -19409,7 +19723,8 @@ struct Model::Impl {
             }
             // (part X's rows, from where they are: a copy's part on node X, or the file's - whole rows, so any
             // block size of the type; q4x NUMA-local 4-bit recode when promoted)
-            const uint8_t* q4g = q4x_use_gu(q4l, en.n)
+            const bool ip_e = q4x_is_inplace_layer(q4l, en.e);
+            const uint8_t* q4g = (ip_e || q4x_use_gu(q4l, en.n))
                 ? q4l->gu_p[(size_t) en.e * kMaxNH + (size_t) X].load(std::memory_order_acquire) : nullptr;
             if (use_l3 && cached[&en - ents.data()][X])
                 gg::l3_predec_gate_up(fm, *cached[&en - ents.data()][X], ap, en.n, hp, b.r0, b.r1, lim);
@@ -19444,7 +19759,8 @@ struct Model::Impl {
                 }
                 yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
             }
-            const uint8_t* q4d = q4x_use_dn(q4l, en.n)
+            const bool ip_e = q4x_is_inplace_layer(q4l, en.e);
+            const uint8_t* q4d = (ip_e || q4x_use_dn(q4l, en.n))
                 ? q4l->dn_p[(size_t) en.e * kMaxNH + (size_t) X].load(std::memory_order_acquire) : nullptr;
             if (use_l3 && cached[&en - ents.data()][X]) {
                 gg::l3_predec_down(fm, *cached[&en - ents.data()][X], hp, en.n, yp, b.r0, b.r1);
@@ -20769,8 +21085,11 @@ struct Model::Impl {
         tab_next.assign(devs.size(), 0);
         rc_upd.assign(devs.size(), nullptr);
         for (size_t di = 0; di < devs.size(); ++di) {
-            cudaSetDevice(devs[di].id);
-            cudaEventCreateWithFlags(&rc_go[di], cudaEventDisableTiming);
+            if (cudaSetDevice(devs[di].id) != cudaSuccess ||
+                cudaEventCreateWithFlags(&rc_go[di], cudaEventDisableTiming) != cudaSuccess) {
+                rc_upd.clear();
+                return false;
+            }
             for (int k = 0; k < kTabIn; ++k)
                 if (cudaEventCreateWithFlags(&tab_ev[di * kTabIn + (size_t) k], cudaEventDisableTiming) != cudaSuccess) {
                     (void) cudaGetLastError();
@@ -20788,11 +21107,18 @@ struct Model::Impl {
         const std::vector<RcJob>& jobs = tick_jobs;
         bool any = !jobs.empty();
         for (const auto& u : tick_upd) any = any || !u.empty();
-        if (!any || !tab_bufs()) return;
+        if (!any) return;
+        // A partial submission leaves the device tables unknown. Fail closed,
+        // like the predecessor/event checks below, before committing host slots.
+        auto checked = [](cudaError_t e) {
+            if (e == cudaSuccess) return;
+            std::fprintf(stderr, "ds4: expert table submission failed: %s\n", cudaGetErrorString(e));
+            std::abort();
+        };
         for (size_t di = 0; di < devs.size(); ++di) {
             const std::vector<unsigned long long>& u = tick_upd[di];
             if (u.empty() && jobs.empty()) continue;
-            cudaSetDevice(devs[di].id);
+            checked(cudaSetDevice(devs[di].id));
             // (every pair, kRcUpd a launch: MAYA_MIXED_HELPER's lead writes each change into its decode table too, so a
             //  tick can hold more pairs than one launch takes - the rest were dropped, the tables left stale)
             for (size_t done = 0; done < u.size() / 2; done += (size_t) kRcUpd) {
@@ -20811,6 +21137,7 @@ struct Model::Impl {
                     }
                     std::memcpy(rc_upd[di], u.data() + done * 2, (size_t) n * 16);
                     tab_set(rc_upd[di], n, devs[di].st);
+                    checked(cudaGetLastError());
                     continue;   // (rc_go: recorded once after every launch, below)
                 }
                 // another GPU of a layer split, whose stream the window's end never waits for: no wait for the whole
@@ -20834,6 +21161,7 @@ struct Model::Impl {
                 unsigned long long* in = rc_upd[di] + (size_t) k * 2 * kRcUpd;
                 std::memcpy(in, u.data() + done * 2, (size_t) n * 16);
                 tab_set(in, n, devs[di].st);
+                checked(cudaGetLastError());
                 te = cudaEventRecord(ev[k], devs[di].st);
                 if (te != cudaSuccess) {
                     std::fprintf(stderr, "ds4: table-input event: %s - the expert tables are unknown\n",
@@ -20842,7 +21170,7 @@ struct Model::Impl {
                 }
             }
             }
-            cudaEventRecord(rc_go[di], devs[di].st);
+            checked(cudaEventRecord(rc_go[di], devs[di].st));
         }
         if (!jobs.empty()) {
             {
@@ -20852,6 +21180,8 @@ struct Model::Impl {
             rc_pending.fetch_add((int) jobs.size());
             rc_cv.notify_one();
         }
+        for (auto& u : tick_upd) u.clear();
+        tick_jobs.clear();
     }
 
     // a GGUF's swap: expert sw.in from the file (copy_mode: its copy) into the spare VRAM slot (each member its part);
@@ -20978,9 +21308,8 @@ struct Model::Impl {
 
     // a tick's table entries start empty, and go to the devices in tick_flush (the recent slots' and the swaps')
     void tick_begin() {
-        tick_upd.resize(devs.size());
-        for (auto& u : tick_upd) u.clear();
-        tick_jobs.clear();
+        drain_lane_until(issued_gen);
+        tick_upd.resize(devs.size());   // only tick_flush consumes pending work
     }
     void flush_cache_tick() {
         if (cache_tick_pending > 0) {
@@ -20993,12 +21322,14 @@ struct Model::Impl {
         }
     }
     void cache_tick(int T) {
+        drain_lane_until(issued_gen);
         TracePhase phase_trace(RT::Tick);
         l3_drain();   // the swaps below can recycle RAM source slots
         if (trace_place.pending) trace_place_window();
         tick_begin();
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
+        vmm_lend_tick();
         room_tick();
         swap_tick(T);
         tick_flush();
@@ -21108,7 +21439,8 @@ struct Model::Impl {
             const double mass = norm && hot ? std::max(1., std::accumulate(l.heat.begin(), l.heat.end(), 0.)) : 1.;
             for (int e = 0; e < l.n_exp; ++e) {
                 const float h = hot ? l.heat[(size_t) e] : (float) pr[e];
-                if (h > 0.0f && l.slot[(size_t) e] < 0 && l.ram[(size_t) e] >= 0 && e != l.sw_in)
+                if (h > 0.0f && l.slot[(size_t) e] < 0 && l.ram[(size_t) e] >= 0 && e != l.sw_in &&
+                    (l.vmm_mark.empty() || l.vmm_mark[(size_t) e] == 0))
                     want.push_back({l.mtp ? 2.0f * h : h, l.il, e, norm ? (float) (cw / mass) : cw});
             }
         }
@@ -21471,6 +21803,392 @@ struct Model::Impl {
         }
         return ok;
     }
+
+    // ---- Dynamic KV <-> Expert VRAM Pool (TLLX_LIVE_vram_vmm_lend=1|2) ----
+    // Borrows idle 2 MiB physical VRAM pages from VmmKvPool (DS4_PAGED_KV_MB) into two contiguous per-GPU VMM
+    // virtual arenas and fills them asynchronously with hot CPU-lane experts. Unlike room_cache, these experts stay
+    // resident across prefills; whenever kv_ensure() needs pages for growing context, tail experts are synchronously
+    // detached from vram_tab, streams synced, and their physical 2 MiB pages unmapped back into VmmKvPool with 0 OOM.
+    static constexpr int kVmmSlotBias = 65536;
+    struct VmmLendCache {
+        struct Stage {
+            uint8_t* half[2] = {nullptr, nullptr};
+            cudaStream_t st[2] = {nullptr, nullptr};
+        };
+        bool setup_done = false;
+        bool filling = false;
+        int dev[2] = {0, 1};
+        int rid[2] = {-1, -1};
+        uint8_t* base[2] = {nullptr, nullptr};
+        VmmLendPlanner planner;
+        size_t batch_base = 0;
+        ds4_room::Filler fill;
+        std::vector<std::thread> th;
+        std::vector<Stage> stage;
+        std::atomic<int> to_check{8};
+        std::atomic<bool> broken{false};
+        std::atomic<bool> stopping{false};
+        double t0 = 0;
+        uint64_t reclaims = 0;
+    } vmm_lend;
+
+    size_t vmm_lend_headroom_pages(int mode) const {
+        const size_t gran = vmm_kv.granularity();
+        if (gran == 0) return 0;
+        size_t mb = mode >= 2 ? 128 : 256;
+        if (const char* v = ds4_env("DS4_VMM_LEND_HEADROOM_MB"); v != nullptr && v[0] != '\0')
+            mb = (size_t) std::max(32, std::atoi(v));
+        return ((mb << 20) + gran - 1) / gran;
+    }
+
+    bool vmm_lend_same(const Layer& l, const VmmLendPut& p) const {
+        std::vector<uint8_t> file(l.blob);
+        if (!read_mx_file(l, p.expert, file.data())) return false;
+        for (int m = 0; m < 2; ++m) {
+            const Layer& x = member(l, m);
+            std::vector<uint8_t> want(p.sz[m]), have(p.sz[m]);
+            blob_to_half(l, file.data(), m, want.data());
+            if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess ||
+                cudaMemcpy(have.data(), vmm_lend.base[m] + p.off[m], unit(x), cudaMemcpyDeviceToHost) != cudaSuccess)
+                return false;
+            vram_form(l, m, have.data(), true);
+            for (int r = 0; r < 3; ++r) {
+                const size_t n = r < 2 ? (size_t) x.ffn * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
+                                       : (size_t) g.dim * gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ffn);
+                if (std::memcmp(want.data() + x.hlay.trellis[r], have.data() + x.hlay.trellis[r], n) != 0) return false;
+            }
+        }
+        return true;
+    }
+
+    void vmm_lend_loop(VmmLendCache::Stage& s) {
+        size_t rel = 0;
+        while (vmm_lend.fill.take(rel)) {
+            const size_t idx = vmm_lend.batch_base + rel;
+            if (idx >= vmm_lend.planner.items.size() || vmm_lend.stopping.load(std::memory_order_acquire)) {
+                vmm_lend.fill.finish(rel, false);
+                continue;
+            }
+            const VmmLendPut& p = vmm_lend.planner.items[idx];
+            const Layer& l = L[(size_t) p.layer];
+            const int from = (size_t) p.expert < l.ram.size() ? l.ram[(size_t) p.expert] : -1;
+            bool ok = from >= 0;
+            for (int m = 0; m < 2 && ok; ++m) {
+                const Layer& x = member(l, m);
+                ram_to_half(l, from, m, s.half[m]);
+                vram_form(l, m, s.half[m]);
+                ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess &&
+                     cudaMemcpyAsync(vmm_lend.base[m] + p.off[m], s.half[m], unit(x), cudaMemcpyHostToDevice, s.st[m]) ==
+                         cudaSuccess;
+            }
+            for (int m = 0; m < 2; ++m)
+                ok = cudaSetDevice(devs[(size_t) vmm_lend.dev[m]].id) == cudaSuccess &&
+                     cudaStreamSynchronize(s.st[m]) == cudaSuccess && ok;
+            if (ok && vmm_lend.to_check.load(std::memory_order_relaxed) > 0 && vmm_lend.to_check.fetch_sub(1) > 0) {
+                ok = vmm_lend_same(l, p);
+                if (!ok)
+                    std::fprintf(stderr, "ds4: vmm_lend: layer %d expert %d byte verification failed\n", l.il, p.expert);
+            }
+            if (!ok) {
+                (void) cudaGetLastError();
+                vmm_lend.broken.store(true, std::memory_order_release);
+            }
+            vmm_lend.fill.finish(rel, ok);
+        }
+    }
+
+    bool vmm_lend_setup() {
+        if (vmm_lend.broken.load(std::memory_order_acquire)) return false;
+        if (vmm_lend.setup_done) return true;
+        if (!vmm_kv.active || !pk.gguf || !copy_mode || copy_swap || devs.size() != 2 || groups.size() != 1 ||
+            groups[0].mem.size() != 2 || part_srv || part_link())
+            return false;
+        for (int m = 0; m < 2; ++m) vmm_lend.dev[m] = groups[0].mem[(size_t) m];
+        size_t widest = 0;
+        for (const Layer& l : L) {
+            if (l.mtp || l.nm != 2 || !room_takes(l)) continue;
+            for (int m = 0; m < 2; ++m) widest = std::max(widest, align256(unit(member(l, m))));
+        }
+        if (widest == 0) return false;
+        std::string err;
+        for (int m = 0; m < 2; ++m) {
+            const int di = vmm_lend.dev[m];
+            const size_t cap = vmm_kv.pool_bytes((size_t) di);
+            if (cap == 0) return false;
+            vmm_lend.rid[m] = vmm_kv.reserve_buf(di, cap, vmm_lend.base[m], err);
+            if (vmm_lend.rid[m] < 0) {
+                std::fprintf(stderr, "ds4: vmm_lend: VA reserve failed: %s\n", err.c_str());
+                vmm_lend.broken.store(true, std::memory_order_release);
+                return false;
+            }
+        }
+        int cur = 0;
+        (void) cudaGetDevice(&cur);
+        constexpr int kThreads = 2;
+        std::vector<VmmLendCache::Stage> stg(kThreads);
+        bool ok = true;
+        for (VmmLendCache::Stage& s : stg)
+            for (int m = 0; m < 2 && ok; ++m) {
+                const int id = devs[(size_t) vmm_lend.dev[m]].id;
+                const ds4_near::Scope at(near_node(ds4_near::Context, id));
+                ok = cudaSetDevice(id) == cudaSuccess && halloc(s.half[m], widest, err) &&
+                     cudaStreamCreateWithFlags(&s.st[m], cudaStreamNonBlocking) == cudaSuccess;
+            }
+        (void) cudaSetDevice(cur);
+        vmm_lend.stage = std::move(stg);
+        if (!ok) {
+            (void) cudaGetLastError();
+            vmm_lend.broken.store(true, std::memory_order_release);
+            return false;
+        }
+        for (int k = 0; k < kThreads; ++k) vmm_lend.th.emplace_back([this, k] { vmm_lend_loop(vmm_lend.stage[(size_t) k]); });
+        for (Layer& l : L) l.vmm_mark.assign(!l.mtp && l.nm == 2 && room_takes(l) ? (size_t) l.n_exp : 0, 0);
+        vmm_lend.setup_done = true;
+        std::fprintf(stderr, "ds4: vmm_lend: dynamic KV<->expert VMM arena ready (%.0f MiB virtual/GPU, %d threads)\n",
+                     (double) vmm_kv.pool_bytes(0) / 1048576.0, kThreads);
+        return true;
+    }
+
+    void vmm_lend_stop() {
+        if (!vmm_lend.setup_done && vmm_lend.th.empty()) return;
+        vmm_lend.stopping.store(true, std::memory_order_release);
+        vmm_lend.fill.quit();
+        for (std::thread& t : vmm_lend.th)
+            if (t.joinable()) t.join();
+        vmm_lend.th.clear();
+        for (VmmLendCache::Stage& s : vmm_lend.stage)
+            for (int m = 0; m < 2; ++m)
+                if (s.st[m] != nullptr && cudaSetDevice(devs[(size_t) vmm_lend.dev[m]].id) == cudaSuccess) {
+                    cudaStreamDestroy(s.st[m]);
+                    s.st[m] = nullptr;
+                }
+        vmm_lend.planner.clear();
+        vmm_lend.filling = false;
+        vmm_lend.setup_done = false;
+    }
+
+    // Synchronously shrink lent experts from the tail until mapped bytes <= keep_bytes[m], flushing vram_tab
+    // updates and syncing GPU streams BEFORE cuMemUnmap returns the physical 2 MiB pages to VmmKvPool.
+    void vmm_lend_reclaim_to(const size_t keep_bytes[2]) {
+        if (!vmm_lend.setup_done) return;
+        const size_t gran = vmm_kv.granularity();
+        if (gran == 0) return;
+        if (vmm_lend.filling) {
+            vmm_lend.stopping.store(true, std::memory_order_release);
+            vmm_lend.fill.end();
+            vmm_lend.stopping.store(false, std::memory_order_release);
+            vmm_lend.filling = false;
+        }
+        std::vector<VmmLendPut> evicted;
+        vmm_lend.planner.shrink_to(keep_bytes, evicted);
+        const size_t want_m0 = vmm_lend.planner.needed_mapped(0, gran);
+        const size_t want_m1 = vmm_lend.planner.needed_mapped(1, gran);
+        const size_t cur_m0 = vmm_kv.mapped_bytes(vmm_lend.rid[0]);
+        const size_t cur_m1 = vmm_kv.mapped_bytes(vmm_lend.rid[1]);
+        if (evicted.empty() && want_m0 >= cur_m0 && want_m1 >= cur_m1) return;
+
+        int saved_dev = 0;
+        const bool had_dev = cudaGetDevice(&saved_dev) == cudaSuccess;
+        tick_begin();
+        size_t live_evicted = 0;
+        for (const VmmLendPut& p : evicted) {
+            Layer& l = L[(size_t) p.layer];
+            if ((size_t) p.expert < l.vmm_mark.size()) l.vmm_mark[(size_t) p.expert] = 0;
+            if (p.live) {
+                ++live_evicted;
+                l.slot[(size_t) p.expert] = -1;
+                for (int m = 0; m < 2; ++m) {
+                    const Layer& x = member(l, m);
+                    tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + p.expert));
+                    tick_upd[(size_t) x.dev].push_back(0ull);
+                }
+            }
+        }
+        tick_flush();
+        // Ensure zero in-flight GPU kernel on either stream can touch any page before unmapping.
+        for (int m = 0; m < 2; ++m) {
+            const Dev& d = devs[(size_t) vmm_lend.dev[m]];
+            if (cudaSetDevice(d.id) == cudaSuccess) {
+                if (d.st) (void) cudaStreamSynchronize(d.st);
+                if (d.st2) (void) cudaStreamSynchronize(d.st2);
+            }
+        }
+        if (want_m0 < cur_m0) vmm_kv.trim(vmm_lend.rid[0], want_m0);
+        if (want_m1 < cur_m1) vmm_kv.trim(vmm_lend.rid[1], want_m1);
+        if (had_dev) (void) cudaSetDevice(saved_dev);
+        ++vmm_lend.reclaims;
+        if (live_evicted > 0 || cur_m0 > want_m0 || cur_m1 > want_m1)
+            std::fprintf(stderr, "ds4: vmm_lend: reclaimed %zu experts (%zu live, %.0f + %.0f MiB returned to KV pool; %zu remain)\n",
+                         evicted.size(), live_evicted, (double) (cur_m0 > want_m0 ? cur_m0 - want_m0 : 0) / 1048576.0,
+                         (double) (cur_m1 > want_m1 ? cur_m1 - want_m1 : 0) / 1048576.0, vmm_lend.planner.items.size());
+    }
+
+    void vmm_lend_shut() {
+        const size_t zero[2] = {0, 0};
+        vmm_lend_reclaim_to(zero);
+    }
+
+    void vmm_lend_reclaim_for_kv(int seq, int64_t end_pos) {
+        if (!vmm_lend.setup_done || !vmm_kv.active) return;
+        const size_t gran = vmm_kv.granularity();
+        if (gran == 0) return;
+        const size_t mapped[2] = {vmm_kv.mapped_bytes(vmm_lend.rid[0]), vmm_kv.mapped_bytes(vmm_lend.rid[1])};
+        if (mapped[0] == 0 && mapped[1] == 0) return;
+        size_t need_pages[2] = {0, 0};
+        for (size_t j = 0; j < srcs.size(); ++j) {
+            const int ratio = std::max(1, srcs[j].ratio);
+            const size_t rows = (size_t) ((end_pos + ratio - 1) / ratio) + 1;
+            const size_t cb = rows * ckv_rb();
+            const size_t ib = rows * ik_rb();
+            for (int m = 0; m < 2; ++m) {
+                const int di = vmm_lend.dev[m];
+                const int cr = kv_ckv_rid[(size_t) seq][j][(size_t) di];
+                if (cr >= 0) {
+                    const size_t cur = vmm_kv.mapped_bytes(cr);
+                    const size_t want = VmmLendPlanner::align_up(cb, gran);
+                    if (want > cur) need_pages[m] += (want - cur) / gran;
+                }
+                const int ir = kv_ik_rid[(size_t) seq][j][(size_t) di];
+                if (ir >= 0) {
+                    const size_t cur = vmm_kv.mapped_bytes(ir);
+                    const size_t want = VmmLendPlanner::align_up(ib, gran);
+                    if (want > cur) need_pages[m] += (want - cur) / gran;
+                }
+            }
+        }
+        bool tight = false;
+        size_t keep[2] = {mapped[0], mapped[1]};
+        constexpr size_t kReclaimSlackPages = 16;   // 32 MiB extra cushion so we don't reclaim on every token.
+        for (int m = 0; m < 2; ++m) {
+            const auto st_d = vmm_kv.stats(vmm_lend.dev[m]);
+            if (st_d.free_pages < need_pages[m] + 4) {
+                tight = true;
+                const size_t deficit = need_pages[m] + kReclaimSlackPages - std::min(st_d.free_pages, need_pages[m] + kReclaimSlackPages);
+                const size_t drop = deficit * gran;
+                keep[m] = mapped[m] > drop ? mapped[m] - drop : 0;
+            }
+        }
+        if (tight) vmm_lend_reclaim_to(keep);
+    }
+
+    void vmm_lend_tick() {
+        const int mode = w15::get(w15::vram_vmm_lend);
+        if (!mode || w15::get(w15::trace_parity)) {
+            if (vmm_lend.setup_done && !vmm_lend.planner.items.empty()) vmm_lend_shut();
+            return;
+        }
+        if (!vmm_kv.active || vmm_lend.broken.load(std::memory_order_acquire)) return;
+        if (!vmm_lend.setup_done && !vmm_lend_setup()) return;
+
+        // Publish any experts whose background H2D copy finished.
+        if (vmm_lend.filling) {
+            for (size_t rel : vmm_lend.fill.ready()) {
+                const size_t idx = vmm_lend.batch_base + rel;
+                if (idx >= vmm_lend.planner.items.size()) continue;
+                VmmLendPut& p = vmm_lend.planner.items[idx];
+                if (p.live) continue;
+                Layer& l = L[(size_t) p.layer];
+                if (l.slot[(size_t) p.expert] >= 0) continue;
+                p.live = true;
+                l.slot[(size_t) p.expert] = l.n_slots + kVmmSlotBias + (int) idx;
+                for (int m = 0; m < 2; ++m) {
+                    const Layer& x = member(l, m);
+                    tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + p.expert));
+                    tick_upd[(size_t) x.dev].push_back((unsigned long long) (vmm_lend.base[m] + p.off[m]));
+                }
+            }
+            if (vmm_lend.fill.complete()) {
+                vmm_lend.filling = false;
+                size_t n_live = 0;
+                for (const auto& p : vmm_lend.planner.items) n_live += p.live ? 1 : 0;
+                std::fprintf(stderr, "ds4: vmm_lend: %zu experts live in %.0f + %.0f MiB idle KV VRAM (%.0f ms)\n",
+                             n_live, (double) vmm_kv.mapped_bytes(vmm_lend.rid[0]) / 1048576.0,
+                             (double) vmm_kv.mapped_bytes(vmm_lend.rid[1]) / 1048576.0, now_ms() - vmm_lend.t0);
+            }
+            return;
+        }
+
+        const size_t gran = vmm_kv.granularity();
+        if (gran == 0) return;
+        const size_t headroom = vmm_lend_headroom_pages(mode);
+        const auto s0 = vmm_kv.stats(vmm_lend.dev[0]);
+        const auto s1 = vmm_kv.stats(vmm_lend.dev[1]);
+
+        // If headroom policy was tightened (e.g., mode 2 -> 1), shrink cleanly first.
+        if (s0.free_pages < headroom || s1.free_pages < headroom) {
+            const size_t cur[2] = {vmm_kv.mapped_bytes(vmm_lend.rid[0]), vmm_kv.mapped_bytes(vmm_lend.rid[1])};
+            if (cur[0] > 0 || cur[1] > 0) {
+                const size_t d0 = s0.free_pages < headroom ? (headroom - s0.free_pages) * gran : 0;
+                const size_t d1 = s1.free_pages < headroom ? (headroom - s1.free_pages) * gran : 0;
+                const size_t keep[2] = {cur[0] > d0 ? cur[0] - d0 : 0, cur[1] > d1 ? cur[1] - d1 : 0};
+                vmm_lend_reclaim_to(keep);
+            }
+            return;
+        }
+
+        // Grow only when at least 64 MiB of extra idle KV pages are free on both GPUs (hysteresis).
+        const size_t spare = std::min(s0.free_pages - headroom, s1.free_pages - headroom);
+        const size_t min_grow = std::max<size_t>(1, (64ull << 20) / gran);
+        if (spare < min_grow) return;
+
+        const size_t cur_m[2] = {vmm_kv.mapped_bytes(vmm_lend.rid[0]), vmm_kv.mapped_bytes(vmm_lend.rid[1])};
+        const size_t want_m[2] = {
+            std::min(vmm_kv.pool_bytes((size_t) vmm_lend.dev[0]), cur_m[0] + spare * gran),
+            std::min(vmm_kv.pool_bytes((size_t) vmm_lend.dev[1]), cur_m[1] + spare * gran),
+        };
+        std::string err;
+        if (!vmm_kv.ensure(vmm_lend.rid[0], want_m[0], err)) return;
+        if (!vmm_kv.ensure(vmm_lend.rid[1], want_m[1], err)) {
+            vmm_kv.trim(vmm_lend.rid[0], cur_m[0]);
+            return;
+        }
+
+        // Rank remaining RAM-resident CPU experts by heat (normalizing per layer when vram_heat is on,
+        // slightly preferring unrecoded experts so VRAM rescues raw CPU work first).
+        struct Cand { double score; int il, e; size_t sz0, sz1; };
+        const bool norm = w15::get(w15::vram_heat) != 0;
+        std::vector<Cand> cands;
+        for (const Layer& l : L) {
+            if (l.mtp || l.nm != 2 || !room_takes(l) || l.vmm_mark.empty()) continue;
+            const size_t sz0 = align256(unit(member(l, 0)));
+            const size_t sz1 = align256(unit(member(l, 1)));
+            const bool hot = l.heat.size() >= (size_t) l.n_exp;
+            const uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
+            const float cw = vram_cost(l);
+            const double mass = norm && hot ? std::max(1.0, std::accumulate(l.heat.begin(), l.heat.end(), 0.0)) : 1.0;
+            const Q4xLayer* ql = (q4x_on && (size_t) l.il < q4x_L.size()) ? &q4x_L[(size_t) l.il] : nullptr;
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (l.slot[(size_t) e] >= 0 || l.ram[(size_t) e] < 0 || e == l.sw_in) continue;
+                if (!l.room_mark.empty() && l.room_mark[(size_t) e] != 0) continue;
+                if (l.vmm_mark[(size_t) e] != 0) continue;
+                const double h = hot ? (double) l.heat[(size_t) e] : (double) pr[e];
+                if (h <= 0.0) continue;
+                const bool has_rc = ql && ql->gu_p && ql->gu_p[(size_t) e * kMaxNH].load(std::memory_order_relaxed) != nullptr;
+                const double raw_bonus = has_rc ? 1.0 : 1.15;
+                cands.push_back({(h / mass) * (double) cw * raw_bonus / (double) (sz0 + sz1), l.il, e, sz0, sz1});
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.score > b.score; });
+
+        const size_t base_idx = vmm_lend.planner.items.size();
+        for (const Cand& c : cands) {
+            if (vmm_lend.planner.push(c.il, c.e, c.sz0, c.sz1, want_m) >= 0) {
+                L[(size_t) c.il].vmm_mark[(size_t) c.e] = 1;
+            }
+        }
+        // Trim any leftover tail pages that did not fit another expert right back to VmmKvPool.
+        for (int m = 0; m < 2; ++m) {
+            const size_t used_m = vmm_lend.planner.needed_mapped(m, gran);
+            if (used_m < want_m[m]) vmm_kv.trim(vmm_lend.rid[m], used_m);
+        }
+        const size_t added = vmm_lend.planner.items.size() - base_idx;
+        if (added > 0) {
+            vmm_lend.batch_base = base_idx;
+            vmm_lend.filling = true;
+            vmm_lend.t0 = now_ms();
+            vmm_lend.fill.start(added);
+        }
+    }
     // (DS4_COPY_SWAP) the moves read in, switched while nothing reads the copies (between windows)
     void cs_switch() {
         std::vector<CSwap> rd;
@@ -21608,6 +22326,7 @@ struct Model::Impl {
     // burst's rounds within `ms` - so a user who comes back after another one's session finds the experts he uses on
     // the card from his first token, instead of the decode's slow swaps catching up over a minute or two
     int session_recall(const std::vector<float>& h, float w, double ms, int burst) {
+        drain_lane_until(issued_gen);
         if (w15::get(w15::trace_parity)) return 0;
         if (!o.expert_cache || cache_ths.empty() || h.size() != prof.size() || !(w > 0.0f)) return 0;
         int seeded = 0;
@@ -21686,6 +22405,7 @@ struct Model::Impl {
     }
     // the moves that landed, switched in (between windows: nothing reads the tables or the tier meanwhile)
     void cache_switch() {
+        drain_lane_until(issued_gen);
         std::vector<Swap> ready;
         std::vector<RamSwap> rready;
         {
@@ -21693,6 +22413,30 @@ struct Model::Impl {
             ready.swap(sw_ready);
             rready.swap(ram_ready);
         }
+        for (const Swap& sw : ready) {
+            if (!sw.ready) continue;
+            Layer& l = L[(size_t) sw.layer];
+            const int target = sw.pool < 0 ? l.spare_vram : l.slot[(size_t) sw.out];
+            for (int m = 0; m < l.nm; ++m) {   // (tick_flush: stream order, before the next window)
+                Layer& x = member(l, m);
+                std::vector<unsigned long long>& u = tick_upd[(size_t) x.dev];
+                u.push_back((unsigned long long) (x.vram_tab + sw.in));
+                u.push_back((unsigned long long) sat(l, x, target, unit(x)));
+                u.push_back((unsigned long long) (x.vram_tab + sw.out));
+                u.push_back(0ull);
+                if (rh_follows(x, sw.in)) {   // (MAYA_MIXED_HELPER's lead: its decode table follows)
+                    u.push_back((unsigned long long) (x.rh_tab + sw.in));
+                    u.push_back((unsigned long long) sat(l, x, target, unit(x)));
+                }
+                if (rh_follows(x, sw.out)) {
+                    u.push_back((unsigned long long) (x.rh_tab + sw.out));
+                    u.push_back(0ull);
+                }
+            }
+        }
+        // Shared spares copy into the outgoing slot before its table is published.
+        for (const Swap& sw : ready) vram_prepare_copy(sw, L[(size_t) sw.layer]);
+        if (!ready.empty()) tick_flush();
         for (const RamSwap& rs : rready) {   // (nothing reads the tier between windows)
             --ram_inflight;
             Layer& l = L[(size_t) rs.layer];
@@ -21709,7 +22453,10 @@ struct Model::Impl {
         }
         for (const Swap& sw : ready) {
             Layer& l = L[(size_t) sw.layer];
-            vram_retire(sw, l);
+            if (sw.pool >= 0) {
+                if (sw.ready) l.spare_vram = l.slot[(size_t) sw.out];
+                vram_busy[sw.pool] = false;
+            }
             if (discard_failed_cache_swap(sw.ready, l.swap_pending, l.sw_in, sw_inflight)) {
                 std::fprintf(stderr, "ds4 cache: layer %d expert %d: failed move discarded; active experts unchanged\n",
                              l.il, sw.in);
@@ -21718,7 +22465,7 @@ struct Model::Impl {
             const int old_slot = l.slot[(size_t) sw.out];
             const std::array<uint8_t*, 4> old_parts = l.hh[(size_t) sw.in];
             if (copy_mode) {   // (`out` takes the RAM place `in` leaves: through the spare, which `in`'s slot becomes)
-                const int s_in = l.ram[(size_t) sw.in];
+                const int s_in = l.ram[(size_t) sw.in] >= 0 ? l.ram[(size_t) sw.in] : q4x_take_ip_slot(l.il, sw.in);
                 l.ram[(size_t) sw.in] = -1;
                 if (sw.ram >= 0) {
                     l.ram[(size_t) sw.out] = sw.ram;
@@ -21747,22 +22494,6 @@ struct Model::Impl {
                 l.spare_host = old_parts;
             }
             l.spare_vram = old_slot;
-            for (int m = 0; m < l.nm; ++m) {   // (tick_flush: stream order, before the next window)
-                Layer& x = member(l, m);
-                std::vector<unsigned long long>& u = tick_upd[(size_t) x.dev];
-                u.push_back((unsigned long long) (x.vram_tab + sw.in));
-                u.push_back((unsigned long long) sat(l, x, l.slot[(size_t) sw.in], unit(x)));
-                u.push_back((unsigned long long) (x.vram_tab + sw.out));
-                u.push_back(0ull);
-                if (rh_follows(x, sw.in)) {   // (MAYA_MIXED_HELPER's lead: its decode table follows)
-                    u.push_back((unsigned long long) (x.rh_tab + sw.in));
-                    u.push_back((unsigned long long) sat(l, x, l.slot[(size_t) sw.in], unit(x)));
-                }
-                if (rh_follows(x, sw.out)) {
-                    u.push_back((unsigned long long) (x.rh_tab + sw.out));
-                    u.push_back(0ull);
-                }
-            }
             l.swap_pending = false;
             l.sw_in = -1;
             --sw_inflight;
@@ -21813,7 +22544,8 @@ struct Model::Impl {
             hits.swap(l.cpu_hits);
             int best = -1, vin = -1;
             for (int e : hits) {
-                bool filling = !l.room_mark.empty() && l.room_mark[(size_t) e] != 0;   // (the room's: its RAM copy stays)
+                bool filling = (!l.room_mark.empty() && l.room_mark[(size_t) e] != 0) ||
+                               (!l.vmm_mark.empty() && l.vmm_mark[(size_t) e] != 0);   // (room / vmm_lend: RAM copy stays)
                 // (a recent slot's fill brings it: the swaps leave it be)
                 for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
                 // (never one of the helper's either: its picks are its own, in one place - the sync path's hits can
@@ -21843,7 +22575,8 @@ struct Model::Impl {
                     vin = best;
                     Swap sw{l.il, best, cold};
                     sw.win = win_now.load(std::memory_order_relaxed);
-                    if (copy_mode && l.ram[(size_t) best] >= 0) sw.ram = copy_spare[(size_t) l.il];   // (-1: none)
+                    if (copy_mode && (l.ram[(size_t) best] >= 0 || q4x_ip_slot_of(l.il, best) >= 0))
+                        sw.ram = copy_spare[(size_t) l.il];   // (-1: none)
                     std::lock_guard<std::mutex> lk(sw_mu);
                     vram_claim(sw, l);
                     sw_queue.push_back(sw);
@@ -21917,7 +22650,8 @@ struct Model::Impl {
                 ++sw_inflight;
                 Swap sw{mv.layer, mv.in, mv.out};
                 sw.win = win_now.load(std::memory_order_relaxed);
-                if (!l.ram.empty() && l.ram[mv.in] >= 0) sw.ram = copy_spare[mv.layer];
+                if ((!l.ram.empty() && l.ram[mv.in] >= 0) || q4x_ip_slot_of(mv.layer, mv.in) >= 0)
+                    sw.ram = copy_spare[mv.layer];
                 vram_claim(sw, l);
                 sw_queue.push_back(sw);
                 queued = true;
@@ -22011,9 +22745,9 @@ struct Model::Impl {
             b.clear();
         }
     }
-    // an expert the CPU lane reads from the files (neither in VRAM nor in the RAM tier)
-    static bool file_read(const Layer& l, int e) {   // (the helper's are in its pool: never read for the CPU lane)
-        return l.slot[(size_t) e] < 0 && (l.ram.empty() || l.ram[(size_t) e] < 0) &&
+    // an expert the CPU lane reads from the files (neither in VRAM nor in the RAM tier or in-place recode slab)
+    bool file_read(const Layer& l, int e) const {   // (the helper's are in its pool: never read for the CPU lane)
+        return l.slot[(size_t) e] < 0 && (l.ram.empty() || l.ram[(size_t) e] < 0) && !q4x_is_inplace(l.il, e) &&
                (l.helper.empty() || l.helper[(size_t) e] == nullptr);
     }
     // the layer whose picks layer l0 guesses a layers ahead (1, 2): the next ones of its stack on its device, MXFP4
@@ -22037,7 +22771,7 @@ struct Model::Impl {
     // lookahead on the CPU lane: request r (layer li, seq) carries the device's guesses for the next layers - the
     // guessed experts read from the files asked for now (each once a window), the guesses kept for the hit counts
     std::vector<std::pair<const void*, size_t>> pf_want;
-    void ahead_ask(int li, const Req& r, unsigned seq, int T) {
+    void ahead_ask(int li, const Req& r, uint64_t seq, int T) {
         pf_want.clear();
         for (int a = 1; a <= 2; ++a) {
             const int m = std::min(r.na[a - 1], a == 1 ? kAhead1 : kPicks), j = li + a;
@@ -25629,7 +26363,7 @@ struct Model::Impl {
     }
 
     void serve_lane() {
-        unsigned next = 1;
+        uint64_t generation = 1;
         rtrace_open();
         ds4_lane_pipe::Sharing sharing;
         ds4_lane_pipe::HalfShare half_share;
@@ -25691,13 +26425,17 @@ struct Model::Impl {
         std::vector<std::pair<int, int>> hpicks;   // (expert, t * kPicks + i), the helper's
         while (!quit.load(std::memory_order_relaxed)) {
             if (deep) gate_seen = gate.epoch();   // (before the look at the ring: a poke after it ends the sleep at once)
+            unsigned next = ds4_progress::wire(generation);
             Req& r = reqs[next % kRing];
             if (rh_lead) {
                 // (a helper in another engine, rh_direct: no GPU waits for this thread, so after a sleep the ring can be a
                 //  whole turn ahead - request `next` is gone from its slot, which holds a later one; a request a GPU does
                 //  wait for is never passed (its GPU publishes nothing after it), so the slot's own request is the next)
                 const unsigned cur = *(volatile unsigned*) &r.seq;
-                if ((int) (cur - next) > 0 && (cur - next) % (unsigned) kRing == 0u) next = cur;
+                if (cur && (int) (cur - next) > 0 && (cur - next) % (unsigned) kRing == 0u) {
+                    generation += cur >= next ? cur - next : ds4_progress::lane_period - next + cur;
+                    next = cur;
+                }
             }
             if (*(volatile unsigned*) &r.seq != next) {
                 if (w15::get(w15::lane_l3_predec)) l3_poll(next);
@@ -25721,6 +26459,7 @@ struct Model::Impl {
                 continue;
             }
             deep = false;
+            for (auto& p : pools) p->cancel_bg();
             std::atomic_thread_fence(std::memory_order_acquire);
             const LaneTag tag = layer_of[next % kTags].load(std::memory_order_acquire);
             const int li = tag.layer;
@@ -25735,7 +26474,8 @@ struct Model::Impl {
             }
             // (the same half a layer before: the device is past it.  Late: it was needed sooner than it came; in time: it may
             //  take at least that long.  Eight steps up for one down, so about one in nine comes late)
-            if (const Past& q = past[(next - 2u) & 3u]; margin > 0 && q.at >= 0 && q.seq == next - 2u) {
+            if (const Past& q = past[(next - 2u) & 3u]; margin > 0 && q.at >= 0 && generation > 2 &&
+                q.seq == ds4_progress::wire(generation - 2)) {
                 float& d = due_ms[(size_t) q.at];
                 if (*(volatile const unsigned*) &resps[q.seq % kRing].late == q.seq) d = std::max(0.0f, std::min(d, q.took) - 0.08f);
                 else if (q.took > d - 0.15f) d = std::min(3.0f, std::max(d, q.took) + 0.01f);
@@ -25749,6 +26489,9 @@ struct Model::Impl {
             const int T = std::max(1, std::min(kWin, r.T));
             for (int t = 0; t < T; ++t) rp.cpu[t] = 0, rp.pmask[t] = 0;
             bool defer_skip_size = false;
+            int l3_pf_ids[8];
+            int l3_pf_n = 0;
+            const int l3_pf_mode = w15::get(w15::lane_l3_pf);
             if (li >= 0 && li < (int) L.size()) {
                 Layer& l = L[(size_t) li];
                 uint32_t* pr = prof.data() + (size_t) li * g.n_exp;
@@ -25765,7 +26508,7 @@ struct Model::Impl {
                                      half_share.cpu_both);
                 }
                 // lookahead: the guesses made for this layer (when they are for this request), counted on decode
-                const uint8_t* fl = T == 1 && !ahead_for.empty() && ahead_for[(size_t) li] == next
+                const uint8_t* fl = T == 1 && !ahead_for.empty() && ahead_for[(size_t) li] == generation
                                         ? ahead_fl.data() + (size_t) li * 1024 : nullptr;
                 // the window's CPU-lane picks by expert (up to 8 tokens an entry), their weights by entry row
                 float wv[kWin * kPicks];
@@ -25842,7 +26585,7 @@ struct Model::Impl {
                                 ++heavy_cpu;
                                 cold += in_ram(l, e) && !(fl != nullptr && (fl[e] & 16)) ? 0 : 1;
                             }
-                            if (!l.ram.empty() && l.ram[(size_t) e] >= 0) ++st.ram_experts;
+                            if ((!l.ram.empty() && l.ram[(size_t) e] >= 0) || q4x_is_inplace(l.il, e)) ++st.ram_experts;
                             else if (fl != nullptr) {
                                 ++st.ahead_cold;
                                 st.ahead_cold_hit += (fl[e] >> 3) & 1;
@@ -25886,7 +26629,22 @@ struct Model::Impl {
                         st.ahead_rank_hit[rk[e] - 1] += hit;
                     }
                 }
-                if (ahead_mode > 0 && !ahead_for.empty()) ahead_ask(li, r, next, T);
+                if (ahead_mode > 0 && !ahead_for.empty() && !ahead_off) ahead_ask(li, r, generation, T);
+                if (l3_pf_mode > 0 && !l.mtp && li + 1 < g.nl && r.na[0] > 0 && copy_mode && !pools.empty()) {
+                    const Layer& nx = L[(size_t) (li + 1)];
+                    if (!nx.mtp && !nx.slot.empty() && nx.lay.fmt == gg::kFmtMXFP4) {
+                        const int m = std::min(r.na[0], kAhead1);
+                        for (int rank = 0; rank < m && l3_pf_n < 4; ++rank) {
+                            for (int t = 0; t < T && l3_pf_n < 4; ++t) {
+                                const int e = r.ahead[t][rank];
+                                if (e < 0 || e >= nx.n_exp || nx.slot[(size_t) e] >= 0) continue;
+                                bool dup = false;
+                                for (int k = 0; k < l3_pf_n; ++k) dup = dup || l3_pf_ids[k] == e;
+                                if (!dup) l3_pf_ids[l3_pf_n++] = e;
+                            }
+                        }
+                    }
+                }
                 if ((tag.second & 128) != 0 && tp2s.ready && !l.mtp && l.nm == 2 && l.n_cls == 1 &&
                     l.lay.fmt == gg::kFmtMXFP4)
                     tp2_stream_take(l, picks, next);
@@ -25948,7 +26706,7 @@ struct Model::Impl {
                 // only now get the others' time to come in from the SSD (their slots, so the sums, stay the same)
                 int ord[kWin * kPicks];
                 const int* po = nullptr;
-                if (ahead_order && !ahead_for.empty() && ahead_for[(size_t) li] == next && ents.size() > 1 &&
+                if (ahead_order && !ahead_for.empty() && ahead_for[(size_t) li] == generation && ents.size() > 1 &&
                     ents.size() <= (size_t) (kWin * kPicks)) {
                     const uint8_t* fa = ahead_fl.data() + (size_t) li * 1024;
                     int n = 0, n_early = 0;
@@ -26129,6 +26887,51 @@ struct Model::Impl {
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
             *(volatile unsigned*) lane_done = next;
+            if (l3_pf_n > 0) {
+                const unsigned following = ds4_progress::wire(generation + 1);
+                if (*(volatile unsigned*) &reqs[following % kRing].seq != following) {
+                    const Layer& nx = L[(size_t) (li + 1)];
+                    const Q4xLayer* q4nx = (q4x_on && (size_t) nx.il < q4x_L.size()) ? &q4x_L[(size_t) nx.il] : nullptr;
+                    const size_t g_raw_b = (size_t) (mx_n(0) / NH) * mx_row_b(nx, 0);
+                    const size_t u_raw_b = (size_t) (mx_n(1) / NH) * mx_row_b(nx, 1);
+                    const size_t d_raw_b = (size_t) (mx_n(2) / NH) * mx_row_b(nx, 2);
+                    constexpr size_t kL3CapPerSocket = 20ull << 20;   // Stay inside Broadwell's 35 MiB L3/socket.
+                    for (int X = 0; X < NH && (size_t) X < pools.size(); ++X) {
+                        Pool::BgRange ranges[Pool::kMaxBgRanges];
+                        int nr = 0;
+                        size_t bytes = 0;
+                        for (int k = 0; k < l3_pf_n && nr + 3 <= Pool::kMaxBgRanges && bytes < kL3CapPerSocket; ++k) {
+                            const int e = l3_pf_ids[k];
+                            const uint8_t* gp = (q4nx && q4nx->gu_kind && q4nx->gu_p)
+                                                    ? q4nx->gu_p[(size_t) e * kMaxNH + (size_t) X].load(std::memory_order_acquire)
+                                                    : nullptr;
+                            const uint8_t* dp = (q4nx && q4nx->dn_kind && q4nx->dn_p)
+                                                    ? q4nx->dn_p[(size_t) e * kMaxNH + (size_t) X].load(std::memory_order_acquire)
+                                                    : nullptr;
+                            const int sl = (size_t) e < nx.ram.size() ? nx.ram[(size_t) e] : -1;
+                            if (gp) {
+                                const size_t len = 2 * q4nx->gu_half;
+                                ranges[nr++] = {gp, len};
+                                bytes += len;
+                            } else if (sl >= 0) {
+                                const uint8_t* base = ram_part[(size_t) sl][(size_t) X];
+                                ranges[nr++] = {base + cp_lay[(size_t) nx.il][0], g_raw_b};
+                                ranges[nr++] = {base + cp_lay[(size_t) nx.il][1], u_raw_b};
+                                bytes += g_raw_b + u_raw_b;
+                            }
+                            if (dp) {
+                                const size_t len = q4nx->dn_half;
+                                ranges[nr++] = {dp, len};
+                                bytes += len;
+                            } else if (sl >= 0) {
+                                ranges[nr++] = {ram_part[(size_t) sl][(size_t) X] + cp_lay[(size_t) nx.il][2], d_raw_b};
+                                bytes += d_raw_b;
+                            }
+                        }
+                        if (nr > 0) pools[(size_t) X]->start_bg(ranges, nr, l3_pf_mode);
+                    }
+                }
+            }
             const bool shadow = w15::get(w15::lane_took) != 0;
             const auto published = shadow ? std::chrono::steady_clock::now() : began;
             if (defer_skip_size) {   // (Wave 6: run skip_size stats AFTER publishing rp.seq, off the GPU critical path)
@@ -26139,7 +26942,8 @@ struct Model::Impl {
                     // A queued request gets the old path. Dropping an observation would
                     // change size_by and hence subsequent routing.
                     const int rows = ents.back().slot0 + ents.back().n;
-                    while (ready < rows && *(volatile unsigned*) &reqs[(next + 1u) % kRing].seq != next + 1u) {
+                    const unsigned following = ds4_progress::wire(generation + 1);
+                    while (ready < rows && *(volatile unsigned*) &reqs[following % kRing].seq != following) {
                         const int count = std::min(8, rows - ready);
                         gg::lane_size_rows(c_yd.data() + (size_t) ready * D, D, count, norms + ready);
                         ready += count;
@@ -26177,7 +26981,9 @@ struct Model::Impl {
                     pub = total = 0;
                 }
             }
-            ++next;
+            // The GPU may have answered itself before we even read the request.
+            service_retired.store(generation, std::memory_order_release);
+            ++generation;
         }
         if (sharing.requests % 1024) report_sharing();
     }
@@ -26547,7 +27353,9 @@ struct Model::Impl {
                 for (int r = 0; r < 3; ++r) P->mat[i][r] = 0ull;
                 P->dst[i] = 0ull;
                 P->bad[i] = 0u;
+                if (on) std::memset(P->ready[i], 0, sizeof(P->ready[i]));
             }
+            P->done = 0;
             std::memcpy(P->ent, went[m], pcie::kPullEnt);
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &P->seq = seq;
@@ -26691,7 +27499,9 @@ struct Model::Impl {
                                   : (sto_s >= 0 ? (unsigned long long) store->dev_mat_of(sto_s, r) : 0ull);
             P->dst[i] = on && dst != nullptr ? dst[i] : 0ull;
             P->bad[i] = 0u;
+            if (on) std::memset(P->ready[i], 0, sizeof(P->ready[i]));
         }
+        P->done = 0;
         for (int e = 0; e < pcie::kPullEnt; ++e) P->ent[e] = went != nullptr ? went[e] : (signed char) -1;
         std::atomic_thread_fence(std::memory_order_release);
         *(volatile unsigned*) &P->seq = seq;
@@ -30107,7 +30917,8 @@ struct Model::Impl {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         Chunk& c = *chunks[(size_t) l.dev];
-        cudaSetDevice(d.id);
+        const gg::DeviceScope binding(d.id);
+        CK(binding.status);
         cudaStream_t s = d.st;
         if (xw_phase != 3) prof_mark(d, 0, true);
         const int nm = L0.nm;
@@ -30352,13 +31163,13 @@ struct Model::Impl {
                             Rows cl = lim;
                             cl.gen = 2;
                             index_score(c.iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, g.cand_topk * g.cand_blk,
-                                        cd, (int) cand_stride(), g.cand_blk, cl, c.scores, ssr, s);
+                                        cd, (int) cand_stride(), g.cand_blk, cl, c.scores, ssr, s, kKvFp4p, true, false, c.iq8);
                             Rows tr = lim;
                             tr.gen = 3;
                             topk(c.scores, ssr, na, tr, cd, (int) cand_stride(), g.cand_blk, tk, (int) topk_stride(), s);
                         } else {
                             index_score(c.iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, nlast, nullptr, 0, 1,
-                                        lim, c.scores, ssr, s);
+                                        lim, c.scores, ssr, s, kKvFp4p, true, false, c.iq8);
                             if (l.cand_src) {
                                 Rows cr = lim;
                                 cr.kcap = g.cand_topk;
@@ -31170,7 +31981,8 @@ struct Model::Impl {
     bool run_dev_layers(int di, const Run& run, std::string& err, double stream_start) {
         Dev& d = devs[(size_t) di];
         Chunk& c = *chunks[(size_t) di];
-        cudaSetDevice(d.id);
+        const gg::DeviceScope binding(d.id);
+        CK(binding.status);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
         Streamer S;   // (none: the flow streams)
@@ -31630,7 +32442,8 @@ struct Model::Impl {
         c.at_k.store(-1, std::memory_order_relaxed);
         c.at_il.store(-1, std::memory_order_relaxed);
         c.at.store("starting a run of chunks", std::memory_order_relaxed);
-        cudaSetDevice(d.id);
+        const gg::DeviceScope binding(d.id);
+        CK(binding.status);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
         Streamer S;
@@ -33776,6 +34589,7 @@ struct Model::Impl {
         const bool seed_heat = !(DS4_OPT15(COLD_HEAT) && prompt_reused) && ss_prefill && ss_on && !settle && o.expert_cache && !cache_ths.empty();
         if (DS4_OPT15(CHECK))
             std::fprintf(stderr, "opt15 heat reused=%d seed=%d settle=%d\n", (int) prompt_reused, (int) seed_heat, (int) settle);
+        drain_lane_until(issued_gen);
         if (settle || seed_heat) prof_run0 = prof;
         if (w4.tp_prefetch) hybrid_profile = o.expert_cache ? prof : prof_load;
         if (!room_shut_partial(run, false, part_link())) {   // (MAYA_DS4_ROOM_CACHE: hand back needed prompt room)
@@ -34330,9 +35144,8 @@ struct Model::Impl {
         // feed_marks' restore points the run went past (a yield's: those before where it stopped), in order, as mark()
         // keeps them; then feed_mark's checkpoint `snap_slot` - each from what the layers kept of it
         for (size_t j = 0; inner != nullptr && j < inner->size(); ++j)
-            if ((*inner)[j].first < pos)
-                if (Check* c = mark_room((*inner)[j].first, (*inner)[j].second))
-                    if (!snap_check(*c, (*inner)[j].first, (int) j, err)) return false;
+            if ((*inner)[j].first < pos && !snap_mark((*inner)[j].first, (*inner)[j].second, (int) j, err))
+                return false;
         if (snap_slot >= 0 && took == n &&
             !snap_check(ck[snap_slot & 1], run.snap_pos.back(), (int) run.snap_pos.size() - 1, err))
             return false;
@@ -34349,32 +35162,43 @@ struct Model::Impl {
     // the state before position `at` from the layers' snapshot set ix (the drafter's blocks: as they are - the next
     // feed seeds them again from its own rows, past this position)
     bool snap_check(Check& ckp, int64_t at, int ix, std::string& err) {
-        ckp.pos = at;
-        ckp.swa = swa;
-        for (auto& f : ckp.swa) f = std::min(f, at);
-        ckp.win.resize(L.size());
-        ckp.comp.resize(L.size() * 2);
+        // ix == -1 snapshots the current rings. Allocate all storage before
+        // enqueueing so an allocation failure cannot strand a pending copy.
+        Check& next = staging;
+        next.swa = swa;
+        if (ix >= 0) for (auto& f : next.swa) f = std::min(f, at);
+        next.win.resize(L.size());
+        next.comp.resize(L.size() * 2);
+        for (size_t i = 0; i < L.size(); ++i) {
+            const Layer& l = L[i];
+            next.win[i].resize((size_t) g.win * win_rb());
+            const size_t n = l.c_kv ? (size_t) l.ratio * g.hd : 0;
+            next.comp[2 * i].resize(n);
+            next.comp[2 * i + 1].resize(n);
+        }
+        CheckIO io;
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             Dev& dv = devs[(size_t) l.dev];
-            cudaSetDevice(dv.id);
-            const bool kept = !l.mtp && l.snap_win[ix] != nullptr;
-            ckp.win[i].resize((size_t) g.win * win_rb());
-            CK(cudaMemcpyAsync(ckp.win[i].data(), kept ? l.snap_win[ix] : l.win, ckp.win[i].size(),
-                               cudaMemcpyDeviceToHost, dv.st));
+            if (!io.check(cudaSetDevice(dv.id))) continue;
+            const bool kept = ix >= 0 && !l.mtp && l.snap_win[ix] != nullptr;
+            io.check(cudaMemcpyAsync(next.win[i].data(), kept ? l.snap_win[ix] : l.win, next.win[i].size(),
+                                     cudaMemcpyDeviceToHost, dv.st));
             if (l.c_kv) {
-                ckp.comp[2 * i].resize((size_t) l.ratio * g.hd);
-                ckp.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
-                CK(cudaMemcpyAsync(ckp.comp[2 * i].data(), kept && l.snap_kv[ix] ? l.snap_kv[ix] : l.c_kv,
-                                   ckp.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, dv.st));
-                CK(cudaMemcpyAsync(ckp.comp[2 * i + 1].data(), kept && l.snap_sc[ix] ? l.snap_sc[ix] : l.c_score,
-                                   ckp.comp[2 * i + 1].size() * 4, cudaMemcpyDeviceToHost, dv.st));
+                io.check(cudaMemcpyAsync(next.comp[2 * i].data(), kept && l.snap_kv[ix] ? l.snap_kv[ix] : l.c_kv,
+                                         next.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, dv.st));
+                io.check(cudaMemcpyAsync(next.comp[2 * i + 1].data(), kept && l.snap_sc[ix] ? l.snap_sc[ix] : l.c_score,
+                                         next.comp[2 * i + 1].size() * 4, cudaMemcpyDeviceToHost, dv.st));
             }
         }
-        for (Dev& dv : devs) {
-            cudaSetDevice(dv.id);
-            CK(cudaStreamSynchronize(dv.st));
+        if (!io.finish(devs)) {
+            err = std::string("checkpoint: ") + cudaGetErrorString(io.error);
+            return false;
         }
+        ckp.win.swap(next.win);
+        ckp.comp.swap(next.comp);
+        ckp.swa.swap(next.swa);
+        ckp.pos = at;
         return true;
     }
 
@@ -34437,6 +35261,8 @@ struct Model::Impl {
                         (!wp.lane_cut || (wp.lane_cut >= 2 && T - wp.lane_cut >= 2)) &&
                         !part_srv && !part_link() && devs.size() == 2 && groups.size() == 1 &&
                         !lane_picks && !rh_mir() && helper_n == 0;
+        wp.idx_tp2 = (wp.par && devs.size() == 2 && groups.size() == 1 && groups[0].ix.slots > 0 && !part_srv &&
+                      !part_link()) ? w15::get(w15::index_tp2) : 0;
         trace_place.pending = trace_place.decode;
         const int tracing = (trace_path_sample ? 32 : 0) | (trace_place.pending ? 64 : 0) | (wp.tp2_stream ? 128 : 0);
         wp.paired_attn[0] = wp.paired_attn[1] = nullptr;
@@ -34521,7 +35347,8 @@ struct Model::Impl {
         Group& G = groups[(size_t) d.grp];
         float* out = mi == 0 ? d.logits : d.logits_part;
         const size_t ld = mi == 0 ? (size_t) V : (size_t) vn;
-        cudaSetDevice(d.id);
+        const gg::DeviceScope binding(d.id);
+        CK(binding.status);
         // (an EXL3 head: as many activations at a time as its split-K partials fit the scratch - 8 for a shared head, 4
         // for a whole one, each pass reading the whole share; a GGUF's: head_cols_gguf, 8 - each pass reads its whole
         // share of the vocabulary's rows, so up to 8 rows (the drafter's block) take one pass instead of two and 16
@@ -34573,25 +35400,36 @@ struct Model::Impl {
 #endif
         if (mi > 0) {
             if (seq > 2) wait_flags(G.lg_ack + (size_t) slot * 32, 1, 32, seq - 2, d.st);
-            Xfer x;
-            x.n = 1;
-            x.src[0] = d.logits_part;
-            x.dst[0] = stage(mi);
-            x.bytes[0] = (size_t) rows * vn * 4;
-            xfer_put(x, flag(mi), seq, d.xcnt, d.st);
+            const size_t pitch = (size_t) vn * sizeof(float);
+            const float* src = d.logits_part + (size_t) r0 * vn;
+            if (graphs::t_mode == graphs::Mode::kEager && rows > 0) {
+                xfer_put_1(src, pitch, stage(mi), pitch, pitch, rows, flag(mi), seq, d.xcnt, d.st);
+            } else {
+                Xfer x;
+                x.n = 1;
+                x.src[0] = src;
+                x.dst[0] = stage(mi);
+                x.bytes[0] = (size_t) rows * pitch;
+                xfer_put(x, flag(mi), seq, d.xcnt, d.st);
+            }
             return true;
         }
         for (int m = 1; m < nm; ++m) {
             int m0 = 0, mn = 0;
             head_cols(nm, m, m0, mn);
-            Xfer x;
-            x.n = 1;
-            x.src[0] = stage(m);
-            x.dst[0] = d.logits_part;
-            x.bytes[0] = (size_t) rows * mn * 4;
-            xfer_get(x, flag(m), seq, d.st);
-            CK(cudaMemcpy2DAsync(d.logits + (size_t) m0, (size_t) V * 4, d.logits_part, (size_t) mn * 4,
-                                 (size_t) mn * 4, (size_t) rows, cudaMemcpyDeviceToDevice, d.st));
+            float* dst = d.logits + (size_t) r0 * V + m0;
+            const size_t pitch = (size_t) mn * sizeof(float), dp = (size_t) V * sizeof(float);
+            if (graphs::t_mode == graphs::Mode::kEager && rows > 0) {
+                xfer_get_1(stage(m), pitch, dst, dp, pitch, rows, flag(m), seq, d.st);
+            } else {
+                Xfer x;
+                x.n = 1;
+                x.src[0] = stage(m);
+                x.dst[0] = d.logits_part;
+                x.bytes[0] = (size_t) rows * pitch;
+                xfer_get(x, flag(m), seq, d.st);
+                CK(cudaMemcpy2DAsync(dst, dp, d.logits_part, pitch, pitch, rows, cudaMemcpyDeviceToDevice, d.st));
+            }
         }
         set_flag(G.lg_ack + (size_t) slot * 32, seq, d.st);
         return true;
@@ -34600,7 +35438,8 @@ struct Model::Impl {
     // the head's rows (the last n_logits of the window) on head group member di (its h / pre: the group's)
     bool head_rows_dev(int di, int T, std::string& err) {
         Dev& d = devs[(size_t) di];
-        cudaSetDevice(d.id);
+        const gg::DeviceScope binding(d.id);
+        CK(binding.status);
         const int D = g.dim, H = g.hc;
         if (n_logits <= 0) return true;
         pp_mark(12);
@@ -36644,7 +37483,8 @@ struct Model::Impl {
         TraceRound::Worker trace_worker(trace_round, di);
         TracePhase rank_trace(di ? RT::Rank1 : RT::Rank0);
         Dev& d = devs[(size_t) di];
-        cudaSetDevice(d.id);
+        const gg::DeviceScope binding(d.id);
+        CK(binding.status);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
         if (wp.lane_cut) return run_lane_pipe(d, di, p0, T, wp, err);
@@ -36945,7 +37785,7 @@ struct Model::Impl {
                             nmax = std::max(nmax, wp.cand[l.il][original + t] * g.cand_blk);
                         }
                         index_score(iq_rows, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, cand_r,
-                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s, kKvFp4p, true, index_tile128);
+                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s, kKvFp4p, true, index_tile128, d.iq8);
                         if (index_check)
                             index_check_rows(d, l.il, iq_rows, d.iw, (*A.ik)[(size_t) l.dev], T, nmax, cand_r, g.cand_blk, cl, ss, s);
                         if (!trace_sub(l, half, ds4_trace::SubIdx, s)) return false;   // (index query and scores)
@@ -36957,21 +37797,58 @@ struct Model::Impl {
                         topk(d.scores, ss, T, tr, cand_r, (int) cand_stride(), g.cand_blk, topk_r, (int) topk_stride(), s,
                              &d.tks);
                     } else {
-                        index_score(iq_rows, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
-                                    lim, d.scores, ss, s, kKvFp4p, true, index_tile128);
-                        if (index_check)
-                            index_check_rows(d, l.il, iq_rows, d.iw, (*A.ik)[(size_t) l.dev], T, clen_max, nullptr, 1, lim, ss, s);
-                        if (!trace_sub(l, half, ds4_trace::SubIdx, s)) return false;   // (index query and scores)
-                        if (l.cand_src) {
-                            Rows cr{};
+                        const int blk = std::max(1, g.cand_blk);
+                        const int mid = ((clen_max / 2) / blk) * blk;
+                        const int mid_blk = mid / blk;
+                        Group& G = groups[(size_t) l.grp];
+                        const bool use_ix_tp2 = wp.idx_tp2 > 0 && l.nm == 2 && wp.par && !half && s == d.st &&
+                                                G.ix.slots > 0 && graphs::t_mode == graphs::Mode::kEager &&
+                                                T >= 1 && T <= kWin && mid >= blk && clen_max - mid >= blk &&
+                                                clen_max >= (wp.idx_tp2 == 2 ? 2048 : 16384) &&
+                                                g.ix_topk <= d.tks.K && g.ix_topk <= G.ix.max_k &&
+                                                mid_blk <= G.ix.max_bm &&
+                                                ((clen_max + blk - 1) / blk - mid_blk) <= G.ix.max_bm;
+                        if (use_ix_tp2) {
+                            Rows loc{};
                             for (int t = 0; t < T; ++t) {
-                                cr.n[t] = lim.n[t];
-                                cr.k[t] = g.cand_topk;
+                                loc.n[t] = mi == 0 ? std::min(lim.n[t], mid) : std::max(0, lim.n[t] - mid);
+                                loc.k[t] = std::min(lim.k[t], loc.n[t]);
                             }
-                            cand_blocks(d.scores, ss, T, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_r,
-                                        (int) cand_stride(), s);
+                            const int idx_off = mi == 0 ? 0 : mid;
+                            const int n_loc = mi == 0 ? mid : clen_max - mid;
+                            const uint8_t* k_half = (*A.ik)[(size_t) l.dev] + (size_t) idx_off * ik_rb();
+                            index_score(iq_rows, d.iw, k_half, g.ix_heads, g.ix_hd, T, n_loc, nullptr, 0, 1,
+                                        loc, d.scores, ss, s, kKvFp4p, true, index_tile128, d.iq8);
+                            if (!trace_sub(l, half, ds4_trace::SubIdx, s)) return false;
+                            const unsigned seq = ++G.ix_seq[mi];
+                            topk_tp2_exchange(d.scores, ss, T, lim, loc, idx_off, mid_blk, blk, l.cand_src,
+                                              G.ix, mi, seq, topk_r, (int) topk_stride(), d.bm, (long long) bm_stride(),
+                                              s, &d.tks);
+                            if (l.cand_src) {
+                                Rows rb{};
+                                for (int t = 0; t < T; ++t) {
+                                    rb.n[t] = (lim.n[t] + blk - 1) / blk;
+                                    rb.k[t] = g.cand_topk;
+                                }
+                                topk(d.bm, (long long) bm_stride(), T, rb, nullptr, 0, 1, cand_r, (int) cand_stride(), s);
+                            }
+                        } else {
+                            index_score(iq_rows, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
+                                        lim, d.scores, ss, s, kKvFp4p, true, index_tile128, d.iq8);
+                            if (index_check)
+                                index_check_rows(d, l.il, iq_rows, d.iw, (*A.ik)[(size_t) l.dev], T, clen_max, nullptr, 1, lim, ss, s);
+                            if (!trace_sub(l, half, ds4_trace::SubIdx, s)) return false;   // (index query and scores)
+                            if (l.cand_src) {
+                                Rows cr{};
+                                for (int t = 0; t < T; ++t) {
+                                    cr.n[t] = lim.n[t];
+                                    cr.k[t] = g.cand_topk;
+                                }
+                                cand_blocks(d.scores, ss, T, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_r,
+                                            (int) cand_stride(), s);
+                            }
+                            topk(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s, &d.tks);
                         }
-                        topk(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s, &d.tks);
                         if (topk_check) {   // (into cand_r's rows past the window's: scratch here)
                             const size_t nw = (size_t) T * topk_stride();
                             std::vector<int> tkc_a(nw), tkc_b(nw);
@@ -37265,11 +38142,11 @@ struct Model::Impl {
                 nmax = std::max(nmax, tr.n[t]);
             }
             index_score_rows(d.iq, d.iw, krows, g.ix_heads, g.ix_hd, T, nmax, d.cand, (int) cand_stride(),
-                             g.cand_blk, cl, d.scores, ss, s);
+                             g.cand_blk, cl, d.scores, ss, s, kKvFp4p, d.iq8);
             topk(d.scores, ss, T, tr, d.cand, (int) cand_stride(), g.cand_blk, d.topk, (int) topk_stride(), s, &d.tks);
         } else {
             index_score_rows(d.iq, d.iw, krows, g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1, lim, d.scores, ss,
-                             s);
+                             s, kKvFp4p, d.iq8);
             if (l.cand_src) {
                 Rows cr;
                 for (int t = 0; t < T; ++t) {
@@ -37552,7 +38429,8 @@ struct Model::Impl {
                cudaEvent_t after_attention_ar = nullptr, const FrontCall* front = nullptr) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
-        cudaSetDevice(d.id);
+        const gg::DeviceScope binding(d.id);
+        CK(binding.status);
         const bool f_only = front && front->only, f_skip = front && !front->only;
         cudaStream_t s = f_only ? front->stream : d.st;
         const int nm = L0.nm;
@@ -38008,7 +38886,7 @@ struct Model::Impl {
             //  gates in one launch, the routing and the guesses in another; =2 a window's rows too; every other case as
             //  before)
             const bool rf_t = T == 1 || (route_fuse_win && T <= kWin);
-            const int eff_ahead = ahead_off ? 0 : ahead_mode;
+            const int eff_ahead = (ahead_off && w15::get(w15::lane_l3_pf) == 0) ? 0 : ahead_mode;
             const Layer* nx1 = route_fuse && rf_t && !l.mtp && publish && eff_ahead == 1 ? next_gate(1) : nullptr;
             const int m1 = nx1 != nullptr ? std::max(1, std::min(kAhead1, nx1->k_exp + ahead_extra)) : 0;
             // (MAYA_MIXED_HELPER's lead: the request into this GPU's mirror, then copied out by DMA - a GPU's own
@@ -38446,6 +39324,7 @@ struct Model::Impl {
         const double tw = now_ms();
         CK(cudaEventSynchronize(d.ev));
         st.gpu_wait_ms += now_ms() - tw;
+        drain_lane_until(issued_gen);   // prior async window, before synchronous routing writes heat
         // the picks by expert: the VRAM ones' rows (gathered inputs, one GEMV per matrix for all their tokens), the
         // CPU lane's entries
         Combine cm;
@@ -38659,13 +39538,14 @@ struct Model::Impl {
         // results and other runs until the single D2H completes.
 #if !defined(MAYA_USE_HIP)
         if (full && full->batch) {
-            if (mruns.size() > 8 || base < 0 || base + r.n > win_cap || r.qcal || cur_bias != nullptr) {
+            if (mruns.size() > 8 || base < 0 || base + r.n > win_cap || cur_bias != nullptr) {
                 err = "invalid full-group sampler layout or parameters";
                 return false;
             }
             if (i == 0) verify_batch = {};
             verify_batch.run[i] = {sp, hr, r.q_offset < 0 ? nullptr : d_specq + r.q_offset,
-                                   base, n, r.q_offset < 0 ? 0 : n - r.points, h};
+                                   base, n, r.q_offset < 0 ? 0 : n - r.points, h,
+                                   r.qcal ? d_specp + base : nullptr};
             std::fill_n(verify_batch.owner + base, r.n, i);
             std::copy(drafts.begin(), drafts.end(), verify_batch.draft + base);
             if (i + 1 == (int) mruns.size()) {
@@ -40590,13 +41470,13 @@ void Model::trace_begin(double t, int users, int every, int experts) {
     p.trace_place.decode = p.trace_place.horizon != 0;
     p.trace_place.users = users;
     if (!every) return;
-    p.trace_round.begin(t, p.seq_issued, users, every);
+    p.trace_round.begin(t, p.issued_gen, users, every);
     p.gpu_trace.totals = &p.trace_round.gpu;
 }
 void Model::trace_end(bool ok) {
     auto& p = *p_;
     p.gpu_trace.totals = nullptr;
-    if (p.trace_round.active) p.trace_round.end(now_ms(), p.seq_issued, ok);
+    if (p.trace_round.active) p.trace_round.end(now_ms(), p.issued_gen, ok);
     if (p.trace_experts.active && ok) p.trace_report_experts();
     p.trace_experts.active = false;
     p.trace_place.decode = p.trace_place.pending = false;

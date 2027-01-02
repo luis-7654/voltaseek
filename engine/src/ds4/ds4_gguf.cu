@@ -25,8 +25,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
-#include <map>
-#include <mutex>
+#include <memory>
 #include <utility>
 #include <vector>
 #include <thread>
@@ -1563,8 +1562,8 @@ __global__ void mx_wait_kernel(const unsigned* p, unsigned v, unsigned* late,
         __threadfence_system();
     }
     __syncwarp();
-    if (d_flag != nullptr && h_flag != nullptr && tid < n_flag) {
-        d_flag[tid] = *(volatile const int*) (h_flag + tid);
+    if (d_flag != nullptr && h_flag != nullptr) {
+        for (int i = tid; i < n_flag; i += blockDim.x) d_flag[i] = *(volatile const int*) (h_flag + i);
     }
     __syncwarp();
     if (tid == 0) pdl_trigger();   // (only after the wait and flag mirror: ds4_pdl.cuh)
@@ -1915,6 +1914,10 @@ __global__ void __launch_bounds__(kThreads) mx_set_wmma_kernel(const SetK a) {
         }
 }
 #endif
+inline bool current_device(int& dev) {
+    dev = t_bound_dev;
+    return dev >= 0 || cudaGetDevice(&dev) == cudaSuccess;
+}
 // sm_70 and later (WMMA F16) / AMD gfx11, gfx12 (wave32 WMMA); MAYA_DS4_NO_TC=1 keeps the F32 kernel - per device
 // (the GPUs of a run need not be of one generation: a card before sm_70 beside newer ones keeps its F32 kernel)
 bool tc_ok() {
@@ -1924,7 +1927,7 @@ bool tc_ok() {
     }();
     static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
     int dev = 0;
-    if (off || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (off || !current_device(dev) || dev < 0 || dev >= 64) return false;
     int k = known[dev].load(std::memory_order_relaxed);
     if (k == 0) {
         bool ok = false;
@@ -1954,18 +1957,37 @@ struct Scratch {
     bool gpuexp_zeroed = false;
     int* cpu_flag_d = nullptr;   // [kMaxEnt]: VRAM mirror of host cpu_flag written by mx_wait_kernel
 };
-std::mutex g_mu;
-// (by device and stream: the default stream is one handle on every device, and a destroyed stream's handle may come
-// back on another)
-std::map<std::pair<int, cudaStream_t>, Scratch> g_scratch;
+// Published contexts live for the process, as do the captured pointers.
+// Only an unpublished (failed or competing) allocation needs CUDA teardown.
+struct StreamContext {
+    int device;
+    cudaStream_t stream;
+    Scratch scratch;
+    StreamContext* next = nullptr;
+    StreamContext(int d, cudaStream_t s) : device(d), stream(s) {}
+    ~StreamContext() {
+        auto release = [](void* p) { if (p) cudaFree(p); };
+        release(scratch.part);
+        release(scratch.xq); release(scratch.xd);
+        release(scratch.hq); release(scratch.hd);
+        release(scratch.mq); release(scratch.md);
+        release(scratch.xs); release(scratch.hs);
+        release(scratch.cpu_flag_d);
+    }
+};
+std::atomic<StreamContext*> contexts{nullptr};
 
 Scratch* scratch(cudaStream_t s) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
-    auto it = g_scratch.find({dev, s});
-    if (it != g_scratch.end()) return &it->second;
-    Scratch sc;
+    int dev;
+    if (!current_device(dev)) return nullptr;
+    static thread_local StreamContext* cached = nullptr;
+    auto matches = [&](StreamContext* c) { return c->device == dev && c->stream == s; };
+    if (cached && matches(cached)) return &cached->scratch;
+    StreamContext* head = contexts.load(std::memory_order_acquire);
+    for (auto* c = head; c; c = c->next)
+        if (matches(c)) return &(cached = c)->scratch;
+    auto pending = std::make_unique<StreamContext>(dev, s);
+    Scratch& sc = pending->scratch;
     const size_t nx = (size_t) kMaxEnt * kMaxEmbd, nh = (size_t) kMaxEnt * 8 * kMaxEmbd,
                  nm = (size_t) x3::kMaxMvJobs * kDs4MaxMvCols * kMaxQK;
     if (cudaMalloc(&sc.part, (size_t) 8 * kMaxEmbd * sizeof(float)) != cudaSuccess ||
@@ -1978,7 +2000,16 @@ Scratch* scratch(cudaStream_t s) {
         fail("scratch: cudaMalloc failed");
         return nullptr;
     }
-    return &g_scratch.emplace(std::make_pair(dev, s), sc).first->second;
+    for (;;) {
+        pending->next = head;
+        if (contexts.compare_exchange_strong(head, pending.get(), std::memory_order_acq_rel)) {
+            cached = pending.release();
+            return &cached->scratch;
+        }
+        // Only inspect contexts added since the last lookup.
+        for (auto* c = head; c != pending->next; c = c->next)
+            if (matches(c)) return &(cached = c)->scratch;
+    }
 }
 
 bool mx_geometry(const char* who, int k, int n_embd, int n_ff) {
@@ -2308,7 +2339,7 @@ bool q8_tc_dev() {
 #if !defined(MAYA_USE_HIP)
     static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!current_device(dev) || dev < 0 || dev >= 64) return false;
     int v = known[dev].load(std::memory_order_relaxed);
     if (v == 0) {
         int major = 0;

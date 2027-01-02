@@ -2,7 +2,7 @@ using RT = ds4_trace::RoundTimes;
 struct TraceRound {
     RT::Edges main, rank[2];
     RT::Times sum{};
-    unsigned first = 0;
+    uint64_t first = 0;
     int n = 0, every = 0, users = 0;
     ds4_trace::DeviceTimes gpu, batch;
     double start = 0, elapsed = 0;
@@ -20,7 +20,7 @@ struct TraceRound {
         }
         ~Worker() { current() = old; }
     };
-    void begin(double t, unsigned issued, int count, int interval) {
+    void begin(double t, uint64_t issued, int count, int interval) {
         gpu = {};
         if (count != users || every != interval) {
             sum = {};
@@ -37,13 +37,13 @@ struct TraceRound {
         current() = &main;
         active = true;
     }
-    void end(double t, unsigned issued, bool ok) {
+    void end(double t, uint64_t issued, bool ok) {
         active = false;
         current() = nullptr;
         if (!ok) return;
         for (auto& v : rank) main.insert(main.end(), v.begin(), v.end());
-        for (unsigned i = 0; i < std::min(issued-first, kTags); ++i) {
-            const unsigned seq = issued-i;
+        for (unsigned i = 0; i < std::min<uint64_t>(issued-first, kTags); ++i) {
+            const unsigned seq = ds4_progress::wire(issued-i);
             auto& e = lane[seq % kTags];
             if (e.ready.load(std::memory_order_acquire) == seq && seq) RT::add(main, RT::Cpu, e.a, e.b);
         }

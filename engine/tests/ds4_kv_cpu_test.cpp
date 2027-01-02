@@ -34,6 +34,12 @@
 #include <vector>
 
 namespace maya::ds4 {
+// PTX max.f32 orders -0 below +0. Host fmaxf may return either operand
+// for a zero tie, depending on operand order and compiler optimization.
+inline float fmaxf(float a, float b) {
+    if (a == 0.f && b == 0.f) return std::signbit(a) && std::signbit(b) ? -0.f : 0.f;
+    return std::fmax(a, b);
+}
 #if defined(DS4_KERNELS_CPU_INC)
 #include DS4_KERNELS_CPU_INC
 #else
@@ -356,6 +362,9 @@ ArOut ar_run(Pair& P, const Buf<float> (&x)[2], Buf<float>& res, Buf<float>& pos
                            Pair::kSlots, seq, nx, (unsigned*) nullptr, HcPost());
         });
     for (auto& t : th) t.join();
+    for (int m = 0; m < 2; ++m)
+        for (int b = 0; b < kAr2Blocks; ++b)
+            expect(P.flags[((m * Pair::kSlots + slot) * kAr2Blocks + b) * 16] == 0, "AR2 word retired");
     return o;
 }
 // what the sums are, apart from any kernel
@@ -372,6 +381,25 @@ Buf<float> ar_want(const Buf<float> (&x)[2], int n) {
     }
     return w;
 }
+void test_xfer_one() {
+    constexpr int rows = 3;
+    for (size_t bytes : {8192u, 4100u, 1027u}) {
+        const size_t sp = bytes + 32, dp = bytes + 48;
+        const size_t offset = bytes % 4;
+        std::vector<unsigned char> src(rows * sp), stage(rows * bytes), dst((rows + 1) * dp, 0xab), want = dst;
+        for (size_t i = 0; i < src.size(); ++i) src[i] = (unsigned char) (i * 13 + i / 256);
+        unsigned flag = 0, count = 0;
+        for (int r = 0; r < rows; ++r)
+            std::memcpy(want.data() + (r + 1) * dp + offset, src.data() + r * sp + offset, bytes);
+        raw_launch(xfer_put_1_kernel, dim3(2, rows), kThreads, 0, nullptr, src.data() + offset, sp,
+                   stage.data(), bytes, bytes, &flag, 1u, &count);
+        expect(flag == 1 && count == 0, "pitched put published exactly once");
+        raw_launch(xfer_get_1_kernel, dim3(2, rows), kThreads, 0, nullptr, stage.data(), bytes,
+                   dst.data() + dp + offset, dp, bytes, &flag, 1u);
+        expect(dst == want, "pitched gather with guard bytes");
+    }
+}
+
 void test_ar2() {
     const int D = 1280;   // (a quarter of the model's: T up to 6 of 5120 is n4 7680)
     Pair P(D, 64);
@@ -417,8 +445,8 @@ void test_ar2() {
         }
     }
     // the words of blocks that stood still for more than 2^19 all-reduces: a window of all 64 blocks waits all the same
-    // (that is, but for the one word in 2^20 whose number has come round)
-    for (unsigned gap : {(1u << 19) + 1u, (3u << 18), (1u << 20) - 300u, (1u << 20) - 20u, (1u << 20) + 4u, 700000u}) {
+    // Include exact ABA: the first big window and the delayed one differ by 2^20.
+    for (unsigned gap : {(1u << 20) - 2u * Pair::kSlots, (1u << 19) + 1u, (3u << 18), (1u << 20) - 300u, (1u << 20) - 20u, (1u << 20) + 4u, 700000u}) {
         Buf<float> none(16);
         const Buf<float> big[2] = {noise((size_t) 64 * D, 30.0f), noise((size_t) 64 * D, 30.0f)};
         for (int i = 0; i < Pair::kSlots; ++i) (void) ar_run(P, big, none, none, none, 64, ++seq, 0, false);   // (every word fresh)
@@ -460,7 +488,90 @@ void test_index_wide() {
            "FP32 and DP4A must retain their distinct reduction orders");
 }
 
+void test_prequant() {
+    constexpr int T = 6, n = 259;
+    auto q = noise(T * 4096, 1.5f), w = noise(T * 64, .1f);
+    Buf<uint8_t> keys(n * 80);
+    for (size_t i = 0; i < keys.n; ++i) keys[i] = i % 80 < 64 ? rng() : 120 + rng() % 14;
+    Buf<IndexQ8> packed(T);
+    Buf<float> ref(T * n), got(T * n);
+    Rows r{};
+    for (int t = 0; t < T; ++t) r.n[t] = n - T + t + 1;
+    for (bool clamp : {false, true}) {
+        auto kernel = clamp ? index_score_dp4a_v7_3_kernel : index_score_dp4a_v7_kernel;
+        pdl_launch(index_prequant_kernel, T, 128, 0, nullptr, q.p(), packed.p(), clamp);
+        for (int i = 0; i < 2; ++i)
+            pdl_launch(kernel, dim3(3, T), 128, 0, nullptr, q.p(), w.p(), keys.p(), n, (const int*) nullptr, 0, 1,
+                       r, i ? got.p() : ref.p(), n, i ? packed.p() : nullptr);
+        expect(same(ref, got), "prequantized V7 scores");
+        index_score_wide(2, q.p(), w.p(), keys.p(), KeyRows{}, T, n, nullptr, 0, 1, r, got.p(), n, nullptr, packed.p(), clamp);
+        expect(same(ref, got), "solo wide scores");
+    }
+}
+
+void test_block_max() {
+    constexpr int n = 521;
+    for (int blk : {1, 3, 32, 63, 64, 65, 128, 255}) {
+        Rows r{};
+        r.n[0] = n, r.n[1] = n - 7;
+        auto scores = noise(2 * n, 3.f);
+        Buf<float> result(2 * n);
+        for (int j = 0; j < blk; ++j) scores[j] = j & 1 ? NAN : -INFINITY;
+        if (blk == 3) {
+            scores[3] = -0.f, scores[4] = -1.f, scores[5] = 0.f;
+            scores[6] = -0.f, scores[7] = NAN, scores[8] = -0.f;
+        }
+        pdl_launch(block_max_kernel, dim3((n + 8 * blk - 1) / (8 * blk), 2), 256, 0, nullptr,
+                   scores.p(), n, r, blk, result.p(), n);
+        if (blk == 3)
+            expect(!std::signbit(result[1]) && std::signbit(result[2]), "PTX signed zero maxima");
+        for (int t = 0; t < 2; ++t)
+            for (int b = 0; b * blk < r.n[t]; ++b) {
+                float ref = -INFINITY;
+                for (int j = b * blk; j < (b + 1) * blk && j < r.n[t]; ++j)
+                    ref = fmaxf(ref, scores[t * n + j]);
+                if (b == (r.n[t] - 1) / blk) ref = INFINITY;
+                expect(!std::memcmp(&ref, &result[t * n + b], 4), "block_max " + std::to_string(blk));
+            }
+    }
+}
+
+void test_swa() {
+    constexpr int heads = 16, rb = 528;
+    auto q = noise(heads * 512, .1f), sink = noise(heads, .3f);
+    Buf<float> old(heads * 512), now(heads * 512), part(16 * kV2Slot);
+    Buf<uint8_t> ring(134 * rb);
+    for (size_t i = 0; i < ring.n; ++i)
+        ring[i] = i % rb < 512 ? (rng() & 0xbf) : 126 + rng() % 3;
+    RingWin rw{};
+    rw.n = 128, rw.at[0] = 125, rw.rep[0] = 6, rw.ring[0] = ring.p(), rw.bak[0] = ring.p() + 128 * rb;
+    AttnRows a{};
+    int sel = 0;
+    for (int n : {1, 3, 7, 15, 16, 17, 63, 64, 65, 127, 128}) {
+        a.nwin[0] = n, a.win0[0] = 129 - n;
+        pdl_launch(sparse_v7_fp16_ring_kernel, dim3(16, 1, 1), 256, kV7Fp16Smem, nullptr, q.p(), rw,
+                   AttnCkv{}, &sel, 1, a, heads, 16, .04f, part.p());
+        pdl_launch(sparse_v2_combine_kernel<false>, heads, 256, 0, nullptr, part.p(), a, sink.p(), heads, 16, old.p(), Finish());
+        pdl_launch(sparse_swa_kernel, 1, 256, kSwaSmem, nullptr, q.p(), rw, a, sink.p(), heads, .04f, now.p());
+        expect(same(old, now), "SWA window " + std::to_string(n));
+    }
+}
+
 void test_pair_schedule() {
+    bool tile[16][16]{};
+    for (int base = 0; base < 256; base += 8) {
+        bool banks[32]{};
+        for (int i = base; i < base + 8; ++i) {
+            const int r = kv_tile_row(i), p = kv_tile_pack(i);
+            expect(!tile[r][p], "duplicate KV pack");
+            tile[r][p] = true;
+            for (int j = 0; j < 4; ++j) {
+                const int b = ((r * kV7Fp16LdQ + p * 32) / 2 + j) % 32;
+                expect(!banks[b], "KV STS.128 bank conflict");
+                banks[b] = true;
+            }
+        }
+    }
     int different = 0;
     for (int total = 0; total <= 1024; ++total) {
         const int c = v2_chunk(total, 16);
@@ -591,6 +702,16 @@ void test_v7() {
             if (b == 0) go(sparse_attn_v7_kernel<true, true>);
             else go(sparse_attn_v7_kernel<true, true, true>);
         }
+        Buf<float> online(out[0].n);
+        pdl_launch(sparse_online_prefill_kernel, dim3(1, 1, T), dim3(kV7Fp16Threads), kV7Fp16Smem, 0,
+                   q.p(), win.p(), (const uint8_t*) ckv.p(), sel.p(), stride, ar, sink.p(), heads, 0.044194173f, online.p());
+        double norm = 0, delta = 0;
+        for (size_t i = 0; i < online.n; ++i) {
+            const double diff = online[i] - out[0][i];
+            delta += diff * diff;
+            norm += double(out[0][i]) * out[0][i];
+        }
+        expect(delta < 1e-4 * norm, "online prefill relative L2 below 1%");
         bool finite = true, some = false;
         for (size_t i = 0; i < out[0].n; ++i) finite = finite && std::isfinite(out[0][i]), some = some || out[0][i] != 0.0f;
         expect(finite && some, "v7: finite, not all zero (run " + std::to_string(run) + ")");
@@ -692,7 +813,8 @@ void q8k_ref(const float* x, int dim, int8_t* q, float* d, int2* sums) {
 }
 void test_q8k() {
     int runs = 0;
-    for (const auto& [dim, T, mode] : {std::array{2560, 3, 2}, std::array{5120, 2, 3}, std::array{1024, 6, 3}, std::array{1280, 2, 2}}) {
+    for (const auto& [dim, T, mode] : {std::array{5120, 6, 2}, std::array{5120, 1, 2},
+                                       std::array{2560, 3, 2}, std::array{5120, 2, 3}, std::array{1024, 6, 3}, std::array{1280, 2, 2}}) {
         const int H = 4, NM = 24, hd = H * dim;
         Buf<float> h = noise((size_t) T * hd, 2.0f), fn = noise((size_t) NM * hd, 0.01f), lag = noise((size_t) T * 8, 1.0f), w = noise((size_t) dim, 1.0f);
         for (int t = 0; t < T; ++t)
@@ -704,13 +826,15 @@ void test_q8k() {
         for (int e = 0; e < 512; ++e) w[(size_t) e] = 1.0f;
         const float scale[3] = {1.0f, 0.5f, 0.7f};
         Buf<float> base = noise(32, 0.5f);
+        Buf<uint16_t> half_fn(fn.n);
+        for (size_t i = 0; i < fn.n; ++i) half_fn[i] = __half_as_ushort(__float2half_rn(fn[i]));
         struct Out {
             Buf<float> mix, pre, post, comb, x, qd, kd;
             Buf<int8_t> q, kq;
             Buf<int2> ks;
             Buf<unsigned> cnt;
-        } o[2];
-        for (int k = 0; k < 2; ++k) {
+        } o[3];
+        for (int k = 0; k < (mode == 2 ? 3 : 2); ++k) {
             Out& u = o[k];
             const size_t n = (size_t) T;
             u.mix = Buf<float>(n * 32), u.pre = Buf<float>(n * 8), u.post = Buf<float>(n * 8), u.comb = Buf<float>(n * 64);
@@ -724,7 +848,12 @@ void test_q8k() {
             a.kq = u.kq.p(), a.kd = u.kd.p(), a.ks = u.ks.p();
             const dim3 wide((unsigned) T, NM + 1);
             const unsigned one = (unsigned) (NM * ((T + 7) / 8) + T);
-            if (mode == 2 && k) pdl_launch(hc_msn_wide_kernel<float, true>, wide, kThreads, 0, nullptr, a, a.fn);
+            if (mode == 2 && dim == 5120) {
+                if (k == 2) pdl_launch(hc_msn_kernel<uint16_t>, dim3(7, T), 1024, 0, nullptr, a, half_fn.p());
+                else if (k) pdl_launch(hc_msn_wide_kernel<uint16_t, true>, wide, kThreads, 0, nullptr, a, half_fn.p());
+                else pdl_launch(hc_msn_wide_kernel<uint16_t>, wide, kThreads, 0, nullptr, a, half_fn.p());
+            } else if (mode == 2 && k == 2) pdl_launch(hc_msn_kernel<float>, dim3(7, T), 1024, 0, nullptr, a, a.fn);
+            else if (mode == 2 && k) pdl_launch(hc_msn_wide_kernel<float, true>, wide, kThreads, 0, nullptr, a, a.fn);
             else if (mode == 2) pdl_launch(hc_msn_wide_kernel<float>, wide, kThreads, 0, nullptr, a, a.fn);
             else if (k) pdl_launch(hc_msn_batch_kernel<float, 8, true>, one, kThreads, 0, nullptr, a, a.fn, T);
             else pdl_launch(hc_msn_batch_kernel<float, 8>, one, kThreads, 0, nullptr, a, a.fn, T);
@@ -733,6 +862,13 @@ void test_q8k() {
         for (int t = 0; t < T; ++t)
             q8k_ref(o[0].x.p() + (size_t) t * dim, dim, o[0].kq.p() + (size_t) t * dim, o[0].kd.p() + (size_t) t * dim / 32,
                     o[0].ks.p() + (size_t) t * dim / 32);
+        // Slot 31 is temporary storage for the shared inverse norm.
+        if (mode == 2) {
+            for (int t = 0; t < T; ++t) o[2].mix[t * 32 + 31] = o[0].mix[t * 32 + 31];
+            expect(same(o[0].mix, o[2].mix) && same(o[0].pre, o[2].pre) && same(o[0].post, o[2].post) &&
+                   same(o[0].comb, o[2].comb) && same(o[0].x, o[2].x) && same(o[0].q, o[2].q) &&
+                   same(o[0].qd, o[2].qd) && same(o[0].cnt, o[2].cnt), "one norm vs legacy hc_msn");
+        }
         const std::string at = "q8k: " + std::to_string(dim) + " wide, " + std::to_string(T) + " rows, grid " + std::to_string(mode);
         expect(same(o[0].mix, o[1].mix) && same(o[0].pre, o[1].pre) && same(o[0].post, o[1].post) && same(o[0].comb, o[1].comb) &&
                    same(o[0].x, o[1].x) && same(o[0].q, o[1].q) && same(o[0].qd, o[1].qd) && same(o[0].cnt, o[1].cnt),
@@ -756,13 +892,14 @@ int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const auto want = [&](const char* n) { return only.empty() || only == n; };
     if (want("fp8")) test_fp8();
-    if (want("index")) test_index_alignment(), test_index(), test_index_wide();
+    if (want("index")) test_prequant(), test_block_max(), test_index_alignment(), test_index(), test_index_wide();
     for (unsigned seed : {1u, 2u}) {   // (two interleavings of a block's threads)
         cuda_cpu::seed() = seed;
         if (want("finish")) test_finish();
         if (want("comp")) test_comp();
-        if (want("ring")) test_ring();
-        if (want("ar2")) test_ar2();
+        if (want("ring")) test_ring(), test_swa();
+        if (want("wave22")) test_prequant(), test_block_max(), test_swa();
+        if (want("ar2")) test_ar2(), test_xfer_one();
         if (want("route")) test_route();
         if (want("v7")) test_v7();
         if (want("q8k")) test_q8k();

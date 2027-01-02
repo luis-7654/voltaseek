@@ -34,6 +34,7 @@ public:
     struct Region {
         int di = 0;
         size_t va_bytes = 0;
+        bool failed = false;
         std::vector<int> pages;   // physical page index per mapped virtual page
     };
     struct Stats {
@@ -61,8 +62,12 @@ public:
     int add_region(int di, size_t va_bytes) {
         const size_t gran = devs_[(size_t) di].gran;
         const size_t aligned = (va_bytes + gran - 1) / gran * gran;
-        regions_.push_back({di, aligned, {}});
+        regions_.push_back({di, aligned, false, {}});
         return (int) regions_.size() - 1;
+    }
+
+    bool usable(int rid) const noexcept {
+        return rid >= 0 && (size_t) rid < regions_.size() && !regions_[(size_t) rid].failed;
     }
 
     size_t mapped_bytes(int rid) const noexcept {
@@ -81,12 +86,13 @@ public:
         if (rid < 0 || (size_t) rid >= regions_.size()) return false;
         Region& r = regions_[(size_t) rid];
         DevPool& dp = devs_[(size_t) r.di];
-        const size_t capped = std::min(need_bytes, r.va_bytes);
-        const size_t want_pages = (capped + dp.gran - 1) / dp.gran;
+        if (r.failed || need_bytes > r.va_bytes) return false;
+        const size_t want_pages = need_bytes / dp.gran + (need_bytes % dp.gran != 0);
         first_page = r.pages.size();
         if (want_pages <= first_page) return true;
         const size_t need = want_pages - first_page;
         if (dp.free_pages.size() < need) return false;
+        r.pages.reserve(want_pages);
         new_pages.reserve(need);
         for (size_t i = 0; i < need; ++i) {
             const int p = dp.free_pages.back();
@@ -108,6 +114,25 @@ public:
             r.pages.pop_back();
             if (--dp.refcount[(size_t) p] == 0) dp.free_pages.push_back(p);
         }
+    }
+
+    // Release only confirmed unmapped tails. On failure retain the mapping
+    // and its reference, and refuse all future admissions for this region.
+    template<class Unmap>
+    bool trim_checked(int rid, size_t keep_bytes, Unmap unmap) {
+        if (rid < 0 || (size_t) rid >= regions_.size()) return false;
+        Region& r = regions_[(size_t) rid];
+        const size_t gran = devs_[(size_t) r.di].gran;
+        const size_t keep = keep_bytes / gran + (keep_bytes % gran != 0);
+        while (r.pages.size() > keep) {
+            const size_t i = r.pages.size() - 1;
+            if (!unmap(i)) {
+                r.failed = true;
+                return false;
+            }
+            rollback_ensure(rid, i);
+        }
+        return true;
     }
 
     // Trim mapped pages above keep_bytes. Returns first page index unmapped and count of unmapped pages.
@@ -139,6 +164,8 @@ public:
         const Region& src = regions_[(size_t) src_rid];
         if (dst.di != src.di || !dst.pages.empty() || n_pages > src.pages.size()) return false;
         DevPool& dp = devs_[(size_t) dst.di];
+        if (dst.failed || src.failed || n_pages > dst.va_bytes / dp.gran) return false;
+        dst.pages.reserve(n_pages);
         shared_pages.reserve(n_pages);
         for (size_t i = 0; i < n_pages; ++i) {
             const int p = src.pages[i];
@@ -155,7 +182,7 @@ public:
         ok = true;
         if (rid < 0 || (size_t) rid >= regions_.size()) { ok = false; return false; }
         Region& r = regions_[(size_t) rid];
-        if (page_idx >= r.pages.size()) { ok = false; return false; }
+        if (r.failed || page_idx >= r.pages.size()) { ok = false; return false; }
         DevPool& dp = devs_[(size_t) r.di];
         const int cur = r.pages[page_idx];
         if (dp.refcount[(size_t) cur] <= 1) return false;
@@ -167,6 +194,22 @@ public:
         r.pages[page_idx] = np;
         old_phys = cur;
         new_phys = np;
+        return true;
+    }
+
+    // Undo an uncommitted CoW allocation after a failed copy, before
+    // publishing the new mapping. The old page still has its other owner.
+    bool rollback_cow(int rid, size_t index, int old_phys, int new_phys) {
+        if (!usable(rid)) return false;
+        Region& r = regions_[(size_t) rid];
+        DevPool& dp = devs_[(size_t) r.di];
+        if (index >= r.pages.size() || r.pages[index] != new_phys || old_phys == new_phys ||
+            (size_t) old_phys >= dp.total_pages || !dp.refcount[old_phys] || dp.refcount[new_phys] != 1)
+            return false;
+        r.pages[index] = old_phys;
+        ++dp.refcount[old_phys];
+        dp.refcount[new_phys] = 0;
+        dp.free_pages.push_back(new_phys);
         return true;
     }
 
@@ -196,6 +239,95 @@ public:
 private:
     std::vector<DevPool> devs_;
     std::vector<Region> regions_;
+};
+
+// One transaction per sequence admission, including all sources and devices.
+// Record growth before mapping so even a host allocation failure unwinds it.
+template<class Pool>
+class KvAdmission {
+    struct Growth { int rid; size_t before; };
+    Pool& pool_;
+    std::vector<Growth> growth_;
+public:
+    explicit KvAdmission(Pool& pool) : pool_(pool) {}
+    KvAdmission(const KvAdmission&) = delete;
+    ~KvAdmission() {
+        for (auto i = growth_.rbegin(); i != growth_.rend(); ++i)
+            pool_.trim(i->rid, i->before);
+    }
+    bool ensure(int rid, size_t bytes, std::string& err) {
+        const size_t before = pool_.mapped_bytes(rid);
+        if (bytes <= before) return pool_.ensure(rid, bytes, err);
+        growth_.push_back({rid, before});
+        if (pool_.ensure(rid, bytes, err)) return true;
+        growth_.pop_back();  // ensure already rolled back or quarantined this region
+        return false;
+    }
+    void commit() { growth_.clear(); }
+};
+
+// Tail-evictable monotonic expert packing over two TP2 VMM lending regions (unit-tested in ds4_vmm_kv_test.cpp).
+// Experts are appended monotonically from offset 0 upward on both GPUs so reclaiming K pages for KV growth
+// always pops from the back of `items` and cleanly trims both VMM regions via VmmKvPool::trim().
+struct VmmLendPut {
+    int layer = 0, expert = 0;
+    size_t off[2] = {0, 0};
+    size_t sz[2] = {0, 0};
+    bool live = false;
+};
+
+class VmmLendPlanner {
+public:
+    std::vector<VmmLendPut> items;
+    size_t tail[2] = {0, 0};
+
+    void clear() {
+        items.clear();
+        tail[0] = tail[1] = 0;
+    }
+
+    static size_t align256(size_t x) noexcept { return (x + 255u) & ~size_t(255u); }
+    static size_t align_up(size_t x, size_t g) noexcept { return g ? ((x + g - 1) / g) * g : x; }
+    static size_t align_down(size_t x, size_t g) noexcept { return g ? (x / g) * g : x; }
+
+    int push(int layer, int expert, size_t sz0, size_t sz1, const size_t limit[2]) {
+        const size_t o0 = align256(tail[0]);
+        const size_t o1 = align256(tail[1]);
+        if (sz0 == 0 || sz1 == 0 || o0 + sz0 > limit[0] || o1 + sz1 > limit[1]) return -1;
+        VmmLendPut p{};
+        p.layer = layer;
+        p.expert = expert;
+        p.off[0] = o0;
+        p.off[1] = o1;
+        p.sz[0] = sz0;
+        p.sz[1] = sz1;
+        p.live = false;
+        tail[0] = o0 + sz0;
+        tail[1] = o1 + sz1;
+        items.push_back(p);
+        return (int) items.size() - 1;
+    }
+
+    void shrink_to(const size_t keep_bytes[2], std::vector<VmmLendPut>& evicted) {
+        evicted.clear();
+        while (!items.empty()) {
+            const VmmLendPut& back = items.back();
+            if (back.off[0] + back.sz[0] <= keep_bytes[0] && back.off[1] + back.sz[1] <= keep_bytes[1]) break;
+            evicted.push_back(back);
+            items.pop_back();
+        }
+        if (items.empty()) {
+            tail[0] = tail[1] = 0;
+        } else {
+            const VmmLendPut& back = items.back();
+            tail[0] = back.off[0] + back.sz[0];
+            tail[1] = back.off[1] + back.sz[1];
+        }
+    }
+
+    size_t needed_mapped(int m, size_t gran) const noexcept {
+        return (m == 0 || m == 1) ? align_up(tail[m], gran) : 0;
+    }
 };
 
 #if DS4_VMM_KV_CUDA
@@ -293,7 +425,14 @@ public:
     }
 
     bool ensure(int rid, size_t need_bytes, std::string& err) {
-        if (!active || rid < 0 || (size_t) rid >= va_.size()) return true;
+        if (!active || !tracker_.usable(rid) || (size_t) rid >= va_.size()) {
+            err = "DS4_PAGED_KV_MB: invalid or failed region";
+            return false;
+        }
+        if (need_bytes > va_[(size_t) rid].bytes) {
+            err = "DS4_PAGED_KV_MB: request exceeds reserved VA";
+            return false;
+        }
         if (need_bytes <= tracker_.mapped_bytes(rid)) return true;
         const vmm::Api& a = vmm::api();
         size_t first_page = 0;
@@ -315,8 +454,8 @@ public:
             const CUdeviceptr addr = vr.ptr + (first_page + i) * gran_;
             const CUresult rm = a.map(addr, gran_, 0, phys_[(size_t) vr.di][(size_t) pages[i]], 0);
             if (rm != CUDA_SUCCESS) {
-                for (size_t j = 0; j < mapped; ++j) (void) a.unmap(vr.ptr + (first_page + j) * gran_, gran_);
-                tracker_.rollback_ensure(rid, first_page);
+                tracker_.rollback_ensure(rid, first_page + mapped);
+                trim(rid, first_page * gran_);
                 err = "DS4_PAGED_KV_MB: cuMemMap failed (CUresult " + std::to_string((int) rm) + ")";
                 return false;
             }
@@ -324,25 +463,25 @@ public:
         }
         const CUresult rs = a.set_access(vr.ptr + first_page * gran_, pages.size() * gran_, &acc, 1);
         if (rs != CUDA_SUCCESS) {
-            for (size_t j = 0; j < mapped; ++j) (void) a.unmap(vr.ptr + (first_page + j) * gran_, gran_);
-            tracker_.rollback_ensure(rid, first_page);
+            trim(rid, first_page * gran_);
             err = "DS4_PAGED_KV_MB: cuMemSetAccess failed (CUresult " + std::to_string((int) rs) + ")";
             return false;
         }
         return true;
     }
 
+    size_t mapped_bytes(int rid) const noexcept { return tracker_.mapped_bytes(rid); }
+
     // Caller must synchronize the GPU stream before trimming active KV pages.
-    void trim(int rid, size_t keep_bytes) {
-        if (!active || rid < 0 || (size_t) rid >= va_.size()) return;
-        if (keep_bytes >= tracker_.mapped_bytes(rid)) return;
-        const vmm::Api& a = vmm::api();
-        size_t first_unmap = 0;
-        const size_t removed = tracker_.trim(rid, keep_bytes, first_unmap);
-        if (removed == 0) return;
+    bool trim(int rid, size_t keep_bytes) {
+        if (!active || rid < 0 || (size_t) rid >= va_.size()) return false;
         const VaRec& vr = va_[(size_t) rid];
-        for (size_t i = 0; i < removed; ++i)
-            (void) a.unmap(vr.ptr + (first_unmap + i) * gran_, gran_);
+        return tracker_.trim_checked(rid, keep_bytes, [&](size_t i) {
+            const CUresult rc = vmm::api().unmap(vr.ptr + i * gran_, gran_);
+            if (rc == CUDA_SUCCESS) return true;
+            std::fprintf(stderr, "DS4_PAGED_KV_MB: cuMemUnmap failed (%d), region %d disabled\n", (int) rc, rid);
+            return false;
+        });
     }
 
     PagedKvTracker::Stats stats(int di) const noexcept { return tracker_.stats(di); }
@@ -351,9 +490,7 @@ public:
         const vmm::Api& a = vmm::api();
         if (a.ok) {
             for (size_t rid = 0; rid < va_.size(); ++rid) {
-                size_t first = 0;
-                const size_t rem = tracker_.trim((int) rid, 0, first);
-                for (size_t i = 0; i < rem; ++i) (void) a.unmap(va_[rid].ptr + (first + i) * gran_, gran_);
+                if (!trim((int) rid, 0)) continue;
                 if (va_[rid].ptr) (void) a.addr_free(va_[rid].ptr, va_[rid].bytes);
             }
             for (auto& v : phys_)
@@ -391,7 +528,8 @@ public:
     void mark_pages(int, char, std::string&) const {}
     size_t granularity() const noexcept { return 0; }
     int reserve_buf(int, size_t, uint8_t*& p, std::string&) { p = nullptr; return -1; }
-    bool ensure(int, size_t, std::string&) { return true; }
+    size_t mapped_bytes(int) const noexcept { return 0; }
+    bool ensure(int, size_t, std::string&) { return false; }
     void trim(int, size_t) {}
     PagedKvTracker::Stats stats(int) const noexcept { return {}; }
     void destroy() { active = false; }

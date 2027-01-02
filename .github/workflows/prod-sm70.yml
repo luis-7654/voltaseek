@@ -32,6 +32,7 @@ jobs:
       - name: Configure
         run: |
           cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 \
+            -DCMAKE_CUDA_FLAGS="-Xcompiler=-march=broadwell,-mtune=broadwell,-ffp-contract=off" \
             -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13 -DCMAKE_CXX_COMPILER=/usr/bin/g++-13 \
             -DCMAKE_C_FLAGS="-march=broadwell -mtune=broadwell" -DCMAKE_CXX_FLAGS="-march=broadwell -mtune=broadwell" \
             -DMAYA_GGML_DIR=/tmp/llama.cpp -DMAYA_BUILD_TESTS=OFF -DMAYA_ENABLE_CUDA=ON -DMAYA_PORTABLE=ON \

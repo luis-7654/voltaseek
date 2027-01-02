@@ -6,6 +6,7 @@
 // serial reference kernels - the values agree to float rounding, which the fast-vs-reference check in
 // glm_pack_test pins on the real model.
 #include "maya/kernels/glm_fast.hpp"
+#if !defined(MAYA_DS4_GROUP_ONLY)
 #include "maya/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
 #include "maya/kernels/glm_v100.hpp"
 #include "maya/kernels/exl3.hpp"
@@ -30,6 +31,7 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"
 #include "dsa_topk.cuh"
+#endif  // !MAYA_DS4_GROUP_ONLY
 
 #include <algorithm>
 #include <atomic>
@@ -64,13 +66,14 @@ __device__ __forceinline__ float __ldcg(const float* p) {
 #define GLMF_SM60 0
 #endif
 
-#if !defined(MAYA_USE_HIP)
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_DS4_GROUP_ONLY)
 #include "glm_dsa_indexer.cuh"   // dsa_indexer below
 #endif
 
 namespace maya::kernels::glmf {
 namespace {
 
+#if !defined(MAYA_DS4_GROUP_ONLY)
 // ---------------------------------------------------------------- small helpers
 __device__ __forceinline__ float warp_sum_shfl(float v) {
 #pragma unroll
@@ -6653,7 +6656,7 @@ int mv_type_ok(int t) {
         default: return ext_mv_type_ok(t);   // glm-dsa B10.7
     }
 }
-
+#endif  // !MAYA_DS4_GROUP_ONLY
 // a failed launch is STICKY: the forward that issued it reports an error (launch_errors) instead of computing on
 std::atomic<int> g_launch_errors{0};
 void launch_check(const char* what) {
@@ -6663,15 +6666,18 @@ void launch_check(const char* what) {
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
     }
 }
+#if !defined(MAYA_DS4_GROUP_ONLY)
 // a shape a kernel cannot take (B2.2): refused before the launch and counted like a failed launch, so the forward
 // that asked for it fails instead of computing on stale buffers
 void shape_refused(const char* what, int n) {
     std::fprintf(stderr, "glm_fast %s: shape %d unsupported (refused)\n", what, n);
     g_launch_errors.fetch_add(1, std::memory_order_relaxed);
 }
+#endif
 
 }  // namespace
 
+#if !defined(MAYA_DS4_GROUP_ONLY)
 // Maya's list (v1.1.55): what the Flash setup and the DFlash2 drafter accept.  mv() itself serves the glm-dsa extra
 // types too (mv_type_ok's default), which only glm-dsa binds (mv_supported_ext).
 bool mv_supported(int type) { return mv_type_ok(type) != 0 && ext_mv_type_ok(type) == 0; }
@@ -8865,7 +8871,7 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
     return false;
 #endif
 }
-
+#endif  // !MAYA_DS4_GROUP_ONLY
 // ---------------------------------------------------------------- a verify window's experts, each once
 namespace {
 constexpr int kWinEnt = kMaxWinTokens * 8;
@@ -8957,6 +8963,7 @@ __global__ void __launch_bounds__(256) moe_win_group_par_kernel(const MAYA_GRID_
     }
 }
 
+#if !defined(MAYA_DS4_GROUP_ONLY)
 // grid (n_ff / GU_ROWS, groups): a group's expert's gate / up rows of this chunk against each member's FFN input, the
 // clamped swiglu into the member's h (moe_gate_up_kernel's rows, arithmetic and layout per member)
 template<int TG>
@@ -9044,8 +9051,11 @@ __global__ void moe_win_combine_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
     w.out[(size_t) t * w.out_stride + r] = m + (w.sh_out != nullptr ? w.sh_out[(size_t) t * w.n_embd + r] : 0.0f);
 }
 
+#endif  // !MAYA_DS4_GROUP_ONLY
+
 }  // namespace
 
+#if !defined(MAYA_DS4_GROUP_ONLY)
 bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, bool par_group) {
     if (w.T < 1 || w.T > kMaxWinTokens || w.k > 8 || w.n_ff % GU_ROWS != 0 || w.n_embd % DOWN_ROWS != 0) return false;
     if (par_group) moe_win_group_par_kernel<<<1, kWinEnt, 0, s>>>(w);
@@ -9071,6 +9081,7 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, b
     return true;
 }
 
+#endif  // !MAYA_DS4_GROUP_ONLY
 // (a launch hook a capturing engine (ds4's graphs) installs; undefined - a null - without it: a plain launch.  The
 //  kernel's argument travels by value; the hook takes its address and its size.  Installed through the setter below
 //  rather than a weak symbol, so that both sides build on MSVC too (a weak symbol is GNU-only): the GLM engines that
@@ -9102,6 +9113,7 @@ void moe_win_group(const MoeWin& w, cudaStream_t s, bool par) {
     launch_check("moe_win_group");
 }
 
+#if !defined(MAYA_DS4_GROUP_ONLY)
 __global__ void moe_win_group_split_kernel(const MAYA_GRID_CONSTANT MoeWinSplit w) {
     __shared__ unsigned long long pp[kWinEnt], fs[kWinEnt];
     __shared__ unsigned long long gp_r[kWinEnt], gp_f[kWinEnt], fptr[kWinEnt];
@@ -9357,5 +9369,5 @@ void argmax_join(const int* a, const int* b, int c0, int* out, cudaStream_t s) {
     argmax_join_kernel<<<1, 1, 0, s>>>(a, b, c0, out);
     launch_check("argmax_join");
 }
-
+#endif  // !MAYA_DS4_GROUP_ONLY
 }  // namespace maya::kernels::glmf
