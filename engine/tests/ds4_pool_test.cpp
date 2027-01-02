@@ -367,5 +367,25 @@ int main(int argc, char** argv) {
         if (failures.load()) return 1;
         std::printf("ds4_pool_test: io_queue ok\n");
     }
+    {   // Preemptible background L3 prefetch (mode 1 prefetcht2 & mode 2 load touch) interleaved with real batches.
+        maya::ds4::Pool pool(4, {}, 20000);
+        std::vector<uint8_t> buf(4 << 20, 0x5Au);
+        const maya::ds4::Pool::BgRange ranges[2] = {{buf.data(), 2 << 20}, {buf.data() + (2 << 20), 2 << 20}};
+        for (int mode : {1, 2}) {
+            const uint64_t before = pool.bg_chunks_done();
+            for (int r = 0; r < 500; ++r) {
+                pool.start_bg(ranges, 2, mode);
+                if ((r & 7) == 0) std::this_thread::sleep_for(std::chrono::microseconds(50));
+                int hits[16] = {};
+                pool.run(16, [&](int i) { ++hits[i]; });
+                for (int i = 0; i < 16; ++i)
+                    if (hits[i] != 1) fail("bg preempt batch count", i, hits[i]);
+            }
+            if (pool.bg_chunks_done() == before) fail("bg prefetch made no progress", mode, 0);
+        }
+        pool.cancel_bg();
+        if (failures.load()) return 1;
+        std::printf("ds4_pool_test: bg_prefetch ok\n");
+    }
     return 0;
 }

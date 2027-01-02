@@ -25796,6 +25796,7 @@ struct Model::Impl {
                 continue;
             }
             deep = false;
+            for (auto& p : pools) p->cancel_bg();
             std::atomic_thread_fence(std::memory_order_acquire);
             const LaneTag tag = layer_of[next % kTags].load(std::memory_order_acquire);
             const int li = tag.layer;
@@ -25825,6 +25826,9 @@ struct Model::Impl {
             const int T = std::max(1, std::min(kWin, r.T));
             for (int t = 0; t < T; ++t) rp.cpu[t] = 0, rp.pmask[t] = 0;
             bool defer_skip_size = false;
+            int l3_pf_ids[8];
+            int l3_pf_n = 0;
+            const int l3_pf_mode = w15::get(w15::lane_l3_pf);
             if (li >= 0 && li < (int) L.size()) {
                 Layer& l = L[(size_t) li];
                 uint32_t* pr = prof.data() + (size_t) li * g.n_exp;
@@ -25962,7 +25966,22 @@ struct Model::Impl {
                         st.ahead_rank_hit[rk[e] - 1] += hit;
                     }
                 }
-                if (ahead_mode > 0 && !ahead_for.empty()) ahead_ask(li, r, generation, T);
+                if (ahead_mode > 0 && !ahead_for.empty() && !ahead_off) ahead_ask(li, r, generation, T);
+                if (l3_pf_mode > 0 && !l.mtp && li + 1 < g.nl && r.na[0] > 0 && copy_mode && !pools.empty()) {
+                    const Layer& nx = L[(size_t) (li + 1)];
+                    if (!nx.mtp && !nx.slot.empty() && nx.lay.fmt == gg::kFmtMXFP4) {
+                        const int m = std::min(r.na[0], kAhead1);
+                        for (int rank = 0; rank < m && l3_pf_n < 4; ++rank) {
+                            for (int t = 0; t < T && l3_pf_n < 4; ++t) {
+                                const int e = r.ahead[t][rank];
+                                if (e < 0 || e >= nx.n_exp || nx.slot[(size_t) e] >= 0) continue;
+                                bool dup = false;
+                                for (int k = 0; k < l3_pf_n; ++k) dup = dup || l3_pf_ids[k] == e;
+                                if (!dup) l3_pf_ids[l3_pf_n++] = e;
+                            }
+                        }
+                    }
+                }
                 if ((tag.second & 128) != 0 && tp2s.ready && !l.mtp && l.nm == 2 && l.n_cls == 1 &&
                     l.lay.fmt == gg::kFmtMXFP4)
                     tp2_stream_take(l, picks, next);
@@ -26205,6 +26224,51 @@ struct Model::Impl {
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
             *(volatile unsigned*) lane_done = next;
+            if (l3_pf_n > 0) {
+                const unsigned following = ds4_progress::wire(generation + 1);
+                if (*(volatile unsigned*) &reqs[following % kRing].seq != following) {
+                    const Layer& nx = L[(size_t) (li + 1)];
+                    const Q4xLayer* q4nx = (q4x_on && (size_t) nx.il < q4x_L.size()) ? &q4x_L[(size_t) nx.il] : nullptr;
+                    const size_t g_raw_b = (size_t) (mx_n(0) / NH) * mx_row_b(nx, 0);
+                    const size_t u_raw_b = (size_t) (mx_n(1) / NH) * mx_row_b(nx, 1);
+                    const size_t d_raw_b = (size_t) (mx_n(2) / NH) * mx_row_b(nx, 2);
+                    constexpr size_t kL3CapPerSocket = 20ull << 20;   // Stay inside Broadwell's 35 MiB L3/socket.
+                    for (int X = 0; X < NH && (size_t) X < pools.size(); ++X) {
+                        Pool::BgRange ranges[Pool::kMaxBgRanges];
+                        int nr = 0;
+                        size_t bytes = 0;
+                        for (int k = 0; k < l3_pf_n && nr + 3 <= Pool::kMaxBgRanges && bytes < kL3CapPerSocket; ++k) {
+                            const int e = l3_pf_ids[k];
+                            const uint8_t* gp = (q4nx && q4nx->gu_kind && q4nx->gu_p)
+                                                    ? q4nx->gu_p[(size_t) e * kMaxNH + (size_t) X].load(std::memory_order_acquire)
+                                                    : nullptr;
+                            const uint8_t* dp = (q4nx && q4nx->dn_kind && q4nx->dn_p)
+                                                    ? q4nx->dn_p[(size_t) e * kMaxNH + (size_t) X].load(std::memory_order_acquire)
+                                                    : nullptr;
+                            const int sl = (size_t) e < nx.ram.size() ? nx.ram[(size_t) e] : -1;
+                            if (gp) {
+                                const size_t len = 2 * q4nx->gu_half;
+                                ranges[nr++] = {gp, len};
+                                bytes += len;
+                            } else if (sl >= 0) {
+                                const uint8_t* base = ram_part[(size_t) sl][(size_t) X];
+                                ranges[nr++] = {base + cp_lay[(size_t) nx.il][0], g_raw_b};
+                                ranges[nr++] = {base + cp_lay[(size_t) nx.il][1], u_raw_b};
+                                bytes += g_raw_b + u_raw_b;
+                            }
+                            if (dp) {
+                                const size_t len = q4nx->dn_half;
+                                ranges[nr++] = {dp, len};
+                                bytes += len;
+                            } else if (sl >= 0) {
+                                ranges[nr++] = {ram_part[(size_t) sl][(size_t) X] + cp_lay[(size_t) nx.il][2], d_raw_b};
+                                bytes += d_raw_b;
+                            }
+                        }
+                        if (nr > 0) pools[(size_t) X]->start_bg(ranges, nr, l3_pf_mode);
+                    }
+                }
+            }
             const bool shadow = w15::get(w15::lane_took) != 0;
             const auto published = shadow ? std::chrono::steady_clock::now() : began;
             if (defer_skip_size) {   // (Wave 6: run skip_size stats AFTER publishing rp.seq, off the GPU critical path)
@@ -38120,7 +38184,7 @@ struct Model::Impl {
             //  gates in one launch, the routing and the guesses in another; =2 a window's rows too; every other case as
             //  before)
             const bool rf_t = T == 1 || (route_fuse_win && T <= kWin);
-            const int eff_ahead = ahead_off ? 0 : ahead_mode;
+            const int eff_ahead = (ahead_off && w15::get(w15::lane_l3_pf) == 0) ? 0 : ahead_mode;
             const Layer* nx1 = route_fuse && rf_t && !l.mtp && publish && eff_ahead == 1 ? next_gate(1) : nullptr;
             const int m1 = nx1 != nullptr ? std::max(1, std::min(kAhead1, nx1->k_exp + ahead_extra)) : 0;
             // (MAYA_MIXED_HELPER's lead: the request into this GPU's mirror, then copied out by DMA - a GPU's own

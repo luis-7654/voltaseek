@@ -139,7 +139,16 @@ public:
     }
     // (stats) the tickets this pool's workers and its caller took from siblings since construction
     uint64_t stolen() const { return stolen_.load(std::memory_order_relaxed); }
+    struct BgRange {
+        const uint8_t* ptr = nullptr;
+        size_t len = 0;
+    };
+    static constexpr int kMaxBgRanges = 32;
+    static constexpr size_t kBgChunkBytes = 65536;
+    static constexpr size_t kBgSubBytes = 4096;
+
     ~Pool() {
+        bg_cancel_.store(true, std::memory_order_seq_cst);
         quit_.store(true);
         if (Smt* s = smt_.load(std::memory_order_acquire))
             for (size_t i = 0; i < th_.size(); ++i) s->ring(i);
@@ -150,6 +159,34 @@ public:
         for (auto& t : th_) t.join();
     }
     int size() const { return (int) th_.size() + 1; }
+
+    /// Fire-and-forget preemptible background L3 prefetch on already-awake workers.
+    /// Never wakes sleeping workers, never blocks start(), and skips cleanly if a previous wave is still exiting.
+    bool start_bg(const BgRange* ranges, int n, int mode) {
+        if (n <= 0 || mode <= 0 || th_.empty()) return false;
+        bg_cancel_.store(true, std::memory_order_seq_cst);
+        if (bg_in_.load(std::memory_order_seq_cst) != 0) return false;
+        int cnt = 0;
+        uint32_t total_chunks = 0;
+        for (int i = 0; i < n && cnt < kMaxBgRanges; ++i) {
+            if (!ranges[i].ptr || ranges[i].len == 0) continue;
+            const uint32_t c = (uint32_t) ((ranges[i].len + kBgChunkBytes - 1) / kBgChunkBytes);
+            bg_ranges_[cnt] = ranges[i];
+            bg_prefix_[cnt] = total_chunks;
+            total_chunks += c;
+            ++cnt;
+        }
+        if (cnt == 0 || total_chunks == 0) return false;
+        bg_n_ = cnt;
+        bg_total_chunks_ = total_chunks;
+        bg_mode_ = mode;
+        bg_cursor_.store(0, std::memory_order_relaxed);
+        bg_cancel_.store(false, std::memory_order_release);
+        bg_gen_.fetch_add(1, std::memory_order_release);
+        return true;
+    }
+    void cancel_bg() noexcept { bg_cancel_.store(true, std::memory_order_relaxed); }
+    uint64_t bg_chunks_done() const noexcept { return bg_done_chunks_.load(std::memory_order_relaxed); }
 
     /// One batch at a time: the pool has one batch's state (fn_, n_, done_), so a second thread's run() waits for the
     /// first's to end (#1421: two threads in run() at once mixed their batches - a worker called the other caller's fn,
@@ -168,6 +205,7 @@ public:
     /// The batch goes to the workers; the caller may help() and must wait() before fn goes out of scope.  (Two pools
     /// - one a NUMA node - run at once this way: start both, help one, wait for both.)
     void start(int n, const std::function<void(int)>& fn, int sum = 0) {
+        bg_cancel_.store(true, std::memory_order_relaxed);
         n_ = n;
         if (n <= 0) return;
         const uint64_t g = (gen_.load(std::memory_order_relaxed) + 1) & 0xffffffffu;
@@ -319,8 +357,74 @@ private:
             }
         }
     }
+    void run_bg(uint64_t bg, uint64_t seen) {
+        bg_in_.fetch_add(1, std::memory_order_seq_cst);
+        if (!bg_cancel_.load(std::memory_order_seq_cst) && bg_gen_.load(std::memory_order_acquire) == bg &&
+            gen_.load(std::memory_order_relaxed) == seen && !quit_.load(std::memory_order_relaxed)) {
+            const int n = bg_n_;
+            const uint32_t total = bg_total_chunks_;
+            const int mode = bg_mode_;
+            uint64_t done = 0;
+            uint64_t sink_acc = 0;
+            for (;;) {
+                if (bg_cancel_.load(std::memory_order_relaxed) || gen_.load(std::memory_order_relaxed) != seen ||
+                    quit_.load(std::memory_order_relaxed))
+                    break;
+                const uint32_t ch = bg_cursor_.fetch_add(1, std::memory_order_relaxed);
+                if (ch >= total) break;
+                int ri = 0;
+                while (ri + 1 < n && bg_prefix_[ri + 1] <= ch) ++ri;
+                const size_t off0 = (size_t) (ch - bg_prefix_[ri]) * kBgChunkBytes;
+                const uint8_t* p = bg_ranges_[ri].ptr + off0;
+                const size_t rem = bg_ranges_[ri].len > off0 ? std::min(kBgChunkBytes, bg_ranges_[ri].len - off0) : 0;
+                for (size_t s = 0; s < rem; s += kBgSubBytes) {
+                    if (bg_cancel_.load(std::memory_order_relaxed) || gen_.load(std::memory_order_relaxed) != seen ||
+                        quit_.load(std::memory_order_relaxed))
+                        break;
+                    const size_t sub = std::min(kBgSubBytes, rem - s);
+                    const uint8_t* sp = p + s;
+                    if (mode == 1) {
+#if defined(__GNUC__) || defined(__clang__)
+                        for (size_t k = 0; k < sub; k += 64) __builtin_prefetch(sp + k, 0, 1);
+#else
+                        for (size_t k = 0; k + 8 <= sub; k += 64) {
+                            uint64_t w;
+                            std::memcpy(&w, sp + k, 8);
+                            sink_acc += w;
+                        }
+#endif
+                    } else {
+                        uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                        size_t k = 0;
+                        for (; k + 256 <= sub; k += 256) {
+                            uint64_t w0, w1, w2, w3;
+                            std::memcpy(&w0, sp + k, 8);
+                            std::memcpy(&w1, sp + k + 64, 8);
+                            std::memcpy(&w2, sp + k + 128, 8);
+                            std::memcpy(&w3, sp + k + 192, 8);
+                            a0 += w0; a1 += w1; a2 += w2; a3 += w3;
+                        }
+                        for (; k + 8 <= sub; k += 64) {
+                            uint64_t w;
+                            std::memcpy(&w, sp + k, 8);
+                            a0 += w;
+                        }
+                        sink_acc += (a0 + a1) + (a2 + a3);
+                    }
+                }
+                ++done;
+            }
+            if (mode != 1 && sink_acc) {
+                volatile uint64_t sink = sink_acc;
+                (void) sink;
+            }
+            if (done) bg_done_chunks_.fetch_add(done, std::memory_order_relaxed);
+        }
+        bg_in_.fetch_sub(1, std::memory_order_release);
+    }
     void loop(int idx) {
         uint64_t seen = 0;   // (gen_ at construction: a batch start()ed before this thread first ran is still new)
+        uint64_t bg_seen = 0;
         for (;;) {
             std::chrono::steady_clock::time_point t0{};
             bool have_t0 = false;
@@ -335,10 +439,18 @@ private:
                     nap(*s_cached, (size_t) idx, seen);
                     continue;
                 }
+                const bool parked = idx >= active_.load(std::memory_order_relaxed);
+                if (!parked) {
+                    const uint64_t bg = bg_gen_.load(std::memory_order_acquire);
+                    if (bg != bg_seen && !bg_cancel_.load(std::memory_order_relaxed)) {
+                        bg_seen = bg;
+                        run_bg(bg, seen);
+                        continue;
+                    }
+                }
                 cpu_relax();
                 for (int k = lane_pause().load(std::memory_order_relaxed); k > 1; --k) cpu_relax();   // (w10lane)
                 // (w10lane set_active: a parked worker sleeps at once - its core's sibling keeps the core's ports)
-                const bool parked = idx >= active_.load(std::memory_order_relaxed);
                 bool sleep_now = parked;
                 if (!sleep_now && (++spin & 0xffu) == 0) {
                     const auto now = std::chrono::steady_clock::now();
@@ -388,6 +500,17 @@ private:
     std::condition_variable cv_;
     std::mutex call_mu_;                     // run()'s callers, one at a time
     std::atomic<bool> shared_said_{false};   // (its log line once)
+    // Preemptible idle-time L3 prefetch state (isolated from hot batch atomics).
+    alignas(128) std::atomic<bool> bg_cancel_{true};
+    alignas(128) std::atomic<uint64_t> bg_gen_{0};
+    alignas(128) std::atomic<int> bg_in_{0};
+    alignas(128) std::atomic<uint32_t> bg_cursor_{0};
+    alignas(128) std::atomic<uint64_t> bg_done_chunks_{0};
+    BgRange bg_ranges_[kMaxBgRanges]{};
+    uint32_t bg_prefix_[kMaxBgRanges]{};
+    int bg_n_ = 0;
+    uint32_t bg_total_chunks_ = 0;
+    int bg_mode_ = 0;
 };
 
 /// (DS4_FLOW_DOWN_PART) rows [0, rows) of a matrix `pitch` bytes a row: each row's bytes [off, off + len) moved to the

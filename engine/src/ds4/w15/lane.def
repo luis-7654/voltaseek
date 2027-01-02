@@ -13,3 +13,4 @@ W15(lane_steal_fix, "TLLX_LIVE_lane_steal_fix", 0, 1, "Let only the caller help 
 W15(lane_q3x, "TLLX_LIVE_lane_q3x", 0, 2, "Use 3-bit split-plane q3x/iq1x Broadwell AVX2 decode (1: v1, 2: v3 F16C/LUT/NT<=8; bit-exact)")
 W15(lane_swiglu_avx2, "TLLX_LIVE_lane_swiglu_avx2", 0, 1, "8-wide AVX2 expf SwiGLU epilogue in CPU lane")
 W15(lane_l3_predec, "TLLX_LIVE_lane_l3_predec", 0, 2, "Idle-attn half-layer speculative L3 pre-decode ring (1: top-24 layers P=3, 2: all layers P=4; bit-exact)")
+W15(lane_l3_pf, "TLLX_LIVE_lane_l3_pf", 0, 2, "Preemptible L3 cache prefetch of glog_a L+1 CPU experts during GPU attention idle (1: prefetcht2, 2: parallel LFB load; bit-exact)")
