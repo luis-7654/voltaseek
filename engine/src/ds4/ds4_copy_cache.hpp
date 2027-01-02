@@ -193,5 +193,19 @@ struct Layer {
         return true;
     }
 };
+
+// Reclaim strictly interior OS pages of one tmpfs slot back to the kernel without touching neighboring slots.
+inline size_t punch_slot_pages(void* base, size_t bytes) {
+    if (!base || bytes == 0) return 0;
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    if (page == 0) return 0;
+    const uintptr_t lo = (uintptr_t) base;
+    const uintptr_t hi = lo + bytes;
+    const uintptr_t p0 = (lo + page - 1) & ~(page - 1);
+    const uintptr_t p1 = hi & ~(page - 1);
+    if (p1 <= p0) return 0;
+    return ::madvise((void*) p0, p1 - p0, MADV_REMOVE) == 0 ? (size_t) (p1 - p0) : 0;
+}
+
 } // namespace maya::ds4::copy_cache
 #endif

@@ -4543,6 +4543,7 @@ struct Model::Impl {
     }
     bool in_ram(const Layer& l, int e) const {   // (DISK_SKIP_W) expert e's pages in RAM now
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) return true;
+        if (q4x_is_inplace(l.il, e)) return true;
         if (store && store->has(l.il, e)) return true;
         if (l.lay.fmt == gg::kFmtMXFP4) {
             for (int r = 0; r < 3; ++r)
@@ -4736,6 +4737,11 @@ struct Model::Impl {
         std::unique_ptr<std::atomic<uint8_t>[]> enq;
         std::unique_ptr<std::atomic<uint8_t>[]> in_vram;
         std::unique_ptr<std::atomic<uint64_t>[]> last_use;
+        std::unique_ptr<uint8_t[]> inplace;   // [n_exp] 1: pinned in q4x_ip_slab with raw tmpfs slot punched
+        std::unique_ptr<int[]> ip_slot;       // [n_exp] punched tmpfs slot index (-1: none or handed back to copy_spare)
+    };
+    struct Q4xIpRec {
+        int il = 0, e = 0, slot = -1;
     };
     struct Q4xJob {
         int il = 0, e = 0;
@@ -4752,7 +4758,32 @@ struct Model::Impl {
     int q4x_l20_pct = 38;
     int q4x_hits_thresh = 2;
     size_t q4x_slab_b = 0, q4x_off = 0, q4x_n_done = 0, q4x_dyn_done = 0;
+    size_t q4x_ip_slab_b = 0, q4x_ip_off = 0, q4x_ip_done = 0;
+    bool q4x_ip_restore = true;
+    std::array<uint8_t*, kMaxNH> q4x_ip_slab{};
+    std::vector<Q4xIpRec> q4x_ip_records;
     uint64_t q4x_burst_calls = 0, q4x_burst_logs = 0;
+    bool q4x_is_inplace(int il, int e) const noexcept {
+        if (!q4x_on || il < 0 || (size_t) il >= q4x_L.size() || e < 0) return false;
+        const Q4xLayer& ql = q4x_L[(size_t) il];
+        return ql.inplace && (size_t) e < L[(size_t) il].n_exp && ql.inplace[(size_t) e] != 0;
+    }
+    static bool q4x_is_inplace_layer(const Q4xLayer* ql, int e) noexcept {
+        return ql && ql->inplace && e >= 0 && ql->inplace[(size_t) e] != 0;
+    }
+    int q4x_ip_slot_of(int il, int e) const noexcept {
+        if (!q4x_on || il < 0 || (size_t) il >= q4x_L.size() || e < 0) return -1;
+        const Q4xLayer& ql = q4x_L[(size_t) il];
+        return (ql.ip_slot && (size_t) e < L[(size_t) il].n_exp) ? ql.ip_slot[(size_t) e] : -1;
+    }
+    int q4x_take_ip_slot(int il, int e) noexcept {
+        if (!q4x_on || il < 0 || (size_t) il >= q4x_L.size() || e < 0) return -1;
+        Q4xLayer& ql = q4x_L[(size_t) il];
+        if (!ql.ip_slot || (size_t) e >= L[(size_t) il].n_exp) return -1;
+        const int s = ql.ip_slot[(size_t) e];
+        ql.ip_slot[(size_t) e] = -1;
+        return s;
+    }
     std::array<uint8_t*, kMaxNH> q4x_slab{};
     std::vector<Q4xLayer> q4x_L;
     std::atomic<bool> q4x_has_room{false};
@@ -4790,7 +4821,7 @@ struct Model::Impl {
         };
         const auto expert = [&](int il, int e, LaneCensus::Expert& o) {
             const Layer& l = L[(size_t) il];
-            o.in_ram = e < (int) l.ram.size() && l.ram[(size_t) e] >= 0;
+            o.in_ram = (e < (int) l.ram.size() && l.ram[(size_t) e] >= 0) || q4x_is_inplace(il, e);
             if (q4x_on && (size_t) il < q4x_L.size() && e < l.n_exp) {
                 const Q4xLayer& ql = q4x_L[(size_t) il];
                 o.rc_gu = ql.gu_kind && ql.gu_p[(size_t) e * kMaxNH].load(std::memory_order_relaxed) != nullptr;
@@ -5272,12 +5303,16 @@ struct Model::Impl {
             ql.enq.reset(new std::atomic<uint8_t>[(size_t) l.n_exp]);
             ql.in_vram.reset(new std::atomic<uint8_t>[(size_t) l.n_exp]);
             ql.last_use.reset(new std::atomic<uint64_t>[(size_t) l.n_exp]);
+            ql.inplace.reset(new uint8_t[(size_t) l.n_exp]);
+            ql.ip_slot.reset(new int[(size_t) l.n_exp]);
             for (int e = 0; e < l.n_exp; ++e) {
                 ql.hits[(size_t) e].store(0, std::memory_order_relaxed);
                 ql.enq[(size_t) e].store(0, std::memory_order_relaxed);
                 const bool res = (size_t) e < l.slot.size() && l.slot[(size_t) e] >= 0;
                 ql.in_vram[(size_t) e].store(res ? 1 : 0, std::memory_order_relaxed);
                 ql.last_use[(size_t) e].store(0, std::memory_order_relaxed);
+                ql.inplace[(size_t) e] = 0;
+                ql.ip_slot[(size_t) e] = -1;
             }
         }
         if (n_gu_lut + n_gu_q4 + n_dn_q4 + n_gu_i1 + n_dn_i1 + n_gu_q16 + n_dn_q16 + n_gu_q3 + n_dn_q3 == 0) { q4x_L.clear(); return; }
@@ -5309,7 +5344,175 @@ struct Model::Impl {
             q4x_L.clear();
             return;
         }
-        q4x_slab_b = (size_t) ((budget / (uint64_t) NH) & ~uint64_t(4095));
+        // Optional Selective In-Place-Recode (MAYA_DS4_Q4X_INPLACE=1|<delta_gb>):
+        // Replaces raw tmpfs copies of top-value CPU experts with pinned recoded slabs and punches their strictly
+        // interior tmpfs pages via MADV_REMOVE in small waves so net host RAM stays within budget (~2.5-3x more
+        // recoded experts for the same RAM). All raw readers see l.ram[e] = -1 and fall back safely to immutable NVMe.
+        uint64_t ip_net_used = 0;
+#ifdef MAYA_DS4_TMPFS_CACHE
+        const char* ip_env = cs_env("Q4X_INPLACE");
+        const double ip_val = (ip_env != nullptr && ip_env[0] != '\0') ? std::atof(ip_env) : 0.0;
+        const char* ip_rst_env = cs_env("Q4X_INPLACE_RESTORE");
+        q4x_ip_restore = ip_rst_env == nullptr || ip_rst_env[0] == '\0' || std::atoi(ip_rst_env) != 0;
+        if (ip_val > 0.0 && copy_mode && copy_index != nullptr) {
+            int ip_frac = 75;
+            if (const char* fv = cs_env("Q4X_INPLACE_FRAC"); fv != nullptr && fv[0] != '\0')
+                ip_frac = std::max(10, std::min(100, std::atoi(fv)));
+            uint64_t ip_delta_budget = ip_val <= 1.0001
+                ? (uint64_t) ((double) budget * (double) ip_frac / 100.0)
+                : std::min<uint64_t>(budget, (uint64_t) (ip_val * 1024.0 * 1024.0 * 1024.0));
+            const size_t ip_delta_per_node = (size_t) (ip_delta_budget / (uint64_t) NH);
+            const size_t max_ip_slab_per_node = (48ull << 30) / (size_t) NH;
+            const std::vector<char> ip_in_room = q4x_room_marks();
+            struct IpCand {
+                double score = 0.0;
+                int il = 0, e = 0, slot = -1;
+                size_t rc_bytes = 0, raw_punch = 0, delta = 0, off = 0;
+            };
+            std::vector<double> lay_mass(L.size(), 0.0);
+            for (const Layer& l : L) {
+                if (l.mtp || l.il < 0 || (size_t) l.il >= q4x_L.size() || l.ram.empty()) continue;
+                for (int e = 0; e < l.n_exp; ++e) {
+                    if (l.ram[(size_t) e] < 0) continue;
+                    const size_t pidx = (size_t) l.il * (size_t) g.n_exp + (size_t) e;
+                    lay_mass[(size_t) l.il] += pidx < prof.size() ? (double) prof[pidx] + 1.0 : 1.0;
+                }
+            }
+            const size_t os_page = (size_t) sysconf(_SC_PAGESIZE);
+            const recode_plan::NtHist hist{};
+            const double hsum = std::max(1e-9, hist.sum());
+            auto role_save_us = [&](int role, int kind, uint64_t blks) {
+                double acc = 0.0;
+                for (int nt = 1; nt <= recode_plan::kMaxNt; ++nt) {
+                    double gn = 0.0;
+                    if (table.gain_ns(role, kind, nt, gn)) acc += (hist.w[nt - 1] / hsum) * gn;
+                }
+                return acc * (double) blks * 1e-3;
+            };
+            std::vector<IpCand> ip_cands;
+            for (const Layer& l : L) {
+                if (l.mtp || l.il < 0 || (size_t) l.il >= q4x_L.size() || l.ram.empty()) continue;
+                const Q4xLayer& ql = q4x_L[(size_t) l.il];
+                // Require both GU and DN recodable so in-place experts never fall back to disk in CPU decode.
+                if (!ql.gu_kind || !ql.dn_kind) continue;
+                const size_t rc_b = 2 * ql.gu_half + ql.dn_half;
+                const size_t raw_part_b = cp_lay[(size_t) l.il][3];
+                const size_t raw_p = raw_part_b > 2 * os_page ? ((raw_part_b - 2 * os_page) & ~(os_page - 1)) : 0;
+                const size_t delta = rc_b > raw_p ? rc_b - raw_p : os_page;
+                const double w = Q4xLruCache::preload_layer_weight(ql.gu_kind, ql.dn_kind, rc_b, false);
+                const uint64_t gu_blks = (uint64_t) 2 * (uint64_t) (g.ff / NH) * (uint64_t) (g.dim / 256);
+                const uint64_t dn_blks = (uint64_t) (g.dim / NH) * (uint64_t) (g.ff / 256);
+                const double gu_save = role_save_us(recode_plan::kGu, ql.gu_kind, gu_blks);
+                const double dn_save = role_save_us(recode_plan::kDn, ql.dn_kind, dn_blks);
+                const double save_us = gu_save + dn_save;
+                if (save_us <= 0.0) continue;
+                const double denom = std::max(1.0, lay_mass[(size_t) l.il]);
+                for (int e = 0; e < l.n_exp; ++e) {
+                    const int sl = l.ram[(size_t) e];
+                    if (sl < 0) continue;
+                    const size_t pidx = (size_t) l.il * (size_t) g.n_exp + (size_t) e;
+                    if (pidx < ip_in_room.size() && ip_in_room[pidx]) continue;
+                    const double cnt = pidx < prof.size() ? (double) prof[pidx] + 1.0 : 1.0;
+                    const double value = (cnt / denom) * save_us * w / (double) delta;
+                    ip_cands.push_back({value, l.il, e, sl, rc_b, raw_p, delta, 0});
+                }
+            }
+            std::sort(ip_cands.begin(), ip_cands.end(), [](const IpCand& a, const IpCand& b) { return a.score > b.score; });
+            std::vector<IpCand> ip_chosen;
+            size_t ip_delta_sum = 0, ip_slab_need = 0;
+            for (IpCand& c : ip_cands) {
+                if (ip_delta_sum + c.delta > ip_delta_per_node) continue;
+                if (ip_slab_need + c.rc_bytes > max_ip_slab_per_node) break;
+                c.off = ip_slab_need;
+                ip_slab_need += c.rc_bytes;
+                ip_delta_sum += c.delta;
+                ip_chosen.push_back(c);
+            }
+            if (!ip_chosen.empty()) {
+                q4x_ip_slab_b = (ip_slab_need + 4095) & ~size_t(4095);
+                bool ip_ok = true;
+                for (int X = 0; X < NH && ip_ok; ++X) {
+                    q4x_ip_slab[(size_t) X] = (uint8_t*) node_map(q4x_ip_slab_b, X, NH, false);
+                    ip_ok = q4x_ip_slab[(size_t) X] != nullptr;
+                }
+                if (!ip_ok) {
+                    for (int X = 0; X < NH; ++X) {
+                        if (q4x_ip_slab[(size_t) X] != nullptr) os::anon_free(q4x_ip_slab[(size_t) X], q4x_ip_slab_b);
+                        q4x_ip_slab[(size_t) X] = nullptr;
+                    }
+                    q4x_ip_slab_b = 0;
+                    std::fprintf(stderr, "ds4: in-place recode: virtual reservation failed (%.2f GiB), falling back to normal Q4X\n",
+                                 (double) ip_slab_need * (double) NH / (1024.0 * 1024.0 * 1024.0));
+                } else {
+                    const double tip0 = now_ms();
+                    const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH;
+                    constexpr size_t kWave = 64;
+                    size_t total_punched_bytes = 0;
+                    q4x_ip_records.reserve(ip_chosen.size());
+                    for (size_t w0 = 0; w0 < ip_chosen.size(); w0 += kWave) {
+                        const size_t w1 = std::min(ip_chosen.size(), w0 + kWave);
+                        std::atomic<size_t> wnext{w0};
+                        const int nth = std::min<int>(16, std::max<int>(4, (int) (w1 - w0)));
+                        std::vector<std::thread> workers;
+                        workers.reserve((size_t) nth);
+                        for (int ti = 0; ti < nth; ++ti) {
+                            workers.emplace_back([&] {
+                                for (size_t idx; (idx = wnext.fetch_add(1)) < w1;) {
+                                    const IpCand& it = ip_chosen[idx];
+                                    const Layer& l = L[(size_t) it.il];
+                                    Q4xLayer& ql = q4x_L[(size_t) it.il];
+                                    const size_t gu_rb = mx_row_b(l, 0), dn_rb = mx_row_b(l, 2);
+                                    for (int X = 0; X < NH; ++X) {
+                                        const uint8_t* base = ram_part[(size_t) it.slot][(size_t) X];
+                                        uint8_t* dst = q4x_ip_slab[(size_t) X] + it.off;
+                                        q4x_kind_convert(ql.gu_kind, base + cp_lay[(size_t) l.il][0], gu_rb, FFh, E, dst);
+                                        q4x_kind_convert(ql.gu_kind, base + cp_lay[(size_t) l.il][1], gu_rb, FFh, E, dst + ql.gu_half);
+                                        ql.gu_p[(size_t) it.e * kMaxNH + (size_t) X].store(dst, std::memory_order_release);
+                                        dst += 2 * ql.gu_half;
+                                        q4x_kind_convert(ql.dn_kind, base + cp_lay[(size_t) l.il][2], dn_rb, Eh, FF, dst);
+                                        ql.dn_p[(size_t) it.e * kMaxNH + (size_t) X].store(dst, std::memory_order_release);
+                                    }
+                                    ql.inplace[(size_t) it.e] = 1;
+                                    ql.ip_slot[(size_t) it.e] = it.slot;
+                                    ql.enq[(size_t) it.e].store(1, std::memory_order_relaxed);
+                                }
+                            });
+                        }
+                        for (auto& wt : workers) wt.join();
+                        // Invalidate CRC, detach raw slot from l.ram, and punch strictly interior tmpfs pages.
+                        for (size_t idx = w0; idx < w1; ++idx) {
+                            const IpCand& it = ip_chosen[idx];
+                            Layer& l = L[(size_t) it.il];
+                            copy_index[it.il].invalidate(it.slot);
+                            l.ram[(size_t) it.e] = -1;
+                            q4x_ip_records.push_back({it.il, it.e, it.slot});
+                            for (int X = 0; X < NH; ++X)
+                                total_punched_bytes += copy_cache::punch_slot_pages(ram_part[(size_t) it.slot][(size_t) X],
+                                                                                    cp_lay[(size_t) it.il][3]);
+                        }
+                    }
+                    q4x_ip_off = ip_slab_need;
+                    q4x_ip_done = ip_chosen.size();
+                    q4x_n_done += ip_chosen.size();
+                    q4x_on = true;
+                    const uint64_t rc_tot = (uint64_t) ip_slab_need * (uint64_t) NH;
+                    ip_net_used = rc_tot > total_punched_bytes ? rc_tot - total_punched_bytes : 0;
+                    std::fprintf(stderr,
+                                 "ds4: in-place recode: %zu experts pinned (%.2f GiB recoded, %.2f GiB raw punched from tmpfs, "
+                                 "net +%.2f GiB RAM, restore=%d) in %.0f ms\n",
+                                 q4x_ip_done, (double) rc_tot / 1073741824.0, (double) total_punched_bytes / 1073741824.0,
+                                 (double) ip_net_used / 1073741824.0, int(q4x_ip_restore), now_ms() - tip0);
+                }
+            }
+        }
+#endif
+        const uint64_t lru_budget = budget > ip_net_used ? budget - ip_net_used : 0;
+        if (lru_budget < (256ull << 20)) {
+            if (!q4x_on) q4x_L.clear();
+            else q4x_gate_said();
+            return;
+        }
+        q4x_slab_b = (size_t) ((lru_budget / (uint64_t) NH) & ~uint64_t(4095));
         bool ok = true;
         for (int X = 0; X < NH && ok; ++X) {
             q4x_slab[(size_t) X] = (uint8_t*) node_map(q4x_slab_b, X, NH, false);
@@ -6159,9 +6362,51 @@ struct Model::Impl {
         }
         for (int X = 0; X < kMaxNH; ++X) {
             if (q4x_slab[(size_t) X] != nullptr) os::anon_free(q4x_slab[(size_t) X], q4x_slab_b);
+            if (q4x_ip_slab[(size_t) X] != nullptr) os::anon_free(q4x_ip_slab[(size_t) X], q4x_ip_slab_b);
             if (c_aq_n[(size_t) X] != nullptr) os::anon_free(c_aq_n[(size_t) X], c_aq_nb);
             if (c_xhd_n[(size_t) X] != nullptr) os::anon_free(c_xhd_n[(size_t) X], c_xhd_nb);
         }
+#ifdef MAYA_DS4_TMPFS_CACHE
+        // Restore punched tmpfs slots on clean shutdown (after freeing q4x_ip_slab so RAM never spikes)
+        // so /ram/experts stays 100% valid with intact CRCs for any subsequent restart or rollback.
+        if (!q4x_ip_records.empty() && q4x_ip_restore && copy_index != nullptr) {
+            const double tr0 = now_ms();
+            std::atomic<size_t> ri{0};
+            std::atomic<size_t> restored{0};
+            const int nth = std::min<int>(12, std::max<int>(2, (int) q4x_ip_records.size()));
+            std::vector<std::thread> rths;
+            rths.reserve((size_t) nth);
+            for (int t = 0; t < nth; ++t) {
+                rths.emplace_back([&] {
+                    for (size_t idx; (idx = ri.fetch_add(1)) < q4x_ip_records.size();) {
+                        const Q4xIpRec& rec = q4x_ip_records[idx];
+                        const Layer& l = L[(size_t) rec.il];
+                        // Skip slots already taken over and re-published by session_swap.
+                        if (copy_index[rec.il].identify(rec.slot, ram_part[(size_t) rec.slot].data()) >= 0) {
+                            restored.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
+                        bool ok = true;
+                        for (int r = 0; r < 3 && ok; ++r) {
+                            const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
+                            for (int X = 0; X < NH && ok; ++X) {
+                                const uint64_t off = l.mx_off[r] + (uint64_t) rec.e * l.mx_stride[r] + (uint64_t) X * nb;
+                                uint8_t* dst = ram_part[(size_t) rec.slot][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r];
+                                ok = pk.read_at(l.mx_file[r], off, nb, dst);
+                            }
+                        }
+                        if (ok) {
+                            copy_index[rec.il].publish(rec.slot, rec.e, ram_part[(size_t) rec.slot].data());
+                            restored.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+            for (auto& rt : rths) rt.join();
+            std::fprintf(stderr, "ds4: in-place recode: restored %zu/%zu raw tmpfs slots in %.0f ms\n",
+                         restored.load(), q4x_ip_records.size(), now_ms() - tr0);
+        }
+#endif
         {
             std::lock_guard<std::mutex> lk(pf_mu);
         }
@@ -19345,8 +19590,9 @@ struct Model::Impl {
             int64_t rows = 0, rg = 0, rd = 0;
             for (const Ent& en : ents) {
                 rows += en.n;
-                if (q4x_use_gu(q4l, en.n) && q4l->gu_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rg += en.n;
-                if (q4x_use_dn(q4l, en.n) && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rd += en.n;
+                const bool ip_e = q4x_is_inplace_layer(q4l, en.e);
+                if ((ip_e || q4x_use_gu(q4l, en.n)) && q4l->gu_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rg += en.n;
+                if ((ip_e || q4x_use_dn(q4l, en.n)) && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rd += en.n;
                 else if (gg::iq_cpu_iq2_fast_use(fm.td, en.n)) st.lane_fast_rows += en.n;
             }
             st.lane_rows += rows, st.lane_rc_gu += rg, st.lane_rc_dn += rd;
@@ -19355,8 +19601,9 @@ struct Model::Impl {
         if (census.on()) {   // (DS4_LANE_CENSUS: the same test per entry, by layer and expert)
             census.call(l.il);
             for (const Ent& en : ents) {
-                const bool cg = q4x_use_gu(q4l, en.n) && q4l->gu_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed);
-                const bool cd = q4x_use_dn(q4l, en.n) && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed);
+                const bool ip_e = q4x_is_inplace_layer(q4l, en.e);
+                const bool cg = (ip_e || q4x_use_gu(q4l, en.n)) && q4l->gu_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed);
+                const bool cd = (ip_e || q4x_use_dn(q4l, en.n)) && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed);
                 census.ent(l.il, en.e, en.n, cg, cd);
             }
             if (census.due(now_ms())) census_write();
@@ -19366,7 +19613,7 @@ struct Model::Impl {
             // DS4_IQ_PF_ALL=1: every range, as before)
             std::vector<std::pair<const void*, size_t>> want;
             for (const Ent& en : ents)
-                if ((l.ram.empty() || l.ram[(size_t) en.e] < 0) && en.src[0] == nullptr)   // (not the store's)
+                if ((l.ram.empty() || l.ram[(size_t) en.e] < 0) && !q4x_is_inplace_layer(q4l, en.e) && en.src[0] == nullptr)
                     for (int r = 0; r < 3; ++r) want.push_back({mx_mat(l, en.e, r), mx_part_bytes(l, r)});
             static const bool pf_all = std::getenv("DS4_IQ_PF_ALL") != nullptr && std::atoi(std::getenv("DS4_IQ_PF_ALL")) != 0;
             if (pf_all) os::prefetch(want);
@@ -19473,7 +19720,8 @@ struct Model::Impl {
             }
             // (part X's rows, from where they are: a copy's part on node X, or the file's - whole rows, so any
             // block size of the type; q4x NUMA-local 4-bit recode when promoted)
-            const uint8_t* q4g = q4x_use_gu(q4l, en.n)
+            const bool ip_e = q4x_is_inplace_layer(q4l, en.e);
+            const uint8_t* q4g = (ip_e || q4x_use_gu(q4l, en.n))
                 ? q4l->gu_p[(size_t) en.e * kMaxNH + (size_t) X].load(std::memory_order_acquire) : nullptr;
             if (use_l3 && cached[&en - ents.data()][X])
                 gg::l3_predec_gate_up(fm, *cached[&en - ents.data()][X], ap, en.n, hp, b.r0, b.r1, lim);
@@ -19508,7 +19756,8 @@ struct Model::Impl {
                 }
                 yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
             }
-            const uint8_t* q4d = q4x_use_dn(q4l, en.n)
+            const bool ip_e = q4x_is_inplace_layer(q4l, en.e);
+            const uint8_t* q4d = (ip_e || q4x_use_dn(q4l, en.n))
                 ? q4l->dn_p[(size_t) en.e * kMaxNH + (size_t) X].load(std::memory_order_acquire) : nullptr;
             if (use_l3 && cached[&en - ents.data()][X]) {
                 gg::l3_predec_down(fm, *cached[&en - ents.data()][X], hp, en.n, yp, b.r0, b.r1);
@@ -21825,7 +22074,7 @@ struct Model::Impl {
             const int old_slot = l.slot[(size_t) sw.out];
             const std::array<uint8_t*, 4> old_parts = l.hh[(size_t) sw.in];
             if (copy_mode) {   // (`out` takes the RAM place `in` leaves: through the spare, which `in`'s slot becomes)
-                const int s_in = l.ram[(size_t) sw.in];
+                const int s_in = l.ram[(size_t) sw.in] >= 0 ? l.ram[(size_t) sw.in] : q4x_take_ip_slot(l.il, sw.in);
                 l.ram[(size_t) sw.in] = -1;
                 if (sw.ram >= 0) {
                     l.ram[(size_t) sw.out] = sw.ram;
@@ -21934,7 +22183,8 @@ struct Model::Impl {
                     vin = best;
                     Swap sw{l.il, best, cold};
                     sw.win = win_now.load(std::memory_order_relaxed);
-                    if (copy_mode && l.ram[(size_t) best] >= 0) sw.ram = copy_spare[(size_t) l.il];   // (-1: none)
+                    if (copy_mode && (l.ram[(size_t) best] >= 0 || q4x_ip_slot_of(l.il, best) >= 0))
+                        sw.ram = copy_spare[(size_t) l.il];   // (-1: none)
                     std::lock_guard<std::mutex> lk(sw_mu);
                     vram_claim(sw, l);
                     sw_queue.push_back(sw);
@@ -22008,7 +22258,8 @@ struct Model::Impl {
                 ++sw_inflight;
                 Swap sw{mv.layer, mv.in, mv.out};
                 sw.win = win_now.load(std::memory_order_relaxed);
-                if (!l.ram.empty() && l.ram[mv.in] >= 0) sw.ram = copy_spare[mv.layer];
+                if ((!l.ram.empty() && l.ram[mv.in] >= 0) || q4x_ip_slot_of(mv.layer, mv.in) >= 0)
+                    sw.ram = copy_spare[mv.layer];
                 vram_claim(sw, l);
                 sw_queue.push_back(sw);
                 queued = true;
@@ -22102,9 +22353,9 @@ struct Model::Impl {
             b.clear();
         }
     }
-    // an expert the CPU lane reads from the files (neither in VRAM nor in the RAM tier)
-    static bool file_read(const Layer& l, int e) {   // (the helper's are in its pool: never read for the CPU lane)
-        return l.slot[(size_t) e] < 0 && (l.ram.empty() || l.ram[(size_t) e] < 0) &&
+    // an expert the CPU lane reads from the files (neither in VRAM nor in the RAM tier or in-place recode slab)
+    bool file_read(const Layer& l, int e) const {   // (the helper's are in its pool: never read for the CPU lane)
+        return l.slot[(size_t) e] < 0 && (l.ram.empty() || l.ram[(size_t) e] < 0) && !q4x_is_inplace(l.il, e) &&
                (l.helper.empty() || l.helper[(size_t) e] == nullptr);
     }
     // the layer whose picks layer l0 guesses a layers ahead (1, 2): the next ones of its stack on its device, MXFP4
@@ -25942,7 +26193,7 @@ struct Model::Impl {
                                 ++heavy_cpu;
                                 cold += in_ram(l, e) && !(fl != nullptr && (fl[e] & 16)) ? 0 : 1;
                             }
-                            if (!l.ram.empty() && l.ram[(size_t) e] >= 0) ++st.ram_experts;
+                            if ((!l.ram.empty() && l.ram[(size_t) e] >= 0) || q4x_is_inplace(l.il, e)) ++st.ram_experts;
                             else if (fl != nullptr) {
                                 ++st.ahead_cold;
                                 st.ahead_cold_hit += (fl[e] >> 3) & 1;

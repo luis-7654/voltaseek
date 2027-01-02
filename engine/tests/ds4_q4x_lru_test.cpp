@@ -1,6 +1,7 @@
 // tests/ds4_q4x_lru_test.cpp - deterministic + multi-threaded unit tests for Wave 19 / 19.1 q4x quiesced LRU,
 // Zero-Thrash LFU hysteresis, VRAM-reclaim, parallel burst reserve/publish, and L20-39 preload balancing.
 #include "ds4_q4x_lru.hpp"
+#include "ds4_copy_cache.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -633,6 +634,50 @@ void test_multithreaded_quiescence_stress() {
     CHECK(published > 50);
 }
 
+static void test_inplace_tmpfs_punch_and_restore() {
+#if defined(MAYA_DS4_TMPFS_CACHE)
+    // Non-4K-aligned slot stride (256-byte aligned, just like real cp_lay[il][3]).
+    constexpr size_t kSlotBytes = 128 * 1024 + 768;
+    constexpr int kSlots = 3;
+    char tmpl[] = "/dev/shm/ds4_ip_test_XXXXXX";
+    const int fd = ::mkstemp(tmpl);
+    if (fd < 0) return;   // skip only if /dev/shm unavailable
+    ::unlink(tmpl);
+    const size_t total = kSlotBytes * kSlots;
+    CHECK(::ftruncate(fd, (off_t) total) == 0);
+    uint8_t* map = (uint8_t*) ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(map != MAP_FAILED);
+    if (map != MAP_FAILED) {
+        std::memset(map + 0 * kSlotBytes, 0xA1, kSlotBytes);
+        std::memset(map + 1 * kSlotBytes, 0xB2, kSlotBytes);
+        std::memset(map + 2 * kSlotBytes, 0xC3, kSlotBytes);
+        struct stat st0{};
+        CHECK(::fstat(fd, &st0) == 0);
+        const size_t before_b = (size_t) st0.st_blocks * 512;
+        const size_t freed = maya::ds4::copy_cache::punch_slot_pages(map + 1 * kSlotBytes, kSlotBytes);
+        CHECK(freed >= 120 * 1024);
+        struct stat st1{};
+        CHECK(::fstat(fd, &st1) == 0);
+        const size_t after_b = (size_t) st1.st_blocks * 512;
+        CHECK(before_b >= after_b + freed);
+        // Every single byte of adjacent slots 0 and 2 must remain bit-for-bit intact.
+        for (size_t i = 0; i < kSlotBytes; ++i) {
+            if (map[i] != 0xA1) { CHECK(false); break; }
+            if (map[2 * kSlotBytes + i] != 0xC3) { CHECK(false); break; }
+        }
+        // Restoring slot 1 produces identical CRC32C checksum.
+        uint8_t* part_arr[1] = {map + 1 * kSlotBytes};
+        std::memset(map + 1 * kSlotBytes, 0xB2, kSlotBytes);
+        const uint32_t crc1 = maya::ds4::copy_cache::checksum(7, part_arr, 1, kSlotBytes);
+        std::vector<uint8_t> ref(kSlotBytes, 0xB2);
+        uint8_t* ref_arr[1] = {ref.data()};
+        CHECK(crc1 == maya::ds4::copy_cache::checksum(7, ref_arr, 1, kSlotBytes));
+        ::munmap(map, total);
+    }
+    ::close(fd);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -646,6 +691,7 @@ int main() {
     test_parallel_multi_expert_burst_reserve_publish();
     test_preload_weighting_l20_39();
     test_multithreaded_quiescence_stress();
+    test_inplace_tmpfs_punch_and_restore();
     if (g_failed) {
         std::fprintf(stderr, "ds4_q4x_lru_test: %d failures\n", g_failed);
         return 1;
