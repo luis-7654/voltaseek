@@ -1436,6 +1436,8 @@ struct Group {
     float* lg_stage = nullptr;
     unsigned *lg_flag = nullptr, *lg_ack = nullptr;
     EngramTp2 eg, egb;   // (Wave 9B, DS4_EG_TP2=1: decode 4-slot & prefill 2-slot host-mapped Engram gate exchange)
+    IndexTp2 ix;         // (TLLX_LIVE_index_tp2: 4-slot host-mapped TP2 50/50 full-scan indexer exchange)
+    unsigned ix_seq[2] = {0, 0};
     std::shared_ptr<HostReducer> hred;   // a chunk's all-reduces summed on the host (5 members or more)
 };
 
@@ -1470,6 +1472,7 @@ struct WinPlan {
     bool one_stream = false;     // (TLLX_LIVE_one_stream) no layer of this window puts anything on a second stream
     const MaPlan* paired_attn[2] = {};  // multi-run halves (side 0 / side 1), shared by both ranks
     bool tp2_stream = false;            // (Wave 20, TLLX_LIVE_pipe_pcie_hybrid) asymmetric TP2 PCIe cold-expert streaming
+    int idx_tp2 = 0;                    // (TLLX_LIVE_index_tp2) snapshotted per window so both TP2 ranks stay in lockstep
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
 
@@ -8875,6 +8878,23 @@ struct Model::Impl {
                         return false;
                 }
                 std::fprintf(stderr, "ds4: DS4_EG_TP2=1: engram.wkv sharded across TP=2 (12,800 rows/GPU, bit-exact exchange)\n");
+            }
+            if (G.ar.nm == 2 && g.ix_topk > 0 && g.ix_topk <= 2048) {
+                const int bm_half = std::max(1, (int) ((bm_stride() + 1) / 2) + 2);
+                G.ix.slots = 4;
+                G.ix.max_t = kWin;
+                G.ix.max_k = g.ix_topk;
+                G.ix.max_bm = bm_half;
+                for (int r = 0; r < 2; ++r) {
+                    if (!hmap(G.ix.val[r], (size_t) G.ix.slots * G.ix.max_t * G.ix.max_k, err) ||
+                        !hmap(G.ix.idx[r], (size_t) G.ix.slots * G.ix.max_t * G.ix.max_k, err) ||
+                        !hmap(G.ix.cnt[r], (size_t) G.ix.slots * G.ix.max_t, err) ||
+                        !hmap(G.ix.kth[r], (size_t) G.ix.slots * G.ix.max_t, err) ||
+                        !hmap(G.ix.bm[r], (size_t) G.ix.slots * G.ix.max_t * G.ix.max_bm, err) ||
+                        !hmap(G.ix.flag[r], (size_t) G.ix.slots * 32, err) ||
+                        !hmap(G.ix.ack[r], (size_t) G.ix.slots * 32, err))
+                        return false;
+                }
             }
         }
         if (ar2() < 0) {
@@ -34598,6 +34618,8 @@ struct Model::Impl {
                         (!wp.lane_cut || (wp.lane_cut >= 2 && T - wp.lane_cut >= 2)) &&
                         !part_srv && !part_link() && devs.size() == 2 && groups.size() == 1 &&
                         !lane_picks && !rh_mir() && helper_n == 0;
+        wp.idx_tp2 = (wp.par && devs.size() == 2 && groups.size() == 1 && groups[0].ix.slots > 0 && !part_srv &&
+                      !part_link()) ? w15::get(w15::index_tp2) : 0;
         trace_place.pending = trace_place.decode;
         const int tracing = (trace_path_sample ? 32 : 0) | (trace_place.pending ? 64 : 0) | (wp.tp2_stream ? 128 : 0);
         wp.paired_attn[0] = wp.paired_attn[1] = nullptr;
@@ -37132,21 +37154,58 @@ struct Model::Impl {
                         topk(d.scores, ss, T, tr, cand_r, (int) cand_stride(), g.cand_blk, topk_r, (int) topk_stride(), s,
                              &d.tks);
                     } else {
-                        index_score(iq_rows, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
-                                    lim, d.scores, ss, s, kKvFp4p, true, index_tile128, d.iq8);
-                        if (index_check)
-                            index_check_rows(d, l.il, iq_rows, d.iw, (*A.ik)[(size_t) l.dev], T, clen_max, nullptr, 1, lim, ss, s);
-                        if (!trace_sub(l, half, ds4_trace::SubIdx, s)) return false;   // (index query and scores)
-                        if (l.cand_src) {
-                            Rows cr{};
+                        const int blk = std::max(1, g.cand_blk);
+                        const int mid = ((clen_max / 2) / blk) * blk;
+                        const int mid_blk = mid / blk;
+                        Group& G = groups[(size_t) l.grp];
+                        const bool use_ix_tp2 = wp.idx_tp2 > 0 && l.nm == 2 && wp.par && !half && s == d.st &&
+                                                G.ix.slots > 0 && graphs::t_mode == graphs::Mode::kEager &&
+                                                T >= 1 && T <= kWin && mid >= blk && clen_max - mid >= blk &&
+                                                clen_max >= (wp.idx_tp2 == 2 ? 2048 : 16384) &&
+                                                g.ix_topk <= d.tks.K && g.ix_topk <= G.ix.max_k &&
+                                                mid_blk <= G.ix.max_bm &&
+                                                ((clen_max + blk - 1) / blk - mid_blk) <= G.ix.max_bm;
+                        if (use_ix_tp2) {
+                            Rows loc{};
                             for (int t = 0; t < T; ++t) {
-                                cr.n[t] = lim.n[t];
-                                cr.k[t] = g.cand_topk;
+                                loc.n[t] = mi == 0 ? std::min(lim.n[t], mid) : std::max(0, lim.n[t] - mid);
+                                loc.k[t] = std::min(lim.k[t], loc.n[t]);
                             }
-                            cand_blocks(d.scores, ss, T, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_r,
-                                        (int) cand_stride(), s);
+                            const int idx_off = mi == 0 ? 0 : mid;
+                            const int n_loc = mi == 0 ? mid : clen_max - mid;
+                            const uint8_t* k_half = (*A.ik)[(size_t) l.dev] + (size_t) idx_off * ik_rb();
+                            index_score(iq_rows, d.iw, k_half, g.ix_heads, g.ix_hd, T, n_loc, nullptr, 0, 1,
+                                        loc, d.scores, ss, s, kKvFp4p, true, index_tile128, d.iq8);
+                            if (!trace_sub(l, half, ds4_trace::SubIdx, s)) return false;
+                            const unsigned seq = ++G.ix_seq[mi];
+                            topk_tp2_exchange(d.scores, ss, T, lim, loc, idx_off, mid_blk, blk, l.cand_src,
+                                              G.ix, mi, seq, topk_r, (int) topk_stride(), d.bm, (long long) bm_stride(),
+                                              s, &d.tks);
+                            if (l.cand_src) {
+                                Rows rb{};
+                                for (int t = 0; t < T; ++t) {
+                                    rb.n[t] = (lim.n[t] + blk - 1) / blk;
+                                    rb.k[t] = g.cand_topk;
+                                }
+                                topk(d.bm, (long long) bm_stride(), T, rb, nullptr, 0, 1, cand_r, (int) cand_stride(), s);
+                            }
+                        } else {
+                            index_score(iq_rows, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
+                                        lim, d.scores, ss, s, kKvFp4p, true, index_tile128, d.iq8);
+                            if (index_check)
+                                index_check_rows(d, l.il, iq_rows, d.iw, (*A.ik)[(size_t) l.dev], T, clen_max, nullptr, 1, lim, ss, s);
+                            if (!trace_sub(l, half, ds4_trace::SubIdx, s)) return false;   // (index query and scores)
+                            if (l.cand_src) {
+                                Rows cr{};
+                                for (int t = 0; t < T; ++t) {
+                                    cr.n[t] = lim.n[t];
+                                    cr.k[t] = g.cand_topk;
+                                }
+                                cand_blocks(d.scores, ss, T, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_r,
+                                            (int) cand_stride(), s);
+                            }
+                            topk(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s, &d.tks);
                         }
-                        topk(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s, &d.tks);
                         if (topk_check) {   // (into cand_r's rows past the window's: scratch here)
                             const size_t nw = (size_t) T * topk_stride();
                             std::vector<int> tkc_a(nw), tkc_b(nw);

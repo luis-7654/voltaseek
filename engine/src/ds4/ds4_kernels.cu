@@ -3946,6 +3946,223 @@ __global__ void block_max_kernel(const float* __restrict__ score, long long stri
 }
 // cpu-test]
 
+// (TLLX_LIVE_index_tp2) Bit-exact TP2 50/50 full-scan indexer pack / block-max / merge / gather kernels.
+__global__ void __launch_bounds__(1024) topk_tp2_pack_direct_kernel(
+    const float* __restrict__ vals, long long stride, Rows loc, int idx_off, IndexTp2 ix, int mi, unsigned seq) {
+    pdl_wait();
+    const int slot = (int) (seq % (unsigned) ix.slots);
+    if (seq > (unsigned) ix.slots && threadIdx.x == 0)
+        wait_at_least(ix.ack[1 - mi] + (size_t) slot * 32, seq - (unsigned) ix.slots);
+    __syncthreads();
+    const int t = blockIdx.x;
+    const int n = loc.n[t], k = loc.k[t];
+    float* dv = ix.val[mi] + ((size_t) slot * ix.max_t + (size_t) t) * ix.max_k;
+    int* di = ix.idx[mi] + ((size_t) slot * ix.max_t + (size_t) t) * ix.max_k;
+    int* dcnt = ix.cnt[mi] + (size_t) slot * ix.max_t + (size_t) t;
+    uint32_t* dkth = ix.kth[mi] + (size_t) slot * ix.max_t + (size_t) t;
+    if (n <= 0 || k <= 0) {
+        if (threadIdx.x == 0) *dcnt = 0, *dkth = 0u;
+        return;
+    }
+    const float* row = vals + (long long) t * stride;
+    if (n <= k) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) dv[i] = row[i], di[i] = idx_off + i;
+        if (threadIdx.x == 0) *dcnt = n, *dkth = 0u;
+        return;
+    }
+    const uint32_t kth = topk_block<1>(n, k, [&](int i) { return ord_key(row[i]); },
+                                       [&](int sl, int i) { dv[sl] = row[i], di[sl] = idx_off + i; });
+    if (threadIdx.x == 0) *dcnt = k, *dkth = kth;
+}
+
+__global__ void __launch_bounds__(1024) topk_tp2_pack_seg_kernel(
+    const float* __restrict__ vals, long long stride, Rows loc, int idx_off, int P, int K,
+    const float* __restrict__ sv, const int* __restrict__ si, const int* __restrict__ sn,
+    const uint32_t* __restrict__ sk, int cap, IndexTp2 ix, int mi, unsigned seq) {
+    pdl_wait();
+    const int slot = (int) (seq % (unsigned) ix.slots);
+    if (seq > (unsigned) ix.slots && threadIdx.x == 0)
+        wait_at_least(ix.ack[1 - mi] + (size_t) slot * 32, seq - (unsigned) ix.slots);
+    __syncthreads();
+    __shared__ int off[kTopkSegMax + 1];
+    __shared__ uint32_t floor_s;
+    extern __shared__ __align__(16) uint8_t pack_smem[];
+    float* mv = (float*) pack_smem;
+    int* mi_arr = (int*) (pack_smem + (size_t) cap * 4);
+    __shared__ int warp_n[32], base_n;
+    const int t = blockIdx.x;
+    const int n = loc.n[t], k = loc.k[t];
+    float* dv = ix.val[mi] + ((size_t) slot * ix.max_t + (size_t) t) * ix.max_k;
+    int* di = ix.idx[mi] + ((size_t) slot * ix.max_t + (size_t) t) * ix.max_k;
+    int* dcnt = ix.cnt[mi] + (size_t) slot * ix.max_t + (size_t) t;
+    uint32_t* dkth = ix.kth[mi] + (size_t) slot * ix.max_t + (size_t) t;
+    if (n <= 0 || k <= 0) {
+        if (threadIdx.x == 0) *dcnt = 0, *dkth = 0u;
+        return;
+    }
+    if (n <= k) {
+        const float* row = vals + (long long) t * stride;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) dv[i] = row[i], di[i] = idx_off + i;
+        if (threadIdx.x == 0) *dcnt = n, *dkth = 0u;
+        return;
+    }
+    if (threadIdx.x == 0) {
+        off[0] = 0;
+        uint32_t f = 0u;
+        for (int p = 0; p < P; ++p) {
+            off[p + 1] = off[p] + sn[t * P + p];
+            f = max(f, sk[t * P + p]);
+        }
+        floor_s = f;
+        base_n = 0;
+    }
+    __syncthreads();
+    const float* cv = sv + (size_t) t * P * K;
+    const int* ci = si + (size_t) t * P * K;
+    const uint32_t fl = floor_s;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, nw = (int) blockDim.x >> 5;
+    bool fits = true;
+    for (int p = 0; p < P && fits; ++p) {
+        const int c = off[p + 1] - off[p];
+        for (int j0 = 0; j0 < c; j0 += blockDim.x) {
+            const int j = j0 + threadIdx.x;
+            const float x = j < c ? cv[(size_t) p * K + j] : 0.0f;
+            const bool keep = j < c && ord_key(x) >= fl;
+            const unsigned m = __ballot_sync(0xffffffffu, keep);
+            if (lane == 0) warp_n[wp] = __popc(m);
+            __syncthreads();
+            int b = base_n, tot = 0;
+            for (int w = 0; w < nw; ++w) {
+                if (w < wp) b += warp_n[w];
+                tot += warp_n[w];
+            }
+            const int at = b + __popc(m & ((1u << lane) - 1u));
+            if (keep && at < cap) mv[at] = x, mi_arr[at] = ci[(size_t) p * K + j];
+            __syncthreads();
+            if (threadIdx.x == 0) base_n += tot;
+            __syncthreads();
+            if (base_n > cap) {
+                fits = false;
+                break;
+            }
+        }
+    }
+    uint32_t kth = 0u;
+    if (fits) {
+        kth = topk_block<1>(base_n, k, [&](int i) { return ord_key(mv[i]); },
+                            [&](int sl, int i) { dv[sl] = mv[i], di[sl] = mi_arr[i] + idx_off; });
+    } else {
+        auto at = [&](int i) {
+            int lo = 0, hi = P;
+            while (hi - lo > 1) {
+                const int mid = (lo + hi) >> 1;
+                if (off[mid] <= i) lo = mid;
+                else hi = mid;
+            }
+            return (size_t) lo * K + (i - off[lo]);
+        };
+        kth = topk_block<1>(off[P], k, [&](int i) { return ord_key(cv[at(i)]); },
+                            [&](int sl, int i) { const size_t p = at(i); dv[sl] = cv[p], di[sl] = ci[p] + idx_off; });
+    }
+    if (threadIdx.x == 0) *dcnt = k, *dkth = kth;
+}
+
+__global__ void block_max_range_kernel(const float* __restrict__ score, long long stride, Rows loc, Rows glob, int blk,
+                                       int idx_off, float* __restrict__ bm, long long bm_stride) {
+    pdl_wait();
+    pdl_trigger();
+    const int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, t = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int n = loc.n[t];
+    if (b * blk >= n) return;
+    const float* p = score + (long long) t * stride + b * blk;
+    const int count = min(blk, n - b * blk);
+    float m = -INFINITY;
+    const int vec = ((uintptr_t) p & 15) ? 0 : count / 4;
+    for (int i = lane; i < vec; i += 32) {
+        const float4 v = ((const float4*) p)[i];
+        m = fmaxf(m, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+    for (int i = vec * 4 + lane; i < count; i += 32) m = fmaxf(m, p[i]);
+    for (int i = 16; i; i >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, i));
+    if (lane == 0) {
+        const int g_blk = idx_off / blk + b;
+        const int pin_blk = (glob.n[t] - 1) / blk;
+        bm[(long long) t * bm_stride + b] = g_blk == pin_blk ? INFINITY : m;
+    }
+}
+
+__global__ void __launch_bounds__(1024) topk_tp2_merge_kernel(
+    Rows glob, IndexTp2 ix, int mi, unsigned seq, int* __restrict__ out, int out_stride) {
+    pdl_wait();
+    const int slot = (int) (seq % (unsigned) ix.slots);
+    if (threadIdx.x == 0) wait_at_least(ix.flag[1 - mi] + (size_t) slot * 32, seq);
+    __syncthreads();
+    extern __shared__ __align__(16) uint8_t merge2_smem[];
+    const int cap = 2 * ix.max_k;
+    float* mv = (float*) merge2_smem;
+    int* mi_arr = (int*) (merge2_smem + (size_t) cap * 4);
+    __shared__ int c_s[2], warp_n[32], base_n;
+    __shared__ uint32_t floor_s;
+    const int t = blockIdx.x;
+    const int n = glob.n[t], k = glob.k[t];
+    out += (size_t) t * out_stride;
+    if (n <= 0 || k <= 0) return;
+    if (k >= n) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = i;
+        return;
+    }
+    const size_t t_idx = (size_t) slot * ix.max_t + (size_t) t;
+    if (threadIdx.x == 0) {
+        c_s[0] = ld_fresh(ix.cnt[0] + t_idx);
+        c_s[1] = ld_fresh(ix.cnt[1] + t_idx);
+        const uint32_t f0 = ld_fresh(ix.kth[0] + t_idx);
+        const uint32_t f1 = ld_fresh(ix.kth[1] + t_idx);
+        floor_s = max(f0, f1);
+        base_n = 0;
+    }
+    __syncthreads();
+    const uint32_t fl = floor_s;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, nw = (int) blockDim.x >> 5;
+    for (int r = 0; r < 2; ++r) {
+        const int c = c_s[r];
+        const float* sv = ix.val[r] + t_idx * ix.max_k;
+        const int* si = ix.idx[r] + t_idx * ix.max_k;
+        for (int j0 = 0; j0 < c; j0 += blockDim.x) {
+            const int j = j0 + threadIdx.x;
+            const float x = j < c ? ld_fresh(sv + j) : 0.0f;
+            const bool keep = j < c && ord_key(x) >= fl;
+            const unsigned m = __ballot_sync(0xffffffffu, keep);
+            if (lane == 0) warp_n[wp] = __popc(m);
+            __syncthreads();
+            int b = base_n, tot = 0;
+            for (int w = 0; w < nw; ++w) {
+                if (w < wp) b += warp_n[w];
+                tot += warp_n[w];
+            }
+            const int at = b + __popc(m & ((1u << lane) - 1u));
+            if (keep && at < cap) mv[at] = x, mi_arr[at] = ld_fresh(si + j);
+            __syncthreads();
+            if (threadIdx.x == 0) base_n += tot;
+            __syncthreads();
+        }
+    }
+    topk_block<0>(base_n, k, [&](int i) { return ord_key(mv[i]); }, [&](int sl, int i) { out[sl] = mi_arr[i]; });
+}
+
+__global__ void bm_tp2_gather_kernel(IndexTp2 ix, int slot, Rows glob, int blk, int mid_blk,
+                                     float* __restrict__ bm_out, long long bm_stride) {
+    pdl_wait();
+    pdl_trigger();
+    const int b = (int) (blockIdx.x * blockDim.x + threadIdx.x), t = (int) blockIdx.y;
+    const int nb = cdiv(glob.n[t], blk);
+    if (b >= nb) return;
+    const size_t t_idx = (size_t) slot * ix.max_t + (size_t) t;
+    const float v = b < mid_blk ? ld_fresh(ix.bm[0] + t_idx * ix.max_bm + b)
+                                : ld_fresh(ix.bm[1] + t_idx * ix.max_bm + (b - mid_blk));
+    bm_out[(long long) t * bm_stride + b] = v;
+}
+
 // ---------------------------------------------------------------- sparse attention, a block a (head, query)
 constexpr int kAttTile = 64;
 
@@ -8838,6 +9055,174 @@ void cand_blocks(const float* score, long long stride, int T, const Rows& r, int
         }
     pdl_launch(block_max_kernel, dim3(cdiv(nb_max, kThreads / 32), T), kThreads, 0, s, score, stride, r, blk, bm, bm_stride);
     topk(bm, bm_stride, T, rb, nullptr, 0, 1, out, out_stride, s);
+}
+
+static void topk_tp2_pack_only(const float* vals, long long stride, int T, const Rows& global_r, const Rows& local_r,
+                               int idx_off, int blk, bool cand_src, const IndexTp2& ix, int mi, unsigned seq,
+                               cudaStream_t s, const TopkScratch* sc) {
+    int nmax = 0, kmax = 0;
+    for (int t = 0; t < T; ++t) nmax = std::max(nmax, local_r.n[t]), kmax = std::max(kmax, local_r.k[t]);
+    if (sc != nullptr && T <= sc->T && nmax >= kTopkSegMin && kmax <= sc->K) {
+        const int P = std::min(sc->P, std::max(2, (nmax + kTopkSeg - 1) / kTopkSeg));
+        pdl_launch(topk_seg_kernel, dim3(P, T), 1024, 0, s, vals, stride, local_r, P, sc->K, sc->val, sc->idx,
+                   sc->cnt, sc->kth);
+        static std::atomic<int> pack_cap[64];
+        int dev = 0;
+        cudaGetDevice(&dev);
+        int cap = pack_cap[dev & 63].load(std::memory_order_relaxed);
+        if (cap == 0) {
+            int optin = 0;
+            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            cap = std::max(1024, std::min(kMergeCap, (optin - 4096) / 8)) & ~31;
+            cudaFuncSetAttribute(topk_tp2_pack_seg_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, cap * 8);
+            pack_cap[dev & 63].store(cap, std::memory_order_relaxed);
+        }
+        pdl_launch(topk_tp2_pack_seg_kernel, T, 1024, (size_t) cap * 8, s, vals, stride, local_r, idx_off, P, sc->K,
+                   sc->val, sc->idx, sc->cnt, sc->kth, cap, ix, mi, seq);
+    } else {
+        pdl_launch(topk_tp2_pack_direct_kernel, T, 1024, 0, s, vals, stride, local_r, idx_off, ix, mi, seq);
+    }
+    const int slot = (int) (seq % (unsigned) ix.slots);
+    if (cand_src && nmax > 0) {
+        const int nb_loc = cdiv(nmax, blk);
+        pdl_launch(block_max_range_kernel, dim3(cdiv(nb_loc, kThreads / 32), T), kThreads, 0, s, vals, stride, local_r,
+                   global_r, blk, idx_off, ix.bm[mi] + (size_t) slot * ix.max_t * ix.max_bm, (long long) ix.max_bm);
+    }
+    raw_launch(set_flag_kernel, 1, 1, 0, s, ix.flag[mi] + (size_t) slot * 32, seq);
+    win_submit(s);
+}
+
+static void topk_tp2_merge_only(int T, const Rows& global_r, int mid_blk, int blk, bool cand_src, const IndexTp2& ix,
+                                int mi, unsigned seq, int* topk_out, int topk_stride, float* bm_out,
+                                long long bm_stride, cudaStream_t s) {
+    const int slot = (int) (seq % (unsigned) ix.slots);
+    const size_t smem = (size_t) (2 * ix.max_k) * 8;
+    pdl_launch(topk_tp2_merge_kernel, T, 1024, smem, s, global_r, ix, mi, seq, topk_out, topk_stride);
+    if (cand_src) {
+        int nb_max = 1;
+        for (int t = 0; t < T; ++t) nb_max = std::max(nb_max, cdiv(global_r.n[t], blk));
+        pdl_launch(bm_tp2_gather_kernel, dim3(cdiv(nb_max, kThreads), T), kThreads, 0, s, ix, slot, global_r, blk,
+                   mid_blk, bm_out, bm_stride);
+    }
+    raw_launch(set_flag_kernel, 1, 1, 0, s, ix.ack[mi] + (size_t) slot * 32, seq);
+    win_submit(s);
+}
+
+void topk_tp2_exchange(const float* vals, long long stride, int T, const Rows& global_r, const Rows& local_r,
+                       int idx_off, int mid_blk, int blk, bool cand_src, const IndexTp2& ix, int mi, unsigned seq,
+                       int* topk_out, int topk_stride, float* bm_out, long long bm_stride, cudaStream_t s,
+                       const TopkScratch* sc) {
+    graphs::Dyn dyn;
+    topk_tp2_pack_only(vals, stride, T, global_r, local_r, idx_off, blk, cand_src, ix, mi, seq, s, sc);
+    topk_tp2_merge_only(T, global_r, mid_blk, blk, cand_src, ix, mi, seq, topk_out, topk_stride, bm_out, bm_stride, s);
+}
+
+bool index_tp2_check(int dev, cudaStream_t s, const TopkScratch* sc, std::string& err) {
+#if !defined(MAYA_USE_HIP) && !defined(DS4_CUDA_CPU)
+    const check::OnDevice on(dev);
+    if (!on.ok) return err = "index_tp2: no device", false;
+    constexpr int T = 4, K = 640, blk = 64, bm_cap = 1536;
+    const int cases[2][6] = {
+        // {max_n, mid, n0, n1, n2, n3}
+        {20000, 10240, 20000, 12800, 4096, 19999},    // exercises direct pack kernel (< kTopkSegMin)
+        {72000, 36864, 72000, 45000, 12000, 71999},   // exercises segmented pack kernel (>= kTopkSegMin)
+    };
+    const int max_alloc_n = 72000;
+    std::vector<float> h_scores((size_t) T * max_alloc_n);
+    uint64_t rng = 0x517cc1b727220a95ull;
+    for (size_t i = 0; i < h_scores.size(); ++i) {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        const uint32_t r = (uint32_t) (rng >> 32);
+        h_scores[i] = (r & 15u) == 0 ? (float) ((r >> 4) & 31u) * 0.25f : (float) ((int32_t) r) * 1e-9f;
+    }
+    float *d_scores = nullptr, *d_bm_ref = nullptr, *d_bm_got = nullptr;
+    int *d_tk_ref = nullptr, *d_tk_got = nullptr, *d_cd_ref = nullptr, *d_cd_got = nullptr;
+    IndexTp2 ix{};
+    ix.slots = 2; ix.max_t = T; ix.max_k = K; ix.max_bm = bm_cap;
+    auto cleanup = [&] {
+        if (d_scores) cudaFree(d_scores);
+        if (d_bm_ref) cudaFree(d_bm_ref);
+        if (d_bm_got) cudaFree(d_bm_got);
+        if (d_tk_ref) cudaFree(d_tk_ref);
+        if (d_tk_got) cudaFree(d_tk_got);
+        if (d_cd_ref) cudaFree(d_cd_ref);
+        if (d_cd_got) cudaFree(d_cd_got);
+        for (int r = 0; r < 2; ++r) {
+            if (ix.val[r]) cudaFreeHost(ix.val[r]);
+            if (ix.idx[r]) cudaFreeHost(ix.idx[r]);
+            if (ix.cnt[r]) cudaFreeHost(ix.cnt[r]);
+            if (ix.kth[r]) cudaFreeHost(ix.kth[r]);
+            if (ix.bm[r]) cudaFreeHost(ix.bm[r]);
+            if (ix.flag[r]) cudaFreeHost(ix.flag[r]);
+            if (ix.ack[r]) cudaFreeHost(ix.ack[r]);
+        }
+    };
+    auto ok_a = [&](cudaError_t rc) { return rc == cudaSuccess; };
+    bool alloc = ok_a(cudaMalloc(&d_scores, h_scores.size() * 4)) &&
+                 ok_a(cudaMalloc(&d_bm_ref, (size_t) T * bm_cap * 4)) &&
+                 ok_a(cudaMalloc(&d_bm_got, (size_t) T * bm_cap * 4)) &&
+                 ok_a(cudaMalloc(&d_tk_ref, (size_t) T * K * 4)) &&
+                 ok_a(cudaMalloc(&d_tk_got, (size_t) T * K * 4)) &&
+                 ok_a(cudaMalloc(&d_cd_ref, (size_t) T * 128 * 4)) &&
+                 ok_a(cudaMalloc(&d_cd_got, (size_t) T * 128 * 4));
+    for (int r = 0; r < 2 && alloc; ++r) {
+        alloc = ok_a(cudaHostAlloc(&ix.val[r], (size_t) ix.slots * T * K * 4, cudaHostAllocMapped)) &&
+                ok_a(cudaHostAlloc(&ix.idx[r], (size_t) ix.slots * T * K * 4, cudaHostAllocMapped)) &&
+                ok_a(cudaHostAlloc(&ix.cnt[r], (size_t) ix.slots * T * 4, cudaHostAllocMapped)) &&
+                ok_a(cudaHostAlloc(&ix.kth[r], (size_t) ix.slots * T * 4, cudaHostAllocMapped)) &&
+                ok_a(cudaHostAlloc(&ix.bm[r], (size_t) ix.slots * T * bm_cap * 4, cudaHostAllocMapped)) &&
+                ok_a(cudaHostAlloc(&ix.flag[r], (size_t) ix.slots * 32 * 4, cudaHostAllocMapped)) &&
+                ok_a(cudaHostAlloc(&ix.ack[r], (size_t) ix.slots * 32 * 4, cudaHostAllocMapped));
+        if (alloc) {
+            std::memset(ix.flag[r], 0, (size_t) ix.slots * 32 * 4);
+            std::memset(ix.ack[r], 0, (size_t) ix.slots * 32 * 4);
+        }
+    }
+    if (!alloc) { cleanup(); return err = "index_tp2: check alloc failed", false; }
+    cudaMemcpyAsync(d_scores, h_scores.data(), h_scores.size() * 4, cudaMemcpyHostToDevice, s);
+    std::vector<int> tk_ref((size_t) T * K), tk_got((size_t) T * K), cd_ref((size_t) T * 128), cd_got((size_t) T * 128);
+    for (int ci = 0; ci < 2; ++ci) {
+        const int max_n = cases[ci][0], mid = cases[ci][1], mid_blk = mid / blk;
+        const unsigned seq = (unsigned) (ci + 1);
+        Rows glob{}, loc0{}, loc1{}, cr{}, rb{};
+        for (int t = 0; t < T; ++t) {
+            const int nt = cases[ci][2 + t];
+            glob.n[t] = nt; glob.k[t] = std::min(K, nt);
+            loc0.n[t] = std::min(nt, mid); loc0.k[t] = std::min(K, loc0.n[t]);
+            loc1.n[t] = std::max(0, nt - mid); loc1.k[t] = std::min(K, loc1.n[t]);
+            cr.n[t] = nt; cr.k[t] = 64;
+            rb.n[t] = cdiv(nt, blk); rb.k[t] = 64;
+        }
+        topk(d_scores, max_n, T, glob, nullptr, 0, 1, d_tk_ref, K, s, sc);
+        cand_blocks(d_scores, max_n, T, cr, blk, d_bm_ref, bm_cap, d_cd_ref, 128, s);
+        topk_tp2_pack_only(d_scores, max_n, T, glob, loc0, 0, blk, true, ix, 0, seq, s, sc);
+        topk_tp2_pack_only(d_scores + mid, max_n, T, glob, loc1, mid, blk, true, ix, 1, seq, s, sc);
+        topk_tp2_merge_only(T, glob, mid_blk, blk, true, ix, 0, seq, d_tk_got, K, d_bm_got, bm_cap, s);
+        topk_tp2_merge_only(T, glob, mid_blk, blk, true, ix, 1, seq, d_tk_got, K, d_bm_got, bm_cap, s);
+        topk(d_bm_got, bm_cap, T, rb, nullptr, 0, 1, d_cd_got, 128, s);
+        cudaMemcpyAsync(tk_ref.data(), d_tk_ref, tk_ref.size() * 4, cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(tk_got.data(), d_tk_got, tk_got.size() * 4, cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(cd_ref.data(), d_cd_ref, cd_ref.size() * 4, cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(cd_got.data(), d_cd_got, cd_got.size() * 4, cudaMemcpyDeviceToHost, s);
+        const bool sync_ok = cudaStreamSynchronize(s) == cudaSuccess && cudaGetLastError() == cudaSuccess;
+        if (!sync_ok) { cleanup(); return err = "index_tp2: kernel launch or sync failed", false; }
+        for (int t = 0; t < T; ++t) {
+            if (std::memcmp(tk_ref.data() + (size_t) t * K, tk_got.data() + (size_t) t * K, (size_t) glob.k[t] * 4) != 0) {
+                cleanup();
+                return err = "index_tp2: topk mismatch case " + std::to_string(ci) + " row " + std::to_string(t), false;
+            }
+            if (std::memcmp(cd_ref.data() + (size_t) t * 128, cd_got.data() + (size_t) t * 128, 64 * 4) != 0) {
+                cleanup();
+                return err = "index_tp2: cand_blocks mismatch case " + std::to_string(ci) + " row " + std::to_string(t), false;
+            }
+        }
+    }
+    cleanup();
+    return true;
+#else
+    (void) dev; (void) s; (void) sc;
+    return err = "index_tp2: CUDA only", false;
+#endif
 }
 
 // the multiprocessors of the current device (cached a device)

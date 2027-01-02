@@ -374,6 +374,22 @@ void topk(const float* vals, long long stride, int T, const Rows& r, const int* 
 /// query sees; the block of its newest position is pinned; the top r.k[t] blocks -> out[t] (bm: scratch rows bm_stride).
 void cand_blocks(const float* score, long long stride, int T, const Rows& r, int blk, float* bm, long long bm_stride,
                  int* out, int out_stride, cudaStream_t s);
+/// (TLLX_LIVE_index_tp2) Host-mapped TP2 50/50 full-scan indexer top-k & block-max exchange ring (bit-exact).
+struct IndexTp2 {
+    int slots = 0, max_t = 0, max_k = 0, max_bm = 0;
+    float* val[2] = {nullptr, nullptr};      // [rank][slots * max_t * max_k]
+    int* idx[2] = {nullptr, nullptr};        // [rank][slots * max_t * max_k]
+    int* cnt[2] = {nullptr, nullptr};        // [rank][slots * max_t]
+    uint32_t* kth[2] = {nullptr, nullptr};   // [rank][slots * max_t]
+    float* bm[2] = {nullptr, nullptr};       // [rank][slots * max_t * max_bm]
+    unsigned* flag[2] = {nullptr, nullptr};  // [rank][slots * 32]
+    unsigned* ack[2] = {nullptr, nullptr};   // [rank][slots * 32]
+};
+void topk_tp2_exchange(const float* vals, long long stride, int T, const Rows& global_r, const Rows& local_r,
+                       int idx_off, int mid_blk, int blk, bool cand_src, const IndexTp2& ix, int mi, unsigned seq,
+                       int* topk_out, int topk_stride, float* bm_out, long long bm_stride, cudaStream_t s,
+                       const TopkScratch* sc = nullptr);
+bool index_tp2_check(int dev, cudaStream_t s, const TopkScratch* sc, std::string& err);
 
 /// Sparse attention, query t: heads x d values of q[t] against win rows win0[t] .. win0[t] + nwin[t] - 1 of the window
 /// buffer (d BF16 each) and the nsel[t] compressed rows ckv[sel[t][i]] (format ckv_fmt: the cache's kKvFp4, or kKvBf16);

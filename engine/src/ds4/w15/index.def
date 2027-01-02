@@ -9,3 +9,4 @@ W15(index_sampler_fast, "TLLX_LIVE_index_sampler_fast", 0, 1, "Sparse head_resto
 W15(index_eg_tp2_vec4, "TLLX_LIVE_index_eg_tp2_vec4", 0, 1, "Vectorized float4 PCIe writes in engram_gate_tp2_apply (bit-exact)")
 W15(index_q8r_wmma, "TLLX_LIVE_index_q8r_wmma", 0, 1, "Exact INT8-in-FP16 Volta WMMA for Q8_0_R at T>=10")
 W15(index_router_t16, "TLLX_LIVE_index_router_t16", 0, 1, "Single-W-read router_fast=3 up to T=16 instead of 2x read at T>8 (bit-exact)")
+W15(index_tp2, "TLLX_LIVE_index_tp2", 0, 2, "TP2 50/50 full-scan indexer sharding across both GPUs (1: clen>=16384, 2: clen>=2048; bit-exact)")
