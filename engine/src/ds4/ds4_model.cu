@@ -19377,7 +19377,7 @@ struct Model::Impl {
         // activation copy on Down. Leave split NUMA scratch and non-window inputs alone.
         if (w15::get(w15::lane_pack) && xq_flow && ne <= kSlots && !cpu_numa_fast.load(std::memory_order_relaxed) &&
             fm.gu_blk == 256 && fm.d_blk == 256 && fm.gu_blk_bytes == 292 && fm.d_blk_bytes == 292 &&
-            fm.act_bytes + E + 63 <= (size_t) E * 4 && fm.h_bytes + FF + 63 <= (size_t) E * 4 &&
+            fm.act_bytes + E + 71 <= (size_t) E * 4 && fm.h_bytes + FF + 71 <= (size_t) E * 4 &&
             !std::getenv("DS4_CPU_FLOW_CHECK")) {
             fm.lane.packed = true;
             for (const Ent& en : ents)

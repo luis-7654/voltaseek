@@ -411,7 +411,11 @@ constexpr const char* kTllxLive[] = {"iq1_fast", "iq1_pf", "iq1x_pf", "iq1_fast8
 constexpr int kLiveCount = sizeof kTllxLive / sizeof kTllxLive[0];
 std::atomic<bool> service_poll{false};
 void tllx_live_poll(bool service = false) {
-    if (!service && service_poll.load(std::memory_order_relaxed)) return;
+    if (!service) {
+        if (service_poll.load(std::memory_order_relaxed)) return;
+        thread_local uint32_t poll_tick = 0;
+        if ((poll_tick++ & 255u) != 0) return;
+    }
     const long long now = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     if (now < g_live_next_ns.load(std::memory_order_relaxed)) return;
@@ -1014,6 +1018,12 @@ bool q4x_grid_ok() {   // (every IQ2_XXS grid byte one of 8, 25, 43: the codes' 
 // contiguous vectors without keeping seven or eight Q8 row pointers live.
 template <int NT>
 struct alignas(32) IqChunk { __m256i q[NT]; };
+static std::atomic<uint64_t> g_lane_pack_epoch{1};
+static inline uint64_t lane_pack_stamp(const void* row, int nb) {
+    uint64_t v;
+    std::memcpy(&v, kc::iq_few::packed_qs(row, nb) + (size_t) nb * QK_K, 8);
+    return v;
+}
 
 template <int NT>
 IQ_AVX2 const IqChunk<NT>* iq_pack_chunks(const block_q8_K* const* y, int nb, __m256i bias) {
@@ -1717,13 +1727,12 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
 // Each byte j in w2[0..31] holds weight j of chunks 0..3 in bit pairs [7:6],[5:4],[3:2],[1:0] (w2[32..63]: chunks 4..7).
 // Code: 00 -> 0 (0x00), 01 -> +1 (0x40 > 0), 10 -> -1 (0x80 < 0), fed directly to _mm256_sign_epi8 (vpsignb).
 // Bit-for-bit identical to ggml_vec_dot_iq1_s_q8_K (verified on first use by iq1x_check).
-struct alignas(16) BlockIq1x {
+struct BlockIq1x {
     uint8_t w2[64];
     int8_t sl[8];
-    float d;
-    uint32_t pad;
+    uint16_t dh;
 };
-static_assert(sizeof(BlockIq1x) == 80, "BlockIq1x size");
+static_assert(sizeof(BlockIq1x) == 74, "BlockIq1x size");
 
 size_t iq1x_row_bytes(int n) { return (size_t) (n / QK_K) * sizeof(BlockIq1x); }
 
@@ -1749,8 +1758,7 @@ IQ_F16C void iq1x_convert_row(const uint8_t* src, int n, uint8_t* dst) {
     for (int i = 0; i < n / QK_K; ++i) {
         const auto& b = xs[i];
         auto& o = xd[i];
-        o.d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) b.d)));
-        o.pad = 0;
+        o.dh = b.d;
         for (int h = 0; h < 2; ++h) {
             __m256i bits = _mm256_setzero_si256();
             for (int j = 0; j < 4; ++j) {
@@ -1852,6 +1860,153 @@ struct alignas(32) Iq1Sums {
 
 // Gate and up reuse the activation data. Keep one copy of the matrix loop
 // and compute the correction before the integer accumulators become live.
+
+struct Iq1Mag32Lut {
+    alignas(64) uint32_t v[256];
+    constexpr Iq1Mag32Lut() : v{} {
+        for (int i = 0; i < 256; ++i) {
+            const int s = (int) (int8_t) i;
+            const uint32_t m = (uint32_t) (s < 0 ? -s : s);
+            v[i] = m * 0x01010101u;
+        }
+    }
+};
+static constexpr Iq1Mag32Lut kIq1Mag32{};
+
+template <int NT, int PFD, bool DIRECT, bool PACKED, bool FMA_BOTH, bool FUSED_PAIR>
+IQ_F16C_NOINLINE void iq1x_pass_2row(const uint8_t* w0, const uint8_t* w1, size_t rb, int nb, const block_q8_K* const* y,
+                                     const int8_t* const* packed, const IqChunk<NT>* buf, const Iq1Sums<NT>* sums,
+                                     float* const* out0, float* const* out1, int r0, int r1, bool fa_rt, bool ff_rt) {
+    const bool fa = FMA_BOTH ? true : fa_rt;
+    const bool ff = FMA_BOTH ? true : ff_rt;
+    const __m256i m_c0 = _mm256_set1_epi8((char) 0xC0);
+    const __m256i one16 = _mm256_set1_epi16(1);
+    int r = r0;
+    const int step = FUSED_PAIR ? 1 : 2;
+    for (; (FUSED_PAIR ? r < r1 : r + 1 < r1); r += step) {
+        const BlockIq1x* x0 = (const BlockIq1x*) (w0 + (size_t) r * rb);
+        const BlockIq1x* x1 = FUSED_PAIR ? (const BlockIq1x*) (w1 + (size_t) r * rb) : (const BlockIq1x*) (w0 + (size_t) (r + 1) * rb);
+        alignas(32) float acc0_m[NT][8], acc1_m[NT][8];
+        __m256 acc0[NT == 1 ? NT : 1], acc1[NT == 1 ? NT : 1];
+        if constexpr (NT == 1) {
+            for (int t = 0; t < NT; ++t) acc0[t] = acc1[t] = _mm256_setzero_ps();
+        } else {
+            for (int t = 0; t < NT; ++t) {
+                _mm256_store_ps(acc0_m[t], _mm256_setzero_ps());
+                _mm256_store_ps(acc1_m[t], _mm256_setzero_ps());
+            }
+        }
+        __m128 delta4_0 = _mm_setzero_ps(), delta4_1 = _mm_setzero_ps();
+        __m256 delta8_0 = _mm256_setzero_ps(), delta8_1 = _mm256_setzero_ps();
+        const char* pf0 = (const char*) (w0 + (size_t) (r + PFD < r1 ? r + PFD : r) * rb);
+        const char* pf1 = FUSED_PAIR ? (const char*) (w1 + (size_t) (r + PFD < r1 ? r + PFD : r) * rb)
+                                     : (const char*) (w0 + (size_t) (r + 1 + PFD < r1 ? r + 1 + PFD : r + 1) * rb);
+        for (int i = 0; i < nb; ++i, pf0 += sizeof(BlockIq1x), pf1 += sizeof(BlockIq1x)) {
+            if constexpr (PFD > 0) {
+                _mm_prefetch(pf0, _MM_HINT_T0);
+                _mm_prefetch(pf0 + sizeof(BlockIq1x) - 1, _MM_HINT_T0);
+                _mm_prefetch(pf1, _MM_HINT_T0);
+                _mm_prefetch(pf1 + sizeof(BlockIq1x) - 1, _MM_HINT_T0);
+            }
+            const BlockIq1x& b0 = x0[i];
+            const BlockIq1x& b1 = x1[i];
+            const __m128i sl8_0 = _mm_loadl_epi64((const __m128i*) b0.sl);
+            const __m128i sl8_1 = _mm_loadl_epi64((const __m128i*) b1.sl);
+            alignas(32) float ds0[4], ds1[4];
+            const float dx0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) b0.dh)));
+            const float dx1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) b1.dh)));
+            sums[i].accumulate(_mm_cvtepi8_epi16(sl8_0), dx0, ds0, fa, delta4_0, delta8_0);
+            sums[i].accumulate(_mm_cvtepi8_epi16(sl8_1), dx1, ds1, fa, delta4_1, delta8_1);
+            __m256i p0[NT], p1[NT];
+            for (int t = 0; t < NT; ++t) p0[t] = p1[t] = _mm256_setzero_si256();
+            const auto half_step = [&](int h) IQ_F16C_IL {
+                __m256i bits0 = _mm256_loadu_si256((const __m256i*) (b0.w2 + h * 32));
+                __m256i bits1 = _mm256_loadu_si256((const __m256i*) (b1.w2 + h * 32));
+#pragma GCC unroll 4
+                for (int j = 0; j < 4; ++j) {
+                    const int k = h * 4 + j;
+                    const __m256i g0 = _mm256_and_si256(bits0, m_c0);
+                    const __m256i g1 = _mm256_and_si256(bits1, m_c0);
+                    if (j < 3) { bits0 = _mm256_slli_epi16(bits0, 2); bits1 = _mm256_slli_epi16(bits1, 2); }
+                    const __m256i s0 = _mm256_castps_si256(_mm256_broadcast_ss((const float*) (kIq1Mag32.v + (uint8_t) b0.sl[k])));
+                    const __m256i s1 = _mm256_castps_si256(_mm256_broadcast_ss((const float*) (kIq1Mag32.v + (uint8_t) b1.sl[k])));
+                    for (int t = 0; t < NT; ++t) {
+                        __m256i q;
+                        if constexpr (PACKED) q = _mm256_load_si256((const __m256i*) (packed[t] + (size_t) i * 256 + (size_t) k * 32));
+                        else if constexpr (DIRECT) q = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + k * 32));
+                        else q = buf[i * 8 + k].q[t];
+                        p0[t] = _mm256_add_epi16(p0[t], _mm256_maddubs_epi16(s0, _mm256_sign_epi8(q, g0)));
+                        p1[t] = _mm256_add_epi16(p1[t], _mm256_maddubs_epi16(s1, _mm256_sign_epi8(q, g1)));
+                        IQ_CHAIN(true, p0[t]);
+                        IQ_CHAIN(true, p1[t]);
+                    }
+                }
+            };
+            half_step(0); half_step(1);
+            for (int t = 0; t < NT; ++t) {
+                if constexpr (NT == 1) {
+                    acc0[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(ds0 + t), _mm256_cvtepi32_ps(_mm256_madd_epi16(p0[t], one16)), acc0[t]);
+                    acc1[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(ds1 + t), _mm256_cvtepi32_ps(_mm256_madd_epi16(p1[t], one16)), acc1[t]);
+                } else {
+                    _mm256_store_ps(acc0_m[t], _mm256_fmadd_ps(_mm256_broadcast_ss(ds0 + t), _mm256_cvtepi32_ps(_mm256_madd_epi16(p0[t], one16)), _mm256_load_ps(acc0_m[t])));
+                    _mm256_store_ps(acc1_m[t], _mm256_fmadd_ps(_mm256_broadcast_ss(ds1 + t), _mm256_cvtepi32_ps(_mm256_madd_epi16(p1[t], one16)), _mm256_load_ps(acc1_m[t])));
+                }
+            }
+        }
+        alignas(16) float d0[4], d1[4];
+        _mm_store_ps(d0, delta4_0);
+        _mm_store_ps(d1, delta4_1);
+        for (int t = 0; t < NT; ++t) {
+            const float s0 = NT == 1 ? hsum_ggml(acc0[t]) : hsum_ggml(_mm256_load_ps(acc0_m[t]));
+            const float s1 = NT == 1 ? hsum_ggml(acc1[t]) : hsum_ggml(_mm256_load_ps(acc1_m[t]));
+            out0[t][r - r0] = ff ? std::fma(IQ1S_DELTA, d0[t], s0) : s0 + mul_exact(IQ1S_DELTA, d0[t]);
+            if constexpr (FUSED_PAIR) out1[t][r - r0] = ff ? std::fma(IQ1S_DELTA, d1[t], s1) : s1 + mul_exact(IQ1S_DELTA, d1[t]);
+            else out0[t][r + 1 - r0] = ff ? std::fma(IQ1S_DELTA, d1[t], s1) : s1 + mul_exact(IQ1S_DELTA, d1[t]);
+        }
+    }
+    if constexpr (!FUSED_PAIR) {
+        if (r < r1) {
+            float* out_tail[NT];
+            for (int t = 0; t < NT; ++t) out_tail[t] = out0[t] + (r - r0);
+            const BlockIq1x* x = (const BlockIq1x*) (w0 + (size_t) r * rb);
+            __m256 accf[NT];
+            for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+            __m128 delta4 = _mm_setzero_ps();
+            __m256 delta8 = _mm256_setzero_ps();
+            for (int i = 0; i < nb; ++i) {
+                const BlockIq1x& b = x[i];
+                const __m128i sl8 = _mm_loadl_epi64((const __m128i*) b.sl);
+                alignas(32) float ds[4];
+                sums[i].accumulate(_mm_cvtepi8_epi16(sl8), _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) b.dh))), ds, fa, delta4, delta8);
+                __m256i pairs[NT];
+                for (int t = 0; t < NT; ++t) pairs[t] = _mm256_setzero_si256();
+                for (int h = 0; h < 2; ++h) {
+                    __m256i bits = _mm256_loadu_si256((const __m256i*) (b.w2 + h * 32));
+                    for (int j = 0; j < 4; ++j) {
+                        const int k = h * 4 + j;
+                        const __m256i g = _mm256_and_si256(bits, m_c0);
+                        if (j < 3) bits = _mm256_slli_epi16(bits, 2);
+                        const __m256i scale = _mm256_castps_si256(_mm256_broadcast_ss((const float*) (kIq1Mag32.v + (uint8_t) b.sl[k])));
+                        for (int t = 0; t < NT; ++t) {
+                            __m256i q = PACKED ? _mm256_load_si256((const __m256i*) (packed[t] + (size_t) i * 256 + (size_t) k * 32))
+                                      : DIRECT ? _mm256_loadu_si256((const __m256i*) (y[t][i].qs + k * 32)) : buf[i * 8 + k].q[t];
+                            pairs[t] = _mm256_add_epi16(pairs[t], _mm256_maddubs_epi16(scale, _mm256_sign_epi8(q, g)));
+                        }
+                    }
+                }
+                for (int t = 0; t < NT; ++t)
+                    accf[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(ds + t), _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs[t], one16)), accf[t]);
+            }
+            alignas(16) float delta[4];
+            _mm_store_ps(delta, delta4);
+            for (int t = 0; t < NT; ++t) {
+                const float s = hsum_ggml(accf[t]);
+                out_tail[t][0] = ff ? std::fma(IQ1S_DELTA, delta[t], s) : s + mul_exact(IQ1S_DELTA, delta[t]);
+            }
+        }
+    }
+}
+
 template <int NT, int PFD, bool DIRECT, bool PACKED, bool FMA_BOTH>
 IQ_F16C_NOINLINE void iq1x_pass(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y,
                                 const int8_t* const* packed, const IqChunk<NT>* buf, const Iq1Sums<NT>* sums,
@@ -1871,30 +2026,25 @@ IQ_F16C_NOINLINE void iq1x_pass(const uint8_t* w, size_t rb, int nb, const block
         } else {
             for (int t = 0; t < NT; ++t) _mm256_store_ps(accf_m[t], _mm256_setzero_ps());
         }
-        [[maybe_unused]] const bool pf = PFD > 0 && r + PFD < r1;
-        for (int i = 0; i < nb; ++i) {
+        const char* pf = (const char*) (w + (size_t) (r + PFD < r1 ? r + PFD : r) * rb);
+        for (int i = 0; i < nb; ++i, pf += sizeof(BlockIq1x)) {
             if constexpr (PFD > 0) {
-                if (pf) {
-                    const char* const ahead = (const char*) x + (size_t) PFD * rb;
-                    _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x), _MM_HINT_T0);
-                    _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x) + sizeof(BlockIq1x) - 1, _MM_HINT_T0);
-                }
+                _mm_prefetch(pf, _MM_HINT_T0);
+                _mm_prefetch(pf + sizeof(BlockIq1x) - 1, _MM_HINT_T0);
             }
             const BlockIq1x& b = x[i];
             const __m128i sl8 = _mm_loadl_epi64((const __m128i*) b.sl);
             alignas(32) float ds[Iq1Sums<NT>::width];
-            sums[i].accumulate(_mm_cvtepi8_epi16(sl8), b.d, ds, fa, delta4, delta8);
-            // Accumulate scaled pairs as int16, then widen once: 8 * 2 * 128 * 15 = 30720 < 32767.
-            const __m256i mag = _mm256_abs_epi8(_mm256_broadcastsi128_si256(sl8));
+            sums[i].accumulate(_mm_cvtepi8_epi16(sl8), _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) b.dh))), ds, fa, delta4, delta8);
             __m256i pairs[NT];
             for (int t = 0; t < NT; ++t) pairs[t] = _mm256_setzero_si256();
             const auto half_step = [&](int h) IQ_F16C_IL {
                 __m256i bits = _mm256_loadu_si256((const __m256i*) (b.w2 + h * 32));
                 const auto chunk = [&](int j) IQ_F16C_IL {
                     const int k = h * 4 + j;
-                    const __m256i g = _mm256_and_si256(bits, m_c0);
-                    if (j < 3) bits = _mm256_slli_epi16(bits, 2);
-                    const __m256i scale = _mm256_shuffle_epi8(mag, _mm256_set1_epi8((char) k));
+                    const __m256i g = (j < 3) ? _mm256_and_si256(bits, m_c0) : bits;
+                    if (j < 3) { bits = _mm256_add_epi8(bits, bits); bits = _mm256_add_epi8(bits, bits); }
+                    const __m256i scale = _mm256_castps_si256(_mm256_broadcast_ss((const float*) (kIq1Mag32.v + (uint8_t) b.sl[k])));
                     for (int t = 0; t < NT; ++t) {
                         __m256i q;
                         if constexpr (PACKED)
@@ -1937,28 +2087,69 @@ IQ_F16C_NOINLINE void iq1x_pass(const uint8_t* w, size_t rb, int nb, const block
     }
 }
 
-// PFD > 0 (MAYA_DS4_IQ1X_PF): as iq1s_rows_avx2's.
 template <int NT, int PFD, bool DIRECT, bool PAIR, bool PACKED = false>
 IQ_F16C void iq1x_rows_core(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
-                           int r1, const uint8_t* up, float* const* up_out) {
+                           int r1, const uint8_t* up, float* const* up_out, bool can_cache = PACKED) {
     if (r1 <= r0) return;
     const bool fa = (g_iq1x_fma & 1) != 0, ff = (g_iq1x_fma & 2) != 0;
-    thread_local std::vector<Iq1Sums<NT>> sums;
-    sums.resize(nb);
-    for (int i = 0; i < nb; ++i)
-        for (int t = 0; t < NT; ++t) sums[i].set(t, y[t][i]);
+    struct Cache {
+        int nb = 0;
+        const void* ptr[NT]{};
+        uint64_t stamp[NT]{};
+        std::vector<Iq1Sums<NT>> sums;
+        std::vector<IqChunk<NT>> chunks;
+        bool has_chunks = false;
+    };
+    thread_local Cache c;
+    bool hit = false;
+    uint64_t st[NT]{};
+    if (can_cache && c.nb == nb && (DIRECT || PACKED || c.has_chunks)) {
+        hit = true;
+        for (int t = 0; t < NT; ++t) {
+            st[t] = lane_pack_stamp(y[t], nb);
+            if (!st[t] || c.ptr[t] != y[t] || c.stamp[t] != st[t]) { hit = false; break; }
+        }
+    } else if (can_cache) {
+        for (int t = 0; t < NT; ++t) st[t] = lane_pack_stamp(y[t], nb);
+    }
     const int8_t* packed[NT];
     if constexpr (PACKED)
         for (int t = 0; t < NT; ++t) packed[t] = kc::iq_few::packed_qs(y[t], nb);
-    const auto* buf = (DIRECT || PACKED) ? nullptr : iq_pack_chunks<NT>(y, nb, _mm256_setzero_si256());
+    if (!hit) {
+        c.sums.resize(nb);
+        for (int i = 0; i < nb; ++i)
+            for (int t = 0; t < NT; ++t) c.sums[i].set(t, y[t][i]);
+        if constexpr (!DIRECT && !PACKED) {
+            c.chunks.resize((size_t) nb * 8);
+            for (int i = 0; i < nb; ++i)
+                for (int j = 0; j < 8; ++j)
+                    for (int t = 0; t < NT; ++t)
+                        c.chunks[i * 8 + j].q[t] = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + j * 32));
+            c.has_chunks = true;
+        } else {
+            c.has_chunks = false;
+        }
+        c.nb = can_cache ? nb : 0;
+        if (can_cache) for (int t = 0; t < NT; ++t) c.ptr[t] = y[t], c.stamp[t] = st[t];
+    }
+    auto& sums = c.sums;
+    const auto* buf = (DIRECT || PACKED) ? nullptr : c.chunks.data();
+    if constexpr (PAIR && NT <= 4) {
+        if (fa && ff) iq1x_pass_2row<NT, PFD, DIRECT, PACKED, true, true>(w, up, rb, nb, y, packed, buf, sums.data(), out, up_out, r0, r1, true, true);
+        else iq1x_pass_2row<NT, PFD, DIRECT, PACKED, false, true>(w, up, rb, nb, y, packed, buf, sums.data(), out, up_out, r0, r1, fa, ff);
+        return;
+    }
+    if constexpr (!PAIR && NT <= 2) {
+        if (fa && ff) iq1x_pass_2row<NT, PFD, DIRECT, PACKED, true, false>(w, nullptr, rb, nb, y, packed, buf, sums.data(), out, nullptr, r0, r1, true, true);
+        else iq1x_pass_2row<NT, PFD, DIRECT, PACKED, false, false>(w, nullptr, rb, nb, y, packed, buf, sums.data(), out, nullptr, r0, r1, fa, ff);
+        return;
+    }
     if (fa && ff) {
         iq1x_pass<NT, PFD, DIRECT, PACKED, true>(w, rb, nb, y, packed, buf, sums.data(), out, r0, r1, true, true);
-        if constexpr (PAIR)
-            iq1x_pass<NT, PFD, DIRECT, PACKED, true>(up, rb, nb, y, packed, buf, sums.data(), up_out, r0, r1, true, true);
+        if constexpr (PAIR) iq1x_pass<NT, PFD, DIRECT, PACKED, true>(up, rb, nb, y, packed, buf, sums.data(), up_out, r0, r1, true, true);
     } else {
         iq1x_pass<NT, PFD, DIRECT, PACKED, false>(w, rb, nb, y, packed, buf, sums.data(), out, r0, r1, fa, ff);
-        if constexpr (PAIR)
-            iq1x_pass<NT, PFD, DIRECT, PACKED, false>(up, rb, nb, y, packed, buf, sums.data(), up_out, r0, r1, fa, ff);
+        if constexpr (PAIR) iq1x_pass<NT, PFD, DIRECT, PACKED, false>(up, rb, nb, y, packed, buf, sums.data(), up_out, r0, r1, fa, ff);
     }
 }
 
@@ -1973,15 +2164,15 @@ static void iq1x_dispatch_one(const uint8_t* w0, const uint8_t* w1, size_t rb, i
                               float* const* out0, float* const* out1, int r0, int r1, bool pf, bool direct, bool packed) {
     // Narrow calls can borrow the caller's packed rows. With five or more
     // tokens, interleave the chunks to avoid 4 KiB strides between inputs.
-    if (packed && NT <= 4) {
-        if (pf) iq1x_rows_core<NT, 2, false, PAIR, true>(w0, rb, nb, y, out0, r0, r1, w1, out1);
-        else iq1x_rows_core<NT, 0, false, PAIR, true>(w0, rb, nb, y, out0, r0, r1, w1, out1);
+    if (packed && NT < 5) {
+        if (pf) iq1x_rows_core<NT, 2, false, PAIR, true>(w0, rb, nb, y, out0, r0, r1, w1, out1, true);
+        else iq1x_rows_core<NT, 0, false, PAIR, true>(w0, rb, nb, y, out0, r0, r1, w1, out1, true);
     } else if (direct && NT <= 3) {
-        if (pf) iq1x_rows_core<NT, 2, true, PAIR, false>(w0, rb, nb, y, out0, r0, r1, w1, out1);
-        else iq1x_rows_core<NT, 0, true, PAIR, false>(w0, rb, nb, y, out0, r0, r1, w1, out1);
+        if (pf) iq1x_rows_core<NT, 2, true, PAIR, false>(w0, rb, nb, y, out0, r0, r1, w1, out1, packed);
+        else iq1x_rows_core<NT, 0, true, PAIR, false>(w0, rb, nb, y, out0, r0, r1, w1, out1, packed);
     } else {
-        if (pf) iq1x_rows_core<NT, 2, false, PAIR, false>(w0, rb, nb, y, out0, r0, r1, w1, out1);
-        else iq1x_rows_core<NT, 0, false, PAIR, false>(w0, rb, nb, y, out0, r0, r1, w1, out1);
+        if (pf) iq1x_rows_core<NT, 2, false, PAIR, false>(w0, rb, nb, y, out0, r0, r1, w1, out1, packed);
+        else iq1x_rows_core<NT, 0, false, PAIR, false>(w0, rb, nb, y, out0, r0, r1, w1, out1, packed);
     }
 }
 
@@ -2064,72 +2255,299 @@ struct alignas(32) Iq1FastAct {
     Iq1Sums<NT> sums;
 };
 
-template <int NT, bool Packed>
-IQ_F16C_NOINLINE void iq1_fast_pass(const uint8_t* w, size_t rb, int nb, const Iq1FastAct<NT, Packed>* a,
-                                    const int8_t* const* packed, float* const* out, int r0, int r1, bool fa, bool ff) {
-    const __m256i ca = _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3,
-                                        4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7);
-    const __m256i mul = _mm256_setr_epi16(512, 64, 8, 1, 512, 64, 8, 1, 512, 64, 8, 1, 512, 64, 8, 1);
-    const __m128i k1 = _mm_set1_epi16(1);
+
+inline IQ_F16C_IL uint32_t iq1_u32(const void* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+inline IQ_F16C_IL long long iq1_q64(const char* p) {
+    long long v;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+inline IQ_F16C_IL __m256i iq1_four(const char* t, size_t a, size_t b, size_t c, size_t d) {
+    return _mm256_set_epi64x(iq1_q64(t + d), iq1_q64(t + c), iq1_q64(t + b), iq1_q64(t + a));
+}
+inline IQ_F16C_IL __m256i iq1_bq(const char* t, size_t off) {
+    return _mm256_castpd_si256(_mm256_broadcast_sd((const double*) (t + off)));
+}
+inline IQ_F16C_IL __m256i iq1_tab4(const char* t, size_t a, size_t b, size_t c, size_t d) {
+    return _mm256_blend_epi32(_mm256_blend_epi32(iq1_bq(t, a), iq1_bq(t, b), 0x0C),
+                              _mm256_blend_epi32(iq1_bq(t, c), iq1_bq(t, d), 0xC0), 0xF0);
+}
+inline IQ_F16C_IL __m256i iq1_blendpd4(const char* t, size_t a, size_t b, size_t c, size_t d) {
+    const __m256d va = _mm256_broadcast_sd((const double*) (t + a));
+    const __m256d vb = _mm256_broadcast_sd((const double*) (t + b));
+    const __m256d vc = _mm256_broadcast_sd((const double*) (t + c));
+    const __m256d vd = _mm256_broadcast_sd((const double*) (t + d));
+    const __m256d ab = _mm256_blend_pd(va, vb, 0x2);
+    const __m256d cd = _mm256_blend_pd(vc, vd, 0x8);
+    return _mm256_castpd_si256(_mm256_blend_pd(ab, cd, 0xC));
+}
+template <int NT>
+inline IQ_F16C_IL __m256i iq1_gather4(const char* t, size_t a, size_t b, size_t c, size_t d) {
+    if constexpr (NT <= 2) return iq1_blendpd4(t, a, b, c, d);
+    else return iq1_four(t, a, b, c, d);
+}
+
+template <int NT, bool Packed, bool FMA_BOTH>
+IQ_F16C_NOINLINE void iq1_fast_pass_1row(const uint8_t* w, size_t rb, int nb, const Iq1FastAct<NT, Packed>* a,
+                                         const int8_t* const* packed, float* const* out, int r0, int r1, bool fa_rt, bool ff_rt) {
+    const bool fa = FMA_BOTH ? true : fa_rt;
+    const bool ff = FMA_BOTH ? true : ff_rt;
+    const __m256i twice = _mm256_setr_epi8(0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7,
+                                           8, 9, 8, 9, 10, 11, 10, 11, 12, 13, 12, 13, 14, 15, 14, 15);
+    const __m256i me = _mm256_set1_epi32(2048 | (32 << 16)), mo = _mm256_set1_epi32(256 | (4 << 16));
+    const __m256i m_lo = _mm256_set1_epi16(0x07F8), m_hi = _mm256_set1_epi16(0x3800);
+    const __m256i sh_sc = _mm256_setr_epi8(0,0,0,0, 2,2,2,2, 4,4,4,4, 6,6,6,6, 8,8,8,8, 10,10,10,10, 12,12,12,12, 14,14,14,14);
+    const __m128i k1 = _mm_set1_epi16(1), k14 = _mm_set1_epi16(14);
+    const __m256i one16 = _mm256_set1_epi16(1);
+    const char* const grid = (const char*) iq1s_grid;
     for (int r = r0; r < r1; ++r) {
-        const auto* raw = (const block_iq1_s*) (w + r * rb);
-        __m256 acc[NT] = {};
+        const auto* raw = (const block_iq1_s*) (w + (size_t) r * rb);
         __m128 delta4 = _mm_setzero_ps();
         __m256 delta8 = _mm256_setzero_ps();
-        alignas(32) uint16_t ix[20 * 32];
-        {   // (as in iq1s_rows_avx2, one segment: nb <= 20)
-            for (int i = 0; i < nb; ++i) {
-                const auto& b = raw[i];
-                const __m256i h = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) b.qh));
-                for (int j = 0; j < 2; ++j) {
-                    const auto v = _mm256_shuffle_epi8(h, _mm256_add_epi8(ca, _mm256_set1_epi8(8 * j)));
-                    const auto hi = _mm256_and_si256(_mm256_mullo_epi16(v, mul), _mm256_set1_epi16(0xe00));
-                    const auto lo = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*) (b.qs + j * 16)));
-                    _mm256_store_si256((__m256i*) (ix + 32 * i + 16 * j), _mm256_or_si256(lo, _mm256_srli_epi16(hi, 1)));
-                }
-            }
-        }
-        for (int i = 0; i < nb; ++i) {
-            constexpr size_t stride = sizeof(block_iq1_s);
-            if (r + 1 < r1) _mm_prefetch((const char*) (w + (r + 1) * rb + stride * i), _MM_HINT_T0);
-            const auto h = _mm_loadu_si128((const __m128i*) raw[i].qh);
-            const auto ls = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(h, 11), _mm_set1_epi16(14)), k1);
-            const __m128i sl = _mm_sign_epi16(ls, _mm_or_si128(h, k1));
-            const __m256i mag = _mm256_broadcastsi128_si256(ls);
-            const float dx = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(raw[i].d)));
-            alignas(32) float ds[Iq1Sums<NT>::width];
-            if constexpr (NT >= 6) a[i].sums.accumulate(sl, dx, ds, fa, delta4, delta8);
-            __m256i sums[NT] = {};
+        alignas(32) uint32_t even[20][8], odd[20][8];
+        alignas(32) uint32_t sc32[20][8];
+        alignas(32) float ds[20][Iq1Sums<NT>::width];
+        int i4 = 0;
+        for (; i4 + 4 <= nb; i4 += 4) {
+            uint64_t dh = 0;
+            __m128i sl_blk[4];
 #pragma GCC unroll 4
-            for (int j = 0; j < 4; ++j) {
-                const auto* p = ix + 32 * i + 8 * j;
-                const __m256i g[2] = {
-                    _mm256_set_epi64x(iq1s_grid[p[3]], iq1s_grid[p[2]], iq1s_grid[p[1]], iq1s_grid[p[0]]),
-                    _mm256_set_epi64x(iq1s_grid[p[7]], iq1s_grid[p[6]], iq1s_grid[p[5]], iq1s_grid[p[4]])};
-                for (int k = 0; k < 2; ++k) {
-                    const int c = j * 2 + k;
-                    const auto s = _mm256_shuffle_epi8(mag, _mm256_set1_epi8(2 * c));
-                    for (int t = 0; t < NT; ++t) {
-                        const auto q = Packed ? _mm256_load_si256((const __m256i*) (packed[t] + i * 256 + c * 32))
-                                              : a[i].q[c][t];
-                        const auto v = _mm256_sign_epi8(q, g[k]);
-                        sums[t] = _mm256_add_epi16(sums[t], _mm256_maddubs_epi16(s, v));
-                        IQ_CHAIN(NT > 1, sums[t]);
-                    }
+            for (int k = 0; k < 4; ++k) {
+                const int i = i4 + k;
+                const auto& b = raw[i];
+                const __m128i qh = _mm_loadu_si128((const __m128i*) b.qh);
+                const __m256i v = _mm256_loadu_si256((const __m256i*) b.qs);
+                const __m256i q = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(qh), twice);
+                _mm256_store_si256((__m256i*) even[i], _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi16(v, 3), m_lo), _mm256_and_si256(_mm256_mullo_epi16(q, me), m_hi)));
+                _mm256_store_si256((__m256i*) odd[i],  _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v, 5), m_lo), _mm256_and_si256(_mm256_mullo_epi16(q, mo), m_hi)));
+                const __m128i ls = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(qh, 11), k14), k1);
+                sl_blk[k] = _mm_sign_epi16(ls, _mm_or_si128(qh, k1));
+                _mm256_store_si256((__m256i*) sc32[i], _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(ls), sh_sc));
+                dh |= (uint64_t) b.d << (16 * k);
+            }
+            alignas(16) float dx4[4];
+            _mm_store_ps(dx4, _mm_cvtph_ps(_mm_cvtsi64_si128((long long) dh)));
+            for (int k = 0; k < 4; ++k)
+                a[i4 + k].sums.accumulate(sl_blk[k], dx4[k], ds[i4 + k], fa, delta4, delta8);
+        }
+        if (i4 < nb) {
+            uint64_t dh = 0;
+            __m128i sl_blk[4];
+            const int ne = nb - i4;
+            for (int k = 0; k < ne; ++k) {
+                const int i = i4 + k;
+                const auto& b = raw[i];
+                const __m128i qh = _mm_loadu_si128((const __m128i*) b.qh);
+                const __m256i v = _mm256_loadu_si256((const __m256i*) b.qs);
+                const __m256i q = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(qh), twice);
+                _mm256_store_si256((__m256i*) even[i], _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi16(v, 3), m_lo), _mm256_and_si256(_mm256_mullo_epi16(q, me), m_hi)));
+                _mm256_store_si256((__m256i*) odd[i],  _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v, 5), m_lo), _mm256_and_si256(_mm256_mullo_epi16(q, mo), m_hi)));
+                const __m128i ls = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(qh, 11), k14), k1);
+                sl_blk[k] = _mm_sign_epi16(ls, _mm_or_si128(qh, k1));
+                _mm256_store_si256((__m256i*) sc32[i], _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(ls), sh_sc));
+                dh |= (uint64_t) b.d << (16 * k);
+            }
+            alignas(16) float dx4[4];
+            _mm_store_ps(dx4, _mm_cvtph_ps(_mm_cvtsi64_si128((long long) dh)));
+            for (int k = 0; k < ne; ++k)
+                a[i4 + k].sums.accumulate(sl_blk[k], dx4[k], ds[i4 + k], fa, delta4, delta8);
+        }
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        alignas(32) float acc_m[NT][8];
+        __m256 acc[NT <= 4 ? NT : 1];
+        if constexpr (NT <= 4) {
+            for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+        } else {
+            for (int t = 0; t < NT; ++t) _mm256_store_ps(acc_m[t], _mm256_setzero_ps());
+        }
+        const char* pf = (const char*) (w + (size_t) (r + 2 < r1 ? r + 2 : r) * rb);
+        for (int i = 0; i < nb; ++i, pf += sizeof(block_iq1_s)) {
+            _mm_prefetch(pf, _MM_HINT_T0);
+            _mm_prefetch(pf + sizeof(block_iq1_s) - 1, _MM_HINT_T0);
+            __m256i sums[NT];
+            for (int t = 0; t < NT; ++t) sums[t] = _mm256_setzero_si256();
+#pragma GCC unroll 8
+            for (int c = 0; c < 8; ++c) {
+                const uint32_t e = even[i][c], o = odd[i][c];
+                const __m256i g = iq1_gather4<NT>(grid, (uint16_t) e, (uint16_t) o, e >> 16, o >> 16);
+                const __m256i s = _mm256_castps_si256(_mm256_broadcast_ss((const float*) (sc32[i] + c)));
+                for (int t = 0; t < NT; ++t) {
+                    const auto q = Packed ? _mm256_load_si256((const __m256i*) (packed[t] + (size_t) i * 256 + (size_t) c * 32))
+                                          : a[i].q[c][t];
+                    sums[t] = _mm256_add_epi16(sums[t], _mm256_maddubs_epi16(s, _mm256_sign_epi8(q, g)));
+                    IQ_CHAIN(NT > 1, sums[t]);
                 }
             }
-            if constexpr (NT < 6) a[i].sums.accumulate(sl, dx, ds, fa, delta4, delta8);
             for (int t = 0; t < NT; ++t) {
-                const auto dot = _mm256_madd_epi16(sums[t], _mm256_set1_epi16(1));
-                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(ds[t]), _mm256_cvtepi32_ps(dot), acc[t]);
+                const auto dot = _mm256_madd_epi16(sums[t], one16);
+                if constexpr (NT <= 4) {
+                    acc[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(ds[i] + t), _mm256_cvtepi32_ps(dot), acc[t]);
+                } else {
+                    const __m256 av = _mm256_fmadd_ps(_mm256_broadcast_ss(ds[i] + t), _mm256_cvtepi32_ps(dot),
+                                                      _mm256_load_ps(acc_m[t]));
+                    _mm256_store_ps(acc_m[t], av);
+                }
             }
         }
         alignas(32) float delta[Iq1Sums<NT>::width];
         if constexpr (NT > 4) _mm256_store_ps(delta, delta8);
         else _mm_store_ps(delta, delta4);
         for (int t = 0; t < NT; ++t) {
-            const float s = hsum_ggml(acc[t]);
+            const float s = NT <= 4 ? hsum_ggml(acc[t]) : hsum_ggml(_mm256_load_ps(acc_m[t]));
             out[t][r - r0] = ff ? std::fma(IQ1S_DELTA, delta[t], s) : s + mul_exact(IQ1S_DELTA, delta[t]);
+        }
+    }
+}
+
+template <int NT, bool Packed, bool FMA_BOTH, bool FUSED_PAIR>
+IQ_F16C_NOINLINE void iq1_fast_pass_2row(const uint8_t* w0, const uint8_t* w1, size_t rb, int nb, const Iq1FastAct<NT, Packed>* a,
+                                         const int8_t* const* packed, float* const* out0, float* const* out1, int r0, int r1, bool fa_rt, bool ff_rt) {
+    const bool fa = FMA_BOTH ? true : fa_rt;
+    const bool ff = FMA_BOTH ? true : ff_rt;
+    const __m256i twice = _mm256_setr_epi8(0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7,
+                                           8, 9, 8, 9, 10, 11, 10, 11, 12, 13, 12, 13, 14, 15, 14, 15);
+    const __m256i me = _mm256_set1_epi32(2048 | (32 << 16)), mo = _mm256_set1_epi32(256 | (4 << 16));
+    const __m256i m_lo = _mm256_set1_epi16(0x07F8), m_hi = _mm256_set1_epi16(0x3800);
+    const __m256i sh_sc = _mm256_setr_epi8(0,0,0,0, 2,2,2,2, 4,4,4,4, 6,6,6,6, 8,8,8,8, 10,10,10,10, 12,12,12,12, 14,14,14,14);
+    const __m128i k1 = _mm_set1_epi16(1), k14 = _mm_set1_epi16(14);
+    const __m256i one16 = _mm256_set1_epi16(1);
+    const char* const grid = (const char*) iq1s_grid;
+    int r = r0;
+    const int step = FUSED_PAIR ? 1 : 2;
+    for (; (FUSED_PAIR ? r < r1 : r + 1 < r1); r += step) {
+        const block_iq1_s* const raws[2] = {
+            (const block_iq1_s*) (w0 + (size_t) r * rb),
+            FUSED_PAIR ? (const block_iq1_s*) (w1 + (size_t) r * rb) : (const block_iq1_s*) (w0 + (size_t) (r + 1) * rb)
+        };
+        __m128 delta4[2] = {_mm_setzero_ps(), _mm_setzero_ps()};
+        __m256 delta8[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
+        alignas(32) uint32_t even[2][20][8], odd[2][20][8];
+        alignas(32) uint32_t sc32[2][20][8];
+        alignas(32) float ds[2][20][Iq1Sums<NT>::width];
+        for (int rr = 0; rr < 2; ++rr) {
+            const auto* raw = raws[rr];
+            int i4 = 0;
+            for (; i4 + 4 <= nb; i4 += 4) {
+                uint64_t dh = 0;
+                __m128i sl_blk[4];
+#pragma GCC unroll 4
+                for (int k = 0; k < 4; ++k) {
+                    const int i = i4 + k;
+                    const auto& b = raw[i];
+                    const __m128i qh = _mm_loadu_si128((const __m128i*) b.qh);
+                    const __m256i v = _mm256_loadu_si256((const __m256i*) b.qs);
+                    const __m256i q = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(qh), twice);
+                    _mm256_store_si256((__m256i*) even[rr][i], _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi16(v, 3), m_lo), _mm256_and_si256(_mm256_mullo_epi16(q, me), m_hi)));
+                    _mm256_store_si256((__m256i*) odd[rr][i],  _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v, 5), m_lo), _mm256_and_si256(_mm256_mullo_epi16(q, mo), m_hi)));
+                    const __m128i ls = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(qh, 11), k14), k1);
+                    sl_blk[k] = _mm_sign_epi16(ls, _mm_or_si128(qh, k1));
+                    _mm256_store_si256((__m256i*) sc32[rr][i], _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(ls), sh_sc));
+                    dh |= (uint64_t) b.d << (16 * k);
+                }
+                alignas(16) float dx4[4];
+                _mm_store_ps(dx4, _mm_cvtph_ps(_mm_cvtsi64_si128((long long) dh)));
+                for (int k = 0; k < 4; ++k)
+                    a[i4 + k].sums.accumulate(sl_blk[k], dx4[k], ds[rr][i4 + k], fa, delta4[rr], delta8[rr]);
+            }
+            if (i4 < nb) {
+                uint64_t dh = 0;
+                __m128i sl_blk[4];
+                const int ne = nb - i4;
+                for (int k = 0; k < ne; ++k) {
+                    const int i = i4 + k;
+                    const auto& b = raw[i];
+                    const __m128i qh = _mm_loadu_si128((const __m128i*) b.qh);
+                    const __m256i v = _mm256_loadu_si256((const __m256i*) b.qs);
+                    const __m256i q = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(qh), twice);
+                    _mm256_store_si256((__m256i*) even[rr][i], _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi16(v, 3), m_lo), _mm256_and_si256(_mm256_mullo_epi16(q, me), m_hi)));
+                    _mm256_store_si256((__m256i*) odd[rr][i],  _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v, 5), m_lo), _mm256_and_si256(_mm256_mullo_epi16(q, mo), m_hi)));
+                    const __m128i ls = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(qh, 11), k14), k1);
+                    sl_blk[k] = _mm_sign_epi16(ls, _mm_or_si128(qh, k1));
+                    _mm256_store_si256((__m256i*) sc32[rr][i], _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(ls), sh_sc));
+                    dh |= (uint64_t) b.d << (16 * k);
+                }
+                alignas(16) float dx4[4];
+                _mm_store_ps(dx4, _mm_cvtph_ps(_mm_cvtsi64_si128((long long) dh)));
+                for (int k = 0; k < ne; ++k)
+                    a[i4 + k].sums.accumulate(sl_blk[k], dx4[k], ds[rr][i4 + k], fa, delta4[rr], delta8[rr]);
+            }
+        }
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        alignas(32) float acc0_m[NT][8], acc1_m[NT][8];
+        __m256 acc0[NT == 1 ? NT : 1], acc1[NT == 1 ? NT : 1];
+        if constexpr (NT == 1) {
+            for (int t = 0; t < NT; ++t) acc0[t] = acc1[t] = _mm256_setzero_ps();
+        } else {
+            for (int t = 0; t < NT; ++t) {
+                _mm256_store_ps(acc0_m[t], _mm256_setzero_ps());
+                _mm256_store_ps(acc1_m[t], _mm256_setzero_ps());
+            }
+        }
+        const char* pf0 = (const char*) (w0 + (size_t) (r + 2 < r1 ? r + 2 : r) * rb);
+        const char* pf1 = FUSED_PAIR ? (const char*) (w1 + (size_t) (r + 2 < r1 ? r + 2 : r) * rb)
+                                     : (const char*) (w0 + (size_t) (r + 3 < r1 ? r + 3 : r + 1) * rb);
+        for (int i = 0; i < nb; ++i, pf0 += sizeof(block_iq1_s), pf1 += sizeof(block_iq1_s)) {
+            _mm_prefetch(pf0, _MM_HINT_T0);
+            _mm_prefetch(pf0 + sizeof(block_iq1_s) - 1, _MM_HINT_T0);
+            _mm_prefetch(pf1, _MM_HINT_T0);
+            _mm_prefetch(pf1 + sizeof(block_iq1_s) - 1, _MM_HINT_T0);
+            __m256i sums0[NT], sums1[NT];
+            for (int t = 0; t < NT; ++t) sums0[t] = sums1[t] = _mm256_setzero_si256();
+#pragma GCC unroll 8
+            for (int c = 0; c < 8; ++c) {
+                __m256i qv[NT];
+                for (int t = 0; t < NT; ++t)
+                    qv[t] = Packed ? _mm256_load_si256((const __m256i*) (packed[t] + (size_t) i * 256 + (size_t) c * 32))
+                                   : a[i].q[c][t];
+                {
+                    const uint32_t e0 = even[0][i][c], o0 = odd[0][i][c];
+                    const __m256i g0 = iq1_gather4<NT>(grid, (uint16_t) e0, (uint16_t) o0, e0 >> 16, o0 >> 16);
+                    const __m256i s0 = _mm256_castps_si256(_mm256_broadcast_ss((const float*) (sc32[0][i] + c)));
+                    for (int t = 0; t < NT; ++t) {
+                        sums0[t] = _mm256_add_epi16(sums0[t], _mm256_maddubs_epi16(s0, _mm256_sign_epi8(qv[t], g0)));
+                        IQ_CHAIN(true, sums0[t]);
+                    }
+                }
+                {
+                    const uint32_t e1 = even[1][i][c], o1 = odd[1][i][c];
+                    const __m256i g1 = iq1_gather4<NT>(grid, (uint16_t) e1, (uint16_t) o1, e1 >> 16, o1 >> 16);
+                    const __m256i s1 = _mm256_castps_si256(_mm256_broadcast_ss((const float*) (sc32[1][i] + c)));
+                    for (int t = 0; t < NT; ++t) {
+                        sums1[t] = _mm256_add_epi16(sums1[t], _mm256_maddubs_epi16(s1, _mm256_sign_epi8(qv[t], g1)));
+                        IQ_CHAIN(true, sums1[t]);
+                    }
+                }
+            }
+            for (int t = 0; t < NT; ++t) {
+                if constexpr (NT == 1) {
+                    acc0[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(ds[0][i] + t), _mm256_cvtepi32_ps(_mm256_madd_epi16(sums0[t], one16)), acc0[t]);
+                    acc1[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(ds[1][i] + t), _mm256_cvtepi32_ps(_mm256_madd_epi16(sums1[t], one16)), acc1[t]);
+                } else {
+                    _mm256_store_ps(acc0_m[t], _mm256_fmadd_ps(_mm256_broadcast_ss(ds[0][i] + t), _mm256_cvtepi32_ps(_mm256_madd_epi16(sums0[t], one16)), _mm256_load_ps(acc0_m[t])));
+                    _mm256_store_ps(acc1_m[t], _mm256_fmadd_ps(_mm256_broadcast_ss(ds[1][i] + t), _mm256_cvtepi32_ps(_mm256_madd_epi16(sums1[t], one16)), _mm256_load_ps(acc1_m[t])));
+                }
+            }
+        }
+        alignas(32) float d0[4], d1[4];
+        _mm_store_ps(d0, delta4[0]);
+        _mm_store_ps(d1, delta4[1]);
+        for (int t = 0; t < NT; ++t) {
+            const float s0 = NT == 1 ? hsum_ggml(acc0[t]) : hsum_ggml(_mm256_load_ps(acc0_m[t]));
+            const float s1 = NT == 1 ? hsum_ggml(acc1[t]) : hsum_ggml(_mm256_load_ps(acc1_m[t]));
+            out0[t][r - r0] = ff ? std::fma(IQ1S_DELTA, d0[t], s0) : s0 + mul_exact(IQ1S_DELTA, d0[t]);
+            if constexpr (FUSED_PAIR) out1[t][r - r0] = ff ? std::fma(IQ1S_DELTA, d1[t], s1) : s1 + mul_exact(IQ1S_DELTA, d1[t]);
+            else out0[t][r + 1 - r0] = ff ? std::fma(IQ1S_DELTA, d1[t], s1) : s1 + mul_exact(IQ1S_DELTA, d1[t]);
+        }
+    }
+    if constexpr (!FUSED_PAIR) {
+        if (r < r1) {
+            float* out_tail[NT];
+            for (int t = 0; t < NT; ++t) out_tail[t] = out0[t] + (r - r0);
+            iq1_fast_pass_1row<NT, Packed, FMA_BOTH>(w0, rb, nb, a, packed, out_tail, r, r1, fa_rt, ff_rt);
         }
     }
 }
@@ -2138,27 +2556,63 @@ template <int NT, bool Packed = false, bool PAIR = false>
 IQ_F16C void iq1_fast_core(const uint8_t* w0, const uint8_t* w1, size_t rb, int nb, const void* const* act,
                            float* const* out0, float* const* out1, int r0, int r1, LaneOptions opt = {}) {
     if (r1 <= r0) return;
-    if constexpr (!Packed && NT <= 4)
+    if constexpr (!Packed && NT < 5)
         if (opt.packed) return iq1_fast_core<NT, true, PAIR>(w0, w1, rb, nb, act, out0, out1, r0, r1, opt);
     static_assert(NT >= 1 && NT <= 8, "iq1_fast_core: 1-8 tokens");
     const int fm = g_iq1_fma;
     const bool fa = fm & 1, ff = fm & 2;
-    thread_local std::vector<Iq1FastAct<NT, Packed>> buf;
-    buf.resize(nb);
-    Iq1FastAct<NT, Packed>* a = buf.data();
+    struct FastCache {
+        int nb = 0;
+        const void* ptr[NT]{};
+        uint64_t stamp[NT]{};
+        std::vector<Iq1FastAct<NT, Packed>> buf;
+    };
+    thread_local FastCache fc;
     const int8_t* packed[NT];
     if constexpr (Packed)
         for (int t = 0; t < NT; ++t) packed[t] = kc::iq_few::packed_qs(act[t], nb);
-    for (int i = 0; i < nb; ++i) {
+    bool hit = false;
+    uint64_t st[NT]{};
+    if (opt.packed && fc.nb == nb) {
+        hit = true;
         for (int t = 0; t < NT; ++t) {
-            const auto& b = ((const block_q8_K*) act[t])[i];
-            a[i].sums.set(t, b);
-            if constexpr (!Packed) for (int j = 0; j < 8; ++j) a[i].q[j][t] = _mm256_loadu_si256((const __m256i*) (b.qs + 32 * j));
+            st[t] = lane_pack_stamp(act[t], nb);
+            if (!st[t] || fc.ptr[t] != act[t] || fc.stamp[t] != st[t]) { hit = false; break; }
         }
+    } else if (opt.packed) {
+        for (int t = 0; t < NT; ++t) st[t] = lane_pack_stamp(act[t], nb);
     }
-    iq1_fast_pass<NT, Packed>(w0, rb, nb, a, packed, out0, r0, r1, fa, ff);
-    if constexpr (PAIR)
-        iq1_fast_pass<NT, Packed>(w1, rb, nb, a, packed, out1, r0, r1, fa, ff);
+    if (!hit) {
+        fc.buf.resize(nb);
+        Iq1FastAct<NT, Packed>* a0 = fc.buf.data();
+        for (int i = 0; i < nb; ++i) {
+            for (int t = 0; t < NT; ++t) {
+                const auto& b = ((const block_q8_K*) act[t])[i];
+                a0[i].sums.set(t, b);
+                if constexpr (!Packed) for (int j = 0; j < 8; ++j) a0[i].q[j][t] = _mm256_loadu_si256((const __m256i*) (b.qs + 32 * j));
+            }
+        }
+        fc.nb = opt.packed ? nb : 0;
+        if (opt.packed) for (int t = 0; t < NT; ++t) fc.ptr[t] = act[t], fc.stamp[t] = st[t];
+    }
+    Iq1FastAct<NT, Packed>* a = fc.buf.data();
+    if constexpr (PAIR && NT <= 3) {
+        if (fa && ff) iq1_fast_pass_2row<NT, Packed, true, true>(w0, w1, rb, nb, a, packed, out0, out1, r0, r1, true, true);
+        else iq1_fast_pass_2row<NT, Packed, false, true>(w0, w1, rb, nb, a, packed, out0, out1, r0, r1, fa, ff);
+        return;
+    }
+    if constexpr (!PAIR && NT <= 2) {
+        if (fa && ff) iq1_fast_pass_2row<NT, Packed, true, false>(w0, nullptr, rb, nb, a, packed, out0, nullptr, r0, r1, true, true);
+        else iq1_fast_pass_2row<NT, Packed, false, false>(w0, nullptr, rb, nb, a, packed, out0, nullptr, r0, r1, fa, ff);
+        return;
+    }
+    if (fa && ff) {
+        iq1_fast_pass_1row<NT, Packed, true>(w0, rb, nb, a, packed, out0, r0, r1, true, true);
+        if constexpr (PAIR) iq1_fast_pass_1row<NT, Packed, true>(w1, rb, nb, a, packed, out1, r0, r1, true, true);
+    } else {
+        iq1_fast_pass_1row<NT, Packed, false>(w0, rb, nb, a, packed, out0, r0, r1, fa, ff);
+        if constexpr (PAIR) iq1_fast_pass_1row<NT, Packed, false>(w1, rb, nb, a, packed, out1, r0, r1, fa, ff);
+    }
 }
 
 template <int NT, bool Packed = false>
@@ -2604,7 +3058,7 @@ void iq1s_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act,
 }
 
 void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1, LaneOptions opt = {}) {
-    if (nt <= 4 && n <= 20 * QK_K && (nt > 1 || n == 5120) && iq1_fast_enabled()) {
+    if (nt <= 4 && n <= 20 * QK_K && iq1_fast_enabled()) {
         switch (nt) {
             case 1: return iq1_fast_rows<1>(w, rb, n / QK_K, act, out, r0, r1, opt);
             case 2: return iq1_fast_rows<2>(w, rb, n / QK_K, act, out, r0, r1, opt);
@@ -3066,8 +3520,10 @@ void q3x_scalar(const uint8_t* w, int nb, const void* act, float* out, int r0, i
 template <int NT, bool kChunk>
 IQ_F16C_NOINLINE void q3x_v3_pass(const uint8_t* w, int nb, const IqChunk<NT>* cbuf, const int8_t* const* qs,
                                   const float* yd, float* const* out, int r0, int r1) {
-    const __m256i lut = _mm256_set1_epi32(0x002b1908);
-    const __m256i mask = _mm256_set1_epi8(3);
+    const __m256i lut0 = _mm256_set1_epi32(0x002b1908);
+    const __m256i lut1 = _mm256_setr_epi8(8,0,0,0, 25,0,0,0, 43,0,0,0, 0,0,0,0, 8,0,0,0, 25,0,0,0, 43,0,0,0, 0,0,0,0);
+    const __m256i mask0 = _mm256_set1_epi8(3);
+    const __m256i mask1 = _mm256_set1_epi8(12);
     const size_t row_b = (size_t) nb * q3x_bytes;
     for (int r = r0; r < r1; ++r) {
         const uint8_t* b = w + (size_t) r * row_b;
@@ -3080,10 +3536,8 @@ IQ_F16C_NOINLINE void q3x_v3_pass(const uint8_t* w, int nb, const IqChunk<NT>* c
             for (int t = 0; t < NT; ++t) _mm256_store_ps(acc_m[t], _mm256_setzero_ps());
         }
         for (int i = 0; i < nb; ++i, b += q3x_bytes, pf += q3x_bytes) {
-            if (r + 2 < r1) {
-                _mm_prefetch(pf, _MM_HINT_T0);
-                _mm_prefetch(pf + 64, _MM_HINT_T0);
-            }
+            _mm_prefetch(pf, _MM_HINT_T0);
+            _mm_prefetch(pf + 64, _MM_HINT_T0);
             __m256i sum[NT];
             for (int t = 0; t < NT; ++t) sum[t] = _mm256_setzero_si256();
             __m256i signs = _mm256_loadu_si256((const __m256i*) (b + 64));
@@ -3091,8 +3545,9 @@ IQ_F16C_NOINLINE void q3x_v3_pass(const uint8_t* w, int nb, const IqChunk<NT>* c
                 __m256i mag = _mm256_loadu_si256((const __m256i*) (b + 32 * h));
                 const auto chunk = [&](int j) IQ_F16C_IL {
                     const int c = h * 4 + j;
-                    const __m256i m = _mm256_shuffle_epi8(lut, _mm256_and_si256(mag, mask));
-                    if (j < 3) mag = _mm256_srli_epi16(mag, 2);
+                    const __m256i m = (j & 1) ? _mm256_shuffle_epi8(lut1, _mm256_and_si256(mag, mask1))
+                                              : _mm256_shuffle_epi8(lut0, _mm256_and_si256(mag, mask0));
+                    if (j == 1) mag = _mm256_srli_epi16(mag, 4);
                     // vpsignb treats zero as a request to zero the input.
                     // After consuming bit 7, insert a sentinel in bit 0.
                     // It reaches bit 6 on the last chunk and never changes a sign.
@@ -3138,6 +3593,115 @@ IQ_F16C_NOINLINE void q3x_v3_pass(const uint8_t* w, int nb, const IqChunk<NT>* c
     }
 }
 
+template <int NT, bool FUSED_PAIR>
+IQ_F16C_NOINLINE void q3x_v3_pass_pair(const uint8_t* w0, const uint8_t* w1, int nb, const int8_t* const* qs,
+                                       const float* yd, float* const* out0, float* const* out1, int r0, int r1) {
+    const __m256i lut0 = _mm256_set1_epi32(0x002b1908);
+    const __m256i lut1 = _mm256_setr_epi8(8,0,0,0, 25,0,0,0, 43,0,0,0, 0,0,0,0, 8,0,0,0, 25,0,0,0, 43,0,0,0, 0,0,0,0);
+    const __m256i mask0 = _mm256_set1_epi8(3);
+    const __m256i mask1 = _mm256_set1_epi8(12);
+    const __m256i one8 = _mm256_set1_epi8(1);
+    const size_t row_b = (size_t) nb * q3x_bytes;
+    int r = r0;
+    const int step = FUSED_PAIR ? 1 : 2;
+    for (; (FUSED_PAIR ? r < r1 : r + 1 < r1); r += step) {
+        const uint8_t* b0 = w0 + (size_t) r * row_b;
+        const uint8_t* b1 = FUSED_PAIR ? (w1 + (size_t) r * row_b) : (w0 + (size_t) (r + 1) * row_b);
+        const char* pf0 = (const char*) (w0 + (size_t) (r + 2 < r1 ? r + 2 : r) * row_b);
+        const char* pf1 = FUSED_PAIR ? (const char*) (w1 + (size_t) (r + 2 < r1 ? r + 2 : r) * row_b)
+                                     : (const char*) (w0 + (size_t) (r + 3 < r1 ? r + 3 : r + 1) * row_b);
+        alignas(32) float acc0_m[NT][8], acc1_m[NT][8];
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        if constexpr (NT > 1) {
+            for (int t = 0; t < NT; ++t) {
+                _mm256_store_ps(acc0_m[t], _mm256_setzero_ps());
+                _mm256_store_ps(acc1_m[t], _mm256_setzero_ps());
+            }
+        }
+        for (int i = 0; i < nb; ++i, b0 += q3x_bytes, b1 += q3x_bytes, pf0 += q3x_bytes, pf1 += q3x_bytes) {
+            _mm_prefetch(pf0, _MM_HINT_T0); _mm_prefetch(pf0 + 64, _MM_HINT_T0);
+            _mm_prefetch(pf1, _MM_HINT_T0); _mm_prefetch(pf1 + 64, _MM_HINT_T0);
+            __m256i sum0[NT], sum1[NT];
+            for (int t = 0; t < NT; ++t) sum0[t] = sum1[t] = _mm256_setzero_si256();
+            __m256i signs0 = _mm256_loadu_si256((const __m256i*) (b0 + 64));
+            __m256i signs1 = _mm256_loadu_si256((const __m256i*) (b1 + 64));
+#pragma GCC unroll 2
+            for (int h = 0; h < 2; ++h) {
+                __m256i mag0 = _mm256_loadu_si256((const __m256i*) (b0 + 32 * h));
+                __m256i mag1 = _mm256_loadu_si256((const __m256i*) (b1 + 32 * h));
+#pragma GCC unroll 4
+                for (int j = 0; j < 4; ++j) {
+                    const int c = h * 4 + j;
+                    __m256i qv[NT];
+                    for (int t = 0; t < NT; ++t)
+                        qv[t] = _mm256_load_si256((const __m256i*) (qs[t] + (size_t) i * 256 + (size_t) c * 32));
+                    {
+                        const __m256i m0 = (j & 1) ? _mm256_shuffle_epi8(lut1, _mm256_and_si256(mag0, mask1))
+                                                   : _mm256_shuffle_epi8(lut0, _mm256_and_si256(mag0, mask0));
+                        if (j == 1) mag0 = _mm256_srli_epi16(mag0, 4);
+                        const auto neg0 = c == 0 ? _mm256_or_si256(signs0, one8) : signs0;
+                        if (c < 7) signs0 = _mm256_add_epi8(signs0, signs0);
+                        if (c == 0) signs0 = _mm256_or_si256(signs0, one8);
+                        const __m256i sc0 = _mm256_load_si256((const __m256i*) kQ3xScaleLut.v[b0[96 + c]]);
+                        for (int t = 0; t < NT; ++t) {
+                            const __m256i d = _mm256_maddubs_epi16(m0, _mm256_sign_epi8(qv[t], neg0));
+                            sum0[t] = _mm256_add_epi32(sum0[t], _mm256_madd_epi16(d, sc0));
+                            IQ_CHAIN(true, sum0[t]);
+                        }
+                    }
+                    {
+                        const __m256i m1 = (j & 1) ? _mm256_shuffle_epi8(lut1, _mm256_and_si256(mag1, mask1))
+                                                   : _mm256_shuffle_epi8(lut0, _mm256_and_si256(mag1, mask0));
+                        if (j == 1) mag1 = _mm256_srli_epi16(mag1, 4);
+                        const auto neg1 = c == 0 ? _mm256_or_si256(signs1, one8) : signs1;
+                        if (c < 7) signs1 = _mm256_add_epi8(signs1, signs1);
+                        if (c == 0) signs1 = _mm256_or_si256(signs1, one8);
+                        const __m256i sc1 = _mm256_load_si256((const __m256i*) kQ3xScaleLut.v[b1[96 + c]]);
+                        for (int t = 0; t < NT; ++t) {
+                            const __m256i d = _mm256_maddubs_epi16(m1, _mm256_sign_epi8(qv[t], neg1));
+                            sum1[t] = _mm256_add_epi32(sum1[t], _mm256_madd_epi16(d, sc1));
+                            IQ_CHAIN(true, sum1[t]);
+                        }
+                    }
+                }
+            }
+            uint16_t h0, h1;
+            std::memcpy(&h0, b0 + 104, 2); std::memcpy(&h1, b1 + 104, 2);
+            const float dx0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h0)));
+            const float dx1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h1)));
+            if constexpr (NT == 1) {
+                const float yv = yd[(size_t) i];
+                acc0 = _mm256_fmadd_ps(_mm256_set1_ps(dx0 * yv), _mm256_cvtepi32_ps(sum0[0]), acc0);
+                acc1 = _mm256_fmadd_ps(_mm256_set1_ps(dx1 * yv), _mm256_cvtepi32_ps(sum1[0]), acc1);
+            } else {
+                for (int t = 0; t < NT; ++t) {
+                    const float yv = yd[(size_t) i * NT + t];
+                    _mm256_store_ps(acc0_m[t], _mm256_fmadd_ps(_mm256_set1_ps(dx0 * yv), _mm256_cvtepi32_ps(sum0[t]), _mm256_load_ps(acc0_m[t])));
+                    _mm256_store_ps(acc1_m[t], _mm256_fmadd_ps(_mm256_set1_ps(dx1 * yv), _mm256_cvtepi32_ps(sum1[t]), _mm256_load_ps(acc1_m[t])));
+                }
+            }
+        }
+        if constexpr (NT == 1) {
+            out0[0][r - r0] = 0.125f * hsum_ggml(acc0);
+            if constexpr (FUSED_PAIR) out1[0][r - r0] = 0.125f * hsum_ggml(acc1);
+            else out0[0][r + 1 - r0] = 0.125f * hsum_ggml(acc1);
+        } else {
+            for (int t = 0; t < NT; ++t) {
+                out0[t][r - r0] = 0.125f * hsum_ggml(_mm256_load_ps(acc0_m[t]));
+                if constexpr (FUSED_PAIR) out1[t][r - r0] = 0.125f * hsum_ggml(_mm256_load_ps(acc1_m[t]));
+                else out0[t][r + 1 - r0] = 0.125f * hsum_ggml(_mm256_load_ps(acc1_m[t]));
+            }
+        }
+    }
+    if constexpr (!FUSED_PAIR) {
+        if (r < r1) {
+            float* out_tail[NT];
+            for (int t = 0; t < NT; ++t) out_tail[t] = out0[t] + (r - r0);
+            q3x_v3_pass<NT, false>(w0, nb, nullptr, qs, yd, out_tail, r, r1);
+        }
+    }
+}
+
 template <int NT, bool PAIR>
 IQ_F16C void q3x_dot_v3(const uint8_t* w0, const uint8_t* w1, int nb, const void* const* act,
                         float* const* out0, float* const* out1, int r0, int r1, LaneOptions opt) {
@@ -3147,19 +3711,46 @@ IQ_F16C void q3x_dot_v3(const uint8_t* w0, const uint8_t* w1, int nb, const void
 
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
-    alignas(32) float yd_st[kNb * NT];
-    thread_local std::vector<float> heap_yd;
-    if (nb > kNb) heap_yd.resize((size_t) nb * NT);
-    float* const yd = nb > kNb ? heap_yd.data() : yd_st;
-    for (int i = 0; i < nb; ++i)
-        for (int t = 0; t < NT; ++t) yd[(size_t) i * NT + t] = y[t][i].d;
-
-    const IqChunk<NT>* cbuf = nullptr;
+    struct Q3Cache {
+        int nb = 0;
+        const void* ptr[NT]{};
+        uint64_t stamp[NT]{};
+        std::vector<float> yd;
+        std::vector<IqChunk<NT>> cbuf;
+    };
+    thread_local Q3Cache qc;
+    bool qhit = false;
+    uint64_t st[NT]{};
+    if (opt.packed && qc.nb == nb) {
+        qhit = true;
+        for (int t = 0; t < NT; ++t) {
+            st[t] = lane_pack_stamp(act[t], nb);
+            if (!st[t] || qc.ptr[t] != act[t] || qc.stamp[t] != st[t]) { qhit = false; break; }
+        }
+    } else if (opt.packed) {
+        for (int t = 0; t < NT; ++t) st[t] = lane_pack_stamp(act[t], nb);
+    }
+    if (!qhit) {
+        qc.yd.resize((size_t) nb * NT);
+        for (int i = 0; i < nb; ++i)
+            for (int t = 0; t < NT; ++t) qc.yd[(size_t) i * NT + t] = y[t][i].d;
+        if constexpr (kChunk) {
+            qc.cbuf.resize((size_t) nb * 8);
+            for (int i = 0; i < nb; ++i)
+                for (int c = 0; c < 8; ++c)
+                    for (int t = 0; t < NT; ++t)
+                        qc.cbuf[i * 8 + c].q[t] = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * c));
+        }
+        qc.nb = opt.packed ? nb : 0;
+        if (opt.packed) for (int t = 0; t < NT; ++t) qc.ptr[t] = act[t], qc.stamp[t] = st[t];
+    }
+    const float* const yd = qc.yd.data();
+    const IqChunk<NT>* cbuf = kChunk ? qc.cbuf.data() : nullptr;
     alignas(64) int8_t local[kChunk ? 1 : NT][kChunk ? 1 : kNb * 256];
     thread_local std::vector<int8_t> heap_qs;
     const int8_t* qs[NT];
     if constexpr (kChunk) {
-        cbuf = iq_pack_chunks<NT>(y, nb, _mm256_setzero_si256());
+        (void) local;
     } else {
         if (nb <= kNb) {
             for (int t = 0; t < NT; ++t) {
@@ -3180,6 +3771,14 @@ IQ_F16C void q3x_dot_v3(const uint8_t* w0, const uint8_t* w1, int nb, const void
         }
     }
 
+    if constexpr (PAIR && NT <= 3) {
+        q3x_v3_pass_pair<NT, true>(w0, w1, nb, qs, yd, out0, out1, r0, r1);
+        return;
+    }
+    if constexpr (!PAIR && NT <= 2) {
+        q3x_v3_pass_pair<NT, false>(w0, nullptr, nb, qs, yd, out0, nullptr, r0, r1);
+        return;
+    }
     q3x_v3_pass<NT, kChunk>(w0, nb, cbuf, qs, yd, out0, r0, r1);
     if constexpr (PAIR)
         q3x_v3_pass<NT, kChunk>(w1, nb, cbuf, qs, yd, out1, r0, r1);
@@ -4340,6 +4939,12 @@ void lane_pack_qs(void* row, int nb, int first, int count) {
     auto* q = const_cast<int8_t*>(kc::iq_few::packed_qs(row, nb));
     for (int i = first; i < first + count; ++i)
         std::memcpy(q + i * QK_K, ((const block_q8_K*) row)[i].qs, QK_K);
+#if defined(IQ_X86)
+    if (first == 0 && count > 0) {
+        const uint64_t ep = g_lane_pack_epoch.fetch_add(1, std::memory_order_relaxed);
+        std::memcpy(q + (size_t) nb * QK_K, &ep, 8);
+    }
+#endif
 }
 
 bool lane_rows_check(LaneOptions opt) {
@@ -4399,9 +5004,135 @@ bool lane_rows_check(LaneOptions opt) {
 #endif
 }
 
+
+#if defined(IQ_X86)
+namespace {
+static inline int swiglu_ctz32(unsigned m) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(m);
+#else
+    int k = 0; while (!(m & 1u)) { m >>= 1; ++k; } return k;
+#endif
+}
+alignas(64) constexpr uint64_t kExpT32[32] = {
+    0x3ff0000000000000ull, 0x3ff059b0d3158574ull, 0x3ff0b5586cf9890full, 0x3ff11301d0125b51ull,
+    0x3ff172b83c7d517bull, 0x3ff1d4873168b9aaull, 0x3ff2387a6e756238ull, 0x3ff29e9df51fdee1ull,
+    0x3ff306fe0a31b715ull, 0x3ff371a7373aa9cbull, 0x3ff3dea64c123422ull, 0x3ff44e086061892dull,
+    0x3ff4bfdad5362a27ull, 0x3ff5342b569d4f82ull, 0x3ff5ab07dd485429ull, 0x3ff6247eb03a5585ull,
+    0x3ff6a09e667f3bcdull, 0x3ff71f75e8ec5f74ull, 0x3ff7a11473eb0187ull, 0x3ff82589994cce13ull,
+    0x3ff8ace5422aa0dbull, 0x3ff93737b0cdc5e5ull, 0x3ff9c49182a3f090ull, 0x3ffa5503b23e255dull,
+    0x3ffae89f995ad3adull, 0x3ffb7f76f2fb5e47ull, 0x3ffc199bdd85529cull, 0x3ffcb720dcef9069ull,
+    0x3ffd5818dcfba487ull, 0x3ffdfc97337b9b5full, 0x3ffea4afa2a490daull, 0x3fff50765b6e4540ull,
+};
+
+IQ_AVX2 void swiglu_exact_avx2(const float* gate, const float* up, float* dst, int n, float limit) {
+    const __m256d invln2n = _mm256_set1_pd(32.0 / 0.693147180559945309417232121458176568);
+    const __m256d ln2n_hi = _mm256_set1_pd(0.021660849392498290919288503795568);
+    const __m256d shift   = _mm256_set1_pd(0x1.8p52);
+    const __m256d c4 = _mm256_set1_pd(1.0 / 24.0), c3 = _mm256_set1_pd(1.0 / 6.0);
+    const __m256d c2 = _mm256_set1_pd(0.5), c1 = _mm256_set1_pd(1.0);
+    const __m256i m29 = _mm256_set1_epi64x(0x1FFFFFFFull);
+    const __m256i sub_lo = _mm256_set1_epi64x(0x0FE00000ull);
+    const __m256i width = _mm256_set1_epi64x(0x00400000ull);
+    const __m256 one = _mm256_set1_ps(1.0f), lim = _mm256_set1_ps(limit), nlim = _mm256_set1_ps(-limit);
+    const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m256 maxx = _mm256_set1_ps(87.0f), zero = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 g = _mm256_loadu_ps(gate + i), u = _mm256_loadu_ps(up + i);
+        const __m256 bad_g = _mm256_cmp_ps(_mm256_and_ps(g, absm), maxx, _CMP_NLE_UQ);
+        const __m256 bad_u = _mm256_cmp_ps(u, u, _CMP_UNORD_Q);
+        if (_mm256_movemask_ps(_mm256_or_ps(bad_g, bad_u)) != 0) [[unlikely]] {
+            for (int k = 0; k < 8; ++k) {
+                float gv = gate[i + k], uv = up[i + k];
+                if (limit > 0.f) { gv = std::fmin(gv, limit); uv = std::fmin(std::fmax(uv, -limit), limit); }
+                dst[i + k] = (gv / (1.f + std::exp(-gv))) * uv;
+            }
+            continue;
+        }
+        if (limit > 0.f) {
+            g = _mm256_min_ps(g, lim);
+            u = _mm256_min_ps(_mm256_max_ps(u, nlim), lim);
+        }
+        const __m256 x = _mm256_sub_ps(zero, g);
+        auto exp4 = [&](__m128 xf, int& tie_mask) IQ_AVX2 -> __m128 {
+            const __m256d xd = _mm256_cvtps_pd(xf);
+            const __m256d kd = _mm256_fmadd_pd(xd, invln2n, shift);
+            const __m256d kn = _mm256_sub_pd(kd, shift);
+            const __m256d r  = _mm256_fnmadd_pd(kn, ln2n_hi, xd);
+            __m256d p = _mm256_fmadd_pd(_mm256_fmadd_pd(_mm256_fmadd_pd(c4, r, c3), r, c2), r, c1);
+            p = _mm256_fmadd_pd(p, r, c1);
+            alignas(32) uint64_t kbits[4];
+            _mm256_store_si256((__m256i*) kbits, _mm256_castpd_si256(kd));
+            const int k0 = (int) (int32_t) kbits[0], k1 = (int) (int32_t) kbits[1];
+            const int k2 = (int) (int32_t) kbits[2], k3 = (int) (int32_t) kbits[3];
+            const __m256d sc = _mm256_castsi256_pd(_mm256_set_epi64x(
+                (long long) (kExpT32[k3 & 31] + ((uint64_t) (int64_t) (k3 >> 5) << 52)),
+                (long long) (kExpT32[k2 & 31] + ((uint64_t) (int64_t) (k2 >> 5) << 52)),
+                (long long) (kExpT32[k1 & 31] + ((uint64_t) (int64_t) (k1 >> 5) << 52)),
+                (long long) (kExpT32[k0 & 31] + ((uint64_t) (int64_t) (k0 >> 5) << 52))));
+            const __m256d res = _mm256_mul_pd(sc, p);
+            const __m256i off = _mm256_and_si256(_mm256_sub_epi64(_mm256_castpd_si256(res), sub_lo), m29);
+            tie_mask = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(width, off)));
+            return _mm256_cvtpd_ps(res);
+        };
+        int m0 = 0, m1 = 0;
+        const __m128 e0 = exp4(_mm256_castps256_ps128(x), m0);
+        const __m128 e1 = exp4(_mm256_extractf128_ps(x, 1), m1);
+        const __m256 ev = _mm256_insertf128_ps(_mm256_castps128_ps256(e0), e1, 1);
+        const __m256 out = _mm256_mul_ps(_mm256_div_ps(g, _mm256_add_ps(one, ev)), u);
+        _mm256_storeu_ps(dst + i, out);
+        int m = m0 | (m1 << 4);
+        if (m != 0) [[unlikely]] {
+            while (m) {
+                const int k = swiglu_ctz32((unsigned) m);
+                m &= m - 1;
+                float gv = gate[i + k], uv = up[i + k];
+                if (limit > 0.f) { gv = std::fmin(gv, limit); uv = std::fmin(std::fmax(uv, -limit), limit); }
+                dst[i + k] = (gv / (1.f + std::exp(-gv))) * uv;
+            }
+        }
+    }
+    for (; i < n; ++i) {
+        float gv = gate[i], uv = up[i];
+        if (limit > 0.f) { gv = std::fmin(gv, limit); uv = std::fmin(std::fmax(uv, -limit), limit); }
+        dst[i] = (gv / (1.f + std::exp(-gv))) * uv;
+    }
+}
+
+bool swiglu_exact_ok() {
+    static const bool ok = [] {
+        if (!isa().avx2) return false;
+        constexpr int N = 1024;
+        alignas(32) float g[N], u[N], a[N], b[N];
+        uint32_t s = 0x9e3779b9u;
+        for (int i = 0; i < N; ++i) {
+            s = s * 1664525u + 1013904223u;
+            g[i] = ((float) (int) s / 2147483648.0f) * 15.0f;
+            s = s * 1664525u + 1013904223u;
+            u[i] = ((float) (int) s / 2147483648.0f) * 15.0f;
+        }
+        g[0] = 0.f; g[1] = -0.f; g[2] = 10.f; g[3] = -10.f; g[4] = 87.f; g[5] = -87.f; g[6] = 100.f; g[7] = -100.f;
+        for (float lim : {0.0f, 10.0f}) {
+            swiglu_exact_avx2(g, u, a, N, lim);
+            for (int r = 0; r < N; ++r) {
+                float gv = g[r], uv = u[r];
+                if (lim > 0.f) { gv = std::fmin(gv, lim); uv = std::fmin(std::fmax(uv, -lim), lim); }
+                b[r] = (gv / (1.f + std::exp(-gv))) * uv;
+            }
+            if (std::memcmp(a, b, sizeof a) != 0) return false;
+        }
+        return true;
+    }();
+    return ok;
+}
+}  // namespace
+#endif
+
 static void lane_swiglu(const float* gate, const float* up, float* dst, int n, float limit) {
 #if defined(IQ_X86)
     if (w15::get(w15::lane_swiglu_avx2) && lane_swiglu_avx2(gate, up, dst, n, limit)) return;
+    if (limit >= 0.f && n >= 8 && swiglu_exact_ok()) { swiglu_exact_avx2(gate, up, dst, n, limit); return; }
 #endif
     for (int r = 0; r < n; ++r) {
         float g = gate[r], u = up[r];
