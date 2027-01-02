@@ -48,7 +48,7 @@ public:
         // a time without CAS retries. Read once per pool, before the workers start.
         const char* v = std::getenv("MAYA_DS4_POOL_FETCH");
         if (!v) v = std::getenv("DS4_POOL_FETCH");
-        fetch_ = v && std::strcmp(v, "1") == 0;
+        fetch_ = !v || std::strcmp(v, "0") != 0;
         for (int i = 0; i < n; ++i) {
             th_.emplace_back([this, i] { loop(i); });
             if (!cpus.empty()) os::pin_thread(th_.back(), cpus[(size_t) i % cpus.size()]);
@@ -322,7 +322,8 @@ private:
     void loop(int idx) {
         uint64_t seen = 0;   // (gen_ at construction: a batch start()ed before this thread first ran is still new)
         for (;;) {
-            const auto t0 = std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point t0{};
+            bool have_t0 = false;
             uint64_t g;
             unsigned spin = 0;   // (the clock read every 256 spins only: the loop itself is a few ns, the vDSO
             Smt* s_cached = smt_.load(std::memory_order_acquire);
@@ -338,9 +339,13 @@ private:
                 for (int k = lane_pause().load(std::memory_order_relaxed); k > 1; --k) cpu_relax();   // (w10lane)
                 // (w10lane set_active: a parked worker sleeps at once - its core's sibling keeps the core's ports)
                 const bool parked = idx >= active_.load(std::memory_order_relaxed);
-                if (parked || ((++spin & 0xffu) == 0 &&
-                               std::chrono::steady_clock::now() - t0 >
-                                   std::chrono::microseconds(spin_us_.load(std::memory_order_relaxed)))) {
+                bool sleep_now = parked;
+                if (!sleep_now && (++spin & 0xffu) == 0) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!have_t0) { t0 = now; have_t0 = true; }
+                    else if (now - t0 > std::chrono::microseconds(spin_us_.load(std::memory_order_relaxed))) sleep_now = true;
+                }
+                if (sleep_now) {
                     std::unique_lock<std::mutex> lk(mu_);
                     sleeping_.fetch_add(1);
                     cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });

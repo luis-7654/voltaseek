@@ -60,7 +60,11 @@ DS4_Q8K_AVX2 inline void quantize(const float* x, Block* y, int nb, RefFn ref) {
         for (;; at += 8) {   // (one of the 256 has it)
             int k = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + at), absm), am, _CMP_EQ_OQ));
             if (k == 0) continue;
+#if defined(__GNUC__) || defined(__clang__)
+            at += __builtin_ctz((unsigned) k);
+#else
             for (; !(k & 1); k >>= 1) ++at;
+#endif
             break;
         }
         const float iscale = -127.f / x[at];
