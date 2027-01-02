@@ -1,5 +1,38 @@
 # Benchmarks
 
+## Voltaseek Final lossless deployment (5×512K), Jan 2, 2027
+
+[Report and counters](data/2027-01-02-voltaseek-final/). Isolated drained window
+(`final-270102`) on `2× Tesla V100-PCIE-16GB @ 250 W` and dual Xeon E5-2680 v4
+(38 pinned workers, `5 slots × 524,288`, `UD-IQ1_M-abliterated` weights),
+combining PR #100 (Broadwell AVX2 CPU lane + 74-B `BlockIq1x`), clean Wave 22
+rescue (P0 stability + Block 5a/5b + `F53` SWA fix, excluding AR2-split,
+Broadwell `width=4`, and CUDA Graphs), dynamic VMM KV↔expert lending
+(`TLLX_LIVE_vram_vmm_lend=1`: +276–292 extra VRAM experts with live zero-OOM
+105K KV reclaim), +24 permanent VRAM experts (`DS4_DRAFT_SEED_GPU1=1`,
+`DS4_VRAM_SCRATCH=3`, `DS4_VRAM_ARENA=3`), `DS4_PREFILL_ONLINE=1`, and verified
+lossless live switches (`sparse_v2=5`, `verify_multi/head`, `engram_cut=0/row/first/pp_cache`,
+`DS4_LOOKUP_THINK=1`, `verify_suffix=1`, `vram_rank/heat`, `lane_swiglu_avx2=1`):
+
+| Workload (5×512K) | Previous Prod (`A0` warm) | `B0` (CPU lane + W22 P0/5a) | `L3` (`+vmm_lend=1`) | `L4b` (`+lossless live`) | Gain vs `A0` |
+|---|---:|---:|---:|---:|---:|
+| Solo · code (`code4`) | 77.0 tok/s (64.3 ms/R) | 86.8 (53.9) | 102.1 (47.1) | **102.7** (47.5) | **+33.4%** |
+| Solo · reasoning (`think4`) | 59.9 tok/s (57.3 ms/R) | 60.3 (55.7) | 63.9 (48.1) | **67.8** (48.4) | **+13.2%** |
+| Two users (`p2`) | 43.5 tok/s | 43.7 (57.1) | 49.7 (47.9) | **49.9** (47.9) | **+14.7%** |
+| Three users (`t3`) | 31.1 tok/s | 30.6 (79.0) | 38.5 (64.6) | **39.0** (63.3) | **+25.4%** |
+| Four users (`m4`) | 28.0 tok/s | 29.0 (127.5) | **31.2** (112.8) | 30.7 (119.1) | **+11.4%** |
+| Five users (`m5`) | 23.2 tok/s | 24.5 (145.7) | **26.9** (135.3) | 26.5 (140.0) | **+15.9%** |
+| 105K code (`lk0`) | 85.2 tok/s (62.6 ms/R) | 99.3 (61.4) | **98.1** (62.2) | — | **+15.1%** |
+| 105K reasoning (`lk1`) | 47.5 tok/s (70.9 ms/R) | 53.6 (59.7) | **60.6** (58.7) | — | **+27.6%** |
+
+Turning `vram_vmm_lend` back off on the same warm engine (`B0-drift`) immediately
+reverted `think4` from `48.1–48.4 ms/R` (`10.3%` CPU) back to `56.5 ms/R`
+(`16.5%` CPU), confirming a causal −8.4 ms/R win. Production rolled out on
+`tllx-ds4-bridge:final-0415ae99ba67` (`cff3d68`) with `MAYA_DS4_Q4X_GB=11`
+(pure RAM, no tmpfs punching), `1,770/1,773` fixed + `279` dynamic VMM VRAM
+experts, `0` errors, `38/38` pinned, `7.3 GiB` free RAM, and `vram_room=1`
+(default).
+
 ## Wave 21 tuned eight-slot deployment, Jan 1, 2027
 
 [Report, mirrored ABAB screening, confirmation counters, parity and quality](data/2027-01-01-eight-slots-tuned/).

@@ -13,7 +13,38 @@ A [Project Maya](https://github.com/mw00/project-maya) fork tuned for Volta GPUs
 
 </div>
 
-## Current speed vs. goal · January 1, 2027
+## Current speed vs. goal · January 2, 2027
+
+**Voltaseek Final (`final-0415ae99ba67`, PR #100 + PR #101, `cff3d68`) is live**
+with five slots × 524,288 context, 38 pinned CPU workers, two V100s at 250 W
+each, `UD-IQ1_M-abliterated` weights, `DS4_PAGED_KV_MB=1536`, `MAYA_DS4_Q4X_GB=11`
+(`q3x_iq1x` with compact 74-B `BlockIq1x`), `DS4_PREFILL_ONLINE=1`, **+24 fixed
+VRAM experts** (`1,770/1,773` via `DS4_DRAFT_SEED_GPU1=1` + `DS4_VRAM_SCRATCH=3`
++ `DS4_VRAM_ARENA=3`), and **+279 dynamic VRAM experts** via the lossless VMM
+KV↔expert lending pool (`TLLX_LIVE_vram_vmm_lend=1`, zero-OOM live reclaim at
+105K context). The [final benchmark window](docs/data/2027-01-02-voltaseek-final/)
+compared against the warm live production baseline (`flow-2766eba3c8e9` on the
+same abliterated weights) in the same drained window:
+
+| Output tokens/s per user (5 slots × 512K) | Previous Prod (`A0` warm) | Voltaseek Final (`L3`/`L4b` warm) | Gain | Notes |
+|---|---:|---:|---:|---|
+| Solo · code | 77.0 | **102.7** | **+33.4%** | `64.3 → 47.5 ms/R` (`103.6` in C1) |
+| Solo · reasoning | 59.9 | **67.8** | **+13.2%** | `57.3 → 48.4 ms/R`; `vmm_lend=0` drift check reverted to `56.5 ms/R` |
+| Two users, each | 43.5 | **49.9** | **+14.7%** | ~100 tok/s aggregate, `9.5%` CPU experts |
+| Three users, each | 31.1 | **39.0** | **+25.4%** | ~117 tok/s aggregate, `63.3 ms/R` (50/50 CPU/GPU sweet spot) |
+| Four users, each | 28.0 | **31.2** | **+11.4%** | ~125 tok/s aggregate, `112.8 ms/R` |
+| Five users, each | 23.2 | **26.9** | **+15.9%** | ~135 tok/s aggregate, `135.3 ms/R` (`126.7 ms/R` with higher recode) |
+| 105K context · code decode | 85.2 | **98.1** | **+15.1%** | Live VMM KV reclaim verified (0 OOM) |
+| 105K context · reasoning decode | 47.5 | **60.6** | **+27.6%** | `70.9 → 58.7 ms/R`, 234–255 extra VRAM experts remain live at 105K |
+
+Checkable quality tasks scored **8/8** (0 truncated, `B0`; previous prod `A0`
+scored 7/8 with 1 truncation). Experimental features that showed regressions or
+poor energy trade-offs (`MAYA_DS4_Q4X_INPLACE` disk-backed prefill penalty,
+`MAYA_DS4_DECODE_FIRST` +49% total server time, `lane_l3_pf`, `index_tp2` at
+105K, `vram_room=2` on 4U–5U) were measured honestly and left disabled in
+production.
+
+### Wave 21 tuned (eight slots) · January 1, 2027
 
 **Wave 21 (tuned) is live** with eight slots, 38 CPU workers, two V100s at 150 W
 each, `DS4_PAGED_KV_MB=1024`, `DS4_ENGRAM_CACHE_MB=1024`, `q3x_iq1x` gain-planned
