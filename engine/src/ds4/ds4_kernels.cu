@@ -3946,223 +3946,6 @@ __global__ void block_max_kernel(const float* __restrict__ score, long long stri
 }
 // cpu-test]
 
-// (TLLX_LIVE_index_tp2) Bit-exact TP2 50/50 full-scan indexer pack / block-max / merge / gather kernels.
-__global__ void __launch_bounds__(1024) topk_tp2_pack_direct_kernel(
-    const float* __restrict__ vals, long long stride, Rows loc, int idx_off, IndexTp2 ix, int mi, unsigned seq) {
-    pdl_wait();
-    const int slot = (int) (seq % (unsigned) ix.slots);
-    if (seq > (unsigned) ix.slots && threadIdx.x == 0)
-        wait_at_least(ix.ack[1 - mi] + (size_t) slot * 32, seq - (unsigned) ix.slots);
-    __syncthreads();
-    const int t = blockIdx.x;
-    const int n = loc.n[t], k = loc.k[t];
-    float* dv = ix.val[mi] + ((size_t) slot * ix.max_t + (size_t) t) * ix.max_k;
-    int* di = ix.idx[mi] + ((size_t) slot * ix.max_t + (size_t) t) * ix.max_k;
-    int* dcnt = ix.cnt[mi] + (size_t) slot * ix.max_t + (size_t) t;
-    uint32_t* dkth = ix.kth[mi] + (size_t) slot * ix.max_t + (size_t) t;
-    if (n <= 0 || k <= 0) {
-        if (threadIdx.x == 0) *dcnt = 0, *dkth = 0u;
-        return;
-    }
-    const float* row = vals + (long long) t * stride;
-    if (n <= k) {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) dv[i] = row[i], di[i] = idx_off + i;
-        if (threadIdx.x == 0) *dcnt = n, *dkth = 0u;
-        return;
-    }
-    const uint32_t kth = topk_block<1>(n, k, [&](int i) { return ord_key(row[i]); },
-                                       [&](int sl, int i) { dv[sl] = row[i], di[sl] = idx_off + i; });
-    if (threadIdx.x == 0) *dcnt = k, *dkth = kth;
-}
-
-__global__ void __launch_bounds__(1024) topk_tp2_pack_seg_kernel(
-    const float* __restrict__ vals, long long stride, Rows loc, int idx_off, int P, int K,
-    const float* __restrict__ sv, const int* __restrict__ si, const int* __restrict__ sn,
-    const uint32_t* __restrict__ sk, int cap, IndexTp2 ix, int mi, unsigned seq) {
-    pdl_wait();
-    const int slot = (int) (seq % (unsigned) ix.slots);
-    if (seq > (unsigned) ix.slots && threadIdx.x == 0)
-        wait_at_least(ix.ack[1 - mi] + (size_t) slot * 32, seq - (unsigned) ix.slots);
-    __syncthreads();
-    __shared__ int off[kTopkSegMax + 1];
-    __shared__ uint32_t floor_s;
-    extern __shared__ __align__(16) uint8_t pack_smem[];
-    float* mv = (float*) pack_smem;
-    int* mi_arr = (int*) (pack_smem + (size_t) cap * 4);
-    __shared__ int warp_n[32], base_n;
-    const int t = blockIdx.x;
-    const int n = loc.n[t], k = loc.k[t];
-    float* dv = ix.val[mi] + ((size_t) slot * ix.max_t + (size_t) t) * ix.max_k;
-    int* di = ix.idx[mi] + ((size_t) slot * ix.max_t + (size_t) t) * ix.max_k;
-    int* dcnt = ix.cnt[mi] + (size_t) slot * ix.max_t + (size_t) t;
-    uint32_t* dkth = ix.kth[mi] + (size_t) slot * ix.max_t + (size_t) t;
-    if (n <= 0 || k <= 0) {
-        if (threadIdx.x == 0) *dcnt = 0, *dkth = 0u;
-        return;
-    }
-    if (n <= k) {
-        const float* row = vals + (long long) t * stride;
-        for (int i = threadIdx.x; i < n; i += blockDim.x) dv[i] = row[i], di[i] = idx_off + i;
-        if (threadIdx.x == 0) *dcnt = n, *dkth = 0u;
-        return;
-    }
-    if (threadIdx.x == 0) {
-        off[0] = 0;
-        uint32_t f = 0u;
-        for (int p = 0; p < P; ++p) {
-            off[p + 1] = off[p] + sn[t * P + p];
-            f = max(f, sk[t * P + p]);
-        }
-        floor_s = f;
-        base_n = 0;
-    }
-    __syncthreads();
-    const float* cv = sv + (size_t) t * P * K;
-    const int* ci = si + (size_t) t * P * K;
-    const uint32_t fl = floor_s;
-    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, nw = (int) blockDim.x >> 5;
-    bool fits = true;
-    for (int p = 0; p < P && fits; ++p) {
-        const int c = off[p + 1] - off[p];
-        for (int j0 = 0; j0 < c; j0 += blockDim.x) {
-            const int j = j0 + threadIdx.x;
-            const float x = j < c ? cv[(size_t) p * K + j] : 0.0f;
-            const bool keep = j < c && ord_key(x) >= fl;
-            const unsigned m = __ballot_sync(0xffffffffu, keep);
-            if (lane == 0) warp_n[wp] = __popc(m);
-            __syncthreads();
-            int b = base_n, tot = 0;
-            for (int w = 0; w < nw; ++w) {
-                if (w < wp) b += warp_n[w];
-                tot += warp_n[w];
-            }
-            const int at = b + __popc(m & ((1u << lane) - 1u));
-            if (keep && at < cap) mv[at] = x, mi_arr[at] = ci[(size_t) p * K + j];
-            __syncthreads();
-            if (threadIdx.x == 0) base_n += tot;
-            __syncthreads();
-            if (base_n > cap) {
-                fits = false;
-                break;
-            }
-        }
-    }
-    uint32_t kth = 0u;
-    if (fits) {
-        kth = topk_block<1>(base_n, k, [&](int i) { return ord_key(mv[i]); },
-                            [&](int sl, int i) { dv[sl] = mv[i], di[sl] = mi_arr[i] + idx_off; });
-    } else {
-        auto at = [&](int i) {
-            int lo = 0, hi = P;
-            while (hi - lo > 1) {
-                const int mid = (lo + hi) >> 1;
-                if (off[mid] <= i) lo = mid;
-                else hi = mid;
-            }
-            return (size_t) lo * K + (i - off[lo]);
-        };
-        kth = topk_block<1>(off[P], k, [&](int i) { return ord_key(cv[at(i)]); },
-                            [&](int sl, int i) { const size_t p = at(i); dv[sl] = cv[p], di[sl] = ci[p] + idx_off; });
-    }
-    if (threadIdx.x == 0) *dcnt = k, *dkth = kth;
-}
-
-__global__ void block_max_range_kernel(const float* __restrict__ score, long long stride, Rows loc, Rows glob, int blk,
-                                       int idx_off, float* __restrict__ bm, long long bm_stride) {
-    pdl_wait();
-    pdl_trigger();
-    const int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, t = blockIdx.y;
-    const int lane = threadIdx.x & 31;
-    const int n = loc.n[t];
-    if (b * blk >= n) return;
-    const float* p = score + (long long) t * stride + b * blk;
-    const int count = min(blk, n - b * blk);
-    float m = -INFINITY;
-    const int vec = ((uintptr_t) p & 15) ? 0 : count / 4;
-    for (int i = lane; i < vec; i += 32) {
-        const float4 v = ((const float4*) p)[i];
-        m = fmaxf(m, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
-    }
-    for (int i = vec * 4 + lane; i < count; i += 32) m = fmaxf(m, p[i]);
-    for (int i = 16; i; i >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, i));
-    if (lane == 0) {
-        const int g_blk = idx_off / blk + b;
-        const int pin_blk = (glob.n[t] - 1) / blk;
-        bm[(long long) t * bm_stride + b] = g_blk == pin_blk ? INFINITY : m;
-    }
-}
-
-__global__ void __launch_bounds__(1024) topk_tp2_merge_kernel(
-    Rows glob, IndexTp2 ix, int mi, unsigned seq, int* __restrict__ out, int out_stride) {
-    pdl_wait();
-    const int slot = (int) (seq % (unsigned) ix.slots);
-    if (threadIdx.x == 0) wait_at_least(ix.flag[1 - mi] + (size_t) slot * 32, seq);
-    __syncthreads();
-    extern __shared__ __align__(16) uint8_t merge2_smem[];
-    const int cap = 2 * ix.max_k;
-    float* mv = (float*) merge2_smem;
-    int* mi_arr = (int*) (merge2_smem + (size_t) cap * 4);
-    __shared__ int c_s[2], warp_n[32], base_n;
-    __shared__ uint32_t floor_s;
-    const int t = blockIdx.x;
-    const int n = glob.n[t], k = glob.k[t];
-    out += (size_t) t * out_stride;
-    if (n <= 0 || k <= 0) return;
-    if (k >= n) {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = i;
-        return;
-    }
-    const size_t t_idx = (size_t) slot * ix.max_t + (size_t) t;
-    if (threadIdx.x == 0) {
-        c_s[0] = ld_fresh(ix.cnt[0] + t_idx);
-        c_s[1] = ld_fresh(ix.cnt[1] + t_idx);
-        const uint32_t f0 = ld_fresh(ix.kth[0] + t_idx);
-        const uint32_t f1 = ld_fresh(ix.kth[1] + t_idx);
-        floor_s = max(f0, f1);
-        base_n = 0;
-    }
-    __syncthreads();
-    const uint32_t fl = floor_s;
-    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, nw = (int) blockDim.x >> 5;
-    for (int r = 0; r < 2; ++r) {
-        const int c = c_s[r];
-        const float* sv = ix.val[r] + t_idx * ix.max_k;
-        const int* si = ix.idx[r] + t_idx * ix.max_k;
-        for (int j0 = 0; j0 < c; j0 += blockDim.x) {
-            const int j = j0 + threadIdx.x;
-            const float x = j < c ? ld_fresh(sv + j) : 0.0f;
-            const bool keep = j < c && ord_key(x) >= fl;
-            const unsigned m = __ballot_sync(0xffffffffu, keep);
-            if (lane == 0) warp_n[wp] = __popc(m);
-            __syncthreads();
-            int b = base_n, tot = 0;
-            for (int w = 0; w < nw; ++w) {
-                if (w < wp) b += warp_n[w];
-                tot += warp_n[w];
-            }
-            const int at = b + __popc(m & ((1u << lane) - 1u));
-            if (keep && at < cap) mv[at] = x, mi_arr[at] = ld_fresh(si + j);
-            __syncthreads();
-            if (threadIdx.x == 0) base_n += tot;
-            __syncthreads();
-        }
-    }
-    topk_block<0>(base_n, k, [&](int i) { return ord_key(mv[i]); }, [&](int sl, int i) { out[sl] = mi_arr[i]; });
-}
-
-__global__ void bm_tp2_gather_kernel(IndexTp2 ix, int slot, Rows glob, int blk, int mid_blk,
-                                     float* __restrict__ bm_out, long long bm_stride) {
-    pdl_wait();
-    pdl_trigger();
-    const int b = (int) (blockIdx.x * blockDim.x + threadIdx.x), t = (int) blockIdx.y;
-    const int nb = cdiv(glob.n[t], blk);
-    if (b >= nb) return;
-    const size_t t_idx = (size_t) slot * ix.max_t + (size_t) t;
-    const float v = b < mid_blk ? ld_fresh(ix.bm[0] + t_idx * ix.max_bm + b)
-                                : ld_fresh(ix.bm[1] + t_idx * ix.max_bm + (b - mid_blk));
-    bm_out[(long long) t * bm_stride + b] = v;
-}
-
 // ---------------------------------------------------------------- sparse attention, a block a (head, query)
 constexpr int kAttTile = 64;
 
@@ -6885,6 +6668,224 @@ __global__ void __launch_bounds__(kThreads) xfer_get_1_kernel(const unsigned cha
 }
 
 // cpu-test]
+
+// (TLLX_LIVE_index_tp2) Bit-exact TP2 50/50 full-scan indexer pack / block-max / merge / gather kernels.
+__global__ void __launch_bounds__(1024) topk_tp2_pack_direct_kernel(
+    const float* __restrict__ vals, long long stride, Rows loc, int idx_off, IndexTp2 ix, int mi, unsigned seq) {
+    pdl_wait();
+    const int slot = (int) (seq % (unsigned) ix.slots);
+    if (seq > (unsigned) ix.slots && threadIdx.x == 0)
+        wait_at_least(ix.ack[1 - mi] + (size_t) slot * 32, seq - (unsigned) ix.slots);
+    __syncthreads();
+    const int t = blockIdx.x;
+    const int n = loc.n[t], k = loc.k[t];
+    float* dv = ix.val[mi] + ((size_t) slot * ix.max_t + (size_t) t) * ix.max_k;
+    int* di = ix.idx[mi] + ((size_t) slot * ix.max_t + (size_t) t) * ix.max_k;
+    int* dcnt = ix.cnt[mi] + (size_t) slot * ix.max_t + (size_t) t;
+    uint32_t* dkth = ix.kth[mi] + (size_t) slot * ix.max_t + (size_t) t;
+    if (n <= 0 || k <= 0) {
+        if (threadIdx.x == 0) *dcnt = 0, *dkth = 0u;
+        return;
+    }
+    const float* row = vals + (long long) t * stride;
+    if (n <= k) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) dv[i] = row[i], di[i] = idx_off + i;
+        if (threadIdx.x == 0) *dcnt = n, *dkth = 0u;
+        return;
+    }
+    const uint32_t kth = topk_block<1>(n, k, [&](int i) { return ord_key(row[i]); },
+                                       [&](int sl, int i) { dv[sl] = row[i], di[sl] = idx_off + i; });
+    if (threadIdx.x == 0) *dcnt = k, *dkth = kth;
+}
+
+__global__ void __launch_bounds__(1024) topk_tp2_pack_seg_kernel(
+    const float* __restrict__ vals, long long stride, Rows loc, int idx_off, int P, int K,
+    const float* __restrict__ sv, const int* __restrict__ si, const int* __restrict__ sn,
+    const uint32_t* __restrict__ sk, int cap, IndexTp2 ix, int mi, unsigned seq) {
+    pdl_wait();
+    const int slot = (int) (seq % (unsigned) ix.slots);
+    if (seq > (unsigned) ix.slots && threadIdx.x == 0)
+        wait_at_least(ix.ack[1 - mi] + (size_t) slot * 32, seq - (unsigned) ix.slots);
+    __syncthreads();
+    __shared__ int off[kTopkSegMax + 1];
+    __shared__ uint32_t floor_s;
+    extern __shared__ __align__(16) uint8_t pack_smem[];
+    float* mv = (float*) pack_smem;
+    int* mi_arr = (int*) (pack_smem + (size_t) cap * 4);
+    __shared__ int warp_n[32], base_n;
+    const int t = blockIdx.x;
+    const int n = loc.n[t], k = loc.k[t];
+    float* dv = ix.val[mi] + ((size_t) slot * ix.max_t + (size_t) t) * ix.max_k;
+    int* di = ix.idx[mi] + ((size_t) slot * ix.max_t + (size_t) t) * ix.max_k;
+    int* dcnt = ix.cnt[mi] + (size_t) slot * ix.max_t + (size_t) t;
+    uint32_t* dkth = ix.kth[mi] + (size_t) slot * ix.max_t + (size_t) t;
+    if (n <= 0 || k <= 0) {
+        if (threadIdx.x == 0) *dcnt = 0, *dkth = 0u;
+        return;
+    }
+    if (n <= k) {
+        const float* row = vals + (long long) t * stride;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) dv[i] = row[i], di[i] = idx_off + i;
+        if (threadIdx.x == 0) *dcnt = n, *dkth = 0u;
+        return;
+    }
+    if (threadIdx.x == 0) {
+        off[0] = 0;
+        uint32_t f = 0u;
+        for (int p = 0; p < P; ++p) {
+            off[p + 1] = off[p] + sn[t * P + p];
+            f = max(f, sk[t * P + p]);
+        }
+        floor_s = f;
+        base_n = 0;
+    }
+    __syncthreads();
+    const float* cv = sv + (size_t) t * P * K;
+    const int* ci = si + (size_t) t * P * K;
+    const uint32_t fl = floor_s;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, nw = (int) blockDim.x >> 5;
+    bool fits = true;
+    for (int p = 0; p < P && fits; ++p) {
+        const int c = off[p + 1] - off[p];
+        for (int j0 = 0; j0 < c; j0 += blockDim.x) {
+            const int j = j0 + threadIdx.x;
+            const float x = j < c ? cv[(size_t) p * K + j] : 0.0f;
+            const bool keep = j < c && ord_key(x) >= fl;
+            const unsigned m = __ballot_sync(0xffffffffu, keep);
+            if (lane == 0) warp_n[wp] = __popc(m);
+            __syncthreads();
+            int b = base_n, tot = 0;
+            for (int w = 0; w < nw; ++w) {
+                if (w < wp) b += warp_n[w];
+                tot += warp_n[w];
+            }
+            const int at = b + __popc(m & ((1u << lane) - 1u));
+            if (keep && at < cap) mv[at] = x, mi_arr[at] = ci[(size_t) p * K + j];
+            __syncthreads();
+            if (threadIdx.x == 0) base_n += tot;
+            __syncthreads();
+            if (base_n > cap) {
+                fits = false;
+                break;
+            }
+        }
+    }
+    uint32_t kth = 0u;
+    if (fits) {
+        kth = topk_block<1>(base_n, k, [&](int i) { return ord_key(mv[i]); },
+                            [&](int sl, int i) { dv[sl] = mv[i], di[sl] = mi_arr[i] + idx_off; });
+    } else {
+        auto at = [&](int i) {
+            int lo = 0, hi = P;
+            while (hi - lo > 1) {
+                const int mid = (lo + hi) >> 1;
+                if (off[mid] <= i) lo = mid;
+                else hi = mid;
+            }
+            return (size_t) lo * K + (i - off[lo]);
+        };
+        kth = topk_block<1>(off[P], k, [&](int i) { return ord_key(cv[at(i)]); },
+                            [&](int sl, int i) { const size_t p = at(i); dv[sl] = cv[p], di[sl] = ci[p] + idx_off; });
+    }
+    if (threadIdx.x == 0) *dcnt = k, *dkth = kth;
+}
+
+__global__ void block_max_range_kernel(const float* __restrict__ score, long long stride, Rows loc, Rows glob, int blk,
+                                       int idx_off, float* __restrict__ bm, long long bm_stride) {
+    pdl_wait();
+    pdl_trigger();
+    const int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, t = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int n = loc.n[t];
+    if (b * blk >= n) return;
+    const float* p = score + (long long) t * stride + b * blk;
+    const int count = min(blk, n - b * blk);
+    float m = -INFINITY;
+    const int vec = ((uintptr_t) p & 15) ? 0 : count / 4;
+    for (int i = lane; i < vec; i += 32) {
+        const float4 v = ((const float4*) p)[i];
+        m = fmaxf(m, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+    for (int i = vec * 4 + lane; i < count; i += 32) m = fmaxf(m, p[i]);
+    for (int i = 16; i; i >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, i));
+    if (lane == 0) {
+        const int g_blk = idx_off / blk + b;
+        const int pin_blk = (glob.n[t] - 1) / blk;
+        bm[(long long) t * bm_stride + b] = g_blk == pin_blk ? INFINITY : m;
+    }
+}
+
+__global__ void __launch_bounds__(1024) topk_tp2_merge_kernel(
+    Rows glob, IndexTp2 ix, int mi, unsigned seq, int* __restrict__ out, int out_stride) {
+    pdl_wait();
+    const int slot = (int) (seq % (unsigned) ix.slots);
+    if (threadIdx.x == 0) wait_at_least(ix.flag[1 - mi] + (size_t) slot * 32, seq);
+    __syncthreads();
+    extern __shared__ __align__(16) uint8_t merge2_smem[];
+    const int cap = 2 * ix.max_k;
+    float* mv = (float*) merge2_smem;
+    int* mi_arr = (int*) (merge2_smem + (size_t) cap * 4);
+    __shared__ int c_s[2], warp_n[32], base_n;
+    __shared__ uint32_t floor_s;
+    const int t = blockIdx.x;
+    const int n = glob.n[t], k = glob.k[t];
+    out += (size_t) t * out_stride;
+    if (n <= 0 || k <= 0) return;
+    if (k >= n) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = i;
+        return;
+    }
+    const size_t t_idx = (size_t) slot * ix.max_t + (size_t) t;
+    if (threadIdx.x == 0) {
+        c_s[0] = ld_fresh(ix.cnt[0] + t_idx);
+        c_s[1] = ld_fresh(ix.cnt[1] + t_idx);
+        const uint32_t f0 = ld_fresh(ix.kth[0] + t_idx);
+        const uint32_t f1 = ld_fresh(ix.kth[1] + t_idx);
+        floor_s = max(f0, f1);
+        base_n = 0;
+    }
+    __syncthreads();
+    const uint32_t fl = floor_s;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, nw = (int) blockDim.x >> 5;
+    for (int r = 0; r < 2; ++r) {
+        const int c = c_s[r];
+        const float* sv = ix.val[r] + t_idx * ix.max_k;
+        const int* si = ix.idx[r] + t_idx * ix.max_k;
+        for (int j0 = 0; j0 < c; j0 += blockDim.x) {
+            const int j = j0 + threadIdx.x;
+            const float x = j < c ? ld_fresh(sv + j) : 0.0f;
+            const bool keep = j < c && ord_key(x) >= fl;
+            const unsigned m = __ballot_sync(0xffffffffu, keep);
+            if (lane == 0) warp_n[wp] = __popc(m);
+            __syncthreads();
+            int b = base_n, tot = 0;
+            for (int w = 0; w < nw; ++w) {
+                if (w < wp) b += warp_n[w];
+                tot += warp_n[w];
+            }
+            const int at = b + __popc(m & ((1u << lane) - 1u));
+            if (keep && at < cap) mv[at] = x, mi_arr[at] = ld_fresh(si + j);
+            __syncthreads();
+            if (threadIdx.x == 0) base_n += tot;
+            __syncthreads();
+        }
+    }
+    topk_block<0>(base_n, k, [&](int i) { return ord_key(mv[i]); }, [&](int sl, int i) { out[sl] = mi_arr[i]; });
+}
+
+__global__ void bm_tp2_gather_kernel(IndexTp2 ix, int slot, Rows glob, int blk, int mid_blk,
+                                     float* __restrict__ bm_out, long long bm_stride) {
+    pdl_wait();
+    pdl_trigger();
+    const int b = (int) (blockIdx.x * blockDim.x + threadIdx.x), t = (int) blockIdx.y;
+    const int nb = (glob.n[t] + blk - 1) / blk;
+    if (b >= nb) return;
+    const size_t t_idx = (size_t) slot * ix.max_t + (size_t) t;
+    const float v = b < mid_blk ? ld_fresh(ix.bm[0] + t_idx * ix.max_bm + b)
+                                : ld_fresh(ix.bm[1] + t_idx * ix.max_bm + (b - mid_blk));
+    bm_out[(long long) t * bm_stride + b] = v;
+}
+
 __global__ void wait_flags_kernel(const unsigned* flags, int n, int stride, unsigned seq) {
     pdl_wait();
     if (threadIdx.x != 0) return;
