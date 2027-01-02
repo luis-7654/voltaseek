@@ -1304,6 +1304,7 @@ struct Layer {
     std::array<uint8_t*, 4> spare_host = {nullptr, nullptr, nullptr, nullptr};
     std::vector<float> heat;
     std::vector<uint8_t> room_mark;             // (Impl::RoomCache) expert -> 1 while the room holds or awaits its copy
+    std::vector<uint8_t> vmm_mark;              // (Impl::VmmLendCache) expert -> 1 while lent VMM KV pages hold/await it
     std::vector<int> cpu_hits;                  // CPU-lane experts used since the cache last looked
     bool swap_pending = false;
     int sw_in = -1;                             // the expert a pending swap brings in (the recent slots leave it be)
@@ -2313,6 +2314,7 @@ struct Model::Impl {
             err = "DS4_PAGED_KV_MB: invalid sequence";
             return false;
         }
+        vmm_lend_reclaim_for_kv(seq, end_pos);
         KvAdmission<VmmKvPool> admission(vmm_kv);
         for (size_t j = 0; j < srcs.size(); ++j) {
             const int ratio = std::max(1, srcs[j].ratio);
@@ -6325,6 +6327,7 @@ struct Model::Impl {
         for (RoomCache::Stage& s : room.stage)
             for (int m = 0; m < 2; ++m)
                 if (s.st[m] != nullptr && cudaSetDevice(devs[(size_t) room.dev[m]].id) == cudaSuccess) cudaStreamDestroy(s.st[m]);
+        vmm_lend_stop();
         {   // (DS4_HELPER_RECENT) its fill thread: a copy under way ends bounded (hr_loop) - then the pool may go
             std::lock_guard<std::mutex> lk(hr_mu);
             hr_quit = true;
@@ -21326,6 +21329,7 @@ struct Model::Impl {
         tick_begin();
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
+        vmm_lend_tick();
         room_tick();
         swap_tick(T);
         tick_flush();
@@ -21435,7 +21439,8 @@ struct Model::Impl {
             const double mass = norm && hot ? std::max(1., std::accumulate(l.heat.begin(), l.heat.end(), 0.)) : 1.;
             for (int e = 0; e < l.n_exp; ++e) {
                 const float h = hot ? l.heat[(size_t) e] : (float) pr[e];
-                if (h > 0.0f && l.slot[(size_t) e] < 0 && l.ram[(size_t) e] >= 0 && e != l.sw_in)
+                if (h > 0.0f && l.slot[(size_t) e] < 0 && l.ram[(size_t) e] >= 0 && e != l.sw_in &&
+                    (l.vmm_mark.empty() || l.vmm_mark[(size_t) e] == 0))
                     want.push_back({l.mtp ? 2.0f * h : h, l.il, e, norm ? (float) (cw / mass) : cw});
             }
         }
@@ -21798,6 +21803,392 @@ struct Model::Impl {
         }
         return ok;
     }
+
+    // ---- Dynamic KV <-> Expert VRAM Pool (TLLX_LIVE_vram_vmm_lend=1|2) ----
+    // Borrows idle 2 MiB physical VRAM pages from VmmKvPool (DS4_PAGED_KV_MB) into two contiguous per-GPU VMM
+    // virtual arenas and fills them asynchronously with hot CPU-lane experts. Unlike room_cache, these experts stay
+    // resident across prefills; whenever kv_ensure() needs pages for growing context, tail experts are synchronously
+    // detached from vram_tab, streams synced, and their physical 2 MiB pages unmapped back into VmmKvPool with 0 OOM.
+    static constexpr int kVmmSlotBias = 65536;
+    struct VmmLendCache {
+        struct Stage {
+            uint8_t* half[2] = {nullptr, nullptr};
+            cudaStream_t st[2] = {nullptr, nullptr};
+        };
+        bool setup_done = false;
+        bool filling = false;
+        int dev[2] = {0, 1};
+        int rid[2] = {-1, -1};
+        uint8_t* base[2] = {nullptr, nullptr};
+        VmmLendPlanner planner;
+        size_t batch_base = 0;
+        ds4_room::Filler fill;
+        std::vector<std::thread> th;
+        std::vector<Stage> stage;
+        std::atomic<int> to_check{8};
+        std::atomic<bool> broken{false};
+        std::atomic<bool> stopping{false};
+        double t0 = 0;
+        uint64_t reclaims = 0;
+    } vmm_lend;
+
+    size_t vmm_lend_headroom_pages(int mode) const {
+        const size_t gran = vmm_kv.granularity();
+        if (gran == 0) return 0;
+        size_t mb = mode >= 2 ? 128 : 256;
+        if (const char* v = ds4_env("DS4_VMM_LEND_HEADROOM_MB"); v != nullptr && v[0] != '\0')
+            mb = (size_t) std::max(32, std::atoi(v));
+        return ((mb << 20) + gran - 1) / gran;
+    }
+
+    bool vmm_lend_same(const Layer& l, const VmmLendPut& p) const {
+        std::vector<uint8_t> file(l.blob);
+        if (!read_mx_file(l, p.expert, file.data())) return false;
+        for (int m = 0; m < 2; ++m) {
+            const Layer& x = member(l, m);
+            std::vector<uint8_t> want(p.sz[m]), have(p.sz[m]);
+            blob_to_half(l, file.data(), m, want.data());
+            if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess ||
+                cudaMemcpy(have.data(), vmm_lend.base[m] + p.off[m], unit(x), cudaMemcpyDeviceToHost) != cudaSuccess)
+                return false;
+            vram_form(l, m, have.data(), true);
+            for (int r = 0; r < 3; ++r) {
+                const size_t n = r < 2 ? (size_t) x.ffn * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
+                                       : (size_t) g.dim * gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ffn);
+                if (std::memcmp(want.data() + x.hlay.trellis[r], have.data() + x.hlay.trellis[r], n) != 0) return false;
+            }
+        }
+        return true;
+    }
+
+    void vmm_lend_loop(VmmLendCache::Stage& s) {
+        size_t rel = 0;
+        while (vmm_lend.fill.take(rel)) {
+            const size_t idx = vmm_lend.batch_base + rel;
+            if (idx >= vmm_lend.planner.items.size() || vmm_lend.stopping.load(std::memory_order_acquire)) {
+                vmm_lend.fill.finish(rel, false);
+                continue;
+            }
+            const VmmLendPut& p = vmm_lend.planner.items[idx];
+            const Layer& l = L[(size_t) p.layer];
+            const int from = (size_t) p.expert < l.ram.size() ? l.ram[(size_t) p.expert] : -1;
+            bool ok = from >= 0;
+            for (int m = 0; m < 2 && ok; ++m) {
+                const Layer& x = member(l, m);
+                ram_to_half(l, from, m, s.half[m]);
+                vram_form(l, m, s.half[m]);
+                ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess &&
+                     cudaMemcpyAsync(vmm_lend.base[m] + p.off[m], s.half[m], unit(x), cudaMemcpyHostToDevice, s.st[m]) ==
+                         cudaSuccess;
+            }
+            for (int m = 0; m < 2; ++m)
+                ok = cudaSetDevice(devs[(size_t) vmm_lend.dev[m]].id) == cudaSuccess &&
+                     cudaStreamSynchronize(s.st[m]) == cudaSuccess && ok;
+            if (ok && vmm_lend.to_check.load(std::memory_order_relaxed) > 0 && vmm_lend.to_check.fetch_sub(1) > 0) {
+                ok = vmm_lend_same(l, p);
+                if (!ok)
+                    std::fprintf(stderr, "ds4: vmm_lend: layer %d expert %d byte verification failed\n", l.il, p.expert);
+            }
+            if (!ok) {
+                (void) cudaGetLastError();
+                vmm_lend.broken.store(true, std::memory_order_release);
+            }
+            vmm_lend.fill.finish(rel, ok);
+        }
+    }
+
+    bool vmm_lend_setup() {
+        if (vmm_lend.broken.load(std::memory_order_acquire)) return false;
+        if (vmm_lend.setup_done) return true;
+        if (!vmm_kv.active || !pk.gguf || !copy_mode || copy_swap || devs.size() != 2 || groups.size() != 1 ||
+            groups[0].mem.size() != 2 || part_srv || part_link())
+            return false;
+        for (int m = 0; m < 2; ++m) vmm_lend.dev[m] = groups[0].mem[(size_t) m];
+        size_t widest = 0;
+        for (const Layer& l : L) {
+            if (l.mtp || l.nm != 2 || !room_takes(l)) continue;
+            for (int m = 0; m < 2; ++m) widest = std::max(widest, align256(unit(member(l, m))));
+        }
+        if (widest == 0) return false;
+        std::string err;
+        for (int m = 0; m < 2; ++m) {
+            const int di = vmm_lend.dev[m];
+            const size_t cap = vmm_kv.pool_bytes((size_t) di);
+            if (cap == 0) return false;
+            vmm_lend.rid[m] = vmm_kv.reserve_buf(di, cap, vmm_lend.base[m], err);
+            if (vmm_lend.rid[m] < 0) {
+                std::fprintf(stderr, "ds4: vmm_lend: VA reserve failed: %s\n", err.c_str());
+                vmm_lend.broken.store(true, std::memory_order_release);
+                return false;
+            }
+        }
+        int cur = 0;
+        (void) cudaGetDevice(&cur);
+        constexpr int kThreads = 2;
+        std::vector<VmmLendCache::Stage> stg(kThreads);
+        bool ok = true;
+        for (VmmLendCache::Stage& s : stg)
+            for (int m = 0; m < 2 && ok; ++m) {
+                const int id = devs[(size_t) vmm_lend.dev[m]].id;
+                const ds4_near::Scope at(near_node(ds4_near::Context, id));
+                ok = cudaSetDevice(id) == cudaSuccess && halloc(s.half[m], widest, err) &&
+                     cudaStreamCreateWithFlags(&s.st[m], cudaStreamNonBlocking) == cudaSuccess;
+            }
+        (void) cudaSetDevice(cur);
+        vmm_lend.stage = std::move(stg);
+        if (!ok) {
+            (void) cudaGetLastError();
+            vmm_lend.broken.store(true, std::memory_order_release);
+            return false;
+        }
+        for (int k = 0; k < kThreads; ++k) vmm_lend.th.emplace_back([this, k] { vmm_lend_loop(vmm_lend.stage[(size_t) k]); });
+        for (Layer& l : L) l.vmm_mark.assign(!l.mtp && l.nm == 2 && room_takes(l) ? (size_t) l.n_exp : 0, 0);
+        vmm_lend.setup_done = true;
+        std::fprintf(stderr, "ds4: vmm_lend: dynamic KV<->expert VMM arena ready (%.0f MiB virtual/GPU, %d threads)\n",
+                     (double) vmm_kv.pool_bytes(0) / 1048576.0, kThreads);
+        return true;
+    }
+
+    void vmm_lend_stop() {
+        if (!vmm_lend.setup_done && vmm_lend.th.empty()) return;
+        vmm_lend.stopping.store(true, std::memory_order_release);
+        vmm_lend.fill.quit();
+        for (std::thread& t : vmm_lend.th)
+            if (t.joinable()) t.join();
+        vmm_lend.th.clear();
+        for (VmmLendCache::Stage& s : vmm_lend.stage)
+            for (int m = 0; m < 2; ++m)
+                if (s.st[m] != nullptr && cudaSetDevice(devs[(size_t) vmm_lend.dev[m]].id) == cudaSuccess) {
+                    cudaStreamDestroy(s.st[m]);
+                    s.st[m] = nullptr;
+                }
+        vmm_lend.planner.clear();
+        vmm_lend.filling = false;
+        vmm_lend.setup_done = false;
+    }
+
+    // Synchronously shrink lent experts from the tail until mapped bytes <= keep_bytes[m], flushing vram_tab
+    // updates and syncing GPU streams BEFORE cuMemUnmap returns the physical 2 MiB pages to VmmKvPool.
+    void vmm_lend_reclaim_to(const size_t keep_bytes[2]) {
+        if (!vmm_lend.setup_done) return;
+        const size_t gran = vmm_kv.granularity();
+        if (gran == 0) return;
+        if (vmm_lend.filling) {
+            vmm_lend.stopping.store(true, std::memory_order_release);
+            vmm_lend.fill.end();
+            vmm_lend.stopping.store(false, std::memory_order_release);
+            vmm_lend.filling = false;
+        }
+        std::vector<VmmLendPut> evicted;
+        vmm_lend.planner.shrink_to(keep_bytes, evicted);
+        const size_t want_m0 = vmm_lend.planner.needed_mapped(0, gran);
+        const size_t want_m1 = vmm_lend.planner.needed_mapped(1, gran);
+        const size_t cur_m0 = vmm_kv.mapped_bytes(vmm_lend.rid[0]);
+        const size_t cur_m1 = vmm_kv.mapped_bytes(vmm_lend.rid[1]);
+        if (evicted.empty() && want_m0 >= cur_m0 && want_m1 >= cur_m1) return;
+
+        int saved_dev = 0;
+        const bool had_dev = cudaGetDevice(&saved_dev) == cudaSuccess;
+        tick_begin();
+        size_t live_evicted = 0;
+        for (const VmmLendPut& p : evicted) {
+            Layer& l = L[(size_t) p.layer];
+            if ((size_t) p.expert < l.vmm_mark.size()) l.vmm_mark[(size_t) p.expert] = 0;
+            if (p.live) {
+                ++live_evicted;
+                l.slot[(size_t) p.expert] = -1;
+                for (int m = 0; m < 2; ++m) {
+                    const Layer& x = member(l, m);
+                    tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + p.expert));
+                    tick_upd[(size_t) x.dev].push_back(0ull);
+                }
+            }
+        }
+        tick_flush();
+        // Ensure zero in-flight GPU kernel on either stream can touch any page before unmapping.
+        for (int m = 0; m < 2; ++m) {
+            const Dev& d = devs[(size_t) vmm_lend.dev[m]];
+            if (cudaSetDevice(d.id) == cudaSuccess) {
+                if (d.st) (void) cudaStreamSynchronize(d.st);
+                if (d.st2) (void) cudaStreamSynchronize(d.st2);
+            }
+        }
+        if (want_m0 < cur_m0) vmm_kv.trim(vmm_lend.rid[0], want_m0);
+        if (want_m1 < cur_m1) vmm_kv.trim(vmm_lend.rid[1], want_m1);
+        if (had_dev) (void) cudaSetDevice(saved_dev);
+        ++vmm_lend.reclaims;
+        if (live_evicted > 0 || cur_m0 > want_m0 || cur_m1 > want_m1)
+            std::fprintf(stderr, "ds4: vmm_lend: reclaimed %zu experts (%zu live, %.0f + %.0f MiB returned to KV pool; %zu remain)\n",
+                         evicted.size(), live_evicted, (double) (cur_m0 > want_m0 ? cur_m0 - want_m0 : 0) / 1048576.0,
+                         (double) (cur_m1 > want_m1 ? cur_m1 - want_m1 : 0) / 1048576.0, vmm_lend.planner.items.size());
+    }
+
+    void vmm_lend_shut() {
+        const size_t zero[2] = {0, 0};
+        vmm_lend_reclaim_to(zero);
+    }
+
+    void vmm_lend_reclaim_for_kv(int seq, int64_t end_pos) {
+        if (!vmm_lend.setup_done || !vmm_kv.active) return;
+        const size_t gran = vmm_kv.granularity();
+        if (gran == 0) return;
+        const size_t mapped[2] = {vmm_kv.mapped_bytes(vmm_lend.rid[0]), vmm_kv.mapped_bytes(vmm_lend.rid[1])};
+        if (mapped[0] == 0 && mapped[1] == 0) return;
+        size_t need_pages[2] = {0, 0};
+        for (size_t j = 0; j < srcs.size(); ++j) {
+            const int ratio = std::max(1, srcs[j].ratio);
+            const size_t rows = (size_t) ((end_pos + ratio - 1) / ratio) + 1;
+            const size_t cb = rows * ckv_rb();
+            const size_t ib = rows * ik_rb();
+            for (int m = 0; m < 2; ++m) {
+                const int di = vmm_lend.dev[m];
+                const int cr = kv_ckv_rid[(size_t) seq][j][(size_t) di];
+                if (cr >= 0) {
+                    const size_t cur = vmm_kv.mapped_bytes(cr);
+                    const size_t want = VmmLendPlanner::align_up(cb, gran);
+                    if (want > cur) need_pages[m] += (want - cur) / gran;
+                }
+                const int ir = kv_ik_rid[(size_t) seq][j][(size_t) di];
+                if (ir >= 0) {
+                    const size_t cur = vmm_kv.mapped_bytes(ir);
+                    const size_t want = VmmLendPlanner::align_up(ib, gran);
+                    if (want > cur) need_pages[m] += (want - cur) / gran;
+                }
+            }
+        }
+        bool tight = false;
+        size_t keep[2] = {mapped[0], mapped[1]};
+        constexpr size_t kReclaimSlackPages = 16;   // 32 MiB extra cushion so we don't reclaim on every token.
+        for (int m = 0; m < 2; ++m) {
+            const auto st_d = vmm_kv.stats(vmm_lend.dev[m]);
+            if (st_d.free_pages < need_pages[m] + 4) {
+                tight = true;
+                const size_t deficit = need_pages[m] + kReclaimSlackPages - std::min(st_d.free_pages, need_pages[m] + kReclaimSlackPages);
+                const size_t drop = deficit * gran;
+                keep[m] = mapped[m] > drop ? mapped[m] - drop : 0;
+            }
+        }
+        if (tight) vmm_lend_reclaim_to(keep);
+    }
+
+    void vmm_lend_tick() {
+        const int mode = w15::get(w15::vram_vmm_lend);
+        if (!mode || w15::get(w15::trace_parity)) {
+            if (vmm_lend.setup_done && !vmm_lend.planner.items.empty()) vmm_lend_shut();
+            return;
+        }
+        if (!vmm_kv.active || vmm_lend.broken.load(std::memory_order_acquire)) return;
+        if (!vmm_lend.setup_done && !vmm_lend_setup()) return;
+
+        // Publish any experts whose background H2D copy finished.
+        if (vmm_lend.filling) {
+            for (size_t rel : vmm_lend.fill.ready()) {
+                const size_t idx = vmm_lend.batch_base + rel;
+                if (idx >= vmm_lend.planner.items.size()) continue;
+                VmmLendPut& p = vmm_lend.planner.items[idx];
+                if (p.live) continue;
+                Layer& l = L[(size_t) p.layer];
+                if (l.slot[(size_t) p.expert] >= 0) continue;
+                p.live = true;
+                l.slot[(size_t) p.expert] = l.n_slots + kVmmSlotBias + (int) idx;
+                for (int m = 0; m < 2; ++m) {
+                    const Layer& x = member(l, m);
+                    tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + p.expert));
+                    tick_upd[(size_t) x.dev].push_back((unsigned long long) (vmm_lend.base[m] + p.off[m]));
+                }
+            }
+            if (vmm_lend.fill.complete()) {
+                vmm_lend.filling = false;
+                size_t n_live = 0;
+                for (const auto& p : vmm_lend.planner.items) n_live += p.live ? 1 : 0;
+                std::fprintf(stderr, "ds4: vmm_lend: %zu experts live in %.0f + %.0f MiB idle KV VRAM (%.0f ms)\n",
+                             n_live, (double) vmm_kv.mapped_bytes(vmm_lend.rid[0]) / 1048576.0,
+                             (double) vmm_kv.mapped_bytes(vmm_lend.rid[1]) / 1048576.0, now_ms() - vmm_lend.t0);
+            }
+            return;
+        }
+
+        const size_t gran = vmm_kv.granularity();
+        if (gran == 0) return;
+        const size_t headroom = vmm_lend_headroom_pages(mode);
+        const auto s0 = vmm_kv.stats(vmm_lend.dev[0]);
+        const auto s1 = vmm_kv.stats(vmm_lend.dev[1]);
+
+        // If headroom policy was tightened (e.g., mode 2 -> 1), shrink cleanly first.
+        if (s0.free_pages < headroom || s1.free_pages < headroom) {
+            const size_t cur[2] = {vmm_kv.mapped_bytes(vmm_lend.rid[0]), vmm_kv.mapped_bytes(vmm_lend.rid[1])};
+            if (cur[0] > 0 || cur[1] > 0) {
+                const size_t d0 = s0.free_pages < headroom ? (headroom - s0.free_pages) * gran : 0;
+                const size_t d1 = s1.free_pages < headroom ? (headroom - s1.free_pages) * gran : 0;
+                const size_t keep[2] = {cur[0] > d0 ? cur[0] - d0 : 0, cur[1] > d1 ? cur[1] - d1 : 0};
+                vmm_lend_reclaim_to(keep);
+            }
+            return;
+        }
+
+        // Grow only when at least 64 MiB of extra idle KV pages are free on both GPUs (hysteresis).
+        const size_t spare = std::min(s0.free_pages - headroom, s1.free_pages - headroom);
+        const size_t min_grow = std::max<size_t>(1, (64ull << 20) / gran);
+        if (spare < min_grow) return;
+
+        const size_t cur_m[2] = {vmm_kv.mapped_bytes(vmm_lend.rid[0]), vmm_kv.mapped_bytes(vmm_lend.rid[1])};
+        const size_t want_m[2] = {
+            std::min(vmm_kv.pool_bytes((size_t) vmm_lend.dev[0]), cur_m[0] + spare * gran),
+            std::min(vmm_kv.pool_bytes((size_t) vmm_lend.dev[1]), cur_m[1] + spare * gran),
+        };
+        std::string err;
+        if (!vmm_kv.ensure(vmm_lend.rid[0], want_m[0], err)) return;
+        if (!vmm_kv.ensure(vmm_lend.rid[1], want_m[1], err)) {
+            vmm_kv.trim(vmm_lend.rid[0], cur_m[0]);
+            return;
+        }
+
+        // Rank remaining RAM-resident CPU experts by heat (normalizing per layer when vram_heat is on,
+        // slightly preferring unrecoded experts so VRAM rescues raw CPU work first).
+        struct Cand { double score; int il, e; size_t sz0, sz1; };
+        const bool norm = w15::get(w15::vram_heat) != 0;
+        std::vector<Cand> cands;
+        for (const Layer& l : L) {
+            if (l.mtp || l.nm != 2 || !room_takes(l) || l.vmm_mark.empty()) continue;
+            const size_t sz0 = align256(unit(member(l, 0)));
+            const size_t sz1 = align256(unit(member(l, 1)));
+            const bool hot = l.heat.size() >= (size_t) l.n_exp;
+            const uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
+            const float cw = vram_cost(l);
+            const double mass = norm && hot ? std::max(1.0, std::accumulate(l.heat.begin(), l.heat.end(), 0.0)) : 1.0;
+            const Q4xLayer* ql = (q4x_on && (size_t) l.il < q4x_L.size()) ? &q4x_L[(size_t) l.il] : nullptr;
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (l.slot[(size_t) e] >= 0 || l.ram[(size_t) e] < 0 || e == l.sw_in) continue;
+                if (!l.room_mark.empty() && l.room_mark[(size_t) e] != 0) continue;
+                if (l.vmm_mark[(size_t) e] != 0) continue;
+                const double h = hot ? (double) l.heat[(size_t) e] : (double) pr[e];
+                if (h <= 0.0) continue;
+                const bool has_rc = ql && ql->gu_p && ql->gu_p[(size_t) e * kMaxNH].load(std::memory_order_relaxed) != nullptr;
+                const double raw_bonus = has_rc ? 1.0 : 1.15;
+                cands.push_back({(h / mass) * (double) cw * raw_bonus / (double) (sz0 + sz1), l.il, e, sz0, sz1});
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.score > b.score; });
+
+        const size_t base_idx = vmm_lend.planner.items.size();
+        for (const Cand& c : cands) {
+            if (vmm_lend.planner.push(c.il, c.e, c.sz0, c.sz1, want_m) >= 0) {
+                L[(size_t) c.il].vmm_mark[(size_t) c.e] = 1;
+            }
+        }
+        // Trim any leftover tail pages that did not fit another expert right back to VmmKvPool.
+        for (int m = 0; m < 2; ++m) {
+            const size_t used_m = vmm_lend.planner.needed_mapped(m, gran);
+            if (used_m < want_m[m]) vmm_kv.trim(vmm_lend.rid[m], used_m);
+        }
+        const size_t added = vmm_lend.planner.items.size() - base_idx;
+        if (added > 0) {
+            vmm_lend.batch_base = base_idx;
+            vmm_lend.filling = true;
+            vmm_lend.t0 = now_ms();
+            vmm_lend.fill.start(added);
+        }
+    }
     // (DS4_COPY_SWAP) the moves read in, switched while nothing reads the copies (between windows)
     void cs_switch() {
         std::vector<CSwap> rd;
@@ -22153,7 +22544,8 @@ struct Model::Impl {
             hits.swap(l.cpu_hits);
             int best = -1, vin = -1;
             for (int e : hits) {
-                bool filling = !l.room_mark.empty() && l.room_mark[(size_t) e] != 0;   // (the room's: its RAM copy stays)
+                bool filling = (!l.room_mark.empty() && l.room_mark[(size_t) e] != 0) ||
+                               (!l.vmm_mark.empty() && l.vmm_mark[(size_t) e] != 0);   // (room / vmm_lend: RAM copy stays)
                 // (a recent slot's fill brings it: the swaps leave it be)
                 for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
                 // (never one of the helper's either: its picks are its own, in one place - the sync path's hits can

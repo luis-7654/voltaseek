@@ -266,6 +266,70 @@ public:
     void commit() { growth_.clear(); }
 };
 
+// Tail-evictable monotonic expert packing over two TP2 VMM lending regions (unit-tested in ds4_vmm_kv_test.cpp).
+// Experts are appended monotonically from offset 0 upward on both GPUs so reclaiming K pages for KV growth
+// always pops from the back of `items` and cleanly trims both VMM regions via VmmKvPool::trim().
+struct VmmLendPut {
+    int layer = 0, expert = 0;
+    size_t off[2] = {0, 0};
+    size_t sz[2] = {0, 0};
+    bool live = false;
+};
+
+class VmmLendPlanner {
+public:
+    std::vector<VmmLendPut> items;
+    size_t tail[2] = {0, 0};
+
+    void clear() {
+        items.clear();
+        tail[0] = tail[1] = 0;
+    }
+
+    static size_t align256(size_t x) noexcept { return (x + 255u) & ~size_t(255u); }
+    static size_t align_up(size_t x, size_t g) noexcept { return g ? ((x + g - 1) / g) * g : x; }
+    static size_t align_down(size_t x, size_t g) noexcept { return g ? (x / g) * g : x; }
+
+    int push(int layer, int expert, size_t sz0, size_t sz1, const size_t limit[2]) {
+        const size_t o0 = align256(tail[0]);
+        const size_t o1 = align256(tail[1]);
+        if (sz0 == 0 || sz1 == 0 || o0 + sz0 > limit[0] || o1 + sz1 > limit[1]) return -1;
+        VmmLendPut p{};
+        p.layer = layer;
+        p.expert = expert;
+        p.off[0] = o0;
+        p.off[1] = o1;
+        p.sz[0] = sz0;
+        p.sz[1] = sz1;
+        p.live = false;
+        tail[0] = o0 + sz0;
+        tail[1] = o1 + sz1;
+        items.push_back(p);
+        return (int) items.size() - 1;
+    }
+
+    void shrink_to(const size_t keep_bytes[2], std::vector<VmmLendPut>& evicted) {
+        evicted.clear();
+        while (!items.empty()) {
+            const VmmLendPut& back = items.back();
+            if (back.off[0] + back.sz[0] <= keep_bytes[0] && back.off[1] + back.sz[1] <= keep_bytes[1]) break;
+            evicted.push_back(back);
+            items.pop_back();
+        }
+        if (items.empty()) {
+            tail[0] = tail[1] = 0;
+        } else {
+            const VmmLendPut& back = items.back();
+            tail[0] = back.off[0] + back.sz[0];
+            tail[1] = back.off[1] + back.sz[1];
+        }
+    }
+
+    size_t needed_mapped(int m, size_t gran) const noexcept {
+        return (m == 0 || m == 1) ? align_up(tail[m], gran) : 0;
+    }
+};
+
 #if DS4_VMM_KV_CUDA
 class VmmKvPool {
 public:

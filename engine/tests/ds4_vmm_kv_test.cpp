@@ -138,6 +138,66 @@ int main() {
     CHECK(frame.json().find("\"done\":150") != std::string::npos);
     frame.devices[0].owners = "invalid";
     CHECK(frame.json().empty());
+    // VmmLendPlanner + PagedKvTracker integrated dynamic KV <-> expert lending & instant reclaim stress test.
+    {
+        using maya::ds4::VmmLendPlanner;
+        using maya::ds4::VmmLendPut;
+        PagedKvTracker pool;
+        pool.init({64, 64}, kGran);   // 128 MiB per GPU
+        const int kv0 = pool.add_region(0, 128ull << 20);
+        const int kv1 = pool.add_region(1, 128ull << 20);
+        const int exp0 = pool.add_region(0, 128ull << 20);
+        const int exp1 = pool.add_region(1, 128ull << 20);
+
+        VmmLendPlanner pl;
+        size_t first_p = 0;
+        std::vector<int> new_p;
+        // Borrow 48 pages (96 MiB) per GPU while KV is empty (keeping 32 MiB headroom).
+        CHECK(pool.alloc_ensure(exp0, 96ull << 20, first_p, new_p) && new_p.size() == 48);
+        CHECK(pool.alloc_ensure(exp1, 96ull << 20, first_p, new_p) && new_p.size() == 48);
+        const size_t lim[2] = {96ull << 20, 96ull << 20};
+        for (int i = 0; i < 20; ++i) {
+            const size_t sz = (4ull << 20) + (size_t) (i % 3) * 131072;   // ~4.0-4.25 MiB per expert half
+            const int idx = pl.push(i % 40, i, sz, sz, lim);
+            CHECK(idx == i);
+            pl.items[(size_t) idx].live = true;
+        }
+        CHECK(pl.items.size() == 20);
+        // Trim unused tail pages above needed_mapped.
+        size_t u0 = 0;
+        pool.trim(exp0, pl.needed_mapped(0, kGran), u0);
+        pool.trim(exp1, pl.needed_mapped(1, kGran), u0);
+        CHECK(pool.mapped_bytes(exp0) == pl.needed_mapped(0, kGran));
+
+        // Now KV suddenly demands 80 MiB (40 pages) on both GPUs -> exceeds free_pages -> shrink tail experts!
+        const size_t kv_need = 80ull << 20;
+        const size_t cur_e0 = pool.mapped_bytes(exp0);
+        const size_t free0 = pool.stats(0).free_pages * kGran;
+        CHECK(free0 < kv_need);
+        const size_t drop = kv_need - free0 + (4ull << 20);
+        const size_t keep[2] = {cur_e0 > drop ? cur_e0 - drop : 0, cur_e0 > drop ? cur_e0 - drop : 0};
+        std::vector<VmmLendPut> ev;
+        pl.shrink_to(keep, ev);
+        CHECK(!ev.empty());
+        // Verify LIFO tail eviction order and remaining monotonic bounds.
+        for (size_t i = 1; i < ev.size(); ++i) CHECK(ev[i - 1].off[0] > ev[i].off[0]);
+        for (const auto& it : pl.items) CHECK(it.off[0] + it.sz[0] <= keep[0]);
+        pool.trim(exp0, pl.needed_mapped(0, kGran), u0);
+        pool.trim(exp1, pl.needed_mapped(1, kGran), u0);
+        CHECK(pool.alloc_ensure(kv0, kv_need, first_p, new_p));
+        CHECK(pool.alloc_ensure(kv1, kv_need, first_p, new_p));
+
+        // Now KV trims back to 0 -> all lent capacity can regrow cleanly without leaking a single page.
+        pool.trim(kv0, 0, u0);
+        pool.trim(kv1, 0, u0);
+        const size_t zero[2] = {0, 0};
+        pl.shrink_to(zero, ev);
+        pool.trim(exp0, 0, u0);
+        pool.trim(exp1, 0, u0);
+        CHECK(pl.items.empty() && pl.tail[0] == 0 && pl.tail[1] == 0);
+        CHECK(pool.stats(0).free_pages == 64 && pool.stats(1).free_pages == 64);
+    }
+
     if (g_fail) return 1;
     std::puts("ds4_vmm_kv_test: ALL OK");
     return 0;
