@@ -9385,7 +9385,7 @@ static int v2_plan(int T, int heads, const AttnScratch* scr, bool& own) {
 }
 static bool swa_launch(const float* q, const RingWin* rw, const AttnRows& a, const float* sink, int heads,
                        int T, int mode, int S, float scale, float* out, cudaStream_t s) {
-    if (!rw || mode != 4 || S != 16 || rw->n > 128) return false;
+    if (!rw || (mode != 4 && mode != 5) || S != 16 || rw->n > 128) return false;
     for (int t = 0; t < T; ++t)
         if (a.nsel[t] || a.nwin[t] < 1 || a.nwin[t] > 128) return false;
     graphs::Dyn dyn;
