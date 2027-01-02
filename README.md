@@ -7,146 +7,90 @@
 
 **DeepSeek V4.1 Flash on two 16 GB Tesla V100s**
 
-A [Project Maya](https://github.com/mw00/project-maya) fork tuned for Volta GPUs and Broadwell Xeons.
+A [Project Maya](https://github.com/mw00/project-maya) fork tuned for Volta GPUs (`sm_70`) and dual Broadwell Xeons.
 
-[Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Build](#build) · [Production setup](docs/PRODUCTION.md)
+[Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Production setup](docs/PRODUCTION.md) · [Hardware](docs/HARDWARE.md) · [Build](#build)
 
 </div>
 
-## Current speed vs. goal · January 2, 2027
+## Maya vs. Voltaseek
 
-**Voltaseek Final (`final-0415ae99ba67`, PR #100 + PR #101, `cff3d68`) is live**
-with five slots × 524,288 context, 38 pinned CPU workers, two V100s at 250 W
-each, `UD-IQ1_M-abliterated` weights, `DS4_PAGED_KV_MB=1536`, `MAYA_DS4_Q4X_GB=11`
-(`q3x_iq1x` with compact 74-B `BlockIq1x`), `DS4_PREFILL_ONLINE=1`, **+24 fixed
-VRAM experts** (`1,770/1,773` via `DS4_DRAFT_SEED_GPU1=1` + `DS4_VRAM_SCRATCH=3`
-+ `DS4_VRAM_ARENA=3`), and **+279 dynamic VRAM experts** via the lossless VMM
-KV↔expert lending pool (`TLLX_LIVE_vram_vmm_lend=1`, zero-OOM live reclaim at
-105K context). The [final benchmark window](docs/data/2027-01-02-voltaseek-final/)
-compared against the warm live production baseline (`flow-2766eba3c8e9` on the
-same abliterated weights) in the same drained window:
-
-| Output tokens/s per user (5 slots × 512K) | Previous Prod (`A0` warm) | Voltaseek Final (`L3`/`L4b` warm) | Gain | Notes |
-|---|---:|---:|---:|---|
-| Solo · code | 77.0 | **102.7** | **+33.4%** | `64.3 → 47.5 ms/R` (`103.6` in C1) |
-| Solo · reasoning | 59.9 | **67.8** | **+13.2%** | `57.3 → 48.4 ms/R`; `vmm_lend=0` drift check reverted to `56.5 ms/R` |
-| Two users, each | 43.5 | **49.9** | **+14.7%** | ~100 tok/s aggregate, `9.5%` CPU experts |
-| Three users, each | 31.1 | **39.0** | **+25.4%** | ~117 tok/s aggregate, `63.3 ms/R` (50/50 CPU/GPU sweet spot) |
-| Four users, each | 28.0 | **31.2** | **+11.4%** | ~125 tok/s aggregate, `112.8 ms/R` |
-| Five users, each | 23.2 | **26.9** | **+15.9%** | ~135 tok/s aggregate, `135.3 ms/R` (`126.7 ms/R` with higher recode) |
-| 105K context · code decode | 85.2 | **98.1** | **+15.1%** | Live VMM KV reclaim verified (0 OOM) |
-| 105K context · reasoning decode | 47.5 | **60.6** | **+27.6%** | `70.9 → 58.7 ms/R`, 234–255 extra VRAM experts remain live at 105K |
-
-Checkable quality tasks scored **8/8** (0 truncated, `B0`; previous prod `A0`
-scored 7/8 with 1 truncation). Experimental features that showed regressions or
-poor energy trade-offs (`MAYA_DS4_Q4X_INPLACE` disk-backed prefill penalty,
-`MAYA_DS4_DECODE_FIRST` +49% total server time, `lane_l3_pf`, `index_tp2` at
-105K, `vram_room=2` on 4U–5U) were measured honestly and left disabled in
-production.
-
-### Wave 21 tuned (eight slots) · January 1, 2027
-
-**Wave 21 (tuned) is live** with eight slots, 38 CPU workers, two V100s at 150 W
-each, `DS4_PAGED_KV_MB=1024`, `DS4_ENGRAM_CACHE_MB=1024`, `q3x_iq1x` gain-planned
-recoding (`q4x-gain-broadwell.csv`), and seven verified bit-exact live switches
-(`q3xgpu`). The [tuning deployment check](docs/data/2027-01-01-eight-slots-tuned/)
-used synthetic requests through the local bridge on the production machine.
-
-| Output tokens/s per user | Wave 20 | Wave 21 untuned (`before-live`) | Wave 21 tuned (confirmation) | Wave 21 tuned (all 4 runs) | Goal |
-|---|---:|---:|---:|---:|---:|
-| Eight users · code | 17.41 | 16.75 | **20.25** | **21.07** | 32 |
-| Eight users · reasoning | 11.53 | 12.21 | **13.12** | **13.21** | 32 |
-| Solo · code | 66.23 | 85.45 | **111.56** | **103.16** | 100 |
-| Solo · reasoning | 61.80 | 60.11 | **73.25** | **74.00** | 100 |
-
-Eight-user rates count only rounds with all eight slots decoding. Confirmation
-averages two groups per workload; the "all 4 runs" column adds the two mirrored
-ABAB passes of the winning `q3xgpu` bundle (and three solo runs per category).
-Compared to the same-window untuned Wave 21 baseline, full-occupancy round time
-fell from 285.5 to **231.6 ms** on code (−18.9%) and from 248.5 to **234.4 ms**
-on reasoning (−5.7%). In confirmation, the slowest individual slot reached
-15.65 tok/s for code and 10.43 for reasoning; one reasoning stream still paused
-for 8.53 s. Both eight-user averages remain below the 32 tok/s goal.
-
-[Fixed-routing parity checks](docs/data/2027-01-01-eight-slots-tuned/parity.csv)
-matched **8/8 output hashes, 8/8 token sequences, and 8/8 FP32 top-5
-log-probability fingerprints** (`base` vs. `q3xgpu` with zero swaps and room
-hits). All **8/8** checkable quality tasks passed with zero truncations
-(`90.9 tok/s` total across 3 clients). Earlier [initial Wave 21 release data](docs/data/2027-01-01-eight-slots/)
-(17.92 / 11.92 tok/s untuned) remains archived separately.
-
-**Wave 21 CPU results.** The [38-worker replay](docs/data/2027-01-01-broadwell/dual/)
-on both Xeons took 112.71–114.88 ms per synthetic step with the base settings,
-down **19.2–21.8%** from Wave 20. All 48 timed segments across three comparisons
-matched by input. This test excludes the GPUs and cannot predict user tokens/s.
-
-## Earlier benchmarks
-
-### Maya vs. Voltaseek · December 2026
-
-Same [HPE DL380 Gen9](docs/HARDWARE.md), same DeepSeek V4.1 Flash 1214 weights (`UD-IQ1_M`).
+Same [HPE ProLiant DL380 Gen9](docs/HARDWARE.md) (`2× Tesla V100-PCIE-16GB`, `2× Xeon E5-2680 v4`, 160 GB DDR4-2133), same DeepSeek V4.1 Flash 1214 quantization (`UD-IQ1_M` / `UD-IQ1_M-abliterated`).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/data/2026-12-26-production/maya-dark.svg">
-  <img src="docs/data/2026-12-26-production/maya-light.svg" width="680" alt="Maya and Voltaseek in tokens per second. Single-user code decode measured 20.4–22.7 and 96.9. Cold prefill measured 171 and 2,004.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/data/2027-01-02-voltaseek-final/maya-dark.svg">
+  <img src="docs/data/2027-01-02-voltaseek-final/maya-light.svg" width="680" alt="Maya 1.2.17 and Voltaseek Final in tokens per second. Single-user code decode measured 20.4–22.7 and 102.7. Cold prefill measured 171 and 2,035.">
 </picture>
 
-[Maya 1.2.17 · Dec 15](docs/HISTORY.md#dec-15-getting-it-running) · [Voltaseek · Dec 26](docs/data/2026-12-26-production/)
+[Maya 1.2.17 · Dec 15](docs/HISTORY.md#dec-15-getting-it-running) · [Voltaseek Final · Jan 2, 2027](docs/data/2027-01-02-voltaseek-final/)
 
-These December 2026 measurements used different workloads and routing settings.
-The early Maya build already included local CPU optimizations. Voltaseek decoded Python
-code in the solo test. The cold prompts were about 3,700 tokens for Maya and 13,280 for Voltaseek.
-### Single-client power test · Dec 30
+> The Dec 15 Maya baseline already included early local Broadwell CPU tweaks and ran a serial GPU split with a BF16 drafter on ~3.7K cold prompts. Voltaseek Final runs TP2, cross-layer pipelining, 2-bit DSpark, L1 VRAM-biased routing (`KL 0.082`), Broadwell AVX2 recoding, and dynamic VMM KV↔expert lending on 13.3K cold prompts (`2,211 tok/s` at 105K).
 
-The [Wave 19.1 comparison](docs/data/2026-12-30-power150/) used short proxy
-requests. Decode averaged 79.67 tok/s at 250 W per card and 78.19 at 150 W.
-Cold prefill measured 1,867 and 1,766 tok/s respectively.
+## Current production speed · January 2, 2027
 
-### Wave 14 and earlier · Dec 23–29
+**Voltaseek Final (`final-0415ae99ba67`, [PR #100](https://github.com/luis-7654/voltaseek/pull/100) + [PR #101](https://github.com/luis-7654/voltaseek/pull/101), `cff3d68`) is live** with **5 slots × 524,288 context**, 38 pinned Broadwell CPU workers, two V100s at 250 W each (1,053 MHz HBM2), `UD-IQ1_M-abliterated` weights, `DS4_PAGED_KV_MB=1536`, 60 GiB NVMe prompt cache, `MAYA_DS4_Q4X_GB=11` (`q3x_iq1x` with compact 74-B `BlockIq1x`), `DS4_PREFILL_ONLINE=1`, **1,770/1,773 fixed VRAM experts** (+24 via `DS4_DRAFT_SEED_GPU1=1`, `DS4_VRAM_SCRATCH=3`, `DS4_VRAM_ARENA=3`), and **+279 dynamic VRAM experts** via the lossless CUDA VMM KV↔expert lending pool (`TLLX_LIVE_vram_vmm_lend=1`, zero-OOM live reclaim verified at 105K context).
 
-Output tokens/s **per user** on two Tesla V100s
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/data/2027-01-02-voltaseek-final/comparison-dark.png">
+  <img src="docs/data/2027-01-02-voltaseek-final/comparison-light.png" width="680" alt="Voltaseek Final vs. previous production A0 on 5x512K: solo code 77.0 to 102.7 tok/s (+33.4%), solo reasoning 59.9 to 67.8 (+13.2%), two users 43.5 to 49.9 each (+14.7%), three users 31.1 to 39.0 each (+25.4%), four users 28.0 to 31.2 each (+11.4%), five users 23.2 to 26.9 each (+15.9%), 105K code 85.2 to 98.1 (+15.1%), 105K reasoning 47.5 to 60.6 (+27.6%).">
+</picture>
 
-| Workload | Dec 23 | Dec 25 | Dec 26 | **Dec 29 · W14** | Goal |
-|---|---:|---:|---:|---:|---:|
-| Solo code | 83.5 | 92.3 | 96.9 | **107.0** | 100 |
-| Solo reasoning | 57.0 | 61.8 | 69.4 | **64.9** | 100 |
-| Two users, each | 44.5 | 45.4 | 46.0 | **44.3** | 45 |
-| Three users, each | 31.7 | 37.2 | 36.6 ¹ | **32.3** | 40–50 |
+Measured in the same drained `5 × 512K` [benchmark window](docs/data/2027-01-02-voltaseek-final/) against the warm live production baseline (`A0`, `flow-2766eba3c8e9` on the same abliterated weights):
 
-The [Dec 29 measurements](docs/data/2026-12-29-w138/) use two warmed passes capped at 96 output tokens.
-Parallel rates count only rounds with all requested users decoding. Older windows used different answer lengths
-and sometimes included partially occupied rounds. The 107.0 tok/s result covers four short code completions.
-Long generations can have different rates.
+### Decode (5 slots × 512K, warm)
 
-| Cold prompt length | Read rate | Median time to first token | Production sample |
+| Workload | Previous prod (`A0`) | Voltaseek Final (`L3`/`L4b`) | Gain | Notes |
+|---|---:|---:|---:|---|
+| Solo · code | 77.0 tok/s | **102.7 tok/s** | **+33.4%** | `64.3 → 47.5 ms/R` (`103.6` with higher recode) |
+| Solo · reasoning | 59.9 tok/s | **67.8 tok/s** | **+13.2%** | `57.3 → 48.4 ms/R`; `vmm_lend=0` drift check reverted to `56.5 ms/R` |
+| Two users, each | 43.5 tok/s | **49.9 tok/s** | **+14.7%** | ~100 tok/s aggregate, `47.9 ms/R`, `9.5%` CPU experts |
+| Three users, each | 31.1 tok/s | **39.0 tok/s** | **+25.4%** | ~117 tok/s aggregate, `63.3 ms/R` |
+| Four users, each | 28.0 tok/s | **31.2 tok/s** | **+11.4%** | ~125 tok/s aggregate, `112.8 ms/R` |
+| Five users, each | 23.2 tok/s | **26.9 tok/s** | **+15.9%** | ~135 tok/s aggregate, `135.3 ms/R` |
+| 105K context · code decode | 85.2 tok/s | **98.1 tok/s** | **+15.1%** | `62.2 ms/R`, live VMM KV reclaim verified (0 OOM) |
+| 105K context · reasoning decode | 47.5 tok/s | **60.6 tok/s** | **+27.6%** | `70.9 → 58.7 ms/R`, 234–255 extra VRAM experts stay live at 105K |
+
+### Prefill & quality
+
+| Metric | Previous prod (`A0`) | Voltaseek Final | Notes |
 |---|---:|---:|---|
-| 372–811 tokens | 398 tok/s | 1.42 s | Dec 29 |
-| 7,020–7,460 tokens | 1,884 tok/s | 3.80 s | Dec 26 |
-| 13,280 tokens | 2,004 tok/s | 6.76 s | Dec 26 |
+| Cold prefill · 13.3K tokens (`lang`) | 1,927 tok/s | **2,035 tok/s** | `6.89 s → 6.52 s` mean (`B0`) |
+| Cold prefill · 105K tokens (`kalt100`) | 2,199 tok/s | **2,211 tok/s** | `47.4 s`, live VMM KV reclaim, 0 OOM (`L3`) |
+| Warm 105K prefix reuse (33 new tokens) | `864 ms` TTFT | **`734 ms` TTFT** | `406 ms` engine read (`L3`) |
+| Checkable quality suite (8 tasks, 3 clients) | 7/8 (1 truncated) | **8/8 (0 truncated)** | `89.2 tok/s` aggregate (`B0`) |
+| Routing divergence vs. exact routing | `KL 0.082` | **`KL 0.082`** | `91.1%` top-1 match (L1 unchanged; [Dec 26 study](docs/data/2026-12-26-production/#quality)) |
 
-**Quality on Dec 26.** Production answered 24 of 24 test tasks correctly. Against exact routing the KL was
-0.082 and the most likely token matched 91.1% of the time. The Dec 29 task and edit tests ran on a separate
-[experimental W16 setup](docs/data/2026-12-29-w138/#separate-startup-experiment).
+Experimental features that regressed real workloads or energy efficiency (`MAYA_DS4_Q4X_INPLACE` disk-backed prefill drop, `MAYA_DS4_DECODE_FIRST` +49% total server time, `lane_l3_pf`, `index_tp2` at 105K, `vram_room=2` on 4U–5U) were measured honestly and left disabled in production.
 
-¹ Without one group that waited 12 s for a disk. With it, 33.6.
+## Milestone progression
 
-[Dec 29 data](docs/data/2026-12-29-w138/) · [Dec 26](docs/data/2026-12-26-production/) · [Dec 25](docs/data/2026-12-25-wave8/) ·
-[Dec 23](docs/data/2026-12-23-wave5/) · [History](docs/HISTORY.md)
+All measurements on the same dual-V100 / dual-Broadwell server. Early windows differed in slot layout, power cap, and prompt sets; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/HISTORY.md](docs/HISTORY.md) for full counters and methodology.
+
+| Milestone | Layout / Power | Solo code | Solo reasoning | 2 users (each) | Full-slot (each) | Cold 13.3K prefill | Data |
+|---|---|---:|---:|---:|---:|---:|---|
+| Maya 1.2.17 (`opt3`, Dec 15) | Serial split, 250 W | 20.4–22.7 | — | — | — | 171 *(3.7K)* | [History](docs/HISTORY.md#dec-15-getting-it-running) |
+| Wave 5 (Dec 23) | 3 × 262K, 250 W | 83.5 | 57.0 | 44.5 | 31.7 *(3U)* | 1,762 | [Wave 5](docs/data/2026-12-23-wave5/) |
+| Wave 14 (Dec 26) | 3 × 262K, 250 W | 96.9 | 69.4 | 46.0 | 36.6 *(3U)* | 2,004 | [Dec 26](docs/data/2026-12-26-production/) |
+| Wave 21 tuned (Jan 1) | 8 × 262K, 150 W | 111.6 | 73.3 | — | 20.3 *(8U)* | — | [8×262K](docs/data/2027-01-01-eight-slots-tuned/) |
+| Five slots + NVMe (Jan 1, cold) | 5 × 512K, 250 W | 78.8 | 60.1 | — | 27.5 *(5U)* | — | [5×512K](docs/data/2027-01-01-five-slots-512k/) |
+| **Voltaseek Final (Jan 2, warm)** | **5 × 512K, 250 W** | **102.7** | **67.8** | **49.9** | **26.9 *(5U)*** | **2,035** | [Final](docs/data/2027-01-02-voltaseek-final/) |
 
 ## How it works
 
-The quantized model occupies about 140 GB. Each V100 handles part of every layer
-and keeps frequently used experts in VRAM. Two Xeon E5-2680 v4 CPUs run the other
-experts from system RAM while the GPUs work. A 2-bit DSpark model proposes several
-tokens for the main model to verify in one round.
+The quantized DeepSeek-V4.1-Flash weights occupy ~140 GB (plus ~161 GB of Engram n-gram tables on SSD) on a machine with 32 GB total VRAM and 160 GB DDR4-2133:
 
-The [Python server](engine/serve/) exposes OpenAI chat completions and Anthropic
-messages. The [inference engine](engine/src/ds4/) runs in C++ and CUDA.
+- **Asymmetric TP2 + split-step pipelining:** Every layer splits tensor-parallel across both V100s with kernel-initiated zero-copy FP16 all-reduces over host memory (no PCIe P2P). Decode steps split into two halves so the CPU lane computes one half's RAM experts while the GPUs run the other half's attention and VRAM experts.
+- **Dynamic CUDA VMM KV↔expert lending:** Paged KV (`DS4_PAGED_KV_MB=1536`) backs contiguous virtual pointers with 2 MiB physical pages. Unused KV pages are lent dynamically to hold **+279 extra hot experts** in VRAM (`TLLX_LIVE_vram_vmm_lend=1`) and reclaimed instantaneously as contexts grow to 512K.
+- **Broadwell AVX2 CPU lane + gain-planned recoding:** All RAM experts live NUMA-split across both sockets in a persistent tmpfs. An 11 GiB RAM pool pre-recodes the highest-value matrices into compact AVX2-native formats (`q3x_iq1x` with 74-B `BlockIq1x`) ranked by measured Broadwell `ns_saved / byte`.
+- **Volta (`sm_70`) SASS-tuned CUDA kernels:** Warp-interleaved repacked `Q6_K_R`, planar bank-conflict-free `IQ1`/`IQ2` VRAM MoE kernels, and single-pass FP16-WMMA Flash-Decoding sparse attention (`sparse_v2=5`) with direct FP8 ring reads.
+- **Speculative decoding + hybrid prefill:** A 2-bit `dspark-xs2` drafter plus per-slot suffix lookup verifies multiple tokens per round across all active slots. Long prompts use YOCO (`MAYA_DS4_YOCO_TP`), 3-tier VRAM/PCIe/CPU expert dispatch, async off-critical-path Engram I/O with a 1 GiB flat cache, incremental tokenization, and a 60 GiB NVMe slot cache.
+- **Measured L1 routing:** Slight VRAM routing bias (`DS4_ROUTE_PRIOR=0.40`) and guarded light-RAM-expert skipping (`MAYA_DS4_RAM_SKIP_W=0.22` with `skip_join`/`skip_size`/`skip_auto`) plus structure-protected `FLy` verification cut CPU expert share from ~72% to ~10–15% at `KL 0.082`.
+
+The [Python server](engine/serve/) exposes OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`. The [inference engine](engine/src/ds4/) runs in C++ and CUDA.
 
 ## Build
 
-Use CUDA 12.x, GCC 13, CMake and Ninja. Set `MAYA_GGML_DIR` to a llama.cpp checkout
-at the revision pinned in [`engine/setup.py`](engine/setup.py) as `LLAMA_CPP_COMMIT`.
+Use CUDA 12.9, GCC 13, CMake, and Ninja. Set `MAYA_GGML_DIR` to a `llama.cpp` checkout at the revision pinned in [`engine/setup.py`](engine/setup.py) (`LLAMA_CPP_COMMIT`).
 
 ```sh
 cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -156,14 +100,23 @@ cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --target maya-ds4 -j4
 ```
 
-To serve the model, prepare the [GGUF pack](engine/tools/ds4/pack_gguf.py) and
-[DSpark drafter](engine/tools/ds4/drafter_from_gguf.py). The [production recipe](docs/PRODUCTION.md#building-the-binary)
-includes the compiler flags for Broadwell.
+To serve the model, prepare the [GGUF pack](engine/tools/ds4/pack_gguf.py) and [DSpark drafter](engine/tools/ds4/drafter_from_gguf.py). The [production recipe](docs/PRODUCTION.md#building-the-binary) adds `-march=broadwell -mtune=broadwell` for the target host and documents the CI build checks.
 
-This fork targets `maya-ds4`. The upstream setup menus and guides still mention
-the retired GLM/Qwen, Inkling, Hy4 and MiniMax launchers. Use the explicit
-DeepSeek build above.
+This fork targets `maya-ds4`. Upstream launchers for retired GLM/Qwen, Inkling, Hy4, and MiniMax models remain in `engine/` only for reference; use the explicit `maya-ds4` build above.
+
+## Documentation
+
+- [docs/PRODUCTION.md](docs/PRODUCTION.md) — Current live `final-0415ae99ba67` deployment, env/live-tune flags, build recipe
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Complete benchmark archive and measurement reports
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Engine, TP2 pipeline, VMM pool, CPU lane, prefill, and server design
+- [docs/HARDWARE.md](docs/HARDWARE.md) — DL380 Gen9 topology, dual-V100 / dual-Broadwell specs, memory layout
+- [docs/HISTORY.md](docs/HISTORY.md) — Chronological engineering and rollout log (Dec 2026 – Jan 2027)
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Targets, completed milestones, and open work
+- [docs/BUGS.md](docs/BUGS.md) — Correctness, stability, and cache bugs found and fixed
+- [docs/WINDOW.md](docs/WINDOW.md) — Production measurement window & rollout protocol
+- [docs/V100-GUIDE.md](docs/V100-GUIDE.md) — Volta (`sm_70`) microarchitecture, SASS, and roofline guide
+- [docs/OFFENE-FUNDE.md](docs/OFFENE-FUNDE.md) — 21-audit SM70/CUBIN/concurrency forensics (`F01–F76`) and resolution status
 
 ---
 
-[Contributing](CONTRIBUTING.md) · [Roadmap](docs/ROADMAP.md) · [MIT license](LICENSE) · [Notices](NOTICE) · [Model license](engine/LICENSE.deepseek-v41) · [Engine licenses](engine/LICENSES.md)
+[Contributing](CONTRIBUTING.md) · [MIT license](LICENSE) · [Notices](NOTICE) · [Model license](engine/LICENSE.deepseek-v41) · [Engine licenses](engine/LICENSES.md)

@@ -1,45 +1,45 @@
 # Roadmap
 
-**Goal: push DeepSeek-V4.1-Flash to the limit of this box (2× V100, 2× Broadwell), measured on real production traffic:** coding agents with long contexts, frequent cache hits, two or more users at once. Quality stays lossless relative to the approved baseline (routing level L1). Anything lossy needs a measurement and an explicit decision. No new hardware for now.
+**Goal: push DeepSeek-V4.1-Flash to the limit of this box (2× V100, 2× Broadwell), measured on real production traffic:** coding agents with long contexts (up to 512K), frequent cache hits, and concurrent users. Quality stays lossless relative to the approved baseline (routing level L1, `KL 0.082`). Anything lossy needs a measurement and an explicit decision.
 
-Principle: **every idea gets implemented and measured, even if it promises 1–5 %.** Small wins add up. Decisions follow measurements, not estimates. Every change lands behind its own switch (default off), is A/B-measured on the real box, and is only enabled if it wins.
+Principle: **every idea gets implemented and measured, even if it promises 1–5%.** Decisions follow measurements, not estimates. Every change lands behind its own switch (default off), is A/B-measured on the real box, and is enabled only if it wins.
 
-## Broadwell CPU lane (Jan 1, 2027)
+## Current status · Voltaseek Final (Jan 2, 2027)
 
-The [38-worker CPU replay](data/2027-01-01-broadwell/dual/) cut time per
-step by 19.2–21.8% at base settings. Repeat with longer warm-ups on an idle
-test machine. Recalibrate the mixed cache for the full pool. The first [release check](data/2027-01-01-eight-slots/) measured solo and
-eight-slot speed. Measure how long the GPU waits for CPU results and repeat
-with longer prompts and reversed order.
+**Voltaseek Final (`final-0415ae99ba67`, [PR #100](https://github.com/luis-7654/voltaseek/pull/100) + [PR #101](https://github.com/luis-7654/voltaseek/pull/101), `cff3d68`) is live** on `5 slots × 524,288` context, `2× V100 @ 250 W`, `UD-IQ1_M-abliterated`, 38 pinned Broadwell workers, 60 GiB NVMe prompt cache, `MAYA_DS4_Q4X_GB=11`, `1,770/1,773` fixed + `279` dynamic VMM VRAM experts (`TLLX_LIVE_vram_vmm_lend=1`), and 100% lossless winners only. See [benchmark data](data/2027-01-02-voltaseek-final/) and [production setup](PRODUCTION.md).
 
-## Targets
+| Metric | Dec 17 baseline | Voltaseek Final (Jan 2, 2027) | Original target | Status |
+|---|---:|---:|---:|---|
+| Solo decode · code | 42–45 tok/s | **102.7 tok/s** (`47.5 ms/R`) | 75–90 (stretch 100) | Exceeded stretch |
+| Solo decode · reasoning | 42–45 tok/s | **67.8 tok/s** (`48.4 ms/R`) | 75–90 | Improved (+13.2% vs `A0`) |
+| Two users, each | ~27 tok/s | **49.9 tok/s** (~100 total) | ≥ 45 each | Met |
+| Three users, each | — | **39.0 tok/s** (~117 total) | 40–50 each | Near target (+25.4% vs `A0`) |
+| Four / five users, each | — | **31.2 / 26.9 tok/s** (~125 / ~135 total) | — | Live `5 × 512K` |
+| 105K context decode (code / reasoning) | — | **98.1 / 60.6 tok/s** (0 OOM VMM reclaim) | — | Verified live |
+| Cold prefill (13.3K / 105K) | ~690 tok/s | **2,035 / 2,211 tok/s** | ≥ 1,200 / ≥ 1,500 | Exceeded |
+| Warm 105K prefix reuse TTFT | — | **734 ms** (`406 ms` read) | ≤ 2.5 s | Exceeded |
+| Context & slot cache | 2 × 262K, HDD | **5 × 512K**, **60 GiB NVMe** | 3 × 262K | Exceeded |
+| Quality (checkable tasks) | — | **8/8** (0 truncated; `KL 0.082`) | Exact L1 parity | Met |
+
+## Open tasks
+
+Most high-leverage lossless levers from the [Jan 1 21-audit forensics (`F01–F76`)](OFFENE-FUNDE.md) are now shipped and live. Remaining items for future windows:
+
+1. **Sustained multi-user `5×512K` telemetry:** Observe real-traffic 512K KV reclaim behavior, Engram hit rates, and per-slot stream gaps under concurrent agent workflows.
+2. **Thinking-phase speculative yield (`~72%` of solo wall-clock):** Reasoning averages ~3.3 tok/R vs. ~4.9 on code; investigate higher-acceptance drafting without hurting L1 quality.
+3. **Cold-start & disk-slot RSS hygiene (`F62`, audit 14):** Reduce ~280 s cold boot/prewarm time and bound in-memory token vectors kept for evicted disk slots (`ds4_main.cpp`).
+4. **Remaining SM70 low-level items in [`OFFENE-FUNDE.md`](OFFENE-FUNDE.md):** Evaluate register pressure in `ar2_one_kernel` (`F02`, 120 regs/thread) and `sampler_kernel` FP64/stack cleanup (`F11`) only if isolated A/B justifies the complexity.
+
+## Earlier milestones (archive)
+
+### Wave 21 tuned (eight slots, Jan 1, 2027)
 
 At eight users the [January 1 tuned deployment](data/2027-01-01-eight-slots-tuned/)
 reached **20.25 tok/s** per user on code (21.07 across all four `q3xgpu` runs)
 and **13.12 tok/s** on reasoning (13.21 across all four), up from 16.75 / 12.21
 untuned (`before-live`), with solo code at **111.56 tok/s** and solo reasoning
-at **73.25 tok/s**. Target at least 32 per user at eight slots. Investigate
-long reasoning stream gaps (8.53 s max), measure the slowest slot over
-sustained five-second intervals, and address the ~88–90% unrecoded CPU expert
-tail in diverse eight-user batches. The older targets below retain their
-original baselines.
-
-| Metric | Dec 17 baseline | [Dec 26 snapshot](data/2026-12-26-production/) | Target | Measured with |
-|---|---|---|---|---|
-| Decode, one user | 42–45 tok/s | **69.4 thinking / 96.9 code** tok/s (edits 162.1 on Dec 25) | **75–90**, stretch 100 ([CEILING.md](CEILING.md)) | engine tok/s, per-step anatomy |
-| Decode, two users | ~55 total (~27 each) | **46.0 each** | **≥ 45 each** | multi-agent load generator, 2 clients |
-| Prefill, agent turn on cache hit (~2.6K new) | ~720 tok/s | not re-measured (Dec 19: ~860 tok/s) | **≥ 1,000 tok/s** lossless, stretch 1,200 | agent bench |
-| TTFT, agent turn (warm) | 3.5 s median | not re-measured | **≤ 2.5 s**, stretch 2 s | agent bench |
-| TTFT, short turn (≤ 200 new tokens) | 0.8–1.5 s | 1.28 s at 380–820 new tokens (Dec 19: read 0.33 / 0.63 / 0.96 s at ~15 / 50 / 110) | **< 0.5 s** | small-turn bench |
-| Fixed overhead per turn (server + engine) | ~1.6 s | not re-measured | **< 0.4 s** | TTFT at zero new tokens |
-| Long read (~180K) | ~1,000 tok/s | not re-measured | **≥ 1,500 tok/s** | engine read time |
-| Cold read, 20K | ~690 tok/s | **2,004 tok/s** at 13.3K | **≥ 1,200 tok/s** | engine read time |
-| Unexpected full re-reads | several per day | not re-measured | **0** | reuse-check event log |
-| Pause of user B while user A's prompt is read | up to ~7 s | not re-measured | **≤ 2 s** | gaps between stream events |
-| Three active slots | — | 36.6 tok/s each, pooled | **40–50 tok/s each** | slowest slot and simultaneous five-second windows |
-| Context per slot | 262K, 2 slots | **3 slots × 262K** | **3 slots × 262K** | engine start |
-| Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | ~5 GB available in the window | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
-| Correctness | — | — | pair = solo bit-exact, needle test passes | pair check, `--opt15-check`, needle |
+at **73.25 tok/s**. Later that day production moved to `5 × 512K` at 250 W with
+60 GiB NVMe slot caching ([data](data/2027-01-01-five-slots-512k/)).
 
 ## Status (Dec 29, 2026)
 

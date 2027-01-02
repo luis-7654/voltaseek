@@ -1,0 +1,22 @@
+{
+  "title": "Full-occupancy speed: 8×262K vs. 5×512K",
+  "kind": "Bridge test",
+  "subtitle": "2 × V100 · output tokens/s per user (all slots active, 192-token cap)",
+  "before": "8 slots × 262K (150 W)",
+  "after": "5 slots × 512K (250 W)",
+  "unit": "",
+  "decimals": 2,
+  "lower_is_better": false,
+  "rows": [
+    [
+      "All slots · code",
+      20.2451,
+      27.457124999999998
+    ],
+    [
+      "All slots · reasoning",
+      13.12139,
+      15.720015
+    ]
+  ]
+}

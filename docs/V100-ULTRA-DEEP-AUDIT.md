@@ -283,7 +283,7 @@ perf record (w6fast.sym.txt -> /proc/kallsyms):
 SUMME DIESER 130 BYTES: 23.62 % ALLER CPU-ZYKLEN IN MAYA-DS4!!
 ```
 
-**Exakte Struct-Layout-Forensik in [ds4_pool.hpp:351-366](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_pool.hpp:351-366):**
+**Exakte Struct-Layout-Forensik in [ds4_pool.hpp:351-366](../engine/src/ds4/ds4_pool.hpp#L351-L366):**
 - `0x040`: `alignas(64) ticket_` (alle 19 Worker-Threads hämmern `lock cmpxchg` / `lock xadd` drauf!)
 - `0x080`: `alignas(64) gen_`
 - **`0x100..0x13f` — EINE EINZIGE 64-BYTE-CACHELINE MIT 8 KONKURRIERENDEN ATOMICS!!**
@@ -294,9 +294,9 @@ SUMME DIESER 130 BYTES: 23.62 % ALLER CPU-ZYKLEN IN MAYA-DS4!!
   - `0x110..0x130`: `sib_[4]`, `nsib_`
   - **`0x134`: `active_` (gelesen auf JEDER Spin-Iteration von JEDEM wartenden Worker!)**
 - **`0x140..0x17f`:** `smt_own_`, `smt_`, `stolen_` — direkt benachbarte 64-B-Line (von Broadwells 128-B-Adjacent-Cache-Line-Prefetcher bei jedem RFO auf `0x100` mit-invalidiert!).
-- **ZWEITER KILLER-BUG ([ds4_model.cu:15238](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_model.cu:15238)):** Beide NUMA-Pools werden im Main-Thread auf **Sockel 0** mit `std::make_unique<Pool>(...)` allokiert! **Alle 19 Worker von Sockel 1 spinnen und feuern `lock xadd`/`lock cmpxchg` auf `ticket_` und `done_` quer über den QPI-Link in Sockel 0's Home Agent!**
+- **ZWEITER KILLER-BUG ([ds4_model.cu:15238](../engine/src/ds4/ds4_model.cu#L15238)):** Beide NUMA-Pools werden im Main-Thread auf **Sockel 0** mit `std::make_unique<Pool>(...)` allokiert! **Alle 19 Worker von Sockel 1 spinnen und feuern `lock xadd`/`lock cmpxchg` auf `ticket_` und `done_` quer über den QPI-Link in Sockel 0's Home Agent!**
 - **DRITTER BUG (`0x11f6d8 + 0x11f6da = 1,97 %`):** In `cpu_experts_iq` Lambda #12 spinnen Worker auf einer `gate/up`-Fertig-Barriere vor `down` — und lesen in **jeder** Spin-Iteration das globale `Pool::lane_pause()::n` aus dem Speicher.
-- **VIERTER BUG:** `Pool::work_fetch()` ([ds4_pool.hpp:237-254](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_pool.hpp:237-254)) lässt alle 19 Worker beim Batch-Start gleichzeitig eine `compare_exchange_weak`-Schleife auf `ticket_` fahren (Thundering Herd), statt jedem Worker `i` statisch sein initiales Band `i` zuzuweisen und erst ab Band `n_workers` dynamisch über `fetch_add` nachzuholen!
+- **VIERTER BUG:** `Pool::work_fetch()` ([ds4_pool.hpp:237-254](../engine/src/ds4/ds4_pool.hpp#L237-L254)) lässt alle 19 Worker beim Batch-Start gleichzeitig eine `compare_exchange_weak`-Schleife auf `ticket_` fahren (Thundering Herd), statt jedem Worker `i` statisch sein initiales Band `i` zuzuweisen und erst ab Band `n_workers` dynamisch über `fetch_add` nachzuholen!
 - **FÜNFTER BUG:** `Pool::loop()` dereferenziert auf **jeder einzelnen Spin-Iteration** `smt_ → smt_->weak.data()[worker_id]` (drei abhängige Pointer-Chases!), obwohl `is_weak` für diesen Thread zeitlebens konstant ist!
 
 **Fix (100 % bitgleich, ~40 Zeilen in `ds4_pool.hpp` + `ds4_model.cu`):**
@@ -325,19 +325,19 @@ In der **gesamten** `ds4_iq.cu` und `ds4_q6k_repack.cuh` wird `cudaFuncAttribute
 | **`sparse_v2_kernel` / `ring`** *(aktuell Prod!)* | **`235–238`** | **`37.376 B`** | `128` | **1 (4 Warps = 6,25 %!!)** | Register-limitiert (`238×128=30.464` → 2 Blöcke nur mit `MaxShared` = **12,5 %**!) | **Prod-Sparse lief auf 6,25 % Occupancy!!** |
 
 **Zusatzfund zu `ds4_iq_planes.cuh`:**
-- Der Autor schrieb wörtlich in [ds4_iq_planes.cuh:17](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_iq_planes.cuh:17): *"40 KB, so its blocks have 512 threads: two of them fill a multiprocessor's shared memory at 64 registers a thread"* — **hat aber den `cudaFuncSetAttribute`-Aufruf schlicht vergessen!**
-- Außerdem kennt [ds4_iq_planes.cuh:333](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_iq_planes.cuh:333) **nur `kIQ1_SR` und `kIQ2_XXSR`** — die **`5.376` `IQ2_XS`-Matrizen** und **`3.840` `IQ2_S`-Matrizen** in deinem echten `UD-IQ1_M` haben **gar keinen** `planes`-Kernel!
+- Der Autor schrieb wörtlich in [ds4_iq_planes.cuh:17](../engine/src/ds4/ds4_iq_planes.cuh#L17): *"40 KB, so its blocks have 512 threads: two of them fill a multiprocessor's shared memory at 64 registers a thread"* — **hat aber den `cudaFuncSetAttribute`-Aufruf schlicht vergessen!**
+- Außerdem kennt [ds4_iq_planes.cuh:333](../engine/src/ds4/ds4_iq_planes.cuh#L333) **nur `kIQ1_SR` und `kIQ2_XXSR`** — die **`5.376` `IQ2_XS`-Matrizen** und **`3.840` `IQ2_S`-Matrizen** in deinem echten `UD-IQ1_M` haben **gar keinen** `planes`-Kernel!
 - **Und für `experts` (`18,5 ms` Solo / `27,1 ms` p2 / `44,3 ms` t3):** `experts` ist auf V100 NICHT HBM2-limitiert (`~2,5 ms` HBM2-Floor!), sondern **INT32-Issue- & SMEM-Bank-Konflikt-limitiert** (`sub_dot` + `decode` + `IQ2_XS` ohne Planes + 1 Block/SM bei `IQ2_XXS_R`). `MaxShared` + `IQ2_XS_R`-Planes + vorberechnete Aktivierungs-Subblock-Summen im `q8k_quant_kernel` (spart `8× __dp4a(0x01010101, xa)` in jedem Experten-Aufruf!) sparen direkt **`−4 bis −7 ms` Solo / `−8 bis −14 ms` bei `p2`/`t3`** (100 % bitgleich!).
 
 ---
 
 ### BOMBSHELL #4 [VOLTA `sm_70` TENSOR CORES & SPARSE ATTENTION]: Wave-6 `sparse_v7_fp16_kernel` (`mode=4`) macht **32× SMEM-Roundtrips pro Max-Update + 5× `__syncthreads()` pro 16 KV-Rows + kein Double-Buffering!**
 
-**Verifiziert in [ds4_sparse_v2.cuh:984-1225](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_sparse_v2.cuh:984-1225) + CUBIN (`114–122 regs`, `43.008 B` dyn. SMEM):**
+**Verifiziert in [ds4_sparse_v2.cuh:984-1225](../engine/src/ds4/ds4_sparse_v2.cuh#L984-L1225) + CUBIN (`114–122 regs`, `43.008 B` dyn. SMEM):**
 
 Warum gewann `s-sv4` im Screening **`−8,0 %` auf `p2`**, sparte im `gpu_trace` auf `attn_sparse` aber erst `3,43 → 3,24 ms` (`3+3`) bzw. `4,63 → 4,32 ms` (`6+6`), obwohl Volta `125 TFLOPS` FP16 Tensor Cores hat?
 
-1. **Katastrophales `O`-Rescaling über Shared Memory ([ds4_sparse_v2.cuh:1174-1184](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_sparse_v2.cuh:1174-1184)):**
+1. **Katastrophales `O`-Rescaling über Shared Memory ([ds4_sparse_v2.cuh:1174-1184](../engine/src/ds4/ds4_sparse_v2.cuh#L1174-L1184)):**
    ```cpp
    if (any_resc_s != 0) {
        for (int f = 0; f < 4; ++f) {
@@ -371,8 +371,8 @@ Warum gewann `s-sv4` im Screening **`−8,0 %` auf `p2`**, sparte im `gpu_trace`
 
 In `trace-w6-fast` fressen `attn_proj` (`4,82 ms`: `qakv 1,57 + qb 3,25`) und `attn_out` (`5,33 ms`: `oa 2,50 + ob 2,66`) zusammen **`10,15 ms` Solo / `12,0 ms` `p2`** — obwohl alle `Q6_K_R` + `Q8_0_R`-Matrizen pro GPU nur `~3,60 GB` wiegen (`~2,7–3,5 ms` bei 1.008 GB/s HBM2 für die Attention-Matrizen selbst doppelt gelesen bei `3+3`!). Die Ursachen im Code & CUBIN:
 
-1. **`attn_pl = false`-Bug ([ds4_model.cu:34263](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_model.cu:34263)):** Sobald irgendeine `Q8_0_R`-Matrix im `attn_in_jobs`-Batch neben `Q6_K_R` liegt, setzt `if (m.fmt == gg::kFmtQ8_0 || m.fmt == gg::kFmtQ8_0R) ok_pl = false;` `q8_planes` für den **gesamten** Batch auf `false` → extra `q8_quant`-Launches & langsameres Aktivierungs-Layout!
-2. **Fehlendes gefustes `PreQ8` zwischen `wo_a → wo_b` ([ds4_model.cu:34439-34443](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_model.cu:34439-34443)):** `wo_a` schreibt `d.oa` als FP32 ins HBM2, dann startet ein separater `q8_quant`-Kernel, liest `d.oa`, schreibt `xq8/xd8` ins HBM2, dann liest `wo_b` es wieder — **80 extra Kernel-Launches + 80 HBM2-Roundtrips pro Runde!** `wo_a` kann `d.oa` direkt im Epilog als `Q8` (+ `q8_planes`) ausgeben!
+1. **`attn_pl = false`-Bug ([ds4_model.cu:34263](../engine/src/ds4/ds4_model.cu#L34263)):** Sobald irgendeine `Q8_0_R`-Matrix im `attn_in_jobs`-Batch neben `Q6_K_R` liegt, setzt `if (m.fmt == gg::kFmtQ8_0 || m.fmt == gg::kFmtQ8_0R) ok_pl = false;` `q8_planes` für den **gesamten** Batch auf `false` → extra `q8_quant`-Launches & langsameres Aktivierungs-Layout!
+2. **Fehlendes gefustes `PreQ8` zwischen `wo_a → wo_b` ([ds4_model.cu:34439-34443](../engine/src/ds4/ds4_model.cu#L34439-L34443)):** `wo_a` schreibt `d.oa` als FP32 ins HBM2, dann startet ein separater `q8_quant`-Kernel, liest `d.oa`, schreibt `xq8/xd8` ins HBM2, dann liest `wo_b` es wieder — **80 extra Kernel-Launches + 80 HBM2-Roundtrips pro Runde!** `wo_a` kann `d.oa` direkt im Epilog als `Q8` (+ `q8_planes`) ausgeben!
 3. **`q6r_pair_kernel<6, true>` & `q6r_kernel<6..8>` ohne `MaxShared`** (Bombshell #3: `34,5–36,8 KiB` SMEM → **1 Block/SM = 12,5 % Occupancy** statt 2–4 Blöcke/SM!), plus `q8r_mv_kernel<16, 2>` nutzt **`94 Regs`** (>64-Reg-Tier → halbe Occupancy bei großen Batches!).
 4. **Doppeltes Lesen aller Dense-Gewichte durch `3+3`-Split:** Jede der 40 Schichten wird im `3+3`-Pipeline-Split **2×** (A-Hälfte mit 3 Rows, B-Hälfte mit 3 Rows) durchlaufen → **2× alle Dense-Gewichte (`7,2 GB/GPU` statt `3,6 GB/GPU`), 2× alle Kernel-Launches (~1.600/Runde!), 2× alle PCIe-All-Reduces!** Solange die CPU-Lane das Verstecken braucht, lohnt der `3+3`-Split — **aber sobald die CPU-Lane durch Bombshells #1, #2, #8, #9 unter ~15–20 ms fällt oder bei Solo-Runden mit fast 0 CPU-Wait, öffnet unsplit (`T=6`) bzw. partielles Unsplit in VRAM-reichen Layern (`L00–09`) sofort `−35 bis −45 %` auf `attn_proj`, `attn_out`, `attn_hc`, `route` und `tp`!**
 5. **`finish_kernel<32>` / `finish_rows_kernel<32>` hat `586 KiB` SASS-Codegröße!** (CUBIN-Dump!) — übertrifft den Volta-L1-Instruction-Cache um das **~18-Fache** und löst bei jedem Aufruf massive I-Cache-Misses aus (`#pragma unroll 1` senkt die Codegröße auf ~20 KiB!).
@@ -381,9 +381,9 @@ In `trace-w6-fast` fressen `attn_proj` (`4,82 ms`: `qakv 1,57 + qb 3,25`) und `a
 
 ### BOMBSHELL #7 [ENGRAM I/O & H2D]: `attn_engram` frisst **`1,58–1,93 ms` JEDE Runde** (fast 10 % der Attention!) für 2 Layer!
 
-**Verifiziert in `w6_trace_pp.log` (`attn_engram=1.92/1.93 ms` bei `3+3`) + [ds4_model.cu:34218-34242](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_model.cu:34218-34242) + [ds4_engram_io.hpp](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_engram_io.hpp):**
-1. **`2 × T` einzelne `cudaMemcpyAsync`-Calls ([ds4_model.cu:34231-34237](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_model.cu:34231-34237)):** Immer wenn `!wp.eg_joint`, feuert jede Halbschicht `T` winzige H2D-Kopien für `eg_rows` + `T` winzige H2D-Kopien für `scales` (6–20 separate PCIe-DMA-Deskriptoren!) statt **einer einzigen** kompakten H2D-Kopie (oder GPU-Zero-Copy-Read aus Pinned-RAM direkt im `engram_dequant_kernel`!).
-2. **Globale Mutex- + `std::unordered_map`-Contention & synchrone `pread`-Blockade ([ds4_engram_io.hpp:93,204,230,371,413,435,455,521](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_engram_io.hpp:93)):** `eg_finish()` blockiert den GPU-Launch-Thread synchron auf `done_mu_`, während 32 Engram-Threads sich alle um eine einzige `std::mutex mu_` + Pointer-Chasing-`std::unordered_map` prügeln und synchrone `pread`-Syscalls auf SATA fahren (Cache in Prod nur `DS4_ENGRAM_CACHE_MB=2048`!).
+**Verifiziert in `w6_trace_pp.log` (`attn_engram=1.92/1.93 ms` bei `3+3`) + [ds4_model.cu:34218-34242](../engine/src/ds4/ds4_model.cu#L34218-L34242) + [ds4_engram_io.hpp](../engine/src/ds4/ds4_engram_io.hpp):**
+1. **`2 × T` einzelne `cudaMemcpyAsync`-Calls ([ds4_model.cu:34231-34237](../engine/src/ds4/ds4_model.cu#L34231-L34237)):** Immer wenn `!wp.eg_joint`, feuert jede Halbschicht `T` winzige H2D-Kopien für `eg_rows` + `T` winzige H2D-Kopien für `scales` (6–20 separate PCIe-DMA-Deskriptoren!) statt **einer einzigen** kompakten H2D-Kopie (oder GPU-Zero-Copy-Read aus Pinned-RAM direkt im `engram_dequant_kernel`!).
+2. **Globale Mutex- + `std::unordered_map`-Contention & synchrone `pread`-Blockade ([ds4_engram_io.hpp:93,204,230,371,413,435,455,521](../engine/src/ds4/ds4_engram_io.hpp#L93)):** `eg_finish()` blockiert den GPU-Launch-Thread synchron auf `done_mu_`, während 32 Engram-Threads sich alle um eine einzige `std::mutex mu_` + Pointer-Chasing-`std::unordered_map` prügeln und synchrone `pread`-Syscalls auf SATA fahren (Cache in Prod nur `DS4_ENGRAM_CACHE_MB=2048`!).
 3. **Fix:** `wp.eg_joint` immer an + 1× Zero-Copy-`engram_dequant_kernel` (oder 1× `cudaMemcpyAsync`), Lock-free / geshardeter Open-Addressing-Row-Cache + größerer RAM-Cache (oder `io_uring` für Misses) → **`attn_engram` von `1,9 ms` auf `< 0,25 ms` (`−1,6 ms` JEDE Solo-Runde, 100 % bitgleich!)**.
 
 ---
@@ -396,7 +396,7 @@ Aus `w6fast.sym.txt` + `objdump -d` + Quellcode-Audit:
 |---|---|---|
 | **1. `k_iq2_xxs` (`glm_lane_row4_avx2.cpp`) = #1 echter Compute-Hotspot (~4,5 %+ in Top-45!)** | `0xc6d66e..0xc6daa6`: 4× skalares `vmovd` + 4× `vpinsrd` + 2× `vpunpcklqdq` + `vinserti128` nur zum Laden von 8 Scales + **`vmovaps %ymm7, 0x300(%rsp)` Stack-Spills** mitten in der inneren Schleife! | Broadwell verliert ~35–45 % Issue-Breite an Shuffle/Spill statt `vpmaddubsw`/`vpmaddwd`! |
 | **2. `iq1s_rows_avx2<1, 2>` (`ds4_iq_cpu.cpp`) = #2 Compute-Hotspot (~1,3 %+)** | `0x5b57a8..0x5b588b`: Entpackt erst in einen Stack-Puffer (`vmovdqa %ymm1, -0x40(%rsi)`), lädt dann skalar `movzwl (%rax), %r11d` wieder zurück! | Doppelte L1D-Stores/Loads + skalare Engpässe |
-| **3. `iq3v_rows.cpp:46` kompiliert OHNE `"f16c"`!** | `#define IQ_AVX2 IQX_TARGET("avx2,fma")` ([iq3v_rows.cpp:46](/home/coding/projekte/voltaseek/engine/src/kernels/cpu/iq3v_rows.cpp:46)) — Broadwell hat Hardware-`f16c` (`lscpu` verifiziert!), ruft aber ~100.000× pro Expert branchiges Software-`h2f()` (`iq3v_rows.cpp:73-85`) statt 1-Zyklus-`vcvtph2ps` auf! | ~5–12 % verschenkte Cycles in allen `iq3v`-Kernels |
+| **3. `iq3v_rows.cpp:46` kompiliert OHNE `"f16c"`!** | `#define IQ_AVX2 IQX_TARGET("avx2,fma")` ([iq3v_rows.cpp:46](../engine/src/kernels/cpu/iq3v_rows.cpp#L46)) — Broadwell hat Hardware-`f16c` (`lscpu` verifiziert!), ruft aber ~100.000× pro Expert branchiges Software-`h2f()` (`iq3v_rows.cpp:73-85`) statt 1-Zyklus-`vcvtph2ps` auf! | ~5–12 % verschenkte Cycles in allen `iq3v`-Kernels |
 | **4. ZERO `_mm_prefetch` in `rowsq()` (`iq3v_avx2.inc`), `q4x16_rows_avx2` (`ds4_iq_cpu.cpp:1053`), `q4_wide_rows` (`NT=4..8`)!** | 3 getrennte Streams (`codes`/`scales`/`d`) ohne Prefetch über 4-KiB-Seitengrenzen — Broadwells L2-Hardware-Prefetcher stoppt an JEDER 4-KiB-Grenze! Derselbe Prefetch-Fix brachte laut eigenem Kommentar (`ds4_iq_cpu.cpp:1310`) **`−35 %`** auf Haswell/Broadwell! | Erklärt `58.15B` (`21,7 %`) `stalls_ldm_pending` + `19.04B` (`7,1 %`) `stalls_l2_pending` in `perf stat`! |
 | **5. `Q4X16` (`IQ2_XS`) ohne 2nd-Gen-`iq3v`-Kernel & `rowsq()` nur 1 Row / 1 Kette** | `IQ2_XS` (5.376 Experten!) hat keinen 2nd-Gen-Kernel (`3 Ops/Tok` bei `NT=1..3`, `thread_local std::vector` bei `NT=4..8`); `rowsq()` verarbeitet nur 1 Row/Iter mit 1 seriellen `sumi[t]`-Abhängigkeitskette (Broadwell hat 2 FMA/INT-Ports + 4–5 Zyklus-Latenz!) | Halber IPC (`1.39` statt `~2.5+`) |
 | **6. `MAYA_DS4_Q4X_PRELOAD=85` bläht 2-Bit-Experten auf `4,35 bpw` auf (2,1× DDR4-Traffic & RAM!)** | Bläht 2-Bit-Experten auf >2× Speicherbandbreite (und verursachte den 01:22-OOM-Kill!). Sobald `k_iq2_xxs` / `iq1s` sauber ohne Spills + mit HugePages laufen, ist das native 2-Bit-Format bei 3 Usern bandbreitenseitig **2× überlegen**! | Halbiert DDR4-Bytes bei Multi-User + spart ~15–25 GiB RAM! |
@@ -406,7 +406,7 @@ Aus `w6fast.sym.txt` + `objdump -d` + Quellcode-Audit:
 
 ### BOMBSHELL #9 [VRAM-PLATZIERUNG]: **402 MiB brachliegender V100-VRAM auf GPU 1 (`665` vs. `263 MiB` frei) + 6×-Fehlplatzierung durch statisches `expert-profile.bin` & `--profile-readonly`!**
 
-**Verifiziert aus `w120-wave6` Boot-Log + [ds4_model.cu:12095-12128](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_model.cu:12095-12128) + `census-261219-015709.csv`:**
+**Verifiziert aus `w120-wave6` Boot-Log + [ds4_model.cu:12095-12128](../engine/src/ds4/ds4_model.cu#L12095-L12128) + `census-261219-015709.csv`:**
 1. **`402 MiB` toter HBM2 auf GPU 1:** `trim_to_fit()` kappt alle TP2-Trunk-Layer an der engeren GPU 0 (die `head` + `DSpark` trägt!). Verschiebt man einseitige Puffer / DSpark / Markov-Head auf GPU 1 (oder gleicht über `DS4_TP_SHARES` aus), passen sofort **~45–50 zusätzliche Hot-Experts ins V100-VRAM** (`−8,27 MB` DDR4-Traffic pro Hit!).
 2. **6×-Lücke bei den 1.439 VRAM-Slots (realer Census über 5.141 Schritte `[gemessen]`):**
    - `L00–04` belegen **208 VRAM-Slots (`1,44 GB`)**, verursachen aber nur **6,5 %** der CPU-Bytes!
@@ -426,9 +426,9 @@ Aus `w6fast.sym.txt` + `objdump -d` + Quellcode-Audit:
    - **GPU 0 (x8) wartet deshalb `11,4–15,5 ms` (Solo) / `24,7–31,2 ms` (`p2`) / `38,4 ms` (`t3`) im `ar2_kernel`-Spin leer!**
    - **Trotzdem:**
      - `DS4_TP_SHARES` gibt auf **30 von 40 Layern** GPU 0 `5/9` und GPU 1 nur `4/9` → `experts` ist auf GPU 0 **`+1,15 ms` (Solo) bis `+3,37 ms` (`t3`)** langsamer (im 13,3K-Prefill sogar **`+601 ms` langsamer auf GPU 0!!**).
-     - `ar2_kernel` ([ds4_kernels.cu:5650-5691](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_kernels.cu:5650-5691)) lässt **15–50 Blöcke** gleichzeitig auf Host-Pinned-PCIe-Flags spinnen (belegt >50 % der SMs + flutet PCIe-Read-Queues!) statt 3-Phasen **`ar2_put` → 0-SM-HW-`cuStreamWaitValue32` → `ar2_sum`** (100 % bitgleich!).
-     - **`TLLX_LIVE_launch_free=1`** ([ds4_launch_cpus.hpp:8](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_launch_cpus.hpp:8): GPU-0-Launch-Thread wartete bis zu `52 ms/s` hinter spinnenden Sockel-0-Lane-Threads!) ist in `live_tune.env` **AUS**!
-     - **Totes SSD-Lookahead `DS4_AHEAD=1`** ([ds4_model.cu:6243](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_model.cu:6243)): Alle Experten liegen in tmpfs (`--mmap-experts off`), trotzdem rechnet `route_pair_kernel` 80× pro Runde ein doppeltes Router-GEMV + Lookahead!
+     - `ar2_kernel` ([ds4_kernels.cu:5650-5691](../engine/src/ds4/ds4_kernels.cu#L5650-L5691)) lässt **15–50 Blöcke** gleichzeitig auf Host-Pinned-PCIe-Flags spinnen (belegt >50 % der SMs + flutet PCIe-Read-Queues!) statt 3-Phasen **`ar2_put` → 0-SM-HW-`cuStreamWaitValue32` → `ar2_sum`** (100 % bitgleich!).
+     - **`TLLX_LIVE_launch_free=1`** ([ds4_launch_cpus.hpp:8](../engine/src/ds4/ds4_launch_cpus.hpp#L8): GPU-0-Launch-Thread wartete bis zu `52 ms/s` hinter spinnenden Sockel-0-Lane-Threads!) ist in `live_tune.env` **AUS**!
+     - **Totes SSD-Lookahead `DS4_AHEAD=1`** ([ds4_model.cu:6243](../engine/src/ds4/ds4_model.cu#L6243)): Alle Experten liegen in tmpfs (`--mmap-experts off`), trotzdem rechnet `route_pair_kernel` 80× pro Runde ein doppeltes Router-GEMV + Lookahead!
      - **`MAYA_DS4_DECODE_FLOW` (PR #73)** liegt fertig im Repo (unvermessen in Prod!): Wenn `ar2_kernel` per `cuStreamWaitValue32` 0 SMs belegt, kann die leerlaufende GPU (und GPU 1's x16-Bus bei 2–3 Usern) **~30 % der Multi-Row-CPU-Experts (`rows ≥ 2`)** übernehmen → **`−18 bis −26 ms` bei 3 Usern!**
      - **Ungleiche Attention-Heads (`40:24` bzw. `24:40` nach `o_groups = 3:5`):** Je nachdem, welche Karte mehr `wait+combine` vs. `experts` trägt, schiebt eine `3:5`-Head-Teilung **~4–5 ms** direkt auf die wartende Karte!
 
@@ -456,13 +456,13 @@ Aus `w6fast.sym.txt` + `objdump -d` + Quellcode-Audit:
 **Verifiziert aus `w6_trace_pp.log` (`anatomy`):**
 - Jede einzelne Runde zahlt **`3,4–4,5 ms` seriell** für DSpark (`draft_ms`), **bevor** der nächste Trunk-Schritt startet!
 - **Hebel 12a (sofort, bitgleich, `−1,5 bis −2,5 ms`):**
-  - `mk_split` für `drafts_q == true` (Sampled Thinking, [ds4_model.cu:24015](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_model.cu:24015)) freischalten → **`−1,0 bis −1,3 ms` Solo / `−2,5 bis −3,5 ms` bei 3 Usern** `[gerechnet]`.
+  - `mk_split` für `drafts_q == true` (Sampled Thinking, [ds4_model.cu:24015](../engine/src/ds4/ds4_model.cu#L24015)) freischalten → **`−1,0 bis −1,3 ms` Solo / `−2,5 bis −3,5 ms` bei 3 Usern** `[gerechnet]`.
   - **CUDA Graph für den kompletten DSpark-Block** (`draft_step` hat winzige Matrizen, fast 100 % Launch-Overhead!) → drückt `draft_ms` von `~4,0 ms` auf **`~1,2–1,8 ms`**!
   - **Asynchrones Pipelining / Overlapped Speculation:** Bei akzeptiertem Präfix den ersten Draft-Schritt bereits parallel zum letzten Layer-Finish/Head-Logit starten (`~1 ms` extra).
 - **Hebel 12b (Multiplikator für `tok/R` im Thinking!):**
   - Heute läuft **2-Bit `dspark-xs2`** (`~3,1–3,5 tok/R` im Thinking, `~4,7–5,5 tok/R` im Code).
   - Ein **Q4_K / Q8_0 DSpark** (~400–500 MB — passt direkt in **GPU 1's freie `665 MiB` VRAM!**) oder Nachkalibrierung/Feintuning auf DeepSeek-V4.1-Flash-1214 hebt `tok/R` im Thinking von `~3,4` auf **`~4,0–4,3`** (**+18–26 % tok/s** auf JEDE Millisekunde — bei `40 ms/Runde` sind das sofort **`100–108 tok/s` Solo Thinking**!).
-  - Plus `DS4_DSPARK_CHAIN=2` unter `DSPARK_FULL` ([ds4_model.cu:23723](/home/coding/projekte/voltaseek/engine/src/ds4/ds4_model.cu:23723)) mit hohem Gate `prod(conf) ≥ 0,78` → **+7–10 % Solo Code** (`~110–130+ tok/s`!).
+  - Plus `DS4_DSPARK_CHAIN=2` unter `DSPARK_FULL` ([ds4_model.cu:23723](../engine/src/ds4/ds4_model.cu#L23723)) mit hohem Gate `prod(conf) ≥ 0,78` → **+7–10 % Solo Code** (`~110–130+ tok/s`!).
 
 ---
 
@@ -552,4 +552,4 @@ Warum ist **200 tok/s Solo Thinking** physisch nicht drin — und wo liegt das *
 
 ---
 
-*Erstellt ohne Subagenten direkt aus Hardware-Countern, x86-64-Disassembly, `sm_70`-CUBIN-Parsing, `gpu_trace=2`, `DS4_PP_PROF=1` und Quellcode-Audit auf `dl380` / `/home/coding/projekte/voltaseek`.*
+*Erstellt ohne Subagenten direkt aus Hardware-Countern, x86-64-Disassembly, `sm_70`-CUBIN-Parsing, `gpu_trace=2`, `DS4_PP_PROF=1` und Quellcode-Audit auf `dl380`.*

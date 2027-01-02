@@ -1,0 +1,9 @@
+{"label": "auf5", "i": 0, "art": "rechnen", "richtig": true, "tokens": 172, "ende": "stop", "ttft_ms": 778, "ms": 6801, "denkzeichen": 274}
+{"label": "auf5", "i": 1, "art": "waren", "richtig": true, "tokens": 141, "ende": "stop", "ttft_ms": 3041, "ms": 7959, "denkzeichen": 159}
+{"label": "auf5", "i": 2, "art": "datum", "richtig": true, "tokens": 738, "ende": "stop", "ttft_ms": 1592, "ms": 26887, "denkzeichen": 1529}
+{"label": "auf5", "i": 3, "art": "programm", "richtig": true, "tokens": 642, "ende": "stop", "ttft_ms": 1095, "ms": 15322, "denkzeichen": 1046}
+{"label": "auf5", "i": 4, "art": "liste", "richtig": true, "tokens": 259, "ende": "stop", "ttft_ms": 1543, "ms": 8047, "denkzeichen": 557}
+{"label": "auf5", "i": 5, "art": "reihenfolge", "richtig": true, "tokens": 590, "ende": "stop", "ttft_ms": 1085, "ms": 16880, "denkzeichen": 1438}
+{"label": "auf5", "i": 6, "art": "rest", "richtig": true, "tokens": 328, "ende": "stop", "ttft_ms": 686, "ms": 9622, "denkzeichen": 652}
+{"label": "auf5", "i": 7, "art": "treffen", "richtig": true, "tokens": 877, "ende": "stop", "ttft_ms": 916, "ms": 14883, "denkzeichen": 2786}
+{"label": "auf5", "summe": true, "richtig": 8, "n": 8, "tokens": 3747, "sekunden": 41.9, "tps_gesamt": 89.5, "abgeschnitten": 0}

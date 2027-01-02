@@ -1,5 +1,8 @@
 # Broadwell CPU lane project
 
+> **Shipped in production (Jan 2, 2027 · [PR #100](https://github.com/luis-7654/voltaseek/pull/100) + [PR #101](https://github.com/luis-7654/voltaseek/pull/101)):**
+> The Broadwell AVX2 CPU-lane overhaul (`BlockIq1x` 74 B, `q3x` `lut1`, 2-row fused `gate+up`/`down`, bit-exact AVX2 SwiGLU, zero-repack epoch cache, lock-free `Pool`, and gain-planned `MAYA_DS4_Q4X_GB=11`) is merged on `main` and live in [production](PRODUCTION.md). See [Voltaseek Final results](data/2027-01-02-voltaseek-final/).
+
 [January 1 results on both sockets](data/2027-01-01-broadwell/dual/) ·
 [Four-worker tests and calibration](data/2027-01-01-broadwell/limits/).
 The 38-worker replay covers CPU time only. See [production](PRODUCTION.md) for the deployed configuration.

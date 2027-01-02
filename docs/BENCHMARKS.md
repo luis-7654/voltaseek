@@ -2,11 +2,16 @@
 
 ## Voltaseek Final lossless deployment (5×512K), Jan 2, 2027
 
-[Report and counters](data/2027-01-02-voltaseek-final/). Isolated drained window
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="data/2027-01-02-voltaseek-final/comparison-dark.png">
+  <img width="680" src="data/2027-01-02-voltaseek-final/comparison-light.png" alt="Voltaseek Final vs. previous production A0 on 5x512K across solo, 2-5 users, and 105K long context.">
+</picture>
+
+[Report, charts, quality and counters](data/2027-01-02-voltaseek-final/). Isolated drained window
 (`final-270102`) on `2× Tesla V100-PCIE-16GB @ 250 W` and dual Xeon E5-2680 v4
 (38 pinned workers, `5 slots × 524,288`, `UD-IQ1_M-abliterated` weights),
-combining PR #100 (Broadwell AVX2 CPU lane + 74-B `BlockIq1x`), clean Wave 22
-rescue (P0 stability + Block 5a/5b + `F53` SWA fix, excluding AR2-split,
+combining [PR #100](https://github.com/luis-7654/voltaseek/pull/100) (Broadwell AVX2 CPU lane + 74-B `BlockIq1x`),
+clean Wave 22 rescue (P0 stability + Block 5a/5b + `F53` SWA fix, excluding AR2-split,
 Broadwell `width=4`, and CUDA Graphs), dynamic VMM KV↔expert lending
 (`TLLX_LIVE_vram_vmm_lend=1`: +276–292 extra VRAM experts with live zero-OOM
 105K KV reclaim), +24 permanent VRAM experts (`DS4_DRAFT_SEED_GPU1=1`,
@@ -25,6 +30,10 @@ lossless live switches (`sparse_v2=5`, `verify_multi/head`, `engram_cut=0/row/fi
 | 105K code (`lk0`) | 85.2 tok/s (62.6 ms/R) | 99.3 (61.4) | **98.1** (62.2) | — | **+15.1%** |
 | 105K reasoning (`lk1`) | 47.5 tok/s (70.9 ms/R) | 53.6 (59.7) | **60.6** (58.7) | — | **+27.6%** |
 
+Cold prefill measured **2,035 tok/s** on 13,278 tokens (`lang`, `B0` vs. `1,927` `A0`)
+and **2,211 tok/s** on 104,827 tokens (`kalt100`, `L3`, live VMM reclaim, 0 OOM).
+Warm 105K prefix reuse (`lk0`, 33 new tokens) dropped TTFT from `864 ms` to **`734 ms`**.
+Checkable quality tasks scored **8/8** (`B0`, 0 truncated; `A0` scored 7/8 with 1 truncation).
 Turning `vram_vmm_lend` back off on the same warm engine (`B0-drift`) immediately
 reverted `think4` from `48.1–48.4 ms/R` (`10.3%` CPU) back to `56.5 ms/R`
 (`16.5%` CPU), confirming a causal −8.4 ms/R win. Production rolled out on
@@ -32,6 +41,35 @@ reverted `think4` from `48.1–48.4 ms/R` (`10.3%` CPU) back to `56.5 ms/R`
 (pure RAM, no tmpfs punching), `1,770/1,773` fixed + `279` dynamic VMM VRAM
 experts, `0` errors, `38/38` pinned, `7.3 GiB` free RAM, and `vram_room=1`
 (default).
+
+## Local KV sampler acceptance (PR #99), Jan 1, 2027
+
+[Report and counters](data/2027-01-01-live-kv/). Deployed `tllx-ds4-bridge:flow-2766eba3c8e9`
+(`2766eba`, [PR #99](https://github.com/luis-7654/voltaseek/pull/99)) on `5 × 512K`
+at 250 W with `DS4_FLOW_DIR` on tmpfs, verifying live 2 × 768 physical 2 MiB page
+maps and 5-lane sequence progress counters across concurrent prefill and decode
+with zero engine errors.
+
+## Five slots × 512K + 60 GiB NVMe prompt cache, Jan 1, 2027
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="data/2027-01-01-five-slots-512k/comparison-dark.png">
+  <img width="680" src="data/2027-01-01-five-slots-512k/comparison-light.png" alt="Full-occupancy speed: 8x262K tuned vs. 5x512K post-boot.">
+</picture>
+
+[Report, charts, confirmation and quality](data/2027-01-01-five-slots-512k/).
+Switched production on the Wave 21 binary (`0d3bf14`) from `8 × 262K` (150 W,
+`DS4_PAGED_KV_MB=1024`, 16 GiB HDD slot cache) to **`5 × 512K`** (250 W,
+`DS4_PAGED_KV_MB=1536`, **60 GiB NVMe slot cache** with all 575 sessions migrated
+losslessly). Cold-to-warm `live5` confirmation (192-token cap):
+
+| Workload (`live5`, 5×512K @ 250 W) | Group 1 (cold) | Group 2 (warming) | Mean |
+|---|---:|---:|---:|
+| Five users · code, tok/s per user | 26.22 (`178.8 ms/R`) | **28.69** (`164.8 ms/R`) | **27.46** |
+| Five users · reasoning, tok/s per user | 14.73 (`186.5 ms/R`) | **16.71** (`168.5 ms/R`) | **15.72** |
+| Solo · code / reasoning, tok/s | 78.75 / 60.06 | — | 78.75 / 60.06 |
+
+Checkable quality tasks scored **8/8** (`0` truncated, `89.5 tok/s` total across 3 clients).
 
 ## Wave 21 tuned eight-slot deployment, Jan 1, 2027
 

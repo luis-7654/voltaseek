@@ -1,5 +1,7 @@
 # How fast can this hardware go?
 
+> **Status (Jan 2, 2027 · Voltaseek Final):** This page preserves the original Dec 17 back-of-the-envelope analysis that set the initial 75–90 tok/s (stretch 100 tok/s) goal. With TP2 pipelining, SASS-tuned SM70 kernels, Broadwell AVX2 recoding ([PR #100](https://github.com/luis-7654/voltaseek/pull/100)), dynamic CUDA VMM KV↔expert lending ([PR #101](https://github.com/luis-7654/voltaseek/pull/101)), and L1 routing, live production reached **47.5 ms/round and 102.7 tok/s** solo code (**~135 tok/s** aggregate across 5 × 512K slots; see [Voltaseek Final benchmarks](data/2027-01-02-voltaseek-final/)).
+
 > **Correction (Dec 19, 2026).** This page describes the state before the decode pipeline (Dec 17). The pipeline went
 > live that evening and hides the CPU lane behind the GPU work. A GPU step trace on production (Dec 19) shows the GPUs
 > waiting for the lane only 2–4 ms of an 84 ms step; attention (44 %), VRAM experts (21 %) and routing/combine/TP

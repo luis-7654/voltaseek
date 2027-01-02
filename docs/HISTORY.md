@@ -2,6 +2,63 @@
 
 ## 2027
 
+**Jan 2, 12:26 UTC · Voltaseek Final live (`final-0415ae99ba67`).** Rolled out
+[PR #100](https://github.com/luis-7654/voltaseek/pull/100) (Broadwell AVX2 CPU
+lane + 74-B `BlockIq1x`) and [PR #101](https://github.com/luis-7654/voltaseek/pull/101)
+(`cff3d68`, clean Wave 22 rescue + dynamic CUDA VMM KV↔expert lending pool
+`TLLX_LIVE_vram_vmm_lend=1`) on `5 slots × 524,288`, `2× V100 @ 250 W`,
+`UD-IQ1_M-abliterated`, `MAYA_DS4_Q4X_GB=11`, `1,770/1,773` fixed + `279`
+dynamic VMM VRAM experts, and 100% lossless winners only. In the drained
+[final benchmark window](data/2027-01-02-voltaseek-final/) vs. warm previous
+production (`A0`, `flow-2766eba3c8e9`): solo code **`77.0 → 102.7 tok/s`**
+(+33.4%, `64.3 → 47.5 ms/R`), solo reasoning **`59.9 → 67.8 tok/s`** (+13.2%;
+causal `vmm_lend=0` drift check reverted to `56.5 ms/R`), two users
+**`43.5 → 49.9 tok/s`** each (+14.7%), three **`31.1 → 39.0`** (+25.4%, ~117
+total), four **`28.0 → 31.2`** (+11.4%), five **`23.2 → 26.9`** (+15.9%, ~135
+total), 105K code **`85.2 → 98.1`**, 105K reasoning **`47.5 → 60.6`** (+27.6%,
+0 OOM on live VMM reclaim), 13.3K cold prefill **`2,035 tok/s`**, 105K cold
+prefill **`2,211 tok/s`**, quality **`8/8`** (`A0` was `7/8`). Measured and left
+off: `MAYA_DS4_Q4X_INPLACE` (disk-backed prefill drop), `MAYA_DS4_DECODE_FIRST`
+(+49% active server time), `lane_l3_pf`, `index_tp2`, and `vram_room=2`.
+
+**Jan 2, 02:12 UTC · [PR #100](https://github.com/luis-7654/voltaseek/pull/100) merged (`b6569fb`).**
+Bit-exact Broadwell AVX2 CPU-lane optimizations (`iq_few.cpp`, `ds4_iq_cpu.cpp`,
+`ds4_pool.hpp`, `ds4_q8k_avx2.hpp`, `ds4_model.cu`): 74-B `BlockIq1x` (−7.5%
+memory / +8.1% recode capacity), `q3x` `lut1` for `NT=1..8`, 2-row fused
+`gate+up`/`down`, pure-FP broadcasts for `NT<=2`, 1-`vpshufb` prologues,
+bit-exact AVX2 SwiGLU (0 deviations across 203M floats), zero-repack epoch
+cache, and lock-free `Pool`. 153/153 Broadwell and 31/31 portable tests passed;
+offline Broadwell replay cut step time by −6.1% raw and −6.5% gain-recoded.
+
+**Jan 1, 16:36 UTC · 21-audit SM70, CUBIN & concurrency forensics (`docs/OFFENE-FUNDE.md`).**
+Full `nvdisasm 12.9` inventory of all 2,658 SM70 DS4 CUBINs plus concurrency and
+real-world wall-clock audits (`F01–F76`). Identified P0 long-uptime fixes
+(`F44/F74`, `F60`, `F68–F73`) and SM70 bottlenecks (`F06`, `F07`, `F10`, `F34`,
+`F48`, `F53`, `F64`) subsequently resolved in Wave 22 / PR #101.
+
+**Jan 1, 14:50–15:24 UTC · `UD-IQ1_M-abliterated` weights & pack prepared.**
+Applied the 42-tensor abliteration patch (layers 8–28) offline to Unsloth
+`UD-IQ1_M` and built the validated `maya-ds4` pack (48,795 tensors + separate
+Engram `Q6_K`, `dspark-xs2`, and vision encoder).
+
+**Jan 1, 13:03 UTC · [PR #99](https://github.com/luis-7654/voltaseek/pull/99) live (`2766eba`, `flow-2766eba3c8e9`).**
+Added opt-in physical KV page map and anonymous per-sequence progress reporting
+on tmpfs (`DS4_FLOW_DIR`) on `5 × 512K` at 250 W. [Acceptance counters](data/2027-01-01-live-kv/).
+
+**Jan 1, 11:56 UTC · Five slots × 512K + 60 GiB NVMe prompt cache live (`0d3bf14`).**
+Switched production from `8 × 262K` (`DS4_PAGED_KV_MB=1024`, 16 GiB HDD cache)
+to **`5 × 512K`** (`524,288` tokens/slot, `DS4_PAGED_KV_MB=1536`, ~1.27M active
+KV tokens, `1,644` trunk VRAM experts) and migrated all 575 cached sessions
+(`18.16 GB`) losslessly to a dedicated 60 GiB NVMe slot cache. Cold-to-warm
+confirmation (`live5`): 5-user code `26.22 → 28.69 tok/s` each (mean `27.46`,
+`131 → 143.5` aggregate), 5-user reasoning `14.73 → 16.71 tok/s`, quality `8/8`.
+[Report and counters](data/2027-01-01-five-slots-512k/).
+
+**Jan 1, 11:14 UTC · Both V100s restored to 250 W.**
+Under real 6-agent production traffic, 150 W pinned both cards at
+`sw_power_cap=Active` (`1327–1365 MHz`); restoring 250 W held `1380 MHz`
+without throttling.
+
 **Jan 1, 10:56 UTC.** Tuned Wave 21 eight-slot configuration went live on the
 same `0d3bf14` binary (`DS4_PAGED_KV_MB=1024` reclaiming +157 VRAM experts,
 `DS4_ENGRAM_CACHE_MB=1024`, `q3x_iq1x` + `PLAN=gain` + Broadwell gain table,

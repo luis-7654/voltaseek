@@ -1,88 +1,70 @@
 # Architecture
 
-How `maya-ds4` runs DeepSeek-V4.1-Flash on two V100s and two Xeons, and what voltaseek changed relative to Project Maya. Paths are relative to `engine/`.
+How `maya-ds4` runs DeepSeek-V4.1-Flash on two Tesla V100-PCIE-16GB GPUs and two Broadwell Xeons, and what Voltaseek adds on top of Project Maya. Source paths below are relative to `engine/`.
 
 ## Overview
 
 ```
-Client (coding agents, chat)
+Clients (coding agents, chat)
    │  Anthropic /v1/messages · OpenAI /v1/chat/completions
    ▼
 Server (Python, serve/)
    - DeepSeek prompt format (ds41_encoding.py), incremental tokenisation (ds_prompt_memo.py)
    - cache-stable prompt normalisation, restore-point hints, reuse check + event log
-   - loop guard (repetition inside answers and across tool turns)
+   - memoized loop guard (MAYA_LOOP_GUARD_MEMO=1, handles tool content_blocks & reminders)
    │  line protocol (GEN / T / DONE …)
    ▼
 Engine maya-ds4 (C++/CUDA, src/ds4/)
-   - scheduler: up to 3 conversations, prompts read in pieces, answers between pieces
-   - model: 40 layers tensor-parallel over GPU0+GPU1, CPU lane for RAM experts
-   - DSpark drafter + prompt lookup, exact verify, sampling
-   - slots / sessions, restore points, live-tune file
+   - scheduler: 5 concurrent slots × 524,288 context, piecewise interleaved prefill
+   - model: 40 layers asymmetric TP2 over GPU0+GPU1 + split-step pipelined CPU lane
+   - CUDA VMM demand-paged KV pool + dynamic KV↔expert VRAM lending (ds4_vmm_kv.hpp)
+   - DSpark 2-bit drafter + per-slot suffix lookup, exact/FLy verify, sampling
+   - 60 GiB NVMe slot cache, async Engram SSD reader + 1 GiB flat cache, live-tune file
 ```
 
-## Running the model
+## Tensor Parallelism & Pipelining
 
-**Tensor parallel (TP2).** Every main layer is split across both GPUs. The experts' FFN columns are split in blocks of 256 (`DS4_TP_SHARES`): layers 0–19 3:6 (GPU0:GPU1), layers 20–39 6:3, drafter blocks whole on one GPU each. Each layer does two all-reduces over peer access (`DS4_CUDA_PEER_AR`, `DS4_AR2`).
+**Asymmetric TP2.** Every main layer is split across both V100s. Expert FFN columns split in blocks of 256 (`DS4_TP_SHARES`): layers 0–19 at 3:6 (GPU0:GPU1), layers 20–39 at 6:3, with drafter blocks placed whole on one GPU (`DS4_DRAFT_SEED_GPU1=1`). Each layer executes two peer all-reduces over host-mapped memory (`ar2_kernel`, FP16 wire via `DS4_AR2_DECODE=2`, folded into `hc_post`) because dual-socket Broadwell refuses PCIe P2P (`TNS`).
 
-**Expert placement.** Of ~15,500 expert parts per GPU, 1,497 on GPU 0 and 1,494 on GPU 1 live in VRAM in the [three-slot run](data/2026-12-21-q6k-production/). A routing profile selects them. All others live as NUMA copies in a tmpfs volume (121.6 GB, each matrix split by rows across both sockets).
-- **VRAM expert cache with heat.** The optional cache moves frequently routed experts into VRAM. Keep placement fixed for the reference run. [Greedy divergence](BUGS.md#greedy-divergence) occurred even with byte-correct copies.
-- **Recode cache:** selected RAM experts are also kept in faster CPU formats (`iq1x`, `q4x`, `q4x16`).
-- **Routing prior (lossy, level "L1"):** `DS4_ROUTE_PRIOR=0.40` slightly prefers VRAM experts in decode, `MAYA_DS4_RAM_SKIP_W=0.22` skips RAM experts with tiny weights. Prefill uses `DS4_PROMPT_ROUTE_PRIOR=0.25` and `DS4_PROMPT_TOPK=4` on layers 2–19. [Measured distance from exact routing](data/2026-12-22-routing-loss/): KL 0.111, with 10 % of the tokens getting another top token.
+**Cross-layer split-step pipelining (`src/ds4/ds4_lane_pipe.hpp`).** Decode steps split into two halves (`A` and `B`) so the CPU lane computes half `A`'s RAM experts concurrently while the GPUs run half `B`'s attention and VRAM experts. Before pipelining, GPU0 waited ~27 ms/step for the CPU lane; after pipelining, exposed GPU wait collapsed to ~2–4 ms ([CEILING.md](CEILING.md)).
 
-**CPU lane (decode).** After a layer's routing, the GPUs run the shared expert and VRAM experts while the CPU lane (38 threads, AVX2 kernels for IQ1/IQ2/q4x) computes the RAM experts. GPU0 (leader) collects the CPU result. In the Dec 17 profile that was **~10–11 % of the expert calls at ~21–25 ms per step**. Before pipelining, GPU0 waited ~27 ms per step and GPU1 ~28 ms at the all-reduce. The [Dec 19 GPU trace](data/2026-12-19-gpu-trace/) measured 2.1 ms of exposed CPU wait after pipelining.
+## VRAM Management: Fixed Experts, Session Swap & Dynamic VMM Lending
 
-**Prompt path (prefill).** Prompts are read in chunks of up to 8,704 rows. Per layer:
-- **VRAM experts** run on the GPU directly.
-- **RAM experts with many rows** are streamed over PCIe into ring slots (`flow`), with prefetch of likely experts (`flow_spec`).
-- **Thin experts** (≤ `DS4_FLOW_CPU_MAX_TOKS` = 10 rows) go to the CPU lane.
-- **Big groups** (≥ `DS4_FAT_ROWS` = 64 rows) run as FP16 GEMMs (cuBLAS), smaller ones through MMQ/IQ kernels.
+Of ~15,500 routed expert halves per GPU (~140 GB total model), Voltaseek maximizes VRAM hit rates (~89–91% of decode picks in warm traffic) through three layers:
 
-Profile: ~60 % GPU expert compute, ~25 % attention, ~6 % routing.
+1. **Fixed hot experts (`1,770 / 1,773` per GPU):** Selected by a cost-weighted knapsack profile, with +24 permanent slots reclaimed in Voltaseek Final via `DS4_DRAFT_SEED_GPU1=1`, `DS4_VRAM_SCRATCH=3`, and `DS4_VRAM_ARENA=3`.
+2. **Dynamic KV↔expert VMM lending (`src/ds4/ds4_vmm_kv.hpp`, `TLLX_LIVE_vram_vmm_lend=1`):** Each slot's KV buffers reserve contiguous virtual addresses (`cuMemAddressReserve`) backed lazily by a shared `1,536 MiB/GPU` pool of 2 MiB physical pages (`DS4_PAGED_KV_MB=1536`, ~1.27M active tokens). `VmmLendPlanner` monotonically packs **+279 extra hot experts** into idle KV physical pages and immediately pops from the tail via `VmmKvPool::trim()` whenever growing contexts need pages (verified 0 OOM at 105K context).
+3. **Live session swapping (`DS4_SESSION_SWAP=1`, `vram_rank=1`, `vram_heat=1`):** Continuously promotes hot conversation experts into VRAM between rounds.
+4. **Routing prior (lossy, level "L1"):** `DS4_ROUTE_PRIOR=0.40` slightly favors VRAM-resident experts and `MAYA_DS4_RAM_SKIP_W=0.22` skips very low-weight RAM picks, tempered by three recovery switches (`skip_join=1`, `skip_size=1`, `skip_auto=60`). Measured against exact routing: **KL `0.082` nats/token**, **91.1%** top-1 agreement, and **24/24** / **8/8** on checkable quality suites ([Dec 22 study](data/2026-12-22-routing-loss/), [Dec 26 study](data/2026-12-26-production/#quality)).
 
-**YOCO.** On long prompts, layers 20–39 only compute the last ~128 rows in full (the source layer produces KV for the rest). Long reads get ~3× faster (`MAYA_DS4_YOCO_TP`, `MAYA_DS4_PROMPT_SKIP=2`). Known issue: the sliding window of the first replayed rows is not masked ([BUGS.md](BUGS.md) B5).
+## Volta (`sm_70`) GPU Kernels
 
-**Attention.** DeepSeek-V4 sparse attention with an indexer (top-k over compressed keys), a sliding window of 128 and compressed KV (~1 KB per token per conversation: 190K tokens ≈ 0.2 GB).
+Hot CUDA kernels are hand-tuned from `cuobjdump`/`nvdisasm` SASS analysis for GV100's 80 SMs, single warp-issue slot per scheduler, FP16 `mma.sync.m8n8k4` Tensor Cores, and `IDP.4A` DP4A pipe (see [V100-GUIDE.md](V100-GUIDE.md)):
+- **Repacked `Q6_K_R` (`src/ds4/ds4_q6k_repack.cuh`):** Warp-interleaved planes read weights in 4 coalesced `__ldcs` loads (streaming past L1 so activations stay L1-resident) and 18 integer ops instead of 18 scalar loads and ~80 ops, plus specialized `TAIL` kernels for `K=1280`.
+- **Planar VRAM MoE (`src/ds4/ds4_iq_planes.cuh`):** Coalesced `IQ1_S`/`IQ2_*` weight planes with shared-memory LUT replication (bank-conflict-free lookups) and precomputed activation sub-block sums (`gpuexp_iq1_lut4=1`, `gpuexp_ne4=2`).
+- **Sparse Attention v2 (`src/ds4/ds4_sparse_v2.cuh`, `sparse_v2=5`):** Single-pass FP16-WMMA Flash-Decoding directly over compressed FP4 KV and FP8 sliding-window ring rows (`direct_ring=1`), fused `finish_vec`, paired splits, and a dedicated `S=1` ring-SWA fast path (`F53`), alongside a DP4A compressed-key indexer with query-quant reuse and coalesced block-max.
 
-## Decoding
+## Broadwell AVX2 CPU Lane
 
-- **DSpark drafter** (`dspark-xs2`, 2-bit) proposes tokens. Verification is exact, also when sampling (rejection rule, checked with `--sampler-test`).
-- **DraftCost** can adapt the window size to cost and confidence. Production uses [full DSpark blocks](data/2026-12-20-dspark-full/) across all three slots with `MAYA_DS4_DSPARK_FULL=1`.
-- **Prompt lookup** (suffix drafter per slot) adds proposals from the conversation's own history.
-- The [Dec 21 measurements](data/2026-12-21-q6k-production/) break down round time, token yield and acceptance by workload.
+All non-VRAM experts live as NUMA row-split copies in a persistent **~122 GB tmpfs** (half on Socket 0, half on Socket 1) served by **38 workers pinned 1:1** to local cores (`cpu_numa_fast=1`, `lane_smt=1`, `lane_steal_fix=1`).
+- **Gain-planned in-memory recoding (`src/ds4/ds4_recode_plan.hpp`, `MAYA_DS4_Q4X_GB=11`):** Pre-recodes the highest-value `(layer, expert, gate+up vs. down)` matrices into AVX2-friendly `q3x_iq1x` formats ranked by measured Broadwell `ns_saved / byte` (`q4x-gain-broadwell.csv`).
+- **Broadwell AVX2 kernels (`src/ds4/ds4_iq_cpu.cpp`, PR #100):** Compact **74-B `BlockIq1x`** (2-bit ternary fed directly to `vpsignb`, bit-exact to `ggml_vec_dot_iq1_s_q8_K`), `q3x` `lut1` across `NT=1..8`, 2-row fused `gate+up`/`down`, pure-FP broadcasts for `NT<=2`, zero-repack epoch cache, lock-free `Pool`, and bit-exact AVX2 SwiGLU (`lane_swiglu_avx2=1`, 0 deviations across 203M floats).
 
-## Concurrent users
+## Prompt Path (Prefill) & Engram I/O
 
-- Production serves up to eight conversations with `--parallel 8`. The active slots share decode steps (`step_multi_spec` / `verify_multi`).
-- **Prompts in pieces:** A prompt is read in pieces, and running answers write tokens between pieces (`MAYA_DS4_READ_SHARE=40` %, `READ_SHARE_ALL`, `READ_SLOTS=1`).
-- The [production configuration](PRODUCTION.md) permits up to 262,144 tokens per slot within a shared paged KV pool. Compare rates over the rounds when all requested slots were active.
+- **3-tier hybrid prefill:** Prompts read in chunks up to 8,704 rows (`DS4_PREFILL_ONLINE=1`). VRAM experts run directly on GPU; heavy RAM experts stream over PCIe into ring slots with ahead-of-time prefetch (`flow_spec`) and switch to cuBLAS FP16 GEMMs at ≥64 rows (`DS4_FAT_ROWS`); thin RAM experts (≤10 rows, `DS4_FLOW_CPU_MAX_TOKS`) run concurrently on the CPU lane with sparse row transfers (`DS4_W4_SUM_ROWS=1`) and bit-exact VRAM compute-ahead (`DS4_VA_MB`).
+- **YOCO (`MAYA_DS4_YOCO_TP`):** On long prompts, layers 20–39 compute only the last ~128 rows in full (~3× speedup, reaching **2,035 tok/s** at 13.3K and **2,211 tok/s** at 105K cold prefill).
+- **Engram async I/O (`src/ds4/ds4_engram_io.hpp`):** The ~161 GB `Q6_K` n-gram tables live on SSD. Because lookups depend only on token IDs, background reader threads prefetch rows per draft stage behind earlier layers, fronted by a 1 GiB flat open-addressed RAM cache (`DS4_ENGRAM_CACHE_MB=1024`, ~99.5% hit rate, `engram_cut=0`/`row=1`/`first=1`/`pp_cache=1`).
 
-## Caching and reuse
+## Speculative Decoding & Concurrency
 
-- **Where state lives:** The live conversation stays in the engine. Saved slots go to RAM (`MAYA_DS4_SLOT_RAM_GB`) and to disk (LRU).
-- **Reuse order** (`ds4_main.cpp`): state in place → `slot_put` → `restorable(limit)` → `slot_take` / `prefix_find` / `restore` → reset.
-- **Restore points:**
-  - `ck[0]` sits at the end of the prompt, `ck[1]` before its last token, `ck[2]` is a pinned anchor.
-  - The server suggests further marks: `shared` = first user turn, `marks` = start of the last turn, `tail` = `len − MAYA_DS4_RESTORE_TAIL`.
-  - Points deep inside a long read break the YOCO saving, so `MAYA_DS4_RESTORE_SHARED_ONLY` controls which marks are used.
-- **Normalisation:** Billing lines and the reasoning-effort field are normalised so that prompt prefixes stay cache-stable.
-- **Prompt memo:** Tokenises incrementally instead of re-tokenising the whole conversation each turn (193K tokens: 164 → 11 ms per turn).
+- **2-bit DSpark drafter (`dspark-xs2`) + persistent `draft_preconf_cache`:** Proposes multi-token blocks verified across all active slots in one pass (`verify_multi=1`, `verify_head=1`, `DS4_VERIFY_MULTI_QCAL=1`).
+- **Per-slot prompt suffix lookup (`DS4_LOOKUP_THINK=1`, `verify_suffix=1`):** Reuses n-grams from the conversation's own history during both code edits and reasoning.
+- **Verification (`src/ds4/ds4_fly.hpp`):** Exact rejection sampling by default; production enables structure-protected `FLy` lookahead (`MAYA_DS4_FLY_WINDOW=1`, `DS4_FLY_PROTECT`), never substituting control, `<think>`, or DSML tool tags.
+- **Five concurrent slots (`--parallel 5`):** Active conversations share decode steps, while incoming prompts are read piecewise (`MAYA_DS4_READ_SHARE`) so ongoing streams keep generating between chunks.
 
-## Live tuning
+## Caching, Reuse & Live Tuning
 
-`DS4_LIVE_TUNE=<file>` is re-read every turn. Many `DS4_*` / `MAYA_DS4_*` switches can change without a restart. Each switch is documented where it is read (`prompt_env_f`, `live_knob` in `src/ds4/`).
-
-## Split windows and graphs
-
-Each TP2 rank records the post per layer and half. The host refreshes
-parameters before dispatch. Mailbox waits and combines run outside capture.
-Keys distinguish cut, shape, ordered slots, compressor boundaries and tuning
-generation. A failed preparation falls back to eager execution. A failure
-after dispatch terminates the process to avoid stranding a peer.
-
-The experimental policy in `src/ds4/ds4_adaptive.hpp` times three solo cuts
-by context band. Paired conversations retain their boundary. Selective
-admission samples eager execution, shares a refill journal per rank and
-reserves at most four split buckets within the common budget. Draft feedback
-uses verified DSpark prefixes. Migration can be paused between requests.
-Freezing preserves placement and heat. See the [experiment guide](BENCHMARKS.md#adaptive-tp2-experiments).
+- **Slot persistence:** Live state stays in paged VRAM; saved conversations spill to host RAM and a **60 GiB NVMe slot cache** (`MAYA_DS4_SLOT_DIR=/nvme-slots`, `MAYA_DS4_SLOT_GB=60`). Slot identity includes shard metadata and prefix epoch (`F60` fix), while excluding `max_context` so slot-limit changes preserve cached sessions.
+- **Restore points & incremental memo:** Checkpoints (`ck[0]`, `ck[1]`, `ck[2]`) plus server-suggested `shared`/`marks`/`tail` restore points (`DS4_RESTORE_NEAR=4096`, `DS4_LADDER=8192`) avoid full re-reads; `ds_prompt_memo.py` tokenizes incrementally (193K tokens: 164 → 11 ms) and normalizes billing/effort headers for cache stability.
+- **Live tuning (`DS4_LIVE_TUNE`):** Re-read every turn (~2 s); switches in `src/ds4/w15/` can be toggled live without restarting. Optional physical KV page maps and per-slot progress can be exported to tmpfs via `DS4_FLOW_DIR` ([PR #99](https://github.com/luis-7654/voltaseek/pull/99)).

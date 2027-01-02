@@ -14,7 +14,23 @@ Correctness and cache bugs found since Dec 15, 2026. Several also exist in upstr
 | B10 | **FP16 sparse attention with the wrong temperature.** `TLLX_LIVE_sparse_v2=4` moved from `expf` to `exp2f` without the factor log2(e) on the scores. | Attention 1.44× too flat in all 40 decode layers and too much weight on the sink. Loops in reasoning and a broken tool call on 12K–97K contexts. Live from Dec 25, 15:59 to Dec 26, 08:53 UTC. | `3b07e04`. The start check now compares with the FP32 kernel, on large logits too | live since Dec 26, 09:49 UTC |
 | B11 | **Indexer unpacks FP4 wrong.** `TLLX_LIVE_index_v7=3` used `__byte_perm`, which does not extend signs like PTX `prmt`. Its check compared the kernel with itself. | 65,502 of 65,536 code words wrong in the solo indexer. Live from Dec 26, 05:41 to 12:15 UTC. | `d64bc02`: real `prmt.b32`, all 65,536 code words checked at the start | fixed, production stays on mode 2 |
 | B12 | **FLy could replace structure tokens.** Its loose acceptance also covered `</think>`, end of turn and tool-call markup. | The end of reasoning, a tag or a tool's name could differ from what the model picked. | `d64bc02`: control tokens, `<` and everything inside tool-call tags follow the target exactly (`DS4_FLY_PROTECT`) | live since Dec 26, 15:03 UTC |
-| B13 | **Engine refuses to start after many expert exchanges.** Experts that moved to the GPUs lose their RAM copy. A restart has to read them again, and `DS4_COPY_REFILL_MB` allows 8,192 MB at most. | The restart on Dec 26, 23:47 UTC failed with 8.5 GB to read. Can hit any restart after long uptime. | `f38bff7` on `w15/int` raises the maximum. Until then the start uses an expert profile that puts the missing experts on the GPUs | workaround live |
+| B13 | **Engine refuses to start after many expert exchanges.** Experts that moved to the GPUs lose their RAM copy. A restart has to read them again, and `DS4_COPY_REFILL_MB` defaulted to 8,192 MB. | The restart on Dec 26, 23:47 UTC failed with 8.5 GB to read. Can hit any restart after long uptime. | `f38bff7` merged to `main`; production runs `DS4_COPY_REFILL_MB=16384`. | fixed & live |
+
+## P0 concurrency, VMM & correctness fixes (Voltaseek Final, Jan 2, 2027)
+
+Identified in the [21-audit SM70/CUBIN/concurrency review](OFFENE-FUNDE.md) and fixed in [PR #101](https://github.com/luis-7654/voltaseek/pull/101) (`cff3d68`, live since Jan 2, 2027):
+
+| Audit ID | Issue | Fix |
+|---|---|---|
+| F44 / F74 | Incomplete VMM rollback across GPUs and early `c.pos` updates inside `snap_into()` on failed checkpoints. | Transactional multi-device VMM rollback, checked checkpoints, and `kv_trim()` in `slot_load()`/`restore()`. |
+| F53 | Ring-SWA-only decode under `sparse_v2` ran 16 splits (>15× partial traffic). | Enabled single-split (`S=1`) ring SWA fast path under `sparse_v2=5` (`ce6cf5d`). |
+| F60 | `slot_identity()` checked only file sizes and `/nvme-slots` ignored `PREFIX_EPOCH`, risking stale cache loads across abliterated weight packs. | Slot identity now hashes shard metadata and prefix epoch (`c4461cb`). |
+| F68 | GPU self-replies did not confirm CPU service completion, allowing races on `l.slot`, heat, and profiling state. | CPU service signals completion independently from GPU replies (`ff87b74`). |
+| F69 | 32-bit CPU-lane generation counter risked wraparound stalls (~56 days uptime). | Widened to 64-bit lane generations skipping wire zero (`ff87b74`). |
+| F70 | AR2 progress word $2^{20}$ ABA window (~10 min). | Readers clear progress words after the final piece (`ff87b74`). |
+| F71 | `mx_wait_kernel` mirrored only 32 instead of 48 flags. | Extended mirror to all 48 flags (`c4461cb`). |
+| F72 | `~seq` collision in PCIe hybrid path. | Separated PCIe status tracking (`ff87b74`). |
+| F73 | Non-atomic `cache_switch()` ordering. | Cache tables staged and committed before host slots (`ff87b74`). |
 
 ## Why the built-in checks did not catch B1/B2
 

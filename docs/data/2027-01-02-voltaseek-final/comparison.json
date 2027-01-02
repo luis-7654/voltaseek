@@ -1,0 +1,20 @@
+{
+  "title": "Voltaseek Final vs. previous prod",
+  "subtitle": "Output tokens/s per user · same drained window, 2× V100 @ 250 W, warm",
+  "before": "Prev Prod A0 (2766eba)",
+  "after": "Voltaseek Final (0415ae9)",
+  "kind": "2× V100 · 5×512K",
+  "unit": " tok/s",
+  "decimals": 1,
+  "lower_is_better": false,
+  "rows": [
+    ["Solo · code", 77.0, 102.7],
+    ["Solo · reasoning", 59.9, 67.8],
+    ["Two users, each", 43.5, 49.9],
+    ["Three users, each", 31.1, 39.0],
+    ["Four users, each", 28.0, 31.2],
+    ["Five users, each", 23.2, 26.9],
+    ["105K context · code decode", 85.2, 98.1],
+    ["105K context · reasoning decode", 47.5, 60.6]
+  ]
+}

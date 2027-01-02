@@ -1,0 +1,18 @@
+{"label": "A0", "i": 0, "art": "rechnen", "richtig": true, "tokens": 288, "ende": "stop", "ttft_ms": 1492, "ms": 11303, "denkzeichen": 672}
+{"label": "A0", "i": 1, "art": "waren", "richtig": true, "tokens": 185, "ende": "stop", "ttft_ms": 2791, "ms": 7135, "denkzeichen": 267}
+{"label": "A0", "i": 2, "art": "datum", "richtig": false, "tokens": 1100, "ende": "length", "ttft_ms": 775, "ms": 36540, "denkzeichen": 2691}
+{"label": "A0", "i": 3, "art": "programm", "richtig": true, "tokens": 490, "ende": "stop", "ttft_ms": 1021, "ms": 11471, "denkzeichen": 904}
+{"label": "A0", "i": 4, "art": "liste", "richtig": true, "tokens": 318, "ende": "stop", "ttft_ms": 895, "ms": 8964, "denkzeichen": 659}
+{"label": "A0", "i": 5, "art": "reihenfolge", "richtig": true, "tokens": 723, "ende": "stop", "ttft_ms": 988, "ms": 19710, "denkzeichen": 1920}
+{"label": "A0", "i": 6, "art": "rest", "richtig": true, "tokens": 298, "ende": "stop", "ttft_ms": 688, "ms": 8041, "denkzeichen": 513}
+{"label": "A0", "i": 7, "art": "treffen", "richtig": true, "tokens": 483, "ende": "stop", "ttft_ms": 917, "ms": 11700, "denkzeichen": 1057}
+{"label": "A0", "summe": true, "richtig": 7, "n": 8, "tokens": 3885, "sekunden": 40.1, "tps_gesamt": 96.9, "abgeschnitten": 1}
+{"label": "B0", "i": 0, "art": "rechnen", "richtig": true, "tokens": 181, "ende": "stop", "ttft_ms": 3214, "ms": 8277, "denkzeichen": 342}
+{"label": "B0", "i": 1, "art": "waren", "richtig": true, "tokens": 306, "ende": "stop", "ttft_ms": 1887, "ms": 11631, "denkzeichen": 643}
+{"label": "B0", "i": 2, "art": "datum", "richtig": true, "tokens": 957, "ende": "stop", "ttft_ms": 958, "ms": 35730, "denkzeichen": 2206}
+{"label": "B0", "i": 3, "art": "programm", "richtig": true, "tokens": 550, "ende": "stop", "ttft_ms": 1217, "ms": 15975, "denkzeichen": 1285}
+{"label": "B0", "i": 4, "art": "liste", "richtig": true, "tokens": 335, "ende": "stop", "ttft_ms": 1078, "ms": 8765, "denkzeichen": 758}
+{"label": "B0", "i": 5, "art": "reihenfolge", "richtig": true, "tokens": 804, "ende": "stop", "ttft_ms": 1020, "ms": 22500, "denkzeichen": 2233}
+{"label": "B0", "i": 6, "art": "rest", "richtig": true, "tokens": 344, "ende": "stop", "ttft_ms": 711, "ms": 9303, "denkzeichen": 767}
+{"label": "B0", "i": 7, "art": "treffen", "richtig": true, "tokens": 466, "ende": "stop", "ttft_ms": 900, "ms": 10562, "denkzeichen": 1180}
+{"label": "B0", "summe": true, "richtig": 8, "n": 8, "tokens": 3943, "sekunden": 44.2, "tps_gesamt": 89.2, "abgeschnitten": 0}

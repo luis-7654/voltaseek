@@ -1,5 +1,7 @@
 # Prefill on dl380: where an agent turn's time goes, and three switches
 
+> **Note (Jan 2, 2027):** This document records the Dec 19–20 prefill investigation that introduced `DS4_PP_PROF`, `DS4_PF_CACHE`, `DS4_VA_MB`, `DS4_W4_SUM_ROWS`, `DS4_V7_WSYNC`, and `DS4_PP_LASTPICK_SKIP`. On Voltaseek Final (`final-0415ae99ba67`, with `DS4_PREFILL_ONLINE=1` and `TLLX_LIVE_vram_vmm_lend=1`), cold prefill reaches **2,035 tok/s** at 13.3K and **2,211 tok/s** at 105K ([data](data/2027-01-02-voltaseek-final/)).
+
 Agent turns read ~2,000-3,000 new tokens on a cached prefix. On 19 Dec 2026 that took ~3.6 s for 2,600 tokens
 (~690 tok/s). This page holds what the logs of window 2 (19 Dec 2026, `w2-261219-1633-w4-*`) show and the switches
 added to look closer and to overlap the expert stream with compute. All of them are off by default; none changes a
